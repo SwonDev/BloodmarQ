@@ -1,7 +1,10 @@
 #!/bin/sh
-# Compila la app optimizada y monta empaquetado/salida/BloodmarQ.app con firma local.  Uso: empaquetado/empaquetar.sh [publicar]
+# Compila la app optimizada y monta empaquetado/salida/BloodmarQ.app con firma local.  Uso: empaquetado/empaquetar.sh [publicar] [con-omp]
 # Con `publicar` prepara además lo que se sube a cada versión: el DMG completo y la app ligera con la que se actualizan las que ya hay.
+# Con `con-omp` mete también omp (350 MB). Sin él, quien lo elija en el menú se lo descarga.
 set -eu
+PUBLICAR= OMP=
+for a in "$@"; do case $a in publicar) PUBLICAR=1 ;; con-omp) OMP=1 ;; *) echo "No entiendo: $a" >&2; exit 1 ;; esac; done
 cd "$(dirname "$0")/.."
 [ -f empaquetado/BloodmarQ.icns ] || sh empaquetado/icono.sh
 A=empaquetado/salida/BloodmarQ.app
@@ -10,14 +13,19 @@ rm -rf "$A"; mkdir -p "$A/Contents/MacOS" "$A/Contents/Helpers" "$A/Contents/Res
 # El puente MCP, para que otros agentes de este Mac usen la misma biblioteca.
 .tools/blood/bin/blood build bloodmarq.mcp.main -o "$A/Contents/Helpers/bloodmarq-mcp"
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-mcp"
+# El arnés del asistente. Va con los programas de la app, y no con el motor, para que se actualice con ella.
+sh empaquetado/arnes.sh
+cp .tools/motor/pi-blood "$A/Contents/Helpers/pi-blood"
+codesign --sign - --force "$A/Contents/Helpers/pi-blood"
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
-# El arnés del asistente, para que funcione en un Mac sin nada: omp, Splash y llama.cpp, en su última versión y comprobados con su suma.
-sh empaquetado/piezas.sh
+cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"
+# Lo que ejecuta el modelo, para que funcione en un Mac sin nada: Splash y llama.cpp, en su última versión y comprobados con su suma.
+sh empaquetado/piezas.sh ${OMP:+con-omp}
 # En Resources y no en Helpers: Splash trae guiones de Python, y macOS exige que todo lo de Helpers sea código firmado.
 M="$A/Contents/Resources/motor"; mkdir -p "$M"
-cp .tools/motor/omp .tools/motor/omp.LICENSE .tools/motor/*.version "$M/"
-for p in splash llama; do cp -R ".tools/motor/$p" "$M/$p"; done
+for p in splash llama; do cp -R ".tools/motor/$p" "$M/$p"; cp ".tools/motor/$p.version" "$M/"; done
+[ -z "$OMP" ] || cp .tools/motor/omp .tools/motor/omp.LICENSE .tools/motor/omp.version "$M/"
 # De llama.cpp solo hacen falta el servidor y sus bibliotecas.
 find "$M/llama" -type f -perm +111 ! -name 'llama-server' ! -name '*.dylib' -delete
 find "$M" -type d -name __pycache__ -prune -exec rm -rf {} +
@@ -30,7 +38,7 @@ sed -e 's#<string>es.bloodmarq.app</string>#<string>es.bloodmarq.barra</string>#
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 codesign --sign - --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
-[ "${1:-}" != publicar ] || {
+[ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
   mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign - --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
@@ -41,7 +49,7 @@ cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Cont
   /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"
 }
 codesign --sign - --force "$A"; codesign --verify --deep "$A"
-[ "${1:-}" != publicar ] || {
+[ -z "$PUBLICAR" ] || {
   mkdir "$L/dmg"; cp -Rc "$A" "$L/dmg/"; ln -s /Applications "$L/dmg/Applications"
   hdiutil create -quiet -ov -fs APFS -format ULFO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"
   ls -lh "$S"/BloodmarQ*.dmg "$S"/BloodmarQ*.gz

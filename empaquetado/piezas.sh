@@ -1,6 +1,6 @@
 #!/bin/sh
-# Trae a .tools/motor lo que mueve al asistente: omp, Splash y llama.cpp, en la versión y con la suma que dice empaquetado/piezas.lock.
-# Uso: empaquetado/piezas.sh             lo que dice el .lock
+# Trae a .tools/motor lo que ejecuta el modelo, Splash y llama.cpp, y con `con-omp` también el arnés omp, en la versión y con la suma que dice empaquetado/piezas.lock.
+# Uso: empaquetado/piezas.sh [con-omp]   lo que dice el .lock
 #      empaquetado/piezas.sh actualizar  apunta en el .lock lo último de cada proyecto, para revisarlo antes de guardarlo
 set -eu
 cd "$(dirname "$0")/.."; M=.tools/motor; L=empaquetado/piezas.lock; mkdir -p $M
@@ -22,6 +22,7 @@ if [ "${1:-}" = actualizar ]; then
 fi
 
 while read -r pieza repo v archivo suma; do
+  [ "$pieza" != omp ] || [ "${1:-}" = con-omp ] || continue
   # Lo que ya está vale si se instaló desde un archivo con esta misma suma.
   [ "$(cat "$M/$pieza.suma" 2>/dev/null)" = "$suma" ] && [ -e "$M/$pieza" ] && continue
   rm -f "$M/$pieza.suma"

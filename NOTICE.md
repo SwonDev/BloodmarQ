@@ -1,12 +1,15 @@
 # Lo que viaja dentro
 
-BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, sin modificar y con su licencia al lado:
+BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, con su licencia al lado:
 
 | Programa | Para qué | Licencia |
 |---|---|---|
-| [omp](https://github.com/can1357/oh-my-pi) | Mueve al asistente | MIT |
+| [pi-blood](https://github.com/arhen/pi-blood) | Mueve al asistente | MIT; dentro lleva QuickJS (MIT) y gramáticas de highlight.js (BSD de 3 cláusulas) |
 | [Splash](https://github.com/incoai/splash) | Ejecuta el modelo | Apache 2.0 |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Ejecuta el modelo en los demás Mac | MIT |
+
+pi-blood se compila de sus fuentes con [un parche mínimo](empaquetado/pi-blood.patch) para la versión de Blood de este proyecto; los demás van sin modificar.
+Quien prefiera [omp](https://github.com/can1357/oh-my-pi) (MIT) para mover al asistente lo elige en el menú, y entonces se descarga.
 
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).

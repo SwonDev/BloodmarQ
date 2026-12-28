@@ -1,19 +1,112 @@
 namespace bloodmarq
 
 test "lo importado conserva fecha, carpeta, etiquetas, nota y favorito, y repetirlo no duplica" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
         library.migrate()?
         memoria_migrar()?
         let r = exchange.parse("r.csv", std.bytes.of_str("url,title,note,folder,tags,created,favorite,highlights\nhttps://a.es/1,Pan,ojo,Cocina/Masas,\"horno, pan\",2024-01-02,true,Marcado\nhttps://a.es/2,Vino,,Unsorted,,,,\n"))?
         let canal = std.sync.Channel.unbounded<Resultado>()
         defer std.sync.Channel.release(move canal)
-        assert importar(r, 5000, canal) == Importados { nuevos: 2 }
+        assert importar(r, 5000, canal, "/d") == Importados { nuevos: 2 }
         let b = library.list(.All, "pan", 5, 0)?[0]
         assert b.created_ms == 1704153600000 && b.note == "ojo" && b.favorite
         assert camino(library.collections()?, b.collection) == ["Cocina", "Masas"]
         assert library.highlights_of(b.id)?.len() == 1
         assert library.count(.Inbox)? == 1
-        assert importar(r, 6000, canal) == Importados { estaban: 2 }
+        assert importar(r, 6000, canal, "/d") == Importados { estaban: 2 }
         assert library.count(.All)? == 2 && library.highlights_of(b.id)?.len() == 1
     }
+}
+
+priv fn unos(n: u64, carpeta: str) -> exchange.Summary { exchange.Summary { items: [exchange.Item { url: "https://b.es/$i", title: "t$i", folder: if carpeta.is_empty() { [] } else { [carpeta.clone()] } } for i in 0..n], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 } }
+
+test "importar es una sola cosa que se deshace, y lo que ya estaba se queda" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let (mio, _) = library.add(library.NewBookmark { url: "https://b.es/3", title: "El mío" }, 1)?
+        library.set_reminder(mio, 9000, 1)?
+        assert importar(unos(250, "Cocina"), 5000, canal, "/d") == Importados { nuevos: 249, estaban: 1 }
+        assert library.count(.All)? == 250 && library.pending(true)? is .Some(p) && p.steps == 3 && p.batch < 0
+        assert library.undo(6000)? is .Some(d) && d.steps == 1
+        assert library.count(.All)? == 1 && library.collections()?.is_empty() && library.pending(true)? is .None
+        assert library.get(mio)? is .Some(b) && b.title == "El mío" && b.reminder_ms == 9000 && b.collection == 0
+        let _ = library.redo(7000)?
+        assert library.count(.All)? == 250
+    }
+}
+
+test "lo que venía sin carpeta espera a que el modelo lo coloque; lo demás se respeta, y se puede dejar todo como estaba" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let r = unos(3, "")
+        r.items.push(exchange.Item { url: "https://c.es/1", title: "Con sitio", folder: ["Viajes"] })
+        r.items.push(exchange.Item { url: "https://c.es/2" })
+        let _ = importar(r, 5000, canal, "/d")
+        assert importados_por_ordenar()? == 4
+        // El que llegó sin título espera a su visita.
+        let dados = sin_ordenar(64)?
+        assert dados.len() == 3 && dados.all({ d => d.titulo.starts_with("t") })
+        dejar_sin_ordenar()?
+        assert importados_por_ordenar()? == 0 && sin_ordenar(64)?.is_empty()
+        // La respuesta que ya venía de camino no coloca nada.
+        assert colocar("{\"enlaces\":[{\"id\":${dados[0].id},\"coleccion\":\"Viajes\"}]}", dados, library.collections()?, 6000)? == 0
+        assert library.count(.Inbox)? == 4
+    }
+}
+
+/// Como la deja la app al cerrarse con cien hechos.
+priv fn cortar(r: exchange.Summary, veces: u64) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.write("/d/importacion.json", [b for b in std.bytes.of_str(std.json.encode(r.items))])?
+    ajustar("importando", std.json.encode(Marcha { empezo: 5000, hechos: 100, nuevos: 100, veces }))?
+}
+
+test "una importación cortada sigue donde iba sin repetir ni perder nada, y no insiste sin fin" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let r = unos(250, "Cocina")
+        std.sys.Fs.make_dir_all("/d")?
+        for i in 0..100u64 { let _ = library.add(library.NewBookmark { url: "https://b.es/$i" }, 5000)? }
+        assert !importacion_a_medias("/d")
+        cortar(r, 0)?
+        assert importacion_a_medias("/d")
+        let .Some((xs, m)) = retomar_importacion("/d") else { assert false; return }
+        assert seguir_importando(xs, m, canal, "/d") == Importados { nuevos: 250 }
+        assert library.count(.All)? == 250 && library.collections()?.len() == 1
+        assert !importacion_a_medias("/d") && !std.sys.Fs.exists("/d/importacion.json")?
+        cortar(r, 3)?
+        assert retomar_importacion("/d") is .None && !importacion_a_medias("/d")
+    }
+}
+
+test "al deshacer una importación se van también las colecciones que se idearon para ella" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mia = library.ensure_collection("Mía", 0)?
+        let _ = importar(unos(2, ""), 5000, canal, "/d")
+        let ideada = library.ensure_collection("Ideada", 0)?
+        let _ = sql"INSERT INTO temas(coleccion, que) VALUES($ideada, 'cosas')".exec()?
+        ajustar("temario_importado", "si")?
+        library.move_many([x.id for x in sin_ordenar(9)?], ideada, 6000)?
+        let _ = library.undo(7000)?
+        soltar_temario()?
+        assert [c.id for c in library.collections()?] == [mia]
+        let _ = library.redo(8000)?
+        assert library.count(.Inbox)? == 2 && sin_ordenar(9)?.len() == 2
+    }
+}
+
+test "lo importado se cuenta en singular y en plural" {
+    assert contar_importados(Importados { nuevos: 1 }) == "1 enlace importado" && contar_importados(Importados { nuevos: 12_000, estaban: 1, fuera: 2 }) == "12.000 enlaces importados; 1 ya estaba. No han entrado: 2"
 }

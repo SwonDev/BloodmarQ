@@ -4,7 +4,7 @@ namespace library
 
 /// Cada dato, por su sitio: «b|12|note» es la nota del enlace 12; «c|3|fila», la colección 3 entera; «h|7|fila», un subrayado;
 /// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada.
-pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false }
+pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false, nuevos: Vec<i64> = [] }
 
 /// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo. `done` son los datos que han vuelto a su sitio: con cero no se ha deshecho nada.
 pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0 }
@@ -80,6 +80,7 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
         m.insert("${k}favorite", if b.favorite { "1" } else { "0" })
         m.insert("${k}read", if b.read { "1" } else { "0" })
         m.insert("${k}deleted_ms", "${b.deleted_ms}")
+        m.insert("${k}reminder_ms", "${b.reminder_ms}")
         m.insert("${k}tags", std.text.join(etiquetas_en(mut tx, b.id)?, "\n"))
     }
     for h in tx.query_as<FilaSubrayado>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark IN ($l)")? { m.insert("h|${h.id}|fila", std.json.encode(h)) }
@@ -105,6 +106,8 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
             }
         }
         for (k, v) in before.cells.entries() { if !k.starts_with("b|") && !ahora_.cells.contains(k) { cambios.push(Cambio { c: k.clone(), a: v.clone(), d: "" }) } }
+        // De los recién creados basta con saber que lo son: deshacer los lleva a la papelera, con todo lo suyo.
+        for i in before.nuevos { cambios.push(Cambio { c: "b|$i|deleted_ms", a: "$now_ms", d: "0" }) }
         if cambios.is_empty() { return false }
         let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1")?
         if !merge_key.is_empty() {
@@ -136,7 +139,7 @@ pub fn record_added(title: str, id: i64, batch: i64, now_ms: i64) -> bool needs 
 
 /// Lo mismo con varios a la vez: `before` es cómo estaban los que ya existían y `added`, los que se acaban de crear.
 pub fn record_many(title: str, move before: Photo, added: [i64], batch: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    for i in added { before.ids.push(i) }
+    for i in added { before.nuevos.push(i) }
     record(title, before, batch, "", now_ms)?
 }
 
@@ -226,7 +229,7 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
             poner_celda(mut tx, id, x.c, pone, now_ms)?
             for campo in ["url", "title", "description", "note", "tags"] { if x.c.ends_with("|$campo") { textos.insert(id) } }
         } else {
-            if (tiene ?? "") != debe { r.skipped += 1; continue }
+            if (if x.c.starts_with("c|") { sin_aspecto(tiene ?? "") != sin_aspecto(debe) } else { (tiene ?? "") != debe }) { r.skipped += 1; continue }
             if x.c.starts_with("h|") { textos.insert(enlace_de(x)) }
             if x.c.starts_with("p|") {
                 // Una colección que se creó después no tenía pliegue que recordar.
@@ -234,8 +237,8 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
             } else if x.c.starts_with("c|") {
                 if pone.is_empty() { let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?; r.done += 1; continue }
                 let c = std.json.decode<FilaColeccion>(pone) catch { _ => continue }
-                // Si sigue ahí se retoca en su sitio: así conserva si estaba plegada.
-                let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent = excluded.parent, position = excluded.position, icon = excluded.icon, view = excluded.view, sort = excluded.sort, hide = excluded.hide")?
+                // Si sigue ahí se retoca en su sitio: así conserva su vista, su orden y si estaba plegada.
+                let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent = excluded.parent, position = excluded.position, icon = excluded.icon")?
             } else {
                 let _ = tx.exec(sql"DELETE FROM highlights WHERE id = $id")?
                 if !pone.is_empty() {
@@ -271,6 +274,12 @@ priv fn volver_orden(mut tx: sql.Tx, cambios: [Cambio], hay: Photo, atras: bool,
     }
 }
 
+/// La vista y el orden de una colección cambian al mirarla: no impiden deshacer lo demás.
+priv fn sin_aspecto(fila: str) -> str {
+    let c = std.json.decode<FilaColeccion>(fila) catch { _ => return fila.clone() }
+    std.json.encode(FilaColeccion { view: "", sort: "", hide: "", ..c })
+}
+
 priv fn numero(clave: str) -> i64 {
     let partes = clave.split("|")
     if partes.len() < 2 { return 0 }
@@ -287,6 +296,7 @@ priv fn poner_celda(mut tx: sql.Tx, id: i64, clave: str, v: str, now_ms: i64) ne
         if clave.ends_with("|$campo") { let _ = tx.exec(sql"UPDATE bookmarks SET ${sql.frag(campo)} = $v, updated_ms = $now_ms WHERE id = $id")?; return }
     }
     let n = std.num.parse_i64(v.clone()) ?? 0
+    if clave.ends_with("|reminder_ms") { let _ = tx.exec(sql"UPDATE bookmarks SET reminder_ms = $n, reminded = 0, updated_ms = $now_ms WHERE id = $id")?; return }
     for campo in ["collection", "favorite", "read", "deleted_ms"] {
         if clave.ends_with("|$campo") { let _ = tx.exec(sql"UPDATE bookmarks SET ${sql.frag(campo)} = $n, updated_ms = $now_ms WHERE id = $id")?; return }
     }

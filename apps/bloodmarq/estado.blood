@@ -19,6 +19,7 @@ pub enum Msg {
     PedirPaleta
     Sorpresa
     PegarEnlace
+    Pegar(str)
     /// La cortina ya tapa la ventana: se cambia el tema debajo.
     VestirTema
     VerEtiquetas
@@ -133,6 +134,22 @@ pub enum Msg {
     /// Para una búsqueda sin resultados, cómo se escribiría la palabra parecida que sí está.
     Quiso(str, str)
     PonerAviso
+    /// Pregunta a macOS si deja avisar; con `true` se cuenta si ha dicho que no. El número son los intentos que quedan.
+    PreguntarPermiso(bool)
+    MirarPermiso(u64, bool)
+    PermisoVisto(i64, bool)
+    AbrirAvisos
+    /// Cómo ha ido una importación, si se puede deshacer y si se está ordenando lo que vino suelto.
+    Importado(str, bool, bool)
+    DejarSinOrdenar
+    /// El enlace se ha completado con la página que se tiene abierta.
+    Completado(i64)
+    VerFicha(i64)
+    Copias(Vec<Copia>)
+    PedirCopia(Copia)
+    PonerCopia
+    NoPonerCopia
+    CopiaPuesta(bool)
     Leer(i64)
     /// Lo que se dice en un vídeo o un pódcast, por escrito; y abrirlo en ese momento.
     LeerDicho(i64)
@@ -219,7 +236,8 @@ pub struct Turno { pub voz: Voz, pub texto: str }
 @derive(Copy, Eq)
 pub enum Vuelta { Nada, Deshacer, Rehacer }
 
-pub struct Aviso { pub id: u64, pub texto: str, pub vuelta: Vuelta, pub fallo: bool = false }
+/// `hacer` es otra cosa que se puede hacer desde el aviso: cómo se llama y qué manda.
+pub struct Aviso { pub id: u64, pub texto: str, pub vuelta: Vuelta, pub fallo: bool = false, pub hacer: Option<(str, Msg)> = .None }
 
 /// Lo que se lleva cogido con el puntero: enlaces, o una colección.
 pub struct Arrastre { pub ids: Vec<i64>, pub coleccion: i64, pub x: f32, pub y: f32 }
@@ -352,8 +370,23 @@ pub struct Estado {
     pub capturar: bool = true
     pub ancho: f32 = 1200.0
     pub alto: f32 = 780.0
+    /// Los de ahora. Una colección recuerda los suyos; lo demás usa los comunes.
     pub vista: Vista = .Lista
     pub orden: library.Sort = .Relevance
+    pub vista_comun: Vista = .Lista
+    pub orden_comun: library.Sort = .Relevance
+    /// Cuántos de los importados esperan a que el modelo los coloque.
+    pub ordenando: i64 = 0
+    /// Por qué no se pudo leer el enlace abierto; vacío si se leyó.
+    pub motivo: str = ""
+    /// En «Subrayados», cuántas frases hay en total.
+    pub frases: i64 = 0
+    /// macOS no deja avisar, y dónde contesta cuando se le pregunta.
+    pub avisos_vetados: bool = false
+    pub permiso_macos: u64 = 0
+    /// Las copias a las que se puede volver, y la que espera confirmación.
+    pub copias: Vec<Copia> = []
+    pub vuelve_a: Option<Copia> = .None
     /// Si está abierto el menú de orden.
     pub ordenes: bool = false
     pub desplazado: f32 = 0.0
@@ -496,6 +529,10 @@ pub const ORDENES: [(library.Sort, str); 10] = [(.Relevance, "Automático"), (.P
 /// La fecha que dice algo de un enlace: cuándo se publicó o, si no se sabe, cuándo se guardó.
 pub fn fecha_de(b: library.Bookmark) -> i64 { if b.published_ms > 0 { b.published_ms } else { b.created_ms } }
 
+/// Un orden se guarda por su puesto en esa lista.
+fn orden_de(guardado: str) -> library.Sort { ORDENES[std.num.min<u64>(std.num.parse_u64(guardado) ?? 0, ORDENES.len() - 1)].0 }
+fn clave_orden(o: library.Sort) -> str { for i in 0..ORDENES.len() { if ORDENES[i].0 == o { return "$i" } }; "0" }
+
 fn nombre_orden(o: library.Sort) -> str { for (x, n) in ORDENES { if x == o { return n.clone() } }; "" }
 
 fn nombre_clase(k: str) -> str {
@@ -507,6 +544,50 @@ pub fn es_enlace(texto: str) -> bool {
     let t = texto.trim()
     if t.is_empty() || t.contains(" ") || t.contains("\n") { return false }
     t.starts_with("http://") || t.starts_with("https://")
+}
+
+/// Las direcciones de un texto en el que no hay nada más, listas para guardar: con o sin «https://», separadas por espacios, comas o renglones, y
+/// con la viñeta que lleven. Si hay cualquier otra palabra es una petición, y no sale ninguna.
+pub fn solo_direcciones(texto: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for crudo in texto.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        let x = crudo.trim().clone()
+        if x.starts_with("<") && x.ends_with(">") { x = x[1..x.len() - 1].clone() }
+        while x.ends_with(",") || x.ends_with(";") { x = x[0..x.len() - 1].clone() }
+        if x.is_empty() || ["-", "*", "•", "·", "–"].any({ y => y == x }) || es_numeral(x) { continue }
+        let suyos: Vec<str> = if x.contains("://") { [x.clone()] } else { x.replace(";", ",").split(",") }
+        for y in suyos {
+            let u = if es_enlace(y) { y.clone() } else if parece_dominio(y) { "https://$y" } else { return [] }
+            let can = library.canonical_url(u) catch { _ => return [] }
+            if !out.contains(can) { out.push(can) }
+        }
+    }
+    out
+}
+
+/// «3.» o «3)», delante de cada renglón de una lista.
+priv fn es_numeral(x: str) -> bool {
+    if x.len() < 2 || x.len() > 4 || !(x.ends_with(".") || x.ends_with(")")) { return false }
+    for b in std.bytes.of_str(x[0..x.len() - 1]) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Las terminaciones de más de dos letras que se escriben a diario. Sin esta lista, «package.json» sería una web.
+priv const TERMINACIONES: [str; 40] = ["com", "org", "net", "edu", "gov", "mil", "int", "info", "dev", "app", "blog", "wiki", "page", "site", "online", "store", "shop", "tech", "cloud", "design", "studio", "art", "news", "live", "tools", "software", "games", "social", "chat", "link", "space", "world", "works", "academy", "community", "guide", "xyz", "pro", "cat", "museum"]
+
+/// «sqlite.org/fts5.html», escrito como se dice. Un país, dos letras; con «www.» o algo detrás de una barra vale cualquier terminación.
+priv fn parece_dominio(x: str) -> bool {
+    let fin = x.len()
+    for i in 0..x.len() { let b = x.byte(i); if b == '/' || b == '?' || b == '#' || b == ':' { fin = i; break } }
+    let trozos: Vec<str> = std.text.lower(x[0..fin]).split(".")
+    if trozos.len() < 2 { return false }
+    for t in trozos {
+        if t.is_empty() || t.starts_with("-") || t.ends_with("-") { return false }
+        for b in std.bytes.of_str(t) { if b < 128 && b != '-' && !std.text.is_ascii_alnum(b) { return false } }
+    }
+    let ultima = trozos[trozos.len() - 1].clone()
+    for b in std.bytes.of_str(ultima) { if !std.text.is_ascii_alpha(b) { return false } }
+    ultima.len() == 2 || TERMINACIONES.any({ t => t == ultima }) || (ultima.len() > 2 && (trozos[0] == "www" || (fin < x.len() && x.byte(fin) == '/')))
 }
 
 /// Con punto de millar a partir de cinco cifras, como manda la ortografía.

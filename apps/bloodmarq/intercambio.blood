@@ -28,30 +28,88 @@ const IMPORTAR: str = "Importar"
 pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0 }
 
 fn contar_importados(n: Importados) -> str {
-    let dicho = if n.estaban == 0 { "${n.nuevos} enlaces importados" } else { "${n.nuevos} enlaces importados; ${n.estaban} ya estaban" }
-    if n.fuera == 0 { dicho } else { "$dicho. No han entrado: ${n.fuera}" }
+    let nuevos = if n.nuevos == 1 { "1 enlace importado" } else { "${cifra(n.nuevos.to_i64())} enlaces importados" }
+    let dicho = if n.estaban == 0 { nuevos } else if n.estaban == 1 { "$nuevos; 1 ya estaba" } else { "$nuevos; ${cifra(n.estaban.to_i64())} ya estaban" }
+    if n.fuera == 0 { dicho } else { "$dicho. No han entrado: ${cifra(n.fuera.to_i64())}" }
+}
+
+/// Por dónde va una importación. Se escribe en la misma transacción que cada parte: si la app se cierra, al abrirla sigue justo ahí.
+@derive(Copy, std.Json)
+pub struct Marcha { pub empezo: i64, pub hechos: u64 = 0, pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub veces: u64 = 0 }
+
+priv const MARCHA: str = "importando"
+priv fn archivo_importacion(datos: str) -> str { std.path.join(datos, "importacion.json") }
+
+/// Si quedó una importación a medias que se puede retomar.
+pub fn importacion_a_medias(datos: str) -> bool needs { sql.Db, std.sys.Fs } { !(ajuste(MARCHA) ?? "").is_empty() && (std.sys.Fs.exists(archivo_importacion(datos)) ?? false) }
+
+/// Lo que faltaba. Si ya se ha cortado tres veces en el mismo sitio, la culpa puede ser del archivo: se deja y se cuenta.
+pub fn retomar_importacion(datos: str) -> Option<(Vec<exchange.Item>, Marcha)> needs { sql.Db, std.sys.Fs } {
+    let m = std.json.decode<Marcha>(ajuste(MARCHA) ?? "") catch { _ => return .None }
+    if m.veces >= 3 { soltar_importacion(datos); return .None }
+    let xs = std.json.decode<Vec<exchange.Item>>(std.sys.Fs.read_text(archivo_importacion(datos)) ?? "") catch { _ => { soltar_importacion(datos); return .None } }
+    m.veces += 1
+    ajustar(MARCHA, std.json.encode(m)) ?? ()
+    .Some((xs, m))
+}
+
+priv fn soltar_importacion(datos: str) needs { sql.Db, std.sys.Fs } {
+    ajustar(MARCHA, "") ?? ()
+    ajustar("a_medias", "") ?? ()
+    if !datos.is_empty() { std.sys.Fs.remove(archivo_importacion(datos)) ?? () }
 }
 
 /// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada, así que importar otra
 /// vez un archivo que se quedó a medias sigue donde iba.
-pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resultado>) -> Importados needs { sql.Db, std.sys.Clock } {
-    let n = Importados { fuera: r.skipped + r.bad_lines.len() }
-    let carpetas: Map<str, i64> = Map.new()
-    let i: u64 = 0
-    while i < r.items.len() {
-        let hasta = std.num.min<u64>(i + PARTE, r.items.len())
-        // Cada parte entra de una vez: es veinte veces más rápido que enlace a enlace.
-        let suya = Importados {}
-        let hecha = try sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for x in r.items[i..hasta] { importar_uno(x, ahora_ms, mut carpetas, mut suya) } } })
-        // Las carpetas creadas en una parte perdida se han ido con ella.
-        if hecha is .Err(_) { n.fuera += hasta - i; carpetas = Map.new() } else { n.nuevos += suya.nuevos; n.estaban += suya.estaban; n.fuera += suya.fuera }
-        i = hasta
-        va_por(IMPORTAR, i, r.items.len(), canal)
-    }
-    n
+pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let m = Marcha { empezo: ahora_ms, fuera: r.skipped + r.bad_lines.len() }
+    let ruta = archivo_importacion(datos)
+    // Lo leído se guarda aparte mientras dura; sin sitio para ello se importa igual, sin poder retomarla.
+    ajustar(MARCHA, if (try { std.sys.Fs.write("$ruta.tmp", [b for b in std.bytes.of_str(std.json.encode(r.items))])?; std.sys.Fs.rename("$ruta.tmp", ruta)? }) is .Ok(_) { std.json.encode(m) } else { "" }) ?? ()
+    seguir_importando(r.items, m, canal, datos)
 }
 
-priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64>, mut n: Importados) needs { sql.Db } {
+pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let carpetas: Map<str, i64> = Map.new()
+    let titulo = "$IMPORTAR ${n_enlaces(items.len())}"
+    while m.hechos < items.len() {
+        let hasta = std.num.min<u64>(m.hechos + PARTE, items.len())
+        let suyos: Vec<exchange.Item> = [x.clone() for x in items[m.hechos..hasta]]
+        // Cada parte entra de una vez, con su apunte para deshacerla: es veinte veces más rápido que enlace a enlace.
+        let previas = carpetas.clone()
+        let hecha = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<Marcha, sql.Error> { carpetas = previas.clone(); provide { sql.InTx(tx.id()) } { try importar_parte(titulo, suyos, m, mut carpetas) } })
+        // Las carpetas creadas en una parte perdida se han ido con ella.
+        if hecha is .Ok(y) { m = y } else { m = Marcha { fuera: m.fuera + suyos.len(), hechos: hasta, ..m }; carpetas = previas }
+        va_por(IMPORTAR, m.hechos, items.len(), canal)
+    }
+    soltar_importacion(datos)
+    Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera }
+}
+
+priv fn importar_parte(titulo: str, suyos: [exchange.Item], m: Marcha, mut carpetas: Map<str, i64>) -> Marcha needs { sql.Db } fails { sql.Error } {
+    let habia: Vec<i64> = []
+    for x in suyos { if library.id_of(x.url)? is .Some(i) { habia.push(i) } }
+    let foto = library.photo(habia)?
+    let n = Importados {}
+    let nuevos: Vec<i64> = []
+    for x in suyos { importar_uno(x, m.empezo, mut carpetas, mut n, mut nuevos) }
+    // Negativa: es una sola acción de la persona, hecha por partes.
+    let _ = library.record_many(titulo, foto, nuevos, 0 - m.empezo, m.empezo)?
+    let y = Marcha { empezo: m.empezo, hechos: m.hechos + suyos.len(), nuevos: m.nuevos + n.nuevos, estaban: m.estaban + n.estaban, fuera: m.fuera + n.fuera }
+    if !(ajuste(MARCHA)?).is_empty() { ajustar(MARCHA, std.json.encode(y))? }
+    y
+}
+
+/// Lo que se cuenta al acabar: cuántos han entrado y, si venían sin carpeta, que se están ordenando.
+priv fn acabar_importacion(n: Importados, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.Client } {
+    let sueltos = importados_por_ordenar() ?? 0
+    let ordena = sueltos > 0 && (ajuste("ordenar") ?? "") != "no"
+    let que = if !ordena { "" } else if localizar_modelo() is .None { ". Los ordenaré cuando esté listo el modelo" } else if sueltos >= n.nuevos.to_i64() { if sueltos == 1 { ". Lo estoy ordenando" } else { ". Los estoy ordenando" } } else { ". Ordeno los ${cifra(sueltos)} sin carpeta" }
+    let vuelve = if (library.pending(true) ?? .None) is .Some(p) { p.batch < 0 && p.title.starts_with(IMPORTAR) } else { false }
+    let _ = canal.try_send(.Haz([.Importado("${contar_importados(n)}$que", vuelve, ordena)]))
+}
+
+priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64>, mut n: Importados, mut nuevos: Vec<i64>) needs { sql.Db } {
     let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
     try {
         let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
@@ -66,7 +124,9 @@ priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64
             for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
         }
         // Su portada y su icono llegarán en los ratos libres.
-        if nuevo { apuntar_visita(id)? }
+        if nuevo { nuevos.push(id); apuntar_visita(id)? }
+        // Lo que traía carpeta ya tiene su sitio; lo suelto lo coloca el modelo.
+        if nuevo && coleccion == 0 { apuntar_orden(id)? }
         if nuevo { n.nuevos += 1 } else { n.estaban += 1 }
     } catch { _ => n.fuera += 1 }
 }

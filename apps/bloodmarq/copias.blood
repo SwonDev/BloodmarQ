@@ -1,0 +1,77 @@
+/// Volver a una de las copias diarias sin cerrar la app. Se cambian las filas, no el archivo: así el puente MCP y la miniapp, que lo tienen
+/// abierto, siguen en la misma biblioteca.
+namespace bloodmarq
+
+/// Una copia a la que se puede volver. `antes`: lo que había justo antes de volver a otra.
+pub struct Copia { pub de: backup.Copy, pub antes: bool = false }
+
+pub fn copias_de(datos: str) -> Vec<Copia> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Copia> = [Copia { de: c.clone(), antes: true } for c in backup.list_kept(datos)]
+    for c in backup.list(datos) { out.push(Copia { de: c.clone() }) }
+    out.sort_by { a, b => if a.de.made_ms > b.de.made_ms { .Less } else if a.de.made_ms < b.de.made_ms { .Greater } else { .Equal } }
+    out
+}
+
+/// Son de este Mac y de ahora, no de la biblioteca de aquel día.
+priv const SE_QUEDAN: [str; 3] = ["ajustes", "avisos_puestos", "zona"]
+/// Ajustes que hablan de lo que hay guardado: con otra biblioteca se empiezan de cero.
+priv const DE_LO_GUARDADO: [str; 7] = ["temario", "temario_importado", "a_medias", "importando", "tanda", "x_completa", "foco"]
+
+@derive(sql.Row)
+priv struct Texto_suelto { texto: str }
+@derive(sql.Row)
+priv struct Con_direccion { id: i64, texto: str }
+
+priv fn tablas_propias() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [x.texto.clone() for x in sql"SELECT name AS texto FROM sqlite_schema WHERE type = 'table' ORDER BY name".query_as<Texto_suelto>()? if !x.texto.contains("_fts") && !x.texto.starts_with("sqlite_") && !SE_QUEDAN.any({ y => y == x.texto })]
+}
+
+priv fn columnas_de(tabla: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [c.name.clone() for c in sql.frag("PRAGMA table_info($tabla)").query_as<Columna>()?] }
+
+/// Las órdenes que vuelven a escribir las filas de una copia en las columnas que tenga la biblioteca de ahora.
+priv fn filas_de(copia: str, ahora_: [(str, Vec<str>)]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<str> = []
+    provide { sql.sqlite.Open(copia, .{}) } {
+        let hay = tablas_propias()?
+        for (tabla, columnas) in ahora_ {
+            if !hay.contains(tabla) { continue }
+            let suyas = columnas_de(tabla)?
+            let comunes: Vec<str> = [c.clone() for c in columnas if suyas.contains(c)]
+            if comunes.is_empty() { continue }
+            let valores = std.text.join(["quote($c)" for c in comunes], " || ',' || ")
+            for x in sql.frag("SELECT 'INSERT INTO $tabla(${std.text.join(comunes, ",")}) VALUES(' || $valores || ')' AS texto FROM $tabla").query_as<Texto_suelto>()? { out.push(x.texto.clone()) }
+        }
+    }
+    out
+}
+
+/// Deja la biblioteca como en esa copia. La de ahora se guarda antes; si algo falla no cambia nada.
+pub fn volver_a_copia(datos: str, imagenes: str, copia: backup.Copy, ahora_ms: i64) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    if !backup.verify(copia.path) || (try backup.keep_current(datos, ahora_ms)) is .Err(_) { return false }
+    let eran: Map<i64, str> = Map.new()
+    let bien = try {
+        for b in sql"SELECT id, clave AS texto FROM bookmarks".query_as<Con_direccion>()? { eran.insert(b.id, b.texto.clone()) }
+        let tablas: Vec<(str, Vec<str>)> = [(t.clone(), columnas_de(t)?) for t in tablas_propias()?]
+        let filas = filas_de(copia.path, tablas)?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            library.empty_lines_index(mut tx)?
+            for (t, _) in tablas { let _ = tx.exec(sql.frag("DELETE FROM $t"))? }
+            for f in filas { let _ = tx.exec(sql.frag(f))? }
+            library.fill_lines_index(mut tx)?
+            // El índice de búsqueda no viaja en la copia. Con esta versión `migrate` lo rehace, aunque la app se cierre justo ahora.
+            let _ = tx.exec(sql"PRAGMA user_version = 2")?
+            for k in DE_LO_GUARDADO { let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = $k")? }
+        })?
+        // Una copia vieja puede no traer tampoco las claves de las direcciones.
+        library.migrate()?
+    }
+    if bien is .Err(_) { return false }
+    // Las portadas van por el número del enlace: si ahora es de otro, o ya no está su imagen, se vuelve a traer.
+    for b in sql"SELECT id, clave AS texto FROM bookmarks WHERE id IN (SELECT id FROM portadas WHERE w > 0)".query_as<Con_direccion>() ?? [] {
+        let suya = archivo_portada(imagenes, b.id)
+        if (eran.lookup(b.id) ?? b.texto) == b.texto && (std.sys.Fs.exists(suya) ?? false) { continue }
+        std.sys.Fs.remove(suya) ?? ()
+        apuntar_visita(b.id) ?? ()
+    }
+    true
+}

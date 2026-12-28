@@ -19,6 +19,21 @@ fn ParsedQuery.is_empty(q: ParsedQuery) -> bool { q.texto.is_empty() && q.exige.
 /// El primer filtro que no se entiende; vacío si se entienden todos.
 pub fn not_understood(query: str) -> str { let q = parse_query(query); if q.dudas.is_empty() { "" } else { q.dudas[0].clone() } }
 
+/// Si lo que no se entiende es el propio filtro y no su valor, cómo se ha escrito: «autor».
+pub fn unknown_filter(query: str) -> str {
+    let duda = not_understood(query)
+    let limpia = if duda.starts_with("-") { duda[1..duda.len()].clone() } else { duda }
+    let i = limpia.find(":") ?? return ""
+    if operador("${limpia[0..i]}:x").0.is_empty() { limpia[0..i].clone() } else { "" }
+}
+
+/// Lo que se pide en «colección:…» si aquí no hay ninguna que se llame así; vacío si está o no se pide.
+pub fn missing_collection(query: str, collections: [Collection]) -> str {
+    let q = parse_query(query)
+    for (c, v) in q.exige { if c == "collection" && !es_bandeja(v) && nombradas(v, collections).is_empty() { return v.clone() } }
+    ""
+}
+
 /// Una palabra como prefijo literal. Sin letras ni cifras no hay nada que buscar.
 priv fn termino(palabra: str) -> str {
     let util = false
@@ -82,7 +97,10 @@ priv fn es_dia(v: str) -> bool {
         let n = std.num.parse_i64(partes[i]) ?? 0
         if n < 1 || (i == 1 && n > 12) || (i == 2 && n > 31) { return false }
     }
-    true
+    if partes.len() < 3 { return true }
+    // El 31 de febrero no existe: con él no se buscaría nada.
+    let (desde, hasta) = limites("${partes[0]}-${partes[1]}")
+    (std.num.parse_i64(partes[2]) ?? 0) <= (hasta - desde) / 86400000
 }
 
 /// Un día, un período, «<» o «>» delante, o dos unidos por «..», que pueden faltar por un lado.
@@ -116,10 +134,25 @@ priv fn clase(v: str) -> str {
     }
 }
 
+/// Sí o no, como se escriba.
+priv fn si_o_no(v: str) -> Option<bool> {
+    match sin_tildes(v) { "true" | "si" | "yes" | "1" => .Some(true), "false" | "no" | "0" => .Some(false), _ => .None }
+}
+
+/// «autor:pepe» tiene forma de filtro aunque no lo sea. Una hora, «std::vector» o «localhost:3000» no la tienen.
+priv fn parece_filtro(v: str) -> bool {
+    let i = v.find(":") ?? return false
+    if i < 2 || v[0..i] == "localhost" { return false }
+    if i + 1 < v.len() && !(std.text.is_alphanumeric(std.text.decode_char(v, i + 1).c) || v.byte(i + 1) == '-') { return false }
+    for b in std.bytes.of_str(v[0..i]) { if b < 128 && !std.text.is_ascii_alpha(b) { return false } }
+    true
+}
+
 pub fn parse_query(query: str) -> ParsedQuery {
     let q = ParsedQuery {}
     let partes: Vec<str> = []
-    for trozo in trozos(query) {
+    // El corazón del teclado del Mac lleva detrás una marca invisible que dice que es de color.
+    for trozo in trozos(query.replace("\u{fe0f}", "")) {
         let (prefijo, valor, es_frase) = descomponer(trozo)
         let neg = trozo.starts_with("-")
         let resto = if es_frase { if neg { prefijo[1..prefijo.len()].clone() } else { prefijo.clone() } } else { if neg { trozo[1..trozo.len()].clone() } else { trozo.clone() } }
@@ -138,6 +171,7 @@ pub fn parse_query(query: str) -> ParsedQuery {
         let (col, val0) = if es_frase { operador(resto) } else { operador(if neg { resto.clone() } else { trozo.clone() }) }
         let val = if es_frase { valor.clone() } else { val0 }
         if val.is_empty() && !col.is_empty() { continue }
+        if col.is_empty() && (if es_frase { resto.ends_with(":") && parece_filtro(resto) } else { !es_direccion(val) && !val.ends_with(":") && parece_filtro(val) }) { q.dudas.push(trozo.clone()); continue }
         if col.is_empty() && !es_frase && (es_direccion(val) || con_signos(val)) {
             let como: str = if es_direccion(val) { "url" } else { "tal cual" }
             if neg { q.excluye.push((como, val)) } else { q.exige.push((como, val)) }
@@ -150,7 +184,12 @@ pub fn parse_query(query: str) -> ParsedQuery {
             if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
         } else if col == "type" && clase(val).is_empty() {
             q.dudas.push(trozo.clone())
-        } else if col == "file" || col == "notag" || col == "reminder" || col == "cache.status" || col == "type" || col == "❤" {
+        } else if col == "❤" || col == "read" || col == "broken" || col == "duplicate" {
+            let .Some(si) = si_o_no(val) else { q.dudas.push(trozo.clone()); continue }
+            if si != neg { q.exige.push((col, "true")) } else { q.exige.push((col, "false")) }
+        } else if col == "collection" {
+            if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+        } else if col == "file" || col == "notag" || col == "reminder" || col == "cache.status" || col == "type" {
             if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
         } else if col == "link" {
             if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
@@ -172,7 +211,10 @@ priv fn operador(palabra: str) -> (str, str) {
     let op = minusculas(palabra[0..idx])
     let val = palabra[idx + 1..palabra.len()].clone()
     match op {
-        "site" | "sitio" => ("site", val), "tag" | "tags" | "etiqueta" | "etiquetas" => ("tags", val), "title" | "titulo" | "título" => ("title", val)
+        "favorite" | "favorites" | "favorito" | "favoritos" | "favorita" | "fav" | "❤" => ("❤", val), "read" | "leído" | "leido" | "leídos" | "leidos" => ("read", val)
+        "collection" | "colección" | "coleccion" | "folder" | "carpeta" => ("collection", val)
+        "broken" | "roto" | "rotos" | "rota" => ("broken", val), "duplicate" | "duplicates" | "duplicado" | "duplicados" | "repetido" | "repetidos" => ("duplicate", val)
+        "site" | "sitio" | "domain" | "dominio" => ("site", val), "tag" | "tags" | "etiqueta" | "etiquetas" => ("tags", val), "title" | "titulo" | "título" => ("title", val)
         "excerpt" | "description" | "descripcion" | "descripción" => ("description", val), "note" | "nota" => ("note", val), "info" => ("info", val)
         "link" | "url" | "enlace" | "direccion" | "dirección" => ("link", val), "created" | "creado" | "guardado" => ("created", val)
         "lastupdate" | "updated" | "cambiado" => ("lastUpdate", val), "type" | "tipo" => ("type", val), "file" | "archivo" => ("file", val)
@@ -245,6 +287,11 @@ priv fn condicion(columna: str, v: str) -> sql.Query {
     match columna {
         "created" | "lastUpdate" => condicion_fecha(columna, v)
         "❤" => sql"favorite = $si"
+        "read" => sql"read = $si"
+        "broken" => if si { sql"health = 'rota'" } else { sql"health <> 'rota'" }
+        "duplicate" => { let copias = sql.frag(COPIAS); if si { sql"id IN ($copias)" } else { sql"id NOT IN ($copias)" } }
+        // Ya son números nuestros: los pone `con_colecciones`.
+        "en" => sql"collection IN (${sql.frag(v)})"
         "file" => if si { sql"file <> ''" } else { sql"file = ''" }
         "notag" => if si { sql"id NOT IN (SELECT bookmark_id FROM bookmark_tags)" } else { sql"id IN (SELECT bookmark_id FROM bookmark_tags)" }
         "reminder" => if si { sql"reminder_ms <> 0" } else { sql"reminder_ms = 0" }

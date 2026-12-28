@@ -7,9 +7,6 @@ priv struct Nombre { pub name: str }
 @derive(sql.Row, Copy)
 priv struct Id { pub id: i64 }
 
-@derive(sql.Row)
-priv struct UrlRow { pub url: str }
-
 priv const COLUMNAS: str = "id, url, title, description, site, cover, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms, kind, file, position, reminder_ms, health, archive, published_ms"
 
 /// Sin «#» delante, recortadas, en minúsculas y sin repetir.
@@ -38,9 +35,9 @@ priv fn etiquetas_en(mut tx: sql.Tx, id: i64) -> Vec<str> needs { sql.Db } fails
 pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
     let url = canonical_url(b.url) catch { _ => fail sql.Error.Usage }
     let tags = normalize_tags(b.tags)
-    let otra = con_otra_barra(url)
+    let clave = duplicate_key(url)
     sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
-        let previo = tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE url IN ($url, $otra) ORDER BY id LIMIT 1")?
+        let previo = tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE clave = $clave ORDER BY deleted_ms <> 0, url <> $url, id LIMIT 1")?
         let id = match previo {
             .Some(p) => {
                 let _ = tx.exec(sql"UPDATE bookmarks SET title = CASE WHEN title = '' THEN ${b.title} ELSE title END, description = CASE WHEN description = '' THEN ${b.description} ELSE description END, cover = CASE WHEN cover = '' THEN ${b.cover} ELSE cover END, body = CASE WHEN body = '' THEN ${b.body} ELSE body END, collection = CASE WHEN collection = 0 THEN ${b.collection} ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
@@ -48,7 +45,7 @@ pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { 
             }
             .None => {
                 let sitio = site_of(url)
-                tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
+                tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
             }
         }
         let todas = etiquetas_en(mut tx, id)?
@@ -65,7 +62,7 @@ pub fn add_copy(b: NewBookmark, now_ms: i64) -> i64 needs { sql.Db } fails { sql
     let tags = normalize_tags(b.tags)
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let sitio = site_of(url)
-        let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
+        let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
         poner_etiquetas(mut tx, id, tags)?
         reindexar(mut tx, id)?
         id
@@ -79,17 +76,20 @@ pub fn get(id: i64) -> Option<Bookmark> needs { sql.Db } fails { sql.Error } {
 /// El enlace que ya guarda esa dirección, aunque esté en la papelera.
 pub fn id_of(url: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let can = canonical_url(url) catch { _ => return .None }
-    sql"SELECT id FROM bookmarks WHERE url IN ($can, ${con_otra_barra(can)}) ORDER BY id LIMIT 1".scalar_opt<i64>()?
+    sql"SELECT id FROM bookmarks WHERE clave = ${duplicate_key(can)} ORDER BY deleted_ms <> 0, url <> $can, id LIMIT 1".scalar_opt<i64>()?
 }
 
 /// Todos los identificadores, también los de la papelera.
 pub fn ids() -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks".query_as<Id>()?] }
 
+/// Cambia los datos de un enlace. La dirección no puede pasar a ser la de otro; si ya la compartían, el resto sí se puede cambiar.
 pub fn edit(id: i64, url: str, title: str, description: str, cover: str, now_ms: i64) needs { sql.Db } fails { sql.Error, UrlError } {
     let can = canonical_url(url)?
+    let clave = duplicate_key(can)
+    if sql"SELECT id FROM bookmarks WHERE clave = $clave AND id <> $id AND deleted_ms = 0 AND NOT EXISTS (SELECT 1 FROM bookmarks WHERE id = $id AND clave = $clave) LIMIT 1".query_opt<Id>()? is .Some(_) { fail UrlError.Repeated }
     let site_of_val = site_of(can)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"UPDATE bookmarks SET url = $can, title = $title, description = $description, cover = $cover, site = $site_of_val, updated_ms = $now_ms WHERE id = $id")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET url = $can, clave = $clave, title = $title, description = $description, cover = $cover, site = $site_of_val, updated_ms = $now_ms WHERE id = $id")?
         reindexar(mut tx, id)?
     })?
 }
@@ -157,15 +157,16 @@ priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
 /// Borra para siempre, solo lo que ya está en la papelera.
 pub fn erase(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms <> 0")? is .Some(_) { borrar_en(mut tx, id)? }
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms <> 0")? is .Some(_) { borrar_en(mut tx, id)?; olvidar_en(mut tx, [id])? }
     })?
 }
 
 /// Vacía la papelera y devuelve cuántos enlaces ha borrado.
 pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        let ids = tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms <> 0")?
-        for r in ids { borrar_en(mut tx, r.id)? }
+        let ids: Vec<i64> = [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms <> 0")?]
+        for id in ids { borrar_en(mut tx, id)? }
+        olvidar_en(mut tx, ids)?
         ids.len().to_i64()
     })?
 }
@@ -186,7 +187,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .WithReminder => sql"deleted_ms = 0 AND reminder_ms <> 0"
         .WithHighlights => sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM highlights)"
         .Kind(k) => sql"deleted_ms = 0 AND kind = $k"
-        // Las copias se calculan aparte, porque comparan direcciones simplificadas.
+        // Las copias se calculan aparte.
         .Duplicates => sql"deleted_ms = 0"
     }
 }
@@ -196,13 +197,7 @@ priv struct Direccion { pub id: i64, pub url: str }
 
 /// Solo las copias: nunca la más antigua de cada grupo.
 priv fn ids_copias() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<i64> = []
-    let vistas: Set<str> = Set.new()
-    for d in sql"SELECT id, url FROM bookmarks WHERE deleted_ms = 0 ORDER BY created_ms, id".query_as<Direccion>()? {
-        let k = duplicate_key(d.url)
-        if vistas.contains(k) { out.push(d.id) } else { vistas.insert(k) }
-    }
-    out
+    [r.id for r in sql"SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY clave ORDER BY created_ms, id) AS puesto FROM bookmarks WHERE deleted_ms = 0) WHERE puesto > 1".query_as<Id>()?]
 }
 
 /// Una lista de identificadores nuestros para `IN (…)`; vacía, no casa con nada.
@@ -280,8 +275,11 @@ pub fn tag_many(ids: [i64], add: [str], remove: [str], now_ms: i64) needs { sql.
     let quita = normalize_tags(remove)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for id in ids {
-            let quedan: Vec<str> = [t.clone() for t in etiquetas_en(mut tx, id)? if !quita.contains(t)]
+            let tenia = etiquetas_en(mut tx, id)?
+            let quedan: Vec<str> = [t.clone() for t in tenia if !quita.contains(t)]
             for t in suma { if !quedan.contains(t) { quedan.push(t.clone()) } }
+            // Rehacer su índice es lo caro: si no cambia nada, no se toca.
+            if quedan == tenia { continue }
             poner_etiquetas(mut tx, id, quedan)?
             let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
             reindexar(mut tx, id)?
@@ -298,7 +296,7 @@ pub fn read_many(ids: [i64], on: bool, now_ms: i64) needs { sql.Db } fails { sql
 }
 
 pub fn trash_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+    let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE deleted_ms = 0 AND id IN (${lista_ids(ids)})".exec()?
 }
 
 pub fn restore_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {

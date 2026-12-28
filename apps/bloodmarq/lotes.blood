@@ -1,0 +1,137 @@
+/// Los cambios sobre cientos o miles de enlaces. Van en el taller y por partes: la ventana sigue viva y dice por dónde van. Cada parte se guarda
+/// entera con su apunte para deshacerla; si la app se cierra a mitad, al abrirla se cuenta qué quedó hecho.
+namespace bloodmarq
+
+/// Hasta aquí se hace en el momento; con más, por partes de este tamaño.
+priv const PARTE: u64 = 100
+/// Lo que ocupa en el historial un cambio de unos cien enlaces.
+priv const PESADO: i64 = 12_000
+
+/// Lo que hace un mensaje, si es un cambio sobre demasiados enlaces para hacerlo en la ventana.
+priv fn en_lote(s: Estado, msg: Msg) -> Option<(Vec<i64>, Lote)> needs { sql.Db } {
+    let (ids, x): (Vec<i64>, Lote) = match msg {
+        .Restaurar(ids) => (ids.clone(), .Restaurar)
+        .Lote(x) => (s.marcados.clone(), x.clone())
+        .LoteDe(ids, x) => (ids.clone(), x.clone())
+        .MoverANueva(ids, nombre) => (ids.clone(), .MoverANueva(nombre.clone()))
+        .Soltar => {
+            let a = s.arrastre.clone() ?? return .None
+            if a.coleccion != 0 || hueco_lista(s, a) is .Some(_) { return .None }
+            let d = destino_bajo(s, a) ?? return .None
+            (a.ids.clone(), match d.alcance { .Collection(c) => .Mover(c), .Inbox => .Mover(0), .Favorites => .Favorito(true), .Tag(e) => .Poner([e.clone()]), .Trash => .Tirar, _ => return .None })
+        }
+        .RenombrarEtiqueta(e, por) | .FusionarEtiqueta(e, por) => (library.ids_with_tag(e) ?? [], .CambiarEtiqueta(e.clone(), por.clone()))
+        .BorrarEtiqueta(e) => (library.ids_with_tag(e) ?? [], .QuitarEtiqueta(e.clone()))
+        .FusionarColeccion(id, en) => (library.ids_directly_in(id) ?? [], .Fusionar(id, en))
+        .TirarColeccion(id) => (dentro_de(id), .TirarColeccion(id))
+        .BorrarColeccion(id) => (library.ids_directly_in(id) ?? [], .QuitarColeccion(id))
+        _ => return .None
+    }
+    if ids.len() <= PARTE { return .None }
+    .Some((ids, concretar(s, x)))
+}
+
+/// Las etiquetas escritas para un lote pasan a ir con él: el campo puede cambiar mientras se hace.
+priv fn concretar(s: Estado, x: Lote) -> Lote {
+    if x is .Etiquetar { .Poner([e.trim().clone() for e in s.etiqueta_lote.split(",") if !e.trim().is_empty()]) } else { x.clone() }
+}
+
+priv fn aplicar_lote(ids: [i64], x: Lote, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    match x {
+        .Favorito(si) => library.favorite_many(ids, si, ahora_ms)?
+        .Leido(si) => library.read_many(ids, si, ahora_ms)?
+        .Mover(c) => library.move_many(ids, c, ahora_ms)?
+        .MoverANueva(nombre) => library.move_many(ids, library.ensure_collection(nombre, 0)?, ahora_ms)?
+        .Etiquetar => {}
+        .Poner(es) => library.tag_many(ids, es, [], ahora_ms)?
+        .QuitarEtiqueta(e) => library.tag_many(ids, [], [e.clone()], ahora_ms)?
+        .CambiarEtiqueta(e, por) => library.tag_many(ids, [por.clone()], [e.clone()], ahora_ms)?
+        .Tirar => library.trash_many(ids, ahora_ms)?
+        .Restaurar => library.restore_many(ids, ahora_ms)?
+        .Fusionar(_, en) => library.move_many(ids, en, ahora_ms)?
+        .TirarColeccion(_) => { library.trash_many(ids, ahora_ms)?; library.move_many(ids, 0, ahora_ms)? }
+        .QuitarColeccion(_) => library.move_many(ids, 0, ahora_ms)?
+    }
+}
+
+/// Lo que queda cuando ya no hay enlaces que cambiar: quitar la colección vacía.
+priv fn rematar_lote(x: Lote, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    match x {
+        .Fusionar(id, en) => library.merge_collections([id], en, ahora_ms)?
+        .TirarColeccion(id) => library.trash_collection(id, ahora_ms)?
+        .QuitarColeccion(id) => library.delete_collection(id)?
+        _ => {}
+    }
+}
+
+/// Lo que se dice al acabar.
+priv fn dicho_lote(x: Lote, n: str, colecciones: [library.Collection]) -> str {
+    match x {
+        .Favorito(si) => if si { "$n en favoritos" } else { "$n fuera de favoritos" }
+        .Leido(si) => if si { "$n: leído" } else { "$n: por leer" }
+        .Mover(c) => "$n en «${if c == 0 { "Bandeja" } else { nombre_coleccion(c, colecciones) }}»"
+        .MoverANueva(nombre) => "$n en «$nombre»"
+        .Etiquetar => ""
+        .Poner(es) => "$n con ${std.text.join(es, ", ")}"
+        .QuitarEtiqueta(e) => "$n sin $e"
+        .CambiarEtiqueta(e, por) => "«$e» es ahora «${library.tag_name(por)}»"
+        .Tirar => "$n en la papelera"
+        .Restaurar => "$n de vuelta"
+        .Fusionar(_, en) => "Fusionada con «${nombre_coleccion(en, colecciones)}»"
+        .TirarColeccion(_) => "Colección tirada con $n"
+        .QuitarColeccion(_) => "Colección quitada. Sus enlaces están en la Bandeja"
+    }
+}
+
+/// Una parte y su apunte, o nada. Al acabar los enlaces, `ids` llega vacío y se remata.
+priv fn una_parte(titulo: str, ids: [i64], x: Lote, tanda: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let foto = library.photo(ids)?
+    if ids.is_empty() { rematar_lote(x, ahora_ms)? } else { aplicar_lote(ids, x, ahora_ms)? }
+    let _ = library.record(titulo, foto, tanda, "", ahora_ms)?
+}
+
+/// Hace un cambio por partes. Devuelve cuántos enlaces ha cambiado: todos, salvo que la biblioteca falle a mitad.
+pub fn hacer_lote(titulo: str, ids: [i64], x: Lote, canal: std.sync.Channel<Resultado>) -> u64 needs { sql.Db, std.sys.Clock } {
+    let t = ahora()
+    let hechos: u64 = 0
+    while true {
+        let hasta = std.num.min<u64>(hechos + PARTE, ids.len())
+        let suyos: Vec<i64> = [ids[i] for i in hechos..hasta]
+        // Negativa: es una sola acción de la persona, no varias del asistente.
+        let r = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> { provide { sql.InTx(tx.id()) } { try una_parte(titulo, suyos, x, 0 - t, t) } })
+        if r is .Err(_) || suyos.is_empty() { break }
+        hechos = hasta
+        va_por(titulo, hechos, ids.len(), canal)
+    }
+    ajustar("a_medias", "") ?? ()
+    hechos
+}
+
+/// Deshace o rehace apunte a apunte.
+pub fn volver_lote(atras: bool, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock } {
+    let .Some(p) = library.pending(atras) ?? .None else { let _ = canal.try_send(.Haz([.Vuelto(.None, atras)])); return }
+    let r = library.Undone { title: p.title.clone(), steps: if p.batch < 0 { 1 } else { p.steps.to_u64() } }
+    for k in 0..p.steps {
+        if (try library.undo_step(p, atras, ahora(), mut r)) is .Err(_) { break }
+        va_por(if atras { "Deshacer: ${p.title}" } else { "Rehacer: ${p.title}" }, k.to_u64() + 1, p.steps.to_u64(), canal)
+    }
+    ajustar("a_medias", "") ?? ()
+    let _ = canal.try_send(.Haz([.Vuelto(.Some(r), atras)]))
+}
+
+/// Dice por dónde va, lo deja escrito por si la app se cierra y hace un hueco para que la ventana también pueda guardar.
+priv fn va_por(titulo: str, hechos: u64, total: u64, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock } {
+    ajustar("a_medias", if hechos < total { "$titulo|$hechos|$total" } else { "" }) ?? ()
+    let _ = canal.try_send(.Haz([.Avance("$titulo · ${hechos * 100 / total} %")]))
+    std.sys.Clock.sleep(std.time.millis(8))
+}
+
+/// Lo que se quedó a medias la última vez, dicho para una persona, y si se puede deshacer. Solo se cuenta una vez.
+pub fn lo_que_quedo() -> Option<(str, bool)> needs { sql.Db } {
+    let p: Vec<str> = (ajuste("a_medias") ?? "").split("|")
+    if p.len() < 3 { return .None }
+    ajustar("a_medias", "") ?? ()
+    let (hechos, total) = (cifra(std.num.parse_i64(p[p.len() - 2]) ?? 0), cifra(std.num.parse_i64(p[p.len() - 1]) ?? 0))
+    if p[0] == IMPORTAR { return .Some(("La importación se cortó: entraron $hechos de $total. Importa otra vez el archivo y seguirá sin repetir nada", false)) }
+    .Some(("Al cerrar quedó a medias: ${std.text.join([x.clone() for x in p[0..p.len() - 2]], "|")}", true))
+}

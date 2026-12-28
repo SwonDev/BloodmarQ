@@ -20,32 +20,60 @@ pub fn leer_importacion(ruta: str) -> Resultado needs { std.sys.Fs } {
     .Importable(r)
 }
 
-/// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada.
-pub fn importar(r: exchange.Summary, ahora_ms: i64) -> (u64, u64) needs { sql.Db } {
-    let nuevos: u64 = 0
-    let estaban: u64 = 0
+/// Con este nombre se apunta una importación a medias.
+const IMPORTAR: str = "Importar"
+
+/// Lo que ha pasado con cada enlace de un archivo.
+@derive(Copy, Eq, Show)
+pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0 }
+
+fn contar_importados(n: Importados) -> str {
+    let dicho = if n.estaban == 0 { "${n.nuevos} enlaces importados" } else { "${n.nuevos} enlaces importados; ${n.estaban} ya estaban" }
+    if n.fuera == 0 { dicho } else { "$dicho. No han entrado: ${n.fuera}" }
+}
+
+/// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada, así que importar otra
+/// vez un archivo que se quedó a medias sigue donde iba.
+pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resultado>) -> Importados needs { sql.Db, std.sys.Clock } {
+    let n = Importados { fuera: r.skipped + r.bad_lines.len() }
     let carpetas: Map<str, i64> = Map.new()
-    for x in r.items {
-        let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
-        try {
-            let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
-            let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", tags: x.tags.clone() }, cuando)?
-            if nuevo { nuevos += 1 } else { estaban += 1 }
-            let previo = library.get(id)? ?? continue
-            if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
-            if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
-            if !x.highlights.is_empty() && library.highlights_of(id)?.is_empty() {
-                for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
-            }
-            // Su portada y su icono llegarán en los ratos libres.
-            if nuevo { apuntar_visita(id)? }
-        } catch { _ => {} }
+    let i: u64 = 0
+    while i < r.items.len() {
+        let hasta = std.num.min<u64>(i + PARTE, r.items.len())
+        // Cada parte entra de una vez: es veinte veces más rápido que enlace a enlace.
+        let suya = Importados {}
+        let hecha = try sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for x in r.items[i..hasta] { importar_uno(x, ahora_ms, mut carpetas, mut suya) } } })
+        // Las carpetas creadas en una parte perdida se han ido con ella.
+        if hecha is .Err(_) { n.fuera += hasta - i; carpetas = Map.new() } else { n.nuevos += suya.nuevos; n.estaban += suya.estaban; n.fuera += suya.fuera }
+        i = hasta
+        va_por(IMPORTAR, i, r.items.len(), canal)
     }
-    (nuevos, estaban)
+    n
+}
+
+priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64>, mut n: Importados) needs { sql.Db } {
+    let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
+    try {
+        let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
+        let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", tags: x.tags.clone() }, cuando)?
+        let previo = library.get(id)? ?? return
+        if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
+        if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
+        if x.read && !previo.read { library.set_read(id, true, cuando)? }
+        if x.reminder_ms > 0 && previo.reminder_ms == 0 { library.set_reminder(id, x.reminder_ms, cuando)? }
+        library.set_published(id, x.published_ms)?
+        if !x.highlights.is_empty() && library.highlights_of(id)?.is_empty() {
+            for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
+        }
+        // Su portada y su icono llegarán en los ratos libres.
+        if nuevo { apuntar_visita(id)? }
+        if nuevo { n.nuevos += 1 } else { n.estaban += 1 }
+    } catch { _ => n.fuera += 1 }
 }
 
 priv fn asegurar_carpeta(partes: [str], mut hechas: Map<str, i64>) -> i64 needs { sql.Db } fails { sql.Error } {
-    let clave = std.text.join([x.clone() for x in partes], "/")
+    // Un nombre va en una sola línea, y puede llevar una barra.
+    let clave = std.text.join([x.clone() for x in partes], "\n")
     if clave.is_empty() || (partes.len() == 1 && (es_bandeja(clave) || std.text.lower(clave) == "unsorted")) { return 0 }
     if hechas.lookup(clave) is .Some(id) { return id }
     let id: i64 = 0
@@ -63,6 +91,7 @@ pub fn exportar(ruta: str, alcance: library.Scope, consulta: str) -> Resultado n
             salen.push(exchange.Item {
                 url: b.url.clone(), title: b.title.clone(), description: b.description.clone(), note: b.note.clone()
                 folder: camino(cs, b.collection), tags: library.tags_of(b.id)?, created_ms: b.created_ms, favorite: b.favorite, cover: b.cover.clone()
+                read: b.read, reminder_ms: b.reminder_ms, published_ms: b.published_ms
                 highlights: [exchange.Mark { text: h.text.clone(), note: h.note.clone(), color: h.color.clone() } for h in library.highlights_of(b.id)?]
             })
         }

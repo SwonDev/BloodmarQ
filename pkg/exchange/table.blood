@@ -1,9 +1,20 @@
 namespace exchange
 
-priv fn siguiente_fila(mut cur: csv.Cursor, data: [u8], opts: csv.Options, mut rec: csv.OwnedRecord) -> Option<csv.Row> fails { Error } {
-    try { cur.next_record(data, opts, mut rec)? } catch {
-        e => fail Error.Malformed("CSV malformado o truncado"),
+/// Una comilla sin cerrar se traga lo que venga detrás: con muchas, leer lo demás costaría demasiado.
+priv const MAX_MALAS: u64 = 50
+
+/// La siguiente fila que se entiende. De las que no, se apunta la línea y se sigue por la de debajo.
+priv fn siguiente_fila(mut cur: csv.Cursor, data: [u8], opts: csv.Options, mut rec: csv.OwnedRecord, mut malas: Vec<u64>) -> Option<csv.Row> fails { Error } {
+    while true {
+        let (desde, linea) = (cur.at, cur.line)
+        let leida = try cur.next_record(data, opts, mut rec)
+        if leida is .Ok(r) { return r }
+        malas.push(linea)
+        if malas.len() > MAX_MALAS { fail Error.Malformed("CSV malformado o truncado") }
+        while desde < data.len() && data[desde] != '\n' { desde += 1 }
+        cur = csv.Cursor.new(desde + 1, linea + 1)
     }
+    .None
 }
 
 priv fn campo(rec: csv.OwnedRecord, i: u64) -> str {
@@ -57,26 +68,49 @@ priv fn agregar_fila(mut resumen: Summary, rec: csv.OwnedRecord, cabeceras: [str
         favorite: booleano(campo_nombre(rec, cabeceras, ["favorite", "favourite", "is_favorite"])),
         cover: campo_nombre(rec, cabeceras, ["cover", "image", "image_url", "thumbnail"]),
         highlights: marcas_de(campo_nombre(rec, cabeceras, ["highlights"])),
+        read: booleano(campo_nombre(rec, cabeceras, ["read"])),
+        reminder_ms: parse_fecha(campo_nombre(rec, cabeceras, ["reminder"])),
+        published_ms: parse_fecha(campo_nombre(rec, cabeceras, ["published"])),
     }
     agregar_item(mut resumen, item)
 }
 
-/// Las nuestras van en JSON. Las de otros vienen como texto suelto: se conservan enteras en un solo subrayado antes que perderlas.
+/// Las nuestras van en JSON. Las de Raindrop, en texto: «Highlight:», «Color:» y «Note:», cada cosa en su línea. Lo que no tenga esa forma se
+/// conserva entero en un solo subrayado antes que perderlo.
 priv fn marcas_de(crudo: str) -> Vec<Mark> {
-    if crudo.trim().is_empty() { return [] }
-    std.json.decode<Vec<Mark>>(crudo) ?? [Mark { text: crudo.trim().clone() }]
+    let s = crudo.trim()
+    if s.is_empty() { return [] }
+    if (try std.json.decode<Vec<Mark>>(s)) is .Ok(v) { return v.clone() }
+    if !s.starts_with("Highlight:") { return [Mark { text: s.clone() }] }
+    let out: Vec<Mark> = []
+    let en: str = ""
+    for linea in s.lines() {
+        let l = linea.clone()
+        for c in ["Highlight:", "Color:", "Note:"] {
+            if !linea.starts_with(c) { continue }
+            en = c.clone()
+            l = linea[c.len()..linea.len()].clone()
+            if c == "Highlight:" { out.push(Mark { text: "" }) }
+        }
+        let k = out.len() - 1
+        if en == "Color:" { if out[k].color.is_empty() { out[k].color = l.trim().clone() } }
+        else if en == "Note:" { out[k].note = "${out[k].note}\n${l.trim()}".trim().clone() }
+        else { out[k].text = "${out[k].text}\n${l.trim()}".trim().clone() }
+    }
+    [Mark { text: m.text.clone(), note: m.note.clone(), color: m.color.clone() } for m in out if !m.text.is_empty()]
 }
 
-priv fn parse_table(data: [u8]) -> Summary fails { Error } {
+priv fn parse_table(data: [u8], entre: u8) -> Summary fails { Error } {
     let _ = texto_utf8(data)?
-    let opts = csv.Options { max_field_bytes: 300_000_000 }
+    let opts = csv.Options { delimiter: entre, max_field_bytes: 300_000_000 }
+    let malas: Vec<u64> = []
     let cur = csv.Cursor.new(csv.bom_len(data), 1)
     let rec = csv.OwnedRecord.new()
-    let primera = siguiente_fila(mut cur, data, opts, mut rec)?
+    let primera = siguiente_fila(mut cur, data, opts, mut rec, mut malas)?
     while primera is .Some(row) {
         let _ = row
         if !fila_vacia(rec) { break }
-        primera = siguiente_fila(mut cur, data, opts, mut rec)?
+        primera = siguiente_fila(mut cur, data, opts, mut rec, mut malas)?
     }
     if primera is .None { return resumen_vacio() }
     let cabeceras: Vec<str> = []
@@ -95,10 +129,12 @@ priv fn parse_table(data: [u8]) -> Summary fails { Error } {
         cabeceras.push("created")
         agregar_fila(mut resumen, rec, cabeceras)
     }
-    while siguiente_fila(mut cur, data, opts, mut rec)? is .Some(row) {
+    while siguiente_fila(mut cur, data, opts, mut rec, mut malas)? is .Some(row) {
         let _ = row
         agregar_fila(mut resumen, rec, cabeceras)
     }
     terminar_summary(mut resumen)
+    if resumen.items.is_empty() && !malas.is_empty() { fail Error.Malformed("CSV malformado o truncado") }
+    resumen.bad_lines = malas
     resumen
 }

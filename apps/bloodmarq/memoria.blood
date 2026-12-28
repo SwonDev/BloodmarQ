@@ -8,7 +8,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     rutinas_migrar()?
     solo_migrar()?
     library.prepare_history()?
-    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS portadas(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, h INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS portadas(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, h INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL);")?
     equis_migrar()?
     if !sql"PRAGMA table_info(turnos)".query_as<Columna>()?.any({ c => c.name == "conversacion" }) { sql.exec_script("ALTER TABLE turnos ADD COLUMN conversacion INTEGER NOT NULL DEFAULT 1;")? }
     let columnas: Vec<str> = [c.name.clone() for c in sql"PRAGMA table_info(visitas)".query_as<Columna>()?]
@@ -83,10 +83,11 @@ pub fn apuntar_visita(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sq
 
 pub fn visita_hecha(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM visitas WHERE id = $id".exec()? }
 
-/// Se vuelve a probar más tarde; tras tres intentos que no son por falta de conexión se deja de insistir.
+/// Se vuelve a probar más tarde; tras tres intentos que no son por falta de conexión se deja de insistir, y se apunta que no hay portada
+/// para que `apuntar_ajenos` no empiece otra vez.
 pub fn visita_fallida(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE visitas SET intentos = intentos + 1, despues = $ahora_ms + 600000 * (intentos + 1) WHERE id = $id".exec()?
-    let _ = sql"DELETE FROM visitas WHERE id = $id AND intentos >= 3".exec()?
+    if sql"DELETE FROM visitas WHERE id = $id AND intentos >= 3".exec()? > 0 { let _ = sql"INSERT INTO portadas(id, w, h) VALUES($id, 0, 0) ON CONFLICT(id) DO NOTHING".exec()? }
 }
 
 @derive(sql.Row)
@@ -125,7 +126,30 @@ pub fn huella() -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT (SELECT count(*) FROM bookmarks) || '-' || (SELECT COALESCE(MAX(updated_ms), 0) FROM bookmarks) || '-' || (SELECT count(*) FROM collections) || '-' || (SELECT COALESCE(SUM(id * 7 + parent * 3 + length(name)), 0) FROM collections) || '-' || (SELECT count(*) FROM bookmark_tags) || '-' || (SELECT count(*) FROM highlights)".scalar<str>()?
 }
 
-/// Lo que ha guardado otro programa hoy y aún no tiene título está por visitar.
-pub fn apuntar_ajenos(ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO visitas(id) SELECT id FROM bookmarks WHERE source = 'mcp' AND body = '' AND deleted_ms = 0 AND created_ms > ${ahora_ms - 86_400_000} AND id NOT IN (SELECT id FROM portadas) ON CONFLICT(id) DO NOTHING".exec()?
+/// Lo que ha guardado otro programa, también con la app cerrada, y aún no se ha visitado.
+pub fn apuntar_ajenos() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO visitas(id) SELECT id FROM bookmarks WHERE source = 'mcp' AND body = '' AND deleted_ms = 0 AND id NOT IN (SELECT id FROM portadas) ON CONFLICT(id) DO NOTHING".exec()?
+}
+
+@derive(sql.Row, Copy)
+priv struct Puesto { pub id: i64, pub ms: i64 }
+
+/// Los avisos de macOS que sobran y los que faltan para que digan lo mismo que la biblioteca. Lo que está en la papelera no avisa.
+pub fn avisos_por_cuadrar(ahora_ms: i64) -> (Vec<i64>, Vec<(i64, i64)>) needs { sql.Db } fails { sql.Error } {
+    let sobran = sql"SELECT p.id AS id, p.ms AS ms FROM avisos_puestos p LEFT JOIN bookmarks b ON b.id = p.id AND b.deleted_ms = 0 AND b.reminder_ms = p.ms WHERE b.id IS NULL".query_as<Puesto>()?
+    let faltan = sql"SELECT b.id AS id, b.reminder_ms AS ms FROM bookmarks b LEFT JOIN avisos_puestos p ON p.id = b.id AND p.ms = b.reminder_ms WHERE b.reminder_ms <> 0 AND b.reminder_ms > $ahora_ms AND b.deleted_ms = 0 AND p.id IS NULL".query_as<Puesto>()?
+    ([p.id for p in sobran], [(p.id, p.ms) for p in faltan])
+}
+
+/// Quita y pone los que hagan falta. Vale para cualquier cambio: tirar, restaurar, deshacer, vaciar o lo que haga otro agente.
+pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Error } {
+    let (sobran, faltan) = avisos_por_cuadrar(ahora_ms)?
+    for id in sobran {
+        macos.quitar_aviso("enlace-$id")
+        let _ = sql"DELETE FROM avisos_puestos WHERE id = $id".exec()?
+    }
+    for (id, ms) in faltan {
+        let b = library.get(id)? ?? continue
+        if macos.programar_aviso("enlace-$id", "Vuelve a este enlace", titulo_de(b), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_puestos(id, ms) VALUES($id, $ms) ON CONFLICT(id) DO UPDATE SET ms = excluded.ms".exec()? }
+    }
 }

@@ -460,8 +460,7 @@ priv fn actualizar_en_tx(
     nota: Option<str>,
     ahora: i64,
 ) -> () needs { sql.Db } fails { sql.Error } {
-    let sitio = library.site_of(cambios.url)
-    let _ = sql"UPDATE bookmarks SET url = ${cambios.url}, site = $sitio, updated_ms = $ahora WHERE id = $id".exec()?
+    library.edit(id, cambios.url, cambios.titulo, cambios.descripcion, cambios.portada, ahora) catch { library.UrlError.Repeated => fail sql.Error.UniqueViolation, sql.Error.Busy => fail sql.Error.Busy, _ => fail sql.Error.Internal }
     library.set_details(id, cambios.titulo, cambios.descripcion, cambios.portada, cambios.cuerpo, ahora)?
     if nota is .Some(n) { library.set_note(id, n, ahora)? }
 }
@@ -483,7 +482,64 @@ priv fn coleccion_en(id: i64, todas: [library.Collection]) -> bool {
     false
 }
 
-pub fn ejecutar(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock } {
+/// Lo que nombra una llamada, para saber a qué enlaces afecta.
+@derive(std.Json)
+priv struct Nombrado {
+    @std.Json(default: true) id: Option<i64>
+    @std.Json(default: true) bookmark_id: Option<i64>
+    @std.Json(default: true) ids: Option<Vec<i64>>
+    @std.Json(default: true) url: Option<str>
+    @std.Json(default: true) name: Option<str>
+    @std.Json(default: true) old_name: Option<str>
+    @std.Json(default: true) names: Option<Vec<str>>
+}
+
+priv fn n_enlaces(n: u64) -> str { if n == 1 { "1 enlace" } else { "$n enlaces" } }
+
+/// Cómo se llamará un cambio en el historial de la app, y los enlaces que toca. Nada si la herramienta solo lee.
+priv fn alcance_del_cambio(nombre: str, a: Nombrado) -> Option<(str, Vec<i64>)> needs { sql.Db } fails { sql.Error } {
+    let ids = a.ids.clone() ?? []
+    let n = n_enlaces(ids.len())
+    let id = a.id ?? 0
+    let de_etiquetas: Vec<i64> = []
+    if nombre.ends_with("_tag") || nombre == "merge_tags" {
+        for e in library.normalize_tags(a.names.clone() ?? [(a.old_name ?? a.name ?? "").clone()]) { for i in library.ids_with_tag(e)? { de_etiquetas.push(i) } }
+    }
+    .Some(match nombre {
+        "create_bookmark" => { let u = (a.url ?? "").clone(); ("Guardar ${library.site_of(u)}", if library.id_of(u)? is .Some(i) { [i] } else { [] }) }
+        "update_bookmark" => ("Cambiar un enlace", [id])
+        "move_bookmarks" => ("Mover $n", ids)
+        "tag_bookmarks" => ("Etiquetar $n", ids)
+        "favorite_bookmarks" => ("Cambiar favoritos: $n", ids)
+        "trash_bookmarks" => ("Tirar $n", ids)
+        "restore_bookmarks" => ("Restaurar $n", ids)
+        "create_collection" => ("Crear una colección", [])
+        "rename_collection" => ("Cambiar el nombre de una colección", [])
+        "move_collection" => ("Mover una colección", [])
+        "merge_collections" => { let suyos: Vec<i64> = []; for c in ids { for i in library.ids_directly_in(c)? { suyos.push(i) } }; ("Fusionar dos colecciones", suyos) }
+        "delete_collection" => ("Quitar una colección", library.ids_directly_in(id)?)
+        "rename_tag" => ("Cambiar el nombre de «${a.old_name ?? ""}»", de_etiquetas)
+        "merge_tags" => ("Fusionar etiquetas", de_etiquetas)
+        "delete_tag" => ("Borrar la etiqueta «${a.name ?? ""}»", de_etiquetas)
+        "add_highlight" => ("Subrayar", [a.bookmark_id ?? 0])
+        "delete_highlight" => ("Quitar un subrayado", [(sql"SELECT bookmark FROM highlights WHERE id = $id".scalar_opt<i64>()? ?? 0)])
+        _ => return .None
+    })
+}
+
+/// Ejecuta una herramienta y, si cambia algo, lo deja apuntado con el nombre de quien la pidió: la persona lo deshace desde la app.
+pub fn ejecutar(nombre: str, json: str, cliente: str = "MCP") -> Salida needs { sql.Db, std.sys.Clock } {
+    let cambio: Option<(str, Vec<i64>)> = if (try std.json.decode<Nombrado>(json)) is .Ok(a) { alcance_del_cambio(nombre, a) ?? .None } else { .None }
+    let .Some((titulo, ids)) = cambio else { return responder(nombre, json) }
+    let foto = try library.photo(ids)
+    let salida = responder(nombre, json)
+    if salida.error { return salida }
+    let nuevos: Vec<i64> = if nombre == "create_bookmark" && ids.is_empty() { if (try std.json.decode<CreateJson>(salida.texto)) is .Ok(c) { [c.id] } else { [] } } else { [] }
+    if foto is .Ok(f) { let _ = library.record_many("$titulo ($cliente)", library.Photo { ..f }, nuevos, 0, std.num.max<i64>(1, std.sys.Clock.wall().ns / 1_000_000)) ?? false }
+    salida
+}
+
+priv fn responder(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock } {
     try { ejecutar_interno(nombre, json)? } catch {
         ErrorValidacion.ListaVacia => fallo("Debes indicar al menos un identificador.")
         ErrorValidacion.ListaDemasiadoLarga => fallo("Una lista no puede tener más de $MAX_IDS elementos.")
@@ -497,6 +553,10 @@ pub fn ejecutar(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock 
         e => {
             if e is .Busy || e is .Timeout {
                 fallo("La biblioteca está ocupada; inténtalo de nuevo.")
+            } else if e is .UniqueViolation {
+                fallo("Otro enlace ya tiene esa dirección; búscalo por ella.")
+            } else if e is .Constraint {
+                fallo("Ahí ya hay otra colección con ese nombre.")
             } else {
                 fallo("La biblioteca no pudo completar la acción.")
             }
@@ -516,7 +576,9 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let desplazamiento = a.offset ?? 0
             if desplazamiento > MAX_DESPLAZAMIENTO { return fallo("offset es demasiado grande.") }
             let ambito = alcance(a.scope.clone() ?? "all", a.collection_id, a.tag)?
-            let orden = match orden_valido(a.order.clone() ?? "newest") { .Ok(v) => v, .Err(m) => return fallo(m) }
+            let duda = library.not_understood(consulta)
+            if !duda.is_empty() { return fallo("No entiendo el filtro «$duda».") }
+            let orden = match orden_valido(a.order.clone() ?? (if consulta.trim().is_empty() { "newest" } else { "relevance" })) { .Ok(v) => v, .Err(m) => return fallo(m) }
             let total = library.count_matching(ambito, consulta, false)?
             let filas = library.list_sorted(ambito, consulta, orden, false, limite, desplazamiento)?
             let colecciones = library.collections()?

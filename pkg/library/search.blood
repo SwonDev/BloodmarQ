@@ -10,9 +10,14 @@ pub struct ParsedQuery {
     /// Condiciones sobre una columna; vacía, sobre cualquiera.
     pub exige: Vec<(str, str)> = []
     pub excluye: Vec<(str, str)> = []
+    /// Filtros con un valor que no se entiende («creado:pronto»). No encuentran nada: enseñarlo todo sería fingir que se han aplicado.
+    pub dudas: Vec<str> = []
 }
 
-fn ParsedQuery.is_empty(q: ParsedQuery) -> bool { q.texto.is_empty() && q.exige.is_empty() && q.excluye.is_empty() }
+fn ParsedQuery.is_empty(q: ParsedQuery) -> bool { q.texto.is_empty() && q.exige.is_empty() && q.excluye.is_empty() && q.dudas.is_empty() }
+
+/// El primer filtro que no se entiende; vacío si se entienden todos.
+pub fn not_understood(query: str) -> str { let q = parse_query(query); if q.dudas.is_empty() { "" } else { q.dudas[0].clone() } }
 
 /// Una palabra como prefijo literal. Sin letras ni cifras no hay nada que buscar.
 priv fn termino(palabra: str) -> str {
@@ -57,15 +62,58 @@ priv fn descomponer(trozo: str) -> (str, str, bool) {
     (trozo[0..idx].clone(), trozo[idx + 1..cierre].clone(), true)
 }
 
-priv fn es_fecha(v: str) -> bool {
-    let resto = if v.starts_with("<") || v.starts_with(">") { v[1..v.len()].clone() } else { v.clone() }
-    let partes: Vec<str> = resto.split("-")
-    if partes.is_empty() || partes.len() > 3 { return false }
-    for p in partes {
-        if p.is_empty() { return false }
-        for b in std.bytes.of_str(p) { if b < '0' || b > '9' { return false } }
+/// Días que abarca una fecha dicha con palabras, contando desde hoy: el primero y el siguiente al último.
+priv fn relativa(v: str) -> Option<(i64, i64)> {
+    match minusculas(v) {
+        "hoy" | "today" => .Some((0, 1)), "ayer" | "yesterday" => .Some((-1, 0))
+        "semana" | "week" => .Some((-6, 1)), "mes" | "month" => .Some((-29, 1)), "año" | "year" => .Some((-364, 1))
+        _ => .None
     }
-    partes[0].len() == 4
+}
+
+/// «2026», «2026-11», «2026-11-05» o una de las que se dicen con palabras.
+priv fn es_dia(v: str) -> bool {
+    if relativa(v) is .Some(_) { return true }
+    let partes: Vec<str> = v.split("-")
+    if partes.len() > 3 || partes[0].len() != 4 { return false }
+    for i in 0..partes.len() {
+        if partes[i].is_empty() || partes[i].len() > 4 { return false }
+        for b in std.bytes.of_str(partes[i]) { if b < '0' || b > '9' { return false } }
+        let n = std.num.parse_i64(partes[i]) ?? 0
+        if n < 1 || (i == 1 && n > 12) || (i == 2 && n > 31) { return false }
+    }
+    true
+}
+
+/// Un día, un período, «<» o «>» delante, o dos unidos por «..», que pueden faltar por un lado.
+priv fn es_fecha(v: str) -> bool {
+    if (try v.find("..")) is .Ok(i) {
+        let (a, b) = (v[0..i].clone(), v[i + 2..v.len()].clone())
+        return !(a.is_empty() && b.is_empty()) && (a.is_empty() || es_dia(a)) && (b.is_empty() || es_dia(b))
+    }
+    es_dia(if v.starts_with("<") || v.starts_with(">") { v[1..v.len()] } else { v })
+}
+
+/// Lo escrito es una dirección y no una palabra: lleva «://» o «www.», o un dominio con algo detrás.
+priv fn es_direccion(v: str) -> bool {
+    if v.contains("://") || v.starts_with("www.") { return true }
+    let barra = v.find("/") ?? return false
+    let punto: u64 = 0
+    for i in 0..barra { if v.byte(i) == '.' { punto = i } }
+    if punto == 0 || barra - punto < 3 { return false }
+    for b in std.bytes.of_str(v[punto + 1..barra]) { if !std.text.is_ascii_alpha(b) { return false } }
+    true
+}
+
+/// «C++» o «C#»: el índice solo guarda letras y cifras, así que estas se buscan tal cual en los textos.
+priv fn con_signos(v: str) -> bool { v.len() > 1 && (v.ends_with("+") || v.ends_with("#") || v.contains("++")) }
+
+/// Las clases de enlace, por su nombre en cada idioma.
+priv fn clase(v: str) -> str {
+    match minusculas(v) {
+        "link" | "enlace" => "link", "article" | "artículo" | "articulo" => "article", "image" | "imagen" => "image", "video" | "vídeo" => "video"
+        "document" | "documento" => "document", "audio" => "audio", "book" | "libro" => "book", _ => ""
+    }
 }
 
 pub fn parse_query(query: str) -> ParsedQuery {
@@ -89,13 +137,19 @@ pub fn parse_query(query: str) -> ParsedQuery {
         }
         let (col, val0) = if es_frase { operador(resto) } else { operador(if neg { resto.clone() } else { trozo.clone() }) }
         let val = if es_frase { valor.clone() } else { val0 }
-        if col.is_empty() {
+        if val.is_empty() && !col.is_empty() { continue }
+        if col.is_empty() && !es_frase && (es_direccion(val) || con_signos(val)) {
+            let como: str = if es_direccion(val) { "url" } else { "tal cual" }
+            if neg { q.excluye.push((como, val)) } else { q.exige.push((como, val)) }
+        } else if col.is_empty() {
             let t = if es_frase { frase(val) } else { termino(val) }
             if t.is_empty() { continue }
             if neg { q.excluye.push(("", t)) } else { partes.push(t) }
         } else if col == "created" || col == "lastUpdate" {
-            if !es_fecha(val) { continue }
+            if !es_fecha(val) { q.dudas.push(trozo.clone()); continue }
             if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+        } else if col == "type" && clase(val).is_empty() {
+            q.dudas.push(trozo.clone())
         } else if col == "file" || col == "notag" || col == "reminder" || col == "cache.status" || col == "type" || col == "❤" {
             if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
         } else if col == "link" {
@@ -118,12 +172,12 @@ priv fn operador(palabra: str) -> (str, str) {
     let op = minusculas(palabra[0..idx])
     let val = palabra[idx + 1..palabra.len()].clone()
     match op {
-        "sitio" => ("site", val), "etiqueta" => ("tags", val), "titulo" => ("title", val), "título" => ("title", val),
-        "title" => ("title", val), "excerpt" => ("description", val), "description" => ("description", val),
-        "note" => ("note", val), "link" => ("link", val), "info" => ("info", val),
-        "created" => ("created", val), "lastupdate" => ("lastUpdate", val),
-        "type" => ("type", val), "file" => ("file", val), "notag" => ("notag", val), "reminder" => ("reminder", val),
-        "cache.status" => ("cache.status", val), _ => ("", palabra.clone()),
+        "site" | "sitio" => ("site", val), "tag" | "tags" | "etiqueta" | "etiquetas" => ("tags", val), "title" | "titulo" | "título" => ("title", val)
+        "excerpt" | "description" | "descripcion" | "descripción" => ("description", val), "note" | "nota" => ("note", val), "info" => ("info", val)
+        "link" | "url" | "enlace" | "direccion" | "dirección" => ("link", val), "created" | "creado" | "guardado" => ("created", val)
+        "lastupdate" | "updated" | "cambiado" => ("lastUpdate", val), "type" | "tipo" => ("type", val), "file" | "archivo" => ("file", val)
+        "notag" => ("notag", val), "reminder" | "recordatorio" => ("reminder", val), "cache.status" => ("cache.status", val)
+        _ => ("", palabra.clone()),
     }
 }
 
@@ -154,16 +208,40 @@ priv fn limites(v: str) -> (i64, i64) {
     return (fecha_a_ms(a, m, d), fecha_a_ms(a, m, d) + 86400000)
 }
 
+priv const ZONA: str = "coalesce((SELECT segundos FROM zona), 0)"
+
+/// Dónde empieza un período o, con `fin`, dónde acaba, en hora de este Mac.
+priv fn borde(v: str, fin: bool) -> sql.Query {
+    if relativa(v) is .Some((a, b)) {
+        let dias = if fin { b } else { a }
+        return sql.frag("((CAST(strftime('%s', 'now') AS INTEGER) + $ZONA) / 86400 + ($dias)) * 86400000 - $ZONA * 1000")
+    }
+    let (a, b) = limites(v)
+    sql.frag("${if fin { b } else { a }} - $ZONA * 1000")
+}
+
 priv fn condicion_fecha(columna: str, v: str) -> sql.Query {
     let col = sql.frag(if columna == "lastUpdate" { "updated_ms" } else { "created_ms" })
-    let suelta = if v.starts_with("<") || v.starts_with(">") { v[1..v.len()].clone() } else { v.clone() }
-    let (lo, hi) = limites(suelta)
-    if v.starts_with("<") { sql"$col < $lo" } else if v.starts_with(">") { sql"$col >= $hi" } else { sql"$col >= $lo AND $col < $hi" }
+    if v.starts_with("<") { return sql"$col < (${borde(v[1..v.len()], false)})" }
+    if v.starts_with(">") { return sql"$col >= (${borde(v[1..v.len()], true)})" }
+    let (a, b) = if (try v.find("..")) is .Ok(i) { (v[0..i].clone(), v[i + 2..v.len()].clone()) } else { (v.clone(), v.clone()) }
+    let ambos: Vec<sql.Query> = []
+    if !a.is_empty() { ambos.push(sql"$col >= (${borde(a, false)})") }
+    if !b.is_empty() { ambos.push(sql"$col < (${borde(b, true)})") }
+    sql.and_all(ambos)
 }
+
+/// Un trozo de dirección, como está guardada o en su forma sin protocolo, «www.» ni rastreo.
+priv fn condicion_direccion(v: str) -> sql.Query {
+    let clave = minusculas(clave_escrita(v))
+    sql"(instr(lower(url), ${minusculas(v.trim())}) > 0 OR instr(lower(clave), $clave) > 0)"
+}
+
+priv fn clave_escrita(v: str) -> str { duplicate_key(if v.contains("://") { v } else { "https://$v" }) }
 
 /// Lo que debe cumplir un enlace. `columna` sale siempre de la lista cerrada de `operador`.
 priv fn condicion(columna: str, v: str) -> sql.Query {
-    let si = v != "false"
+    let si = v != "false" && v != "no"
     match columna {
         "created" | "lastUpdate" => condicion_fecha(columna, v)
         "❤" => sql"favorite = $si"
@@ -171,8 +249,11 @@ priv fn condicion(columna: str, v: str) -> sql.Query {
         "notag" => if si { sql"id NOT IN (SELECT bookmark_id FROM bookmark_tags)" } else { sql"id IN (SELECT bookmark_id FROM bookmark_tags)" }
         "reminder" => if si { sql"reminder_ms <> 0" } else { sql"reminder_ms = 0" }
         "cache.status" => sql"archive = $v"
-        "type" => sql"kind = ${minusculas(v)}"
-        "link" => sql"instr(lower(url), ${minusculas(v.trim())}) > 0"
+        "type" => sql"kind = ${clase(v)}"
+        "link" => condicion_direccion(v)
+        // También los que la nombran en su texto.
+        "url" => sql"(${condicion_direccion(v)} OR id IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ${termino(v)}))"
+        "tal cual" => sql"instr(lower(title || ' ' || description || ' ' || note || ' ' || body), ${minusculas(v)}) > 0"
         "title" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE title MATCH $v)"
         "description" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE description MATCH $v)"
         "site" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE site MATCH $v)"
@@ -193,6 +274,7 @@ priv fn condicion_amplia(columna: str, v: str) -> sql.Query {
 
 /// Una consulta escrita, como condición de SQL.
 priv fn filtro(q: ParsedQuery) -> sql.Query {
+    if !q.dudas.is_empty() { return sql"1 = 0" }
     let exige: Vec<sql.Query> = [condicion_amplia(c, v) for (c, v) in q.exige]
     // Las que no tienen otras formas van en una sola pregunta al índice, que es más barato.
     let simples: Vec<str> = []
@@ -202,4 +284,69 @@ priv fn filtro(q: ParsedQuery) -> sql.Query {
     if !exige.is_empty() { todo.push(if q.or_mode { sql.or_all(exige) } else { sql.and_all(exige) }) }
     for (c, v) in q.excluye { todo.push(sql"NOT (${condicion(c, v)})") }
     if todo.is_empty() { sql"1 = 1" } else { sql.and_all(todo) }
+}
+
+/// Otra forma de escribir una consulta que no encuentra nada: cada palabra que no está se cambia por la que más se le parece de los títulos y
+/// las etiquetas. Vacío si no hay ninguna parecida.
+pub fn did_you_mean(query: str) -> str needs { sql.Db } fails { sql.Error } {
+    let palabras: Vec<str> = trozos(query)
+    let mejores: Vec<(str, u64, u64)> = []
+    for p in palabras {
+        for b in std.bytes.of_str(p) { if b < 128 && !std.text.is_ascii_alnum(b) { return "" } }
+        let t = termino(p)
+        if t.is_empty() { return "" }
+        let esta = sql"SELECT 1 AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH ${atajo(t)} LIMIT 1".query_opt<Id>()? is .Some(_)
+        // Las cortas se parecen a demasiadas. La distancia 9 dice que aún no hay ninguna.
+        mejores.push((p.clone(), if esta || p.len() < 4 { 0 } else { 9 }, 0))
+    }
+    if mejores.all({ m => m.1 == 0 }) { return "" }
+    let veces: Map<str, u64> = Map.new()
+    for f in sql"SELECT title AS name FROM bookmarks WHERE deleted_ms = 0 UNION ALL SELECT title AS name FROM enrichments UNION ALL SELECT name FROM tags WHERE id IN (SELECT tag_id FROM bookmark_tags)".query_as<Nombre>()? {
+        for w in solo_palabras(f.name) { veces.insert(w.clone(), (veces.lookup(w) ?? 0) + 1) }
+    }
+    let buscadas: Vec<str> = [sin_tildes(p) for p in palabras]
+    for (w, n) in veces.entries() {
+        for i in 0..mejores.len() {
+            if mejores[i].1 == 0 || w.len() + 3 < buscadas[i].len() || w.len() > buscadas[i].len() + 6 { continue }
+            let d = distancia(buscadas[i], sin_tildes(w))
+            if d > (if buscadas[i].len() < 6 { 1 } else { 2 }) { continue }
+            if d < mejores[i].1 || (d == mejores[i].1 && n > mejores[i].2) { mejores[i] = (w.clone(), std.num.max<u64>(d, 1), n) }
+        }
+    }
+    if mejores.any({ m => m.1 == 9 }) { return "" }
+    std.text.join([m.0.clone() for m in mejores], " ")
+}
+
+/// Las palabras de un texto, en minúsculas.
+priv fn solo_palabras(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let desde: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let d = if i < s.len() { std.text.decode_char(s, i) } else { std.text.decode_char(" ", 0) }
+        if !std.text.is_alphanumeric(d.c) {
+            if i - desde > 3 { out.push(minusculas(s[desde..i])) }
+            desde = i + d.len
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Cuántas letras hay que poner, quitar, cambiar o cruzar con la de al lado para pasar de una palabra a otra.
+priv fn distancia(a: str, b: str) -> u64 {
+    let ante: Vec<u64> = []
+    let previa: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 1..a.len() + 1 {
+        let fila: Vec<u64> = [i]
+        for j in 1..b.len() + 1 {
+            let igual = a.byte(i - 1) == b.byte(j - 1)
+            let d = std.num.min<u64>(std.num.min<u64>(previa[j], fila[j - 1]) + 1, previa[j - 1] + (if igual { 0 } else { 1 }))
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { d = std.num.min<u64>(d, ante[j - 2] + 1) }
+            fila.push(d)
+        }
+        ante = previa
+        previa = fila
+    }
+    previa[b.len()]
 }

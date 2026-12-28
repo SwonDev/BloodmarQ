@@ -6,8 +6,12 @@ namespace library
 /// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada.
 pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false }
 
-/// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo.
-pub struct Undone { pub title: str, pub ids: Vec<i64>, pub steps: u64, pub skipped: u64 }
+/// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo. `done` son los datos que han vuelto a su sitio: con cero no se ha deshecho nada.
+pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0 }
+
+/// Lo que se desharía o reharía ahora: en cuántos apuntes está y cuánto ocupan, que es lo que se tardará.
+@derive(sql.Row)
+pub struct Pending { pub id: i64, pub batch: i64, pub title: str, pub steps: i64, pub weight: i64 }
 
 @derive(std.Json)
 priv struct Cambio { c: str, a: str, d: str }
@@ -19,11 +23,12 @@ priv struct FilaColeccion { pub id: i64, pub name: str, pub parent: i64, pub pos
 priv struct FilaSubrayado { pub id: i64, pub bookmark: i64, pub text: str, pub note: str, pub color: str, pub created_ms: i64 }
 
 @derive(sql.Row)
-priv struct Apunte { pub id: i64, pub batch: i64, pub title: str, pub changes: str }
+priv struct Apunte { pub id: i64, pub changes: str }
 
 @derive(sql.Row)
 priv struct Ultimo { pub id: i64, pub merge_key: str, pub at_ms: i64, pub changes: str }
 
+/// Cuántas acciones se recuerdan; una tanda cuenta como una.
 priv const GUARDADOS: i64 = 200
 /// Lo escrito seguido en un mismo campo se deshace de una vez.
 priv const SEGUIDO_MS: i64 = 20_000
@@ -82,8 +87,8 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
     Photo { cells: m, ids: [i for i in ids] }
 }
 
-/// Apunta lo que ha cambiado desde `before`. `batch` une varias acciones que se deshacen juntas; `merge_key`, lo escrito seguido en un
-/// mismo campo. Devuelve falso si no había cambiado nada.
+/// Apunta lo que ha cambiado desde `before`. `batch` une varias acciones que se deshacen juntas, y si es negativo es una sola hecha por
+/// partes; `merge_key`, lo escrito seguido en un mismo campo. Devuelve falso si no había cambiado nada.
 pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let ahora_ = foto_en(mut tx, before.ids)?
@@ -119,7 +124,7 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
         }
         let texto = std.json.encode(cambios)
         let _ = tx.exec(sql"INSERT INTO history(batch, title, merge_key, at_ms, changes) VALUES($batch, $title, $merge_key, $now_ms, $texto)")?
-        let _ = tx.exec(sql"DELETE FROM history WHERE id <= (SELECT max(id) FROM history) - $GUARDADOS")?
+        let _ = tx.exec(sql"DELETE FROM history WHERE id < (SELECT min(desde) FROM (SELECT min(id) AS desde, max(id) AS hasta FROM history GROUP BY CASE WHEN batch = 0 THEN 'a' || id ELSE batch END ORDER BY hasta DESC LIMIT $GUARDADOS))")?
         true
     })?
 }
@@ -147,37 +152,64 @@ pub fn history_titles() -> (str, str) needs { sql.Db } fails { sql.Error } {
     (atras, alante)
 }
 
+/// Lo siguiente que se desharía (`back`) o se reharía.
+pub fn pending(back: bool) -> Option<Pending> needs { sql.Db } fails { sql.Error } {
+    let hecho = !back
+    let id = if back { sql"SELECT max(id) FROM history WHERE undone = 0".scalar_opt<i64>()? } else { sql"SELECT min(id) FROM history WHERE undone = 1".scalar_opt<i64>()? }
+    let .Some(i) = id else { return .None }
+    sql"SELECT p.id AS id, p.batch AS batch, p.title AS title, count(*) AS steps, sum(length(h.changes)) AS weight FROM history p JOIN history h ON h.id = p.id OR (p.batch <> 0 AND h.batch = p.batch AND h.undone = $hecho) WHERE p.id = $i GROUP BY p.id".query_opt<Pending>()?
+}
+
 priv fn recorrer(atras: bool, now_ms: i64) -> Option<Undone> needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> Option<Undone> {
-        let primero = if atras { tx.query_opt<Apunte>(sql"SELECT id, batch, title, changes FROM history WHERE undone = 0 ORDER BY id DESC LIMIT 1")? } else { tx.query_opt<Apunte>(sql"SELECT id, batch, title, changes FROM history WHERE undone = 1 ORDER BY id LIMIT 1")? }
-        let .Some(p) = primero else { return .None }
-        let tanda: Vec<Apunte> = if p.batch == 0 { [p.clone()] }
-            else if atras { tx.query_as<Apunte>(sql"SELECT id, batch, title, changes FROM history WHERE undone = 0 AND batch = ${p.batch} ORDER BY id DESC")? }
-            else { tx.query_as<Apunte>(sql"SELECT id, batch, title, changes FROM history WHERE undone = 1 AND batch = ${p.batch} ORDER BY id")? }
-        let r = Undone { title: p.title.clone(), ids: [], steps: tanda.len(), skipped: 0 }
-        for x in tanda {
-            let cambios: Vec<Cambio> = std.json.decode<Vec<Cambio>>(x.changes) catch { _ => Vec.new() }
-            aplicar(mut tx, cambios, atras, now_ms, mut r)?
-            let _ = tx.exec(sql"UPDATE history SET undone = $atras WHERE id = ${x.id}")?
-        }
+    let .Some(p) = pending(atras)? else { return .None }
+    let r = Undone { title: p.title.clone(), steps: if p.batch < 0 { 1 } else { p.steps.to_u64() } }
+    for _ in 0..p.steps { undo_step(p, atras, now_ms, mut r)? }
+    .Some(r)
+}
+
+/// Un apunte de los de `p`, en su propia transacción: si se corta entre dos, lo que falta sigue pendiente. Lo que ya no se puede deshacer
+/// sale del historial.
+pub fn undo_step(p: Pending, back: bool, now_ms: i64, mut r: Undone) needs { sql.Db } fails { sql.Error } {
+    let hecho = !back
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let x = (if p.batch == 0 { tx.query_opt<Apunte>(sql"SELECT id, changes FROM history WHERE undone = $hecho AND id = ${p.id}")? }
+            else if back { tx.query_opt<Apunte>(sql"SELECT id, changes FROM history WHERE undone = 0 AND batch = ${p.batch} ORDER BY id DESC LIMIT 1")? }
+            else { tx.query_opt<Apunte>(sql"SELECT id, changes FROM history WHERE undone = 1 AND batch = ${p.batch} ORDER BY id LIMIT 1")? }) ?? return
+        let antes = r.done
+        let cambios: Vec<Cambio> = std.json.decode<Vec<Cambio>>(x.changes) catch { _ => Vec.new() }
+        aplicar(mut tx, cambios, back, now_ms, mut r)?
+        if r.done == antes { let _ = tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")? } else { let _ = tx.exec(sql"UPDATE history SET undone = $back WHERE id = ${x.id}")? }
         // Una colección que no se haya podido devolver no deja enlaces en ninguna parte.
         let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection <> 0 AND collection NOT IN (SELECT id FROM collections)")?
-        for id in r.ids { reindexar(mut tx, id)? }
-        .Some(r)
     })?
 }
 
-priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut r: Undone) needs { sql.Db } fails { sql.Error } {
-    let ids: Vec<i64> = []
-    for x in cambios {
-        let id = numero(x.c)
-        if x.c.starts_with("b|") { if !ids.contains(id) { ids.push(id) } }
-        if x.c.starts_with("o|") { if !ids.contains(id) { ids.push(id) } }
-        if x.c.starts_with("h|") {
-            let suyo = (std.json.decode<FilaSubrayado>(if x.a.is_empty() { x.d } else { x.a }) catch { _ => continue }).bookmark
-            if !ids.contains(suyo) { ids.push(suyo) }
-        }
+/// De qué enlace habla un cambio; 0 si es de una colección.
+priv fn enlace_de(x: Cambio) -> i64 {
+    if x.c.starts_with("b|") || x.c.starts_with("o|") { return numero(x.c) }
+    if x.c.starts_with("h|") { return (std.json.decode<FilaSubrayado>(if x.a.is_empty() { x.d } else { x.a }) catch { _ => return 0 }).bookmark }
+    0
+}
+
+/// Quita del historial lo que hablaba de unos enlaces borrados para siempre: no se puede deshacer, y sus números volverán a usarse.
+priv fn olvidar_en(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } {
+    let fuera: Set<i64> = Set.new()
+    for i in ids { fuera.insert(i) }
+    for x in tx.query_as<Apunte>(sql"SELECT id, changes FROM history")? {
+        let cambios: Vec<Cambio> = std.json.decode<Vec<Cambio>>(x.changes) catch { _ => continue }
+        let quedan: Vec<Cambio> = [Cambio { c: y.c.clone(), a: y.a.clone(), d: y.d.clone() } for y in cambios if !fuera.contains(enlace_de(y))]
+        if quedan.len() == cambios.len() { continue }
+        let texto = std.json.encode(quedan)
+        let _ = if quedan.is_empty() { tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")? } else { tx.exec(sql"UPDATE history SET changes = $texto WHERE id = ${x.id}")? }
     }
+}
+
+priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut r: Undone) needs { sql.Db } fails { sql.Error } {
+    let suyos: Set<i64> = Set.new()
+    for x in cambios { let id = enlace_de(x); if id != 0 { suyos.insert(id) } }
+    let ids: Vec<i64> = [i for i in suyos.items_view()]
+    // Solo se rehace el índice de aquello cuyo texto cambia.
+    let textos: Set<i64> = Set.new()
     let hay = foto_en(mut tx, ids)?
     if cambios.any({ x => x.c.starts_with("o|") }) { foto_orden(mut tx, mut hay)?; volver_orden(mut tx, cambios, hay, atras, mut r)? }
     if cambios.any({ x => x.c.starts_with("p|") }) { foto_pliegues(mut tx, mut hay)? }
@@ -192,13 +224,15 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
             let igual = if x.c.ends_with("|deleted_ms") { (t == "0") == (debe == "0") } else { t == debe }
             if !igual { r.skipped += 1; continue }
             poner_celda(mut tx, id, x.c, pone, now_ms)?
+            for campo in ["url", "title", "description", "note", "tags"] { if x.c.ends_with("|$campo") { textos.insert(id) } }
         } else {
             if (tiene ?? "") != debe { r.skipped += 1; continue }
+            if x.c.starts_with("h|") { textos.insert(enlace_de(x)) }
             if x.c.starts_with("p|") {
                 // Una colección que se creó después no tenía pliegue que recordar.
                 if !pone.is_empty() { let _ = tx.exec(sql"UPDATE collections SET expanded = ${pone == "1"} WHERE id = $id")? }
             } else if x.c.starts_with("c|") {
-                if pone.is_empty() { let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?; continue }
+                if pone.is_empty() { let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?; r.done += 1; continue }
                 let c = std.json.decode<FilaColeccion>(pone) catch { _ => continue }
                 // Si sigue ahí se retoca en su sitio: así conserva si estaba plegada.
                 let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent = excluded.parent, position = excluded.position, icon = excluded.icon, view = excluded.view, sort = excluded.sort, hide = excluded.hide")?
@@ -210,8 +244,10 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
                 }
             }
         }
+        r.done += 1
     }
-    for id in ids { if !r.ids.contains(id) { r.ids.push(id) } }
+    for id in textos.items_view() { reindexar(mut tx, id)? }
+    for id in ids { if hay.cells.contains("b|$id|url") && !r.ids.contains(id) { r.ids.push(id) } }
 }
 
 /// Devuelve cada enlace a delante del que tenía detrás. Se empieza por el último, para que los que iban seguidos vuelvan a ir seguidos;
@@ -230,6 +266,7 @@ priv fn volver_orden(mut tx: sql.Tx, cambios: [Cambio], hay: Photo, atras: bool,
         for i in 0..suyos.len() { if !suyos.any({ x => x.0 == suyos[i].1 }) { k = i } }
         let (id, antes) = suyos[k]
         recolocar(mut tx, [id], antes)?
+        r.done += 1
         suyos = [suyos[i] for i in 0..suyos.len() if i != k]
     }
 }
@@ -245,7 +282,8 @@ priv fn poner_celda(mut tx: sql.Tx, id: i64, clave: str, v: str, now_ms: i64) ne
         poner_etiquetas(mut tx, id, [t.clone() for t in v.split("\n") if !t.is_empty()])?
         return
     }
-    for campo in ["url", "title", "description", "cover", "note"] {
+    if clave.ends_with("|url") { let _ = tx.exec(sql"UPDATE bookmarks SET url = $v, clave = ${duplicate_key(v)}, site = ${site_of(v)}, updated_ms = $now_ms WHERE id = $id")?; return }
+    for campo in ["title", "description", "cover", "note"] {
         if clave.ends_with("|$campo") { let _ = tx.exec(sql"UPDATE bookmarks SET ${sql.frag(campo)} = $v, updated_ms = $now_ms WHERE id = $id")?; return }
     }
     let n = std.num.parse_i64(v.clone()) ?? 0

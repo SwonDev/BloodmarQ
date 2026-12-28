@@ -59,14 +59,7 @@ pub fn buscar_portadas(imagenes: str, id: i64, canal: std.sync.Channel<Resultado
     std.sys.Fs.remove_tree(dir) ?? ()
     std.sys.Fs.make_dir_all(dir) ?? ()
     if (library.get(id) ?? .None) is .Some(b) && b.file.is_empty() && !es_reservado(b.url) {
-        let urls: Vec<str> = []
-        if (leer_publicacion(id) ?? .None) is .Some(p) { for u in p.imagenes() { if !es_cara(u) && !urls.contains(u) { urls.push(u.clone()) } } }
-        let pagina = if es_tuit(b.url) { Pagina { url: b.url.clone(), portada: b.cover.clone() } } else { visitar(b.url) catch { _ => Pagina { url: b.url.clone(), portada: b.cover.clone() } } }
-        for u in candidatas(b.url, pagina) { if !urls.contains(u) { urls.push(u.clone()) } }
-        if !pagina.fuente.is_empty() { for x in reader.extract(pagina.url, pagina.fuente).blocks { if x is .Image { url, .. } { if !urls.contains(url) { urls.push(url.clone()) } } } }
-        let elegida = direccion_elegida(b.own_cover)
-        if !elegida.is_empty() && !urls.contains(elegida) { urls.push(elegida) }
-        urls.truncate(std.num.min<u64>(urls.len(), MAX_OPCIONES * 2))
+        let urls = imagenes_de(b)
         let marca = ahora()
         // La que ya encontró la app se enseña aparte: solo se apunta cómo es.
         let _ = canal.try_send(.Haz([.HayOpcion(id, Opcion_portada { archivo: "", url: "", borron: borron_de(std.sys.Fs.read(archivo_portada(imagenes, id)) ?? []) })]))
@@ -82,6 +75,45 @@ pub fn buscar_portadas(imagenes: str, id: i64, canal: std.sync.Channel<Resultado
     }
     let _ = canal.try_send(.Haz([.OpcionesListas(id)]))
     macos.despertar()
+}
+
+/// Las imágenes que trae la página de un enlace, primero las que ella misma da por portada.
+priv fn imagenes_de(b: library.Bookmark) -> Vec<str> needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
+    let urls: Vec<str> = []
+    if (leer_publicacion(b.id) ?? .None) is .Some(p) { for u in p.imagenes() { if !es_cara(u) && !urls.contains(u) { urls.push(u.clone()) } } }
+    let pagina = if es_tuit(b.url) { Pagina { url: b.url.clone(), portada: b.cover.clone() } } else { visitar(b.url) catch { _ => Pagina { url: b.url.clone(), portada: b.cover.clone() } } }
+    for u in candidatas(b.url, pagina) { if !urls.contains(u) { urls.push(u.clone()) } }
+    if !pagina.fuente.is_empty() { for x in reader.extract(pagina.url, pagina.fuente).blocks { if x is .Image { url, .. } { if !urls.contains(url) { urls.push(url.clone()) } } } }
+    let elegida = direccion_elegida(b.own_cover)
+    if !elegida.is_empty() && !urls.contains(elegida) { urls.push(elegida) }
+    urls.truncate(std.num.min<u64>(urls.len(), MAX_OPCIONES * 2))
+    urls
+}
+
+/// La siguiente imagen de la página que no se parezca a la que hay: pedir «otra» varias veces las va recorriendo.
+fn portada_distinta(datos: str, b: library.Bookmark) -> Option<str> needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    if !b.file.is_empty() || es_reservado(b.url) { return .None }
+    let ahora_ = borron_de(std.sys.Fs.read(ruta_portada(datos, std.path.join(datos, "imagenes"), b)) ?? [])
+    let urls = imagenes_de(b)
+    let elegida = direccion_elegida(b.own_cover)
+    let desde: u64 = 0
+    for k in 0..urls.len() { if urls[k] == elegida { desde = k + 1 } }
+    for k in 0..urls.len() {
+        let u = urls[(desde + k) % urls.len()]
+        if u == elegida { continue }
+        let (_, r) = traer(u, MAX_IMAGEN, 8_000) catch { _ => continue }
+        let (jpeg, w, h) = macos.miniatura(r.cuerpo, 960, 1600, false) ?? continue
+        if w < 160 || h < 90 || se_parecen(borron_de(jpeg), ahora_) { continue }
+        return quedarse_imagen(datos, b.id, jpeg, w.to_i64(), h.to_i64(), u)
+    }
+    .None
+}
+
+priv fn quedarse_imagen(datos: str, id: i64, jpeg: Vec<u8>, w: i64, h: i64, url: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let archivo = "$id-${ahora()}-${w}x$h.jpg"
+    std.sys.Fs.make_dir_all(carpeta_portadas(datos)) catch { _ => return .None }
+    std.sys.Fs.write(std.path.join(carpeta_portadas(datos), archivo), jpeg) catch { _ => return .None }
+    .Some(if url.is_empty() { archivo } else { "$archivo|$url" })
 }
 
 /// La imagen reducida a ocho por ocho, en grises.
@@ -131,17 +163,18 @@ pub fn quedarse_opcion(datos: str, imagenes: str, o: Opcion_portada) -> Option<s
 
 /// Hace portada de un archivo de la persona o de una imagen que ha soltado desde una web.
 pub fn poner_propia(datos: str, id: i64, de: Origen_portada, canal: std.sync.Channel<Resultado>) needs { std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let _ = canal.try_send(if hacer_propia(datos, id, de) is .Some(suya) { .Haz([.PortadaSuya(id, suya)]) } else { .Haz([.NoEsImagen]) })
+    macos.despertar()
+}
+
+/// Deja la imagen entre las portadas elegidas y devuelve cómo se apunta. Nada si no es una imagen o no se ha podido guardar.
+fn hacer_propia(datos: str, id: i64, de: Origen_portada) -> Option<str> needs { std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
     let bytes: Vec<u8> = match de {
-        .Ruta(r) => if (std.sys.Fs.stat(r) catch { _ => { let _ = canal.try_send(.Nota("No se ha podido leer ese archivo")); return } }).len > 60_000_000 { [] } else { std.sys.Fs.read(r) ?? [] }
+        .Ruta(r) => if (std.sys.Fs.stat(r) catch { _ => return .None }).len > 60_000_000 { [] } else { std.sys.Fs.read(r) ?? [] }
         .Direccion(u) => if (try traer(u, MAX_IMAGEN)) is .Ok((_, r)) { [b for b in r.cuerpo] } else { [] }
     }
-    let hecha = macos.miniatura(bytes, 960, 1600, false)
-    let .Some((jpeg, w, h)) = hecha else { let _ = canal.try_send(.Haz([.NoEsImagen])); macos.despertar(); return }
-    let archivo = "$id-${ahora()}-${w}x$h.jpg"
-    let bien = try { std.sys.Fs.make_dir_all(carpeta_portadas(datos))?; std.sys.Fs.write(std.path.join(carpeta_portadas(datos), archivo), jpeg)? }
-    let suya = if de is .Direccion(u) { "$archivo|$u" } else { archivo }
-    let _ = canal.try_send(if bien is .Ok(_) { .Haz([.PortadaSuya(id, suya)]) } else { .Nota("No se ha podido guardar la portada") })
-    macos.despertar()
+    let (jpeg, w, h) = macos.miniatura(bytes, 960, 1600, false) ?? return .None
+    quedarse_imagen(datos, id, jpeg, w.to_i64(), h.to_i64(), if de is .Direccion(u) { u.clone() } else { "" })
 }
 
 /// Si lo que se trae de otra app está sobre la ficha para ser su portada: sobre la que hay o, mientras se elige, en cualquier punto del panel.

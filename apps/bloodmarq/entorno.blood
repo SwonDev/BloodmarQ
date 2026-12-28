@@ -5,6 +5,9 @@ namespace bloodmarq
 /// Lo que instala el asistente.
 pub fn carpeta_entorno(datos: str) -> str { std.path.join(datos, "asistente/entorno") }
 
+/// La carpeta personal que ve el asistente: la de la persona y, en un ensayo, una vacía dentro de la suya.
+pub fn casa_del_asistente(datos: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } { if en_ensayo() { sin_enlace(datos, "asistente/casa") } else { std.sys.Env.var("HOME") ?? "" } }
+
 /// Un archivo de configuración sin las líneas que llevan claves.
 pub fn sin_claves(texto: str) -> str {
     let out: Vec<str> = []
@@ -32,10 +35,68 @@ pub fn variables_yarn(texto: str) -> Vec<str> {
     out
 }
 
+/// Lo que delata que una variable guarda una clave.
+priv const DE_CLAVE: [str; 12] = ["KEY", "TOKEN", "SECRET", "PASS", "PWD_", "CREDENTIAL", "AUTH", "PRIVATE", "COOKIE", "SESSION", "DSN", "WEBHOOK"]
+/// Y cómo empiezan las más corrientes, estén donde estén.
+priv const CLAVES_SUELTAS: [str; 16] = ["sk-", "sk_live", "sk_test", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza", "hf_", "npm_", "eyJ", "Bearer ", "-----BEGIN"]
+
+pub fn nombre_de_clave(nombre: str) -> bool { let n = std.text.upper(nombre); DE_CLAVE.any({ x => n.contains(x) }) && !["KEYTIMEOUT", "SSH_AUTH_SOCK", "KEYBOARD_HACK", "TERM_SESSION_ID"].any({ x => x == n }) }
+
+/// Si un renglón de la configuración de una terminal da valor a algo que parece una clave.
+priv fn renglon_con_clave(l: str) -> bool {
+    if CLAVES_SUELTAS.any({ x => l.contains(x) }) || (l.contains("://") && l.contains("@")) { return true }
+    let b = std.bytes.of_str(l)
+    for i in 1..b.len() {
+        if b[i] != '=' { continue }
+        let a = i
+        while a > 0 && (std.text.is_ascii_alnum(b[a - 1]) || b[a - 1] == '_') { a -= 1 }
+        if a < i && nombre_de_clave(l[a..i]) { return true }
+    }
+    // «set -gx OPENAI_API_KEY …» y «launchctl setenv OPENAI_API_KEY …».
+    let ps: Vec<str> = [p.clone() for p in l.trim().split(" ") if !p.is_empty()]
+    (l.contains("setenv") || l.trim().starts_with("set ")) && ps.any({ p => nombre_de_clave(p) })
+}
+
+/// La configuración de una terminal sin sus claves. Cada renglón que lleva una se cambia por uno que no hace nada: así no se rompe lo que haya alrededor.
+pub fn terminal_sin_claves(texto: str) -> str {
+    let out: Vec<str> = []
+    let sigue = false
+    for l in texto.split("\n") {
+        let quita = sigue || renglon_con_clave(l)
+        // Un renglón que acaba en barra continúa en el siguiente.
+        sigue = quita && l.ends_with("\\")
+        out.push(if quita { ":" } else { l.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+/// zsh busca su configuración donde diga `ZDOTDIR`: ahí tiene la de la persona, con sus alias y sus rutas y sin sus claves. Si al quitarlas ha
+/// quedado mal escrita, va vacía.
+priv fn terminal_limpia(casa: str, suya: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let dir = std.path.join(suya, "zsh")
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let de = std.sys.Env.var("ZDOTDIR") ?? casa
+    for f in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+        let ruta = std.path.join(dir, f)
+        let t = std.sys.Fs.read_text("$de/$f") ?? ""
+        std.sys.Fs.write_atomic(ruta, std.bytes.of_str(terminal_sin_claves(t))) ?? ()
+        if !t.is_empty() && correr("/bin/zsh", ["-n", ruta.clone()], 10) is .None { std.sys.Fs.write_atomic(ruta, std.bytes.of_str("")) ?? () }
+    }
+    "ZDOTDIR=$dir"
+}
+
+/// Lo que haya que quitar del entorno: abierta desde una terminal, la app hereda las claves que la persona exporte en ella.
+pub fn sin_heredar() -> Vec<str> needs { sql.Db, std.sys.Env } {
+    let out: Vec<str> = []
+    if !protege() { return out }
+    for x in std.sys.Env.vars_bytes() { let n = x.key.clone().into_str_lossy(); if nombre_de_clave(n) { out.push("-u"); out.push(n) } }
+    out
+}
+
 /// Con las claves protegidas, npm, pnpm y pip no pueden leer su configuración: se les da una copia limpia.
 priv fn configuracion_limpia(datos: str) -> Vec<str> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
     if !protege() { return [] }
-    let casa = std.sys.Env.var("HOME") ?? return []
+    let casa = casa_del_asistente(datos)
     let suya = sin_enlace(datos, "asistente/limpios")
     let out: Vec<str> = []
     for (variable, copia, sitios) in [("NPM_CONFIG_USERCONFIG", "npmrc", ".npmrc"), ("PIP_CONFIG_FILE", "pip.conf", ".config/pip/pip.conf|.pip/pip.conf|Library/Application Support/pip/pip.conf")] {
@@ -46,6 +107,7 @@ priv fn configuracion_limpia(datos: str) -> Vec<str> needs { sql.Db, std.sys.Pro
         out.push("$variable=$ruta")
     }
     for v in variables_yarn(std.sys.Fs.read_text("$casa/.yarnrc.yml") ?? "") { out.push(v.clone()) }
+    out.push(terminal_limpia(casa, suya))
     out
 }
 
@@ -63,6 +125,7 @@ pub fn entorno(datos: str, nativo: bool) -> Vec<str> needs { sql.Db, std.sys.Pro
     // Abierta desde el Finder, la app no hereda los sitios donde están los programas de la persona.
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "$casa/.local/bin"] { if !":$camino:".contains(":$d:") { camino.push(":$d") } }
     let out = configuracion_limpia(datos)
+    if en_ensayo() { out.push("HOME=${casa_del_asistente(datos)}"); out.push("TMPDIR=${sin_enlace(datos, "asistente/tmp")}") }
     let instalar = variables_de_instalar(e, camino)
     if !nativo { for v in instalar { out.push(v.clone()) }; return out }
     let guion = "$e/terminal.sh"
@@ -131,9 +194,10 @@ if ($modo eq 'antes') {
     $t =~ s/\\\n//g; $t =~ s/\$\{?HOME\}?/$casa/g;
     my %v; $v{$1} = $2 while $t =~ /\b([A-Za-z_]\w*)=["']?([^\s"';&|]+)/g;
     $t =~ s/\$\{?(\w+)\}?/exists $v{$1} ? $v{$1} : "\$$1"/ge;
-    push @r, $1 while $t =~ /"((?:[^"\\\n]|\\.){1,900})"/g;
+    (my $sin = $t) =~ s/\\(["'])/$1/g;
+    for my $y ($t, $sin) { push @r, $1 while $y =~ /"((?:[^"\\\n]|\\.){1,900})"/g }
     push @r, $1 while $t =~ /'([^'\n]{1,900})'/g;
-    while ($t =~ /((?:[^\s"'`;|&<>()=,]|\\.)+)/g) { my $x = $1; $x =~ s/\\(.)/$1/g; push @r, $x }
+    while ($t =~ /((?:\\.|[^\\\s"'`;|&<>()=,])+)/g) { my $x = $1; $x =~ s/\\(.)/$1/g; push @r, $x }
     grep { length && length() < 900 && !/^-/ && !m{^\w+://} && !$u{$_}++ } @r;
   };
   my $mirar = sub {
@@ -151,10 +215,40 @@ if ($modo eq 'antes') {
     }
   };
   my @t = $trozos->($orden); @bases = ($cwd); $mirar->(1, @t); $mirar->(0, @t);
+  my $programado = '';
   # Un programa que él mismo ha escrito nombra dentro los archivos que toca.
   my @programas = grep { -s $_ < 262144 && -T $_ } keys %f;
   { my $x = $orden; while ($x =~ /([^\s"';|&<>()=]+\.(?:py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash))\b/g) { for my $b ('', map { "$_/" } @bases) { my $p = "$b$1"; $p =~ s{^~/}{$casa/}; push @programas, $p if $p =~ m{^/} && -f $p && -s $p < 262144 } } }
-  for my $p (@programas) { next unless $p =~ /\.(py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash)$/; next if $vista{"programa$p"}++; open(my $h, '<', $p) or next; local $/; my $x = <$h>; my @u = $trozos->($x); (my $b = $p) =~ s{/[^/]*$}{}; push @bases, $b; $mirar->(1, @u); $mirar->(0, @u) }
+  for my $p (@programas) { next unless $p =~ /\.(py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash)$/; next if $vista{"programa$p"}++; open(my $h, '<', $p) or next; local $/; my $x = <$h>; $programado .= "\n$x"; my @u = $trozos->($x); (my $b = $p) =~ s{/[^/]*$}{}; push @bases, $b; $mirar->(1, @u); $mirar->(0, @u) }
+  # Lo que una orden borra tiene que poder volver. Si de una carpeta que va a borrar no cabe la copia, se dice y la orden no se hace.
+  my @borra; my $todo = "$orden\n$programado"; $todo =~ s/\\\n//g;
+  push @borra, $1 while $todo =~ /(?:^|[\s;&|(`])(?:sudo\s+)?(?:\/bin\/)?(?:rm|srm|shred|unlink|rmdir)\s+([^;&|\n]+)/g;
+  push @borra, $1 while $todo =~ /\bfind\s+([^;&|\n]+?)\s+-[^;&|\n]*(?:-delete|-exec\w*\s+(?:\/bin\/)?rm)\b/g;
+  push @borra, $1 while $todo =~ /(?:rmtree|rmSync|rm_rf|rm_r|remove_dir_all|removeItem|rimraf|remove_tree)\s*\(?([^)\n]*)/g;
+  push @borra, $1 while $todo =~ /\brsync\s[^;&|\n]*--delete[^;&|\n]*\s(\S+)\s*(?:$|[;&|\n])/gm;
+  # Cuando no se puede saber desde aquí qué archivos son, tiene que haber copia de todas las carpetas que nombra.
+  my $a_ciegas = $todo =~ /\bxargs\b[^;\n]*\b(?:rm|unlink|shred)\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\(|\b(?:unlinkSync|rmSync|rmdirSync|unlink)\s*\(|\bFile\.(?:delete|unlink)|\bFileUtils\.|\bremoveItem|\brmtree|\bremove_file|\bremove_dir|-delete\b|-exec\w*\s+(?:\/bin\/)?rm\b|\brm\s[^;&|\n]*(?:\$|`)/;
+  my @sueltos; my @enteras; my $git = $todo =~ /\bgit\s+(?:-C\s+\S+\s+)?(?:clean\b|reset\s+--hard|checkout\s+(?:--\s|\.)|restore\s)/;
+  for my $x (map { $trozos->($_) } map { my $b = $_; my $antes_ = "$orden\n$programado"; my %v; $v{$1} = $2 while $antes_ =~ /\b([A-Za-z_]\w*)\s*=\s*["']?([^\s"';&|)]+)/g; $b =~ s/\$\{?(\w+)\}?/exists $v{$1} ? $v{$1} : "\$$1"/ge; $b =~ s/\b(\w+)\b/my $w = $1; exists $v{$w} && $v{$w} =~ m{^[~\/]} ? $v{$w} : $w/ge; $b } @borra) {
+    $x =~ s{^~(?=/|$)}{$casa};
+    for my $p ($x =~ m{^/} ? ($x) : map { "$_/$x" } @bases) { for my $g ($p =~ /[*?\[{]/ ? bsd_glob($p) : ($p)) { next if !-e $g || -l $g; my $r = realpath($g); -d $r ? push @enteras, $r : push @sueltos, $r } }
+  }
+  push @enteras, @bases[1 .. $#bases] if $git;
+  push @enteras, grep { $_ ne $cwd } keys %d if $a_ciegas;
+  my $no_se = $a_ciegas && !@enteras && !@sueltos && !%f;
+  my %regenera = map { $_ => 1 } qw(node_modules __pycache__ .venv venv target .next dist build .blood DerivedData .cache);
+  my %dichas;
+  for my $r (@enteras) {
+    (my $n = $r) =~ s{.*/}{}; next if $regenera{$n} || $r =~ m{^\Q$suyo\E(/|$)};
+    # También cuenta lo que el repaso se salta, como `.git`.
+    my ($cuantos, $malo, @cola) = (0, 0, $r);
+    while (defined(my $x = shift @cola)) { opendir(my $h, $x) or do { $malo = 1; last }; for my $e (readdir $h) { next if $e eq '.' || $e eq '..' || $regenera{$e}; my @s = lstat("$x/$e") or next; if (S_ISDIR($s[2])) { push @cola, "$x/$e"; $malo = 1 if $e eq '.git' && !$git } else { $cuantos++ } } last if $malo || $cuantos > $TOPE }
+    $dichas{$r} = 1 if $malo || $cuantos > $TOPE || $r =~ m{^(/|/Users|\Q$casa\E)$} || ajeno($r) || $n eq '.git';
+  }
+  # Un archivo suelto que no entra en el repaso, como los del sistema, tampoco vuelve.
+  for my $r (@sueltos) { $dichas{$r} = 1 if !$f{$r} && $r !~ m{^\Q$suyo\E/} }
+  $dichas{'algo que no se puede saber de antemano'} = 1 if $no_se;
+  if (%dichas || $todo =~ /\bdiskutil\s+(?:erase|partition|secureErase|apfs\s+delete)|\bnewfs_|\bmkfs|\bdd\s[^\n]*of=\/dev\//i) { print "SIN VUELTA: ", join(', ', sort keys %dichas) || 'un disco'; exit }
   open(my $s, '>', $nota) or exit; my $k = 0;
   for my $x (sort keys %d) {
     next if $x =~ m{^(/|/Users|/Volumes|/Volumes/[^/]+|/private|/private/tmp|\Q$casa\E)$} || ajeno($x);
@@ -167,6 +261,8 @@ if ($modo eq 'antes') {
     # En otro disco no se clona: se copia si no es grande.
     if (!$bien && -s $x < 50_000_000 && copy($x, $c)) { my @s = stat $x; utime $s[8], $s[9], $c; chmod $s[2] & 07777, $c; $bien = 1 }
     unlink $c if !$bien;
+    # Lo que se iba a borrar y no se ha podido copiar no se borra.
+    if (!$bien && ($a_ciegas || grep { $_ eq $x || index($x, "$_/") == 0 } @sueltos, @enteras)) { close $s; unlink $nota, bsd_glob("$antes/$id.c*"); print "SIN VUELTA: $x"; exit }
     print $s "F\t$h\t" . ($bien ? $c : '-') . "\t$x\n";
   }
   for (sort keys %n) { print $s "N\t$_\n" unless /[\n\t]/ }

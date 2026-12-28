@@ -23,13 +23,14 @@ pub fn leer_importacion(ruta: str) -> Resultado needs { std.sys.Fs } {
 /// Con este nombre se apunta una importación a medias.
 const IMPORTAR: str = "Importar"
 
-/// Lo que ha pasado con cada enlace de un archivo.
+/// Lo que ha pasado con cada enlace de un archivo. `esperan`: los que no han cabido en el disco y siguen apuntados.
 @derive(Copy, Eq, Show)
-pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0 }
+pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub esperan: u64 = 0 }
 
 fn contar_importados(n: Importados) -> str {
     let nuevos = if n.nuevos == 1 { "1 enlace importado" } else { "${cifra(n.nuevos.to_i64())} enlaces importados" }
     let dicho = if n.estaban == 0 { nuevos } else if n.estaban == 1 { "$nuevos; 1 ya estaba" } else { "$nuevos; ${cifra(n.estaban.to_i64())} ya estaban" }
+    if n.esperan > 0 { return "$dicho. No queda sitio en el disco: faltan ${cifra(n.esperan.to_i64())} y entrarán solos en cuanto lo haya" }
     if n.fuera == 0 { dicho } else { "$dicho. No han entrado: ${cifra(n.fuera.to_i64())}" }
 }
 
@@ -61,15 +62,17 @@ priv fn soltar_importacion(datos: str) needs { sql.Db, std.sys.Fs } {
 
 /// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada, así que importar otra
 /// vez un archivo que se quedó a medias sigue donde iba.
-pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
     let m = Marcha { empezo: ahora_ms, fuera: r.skipped + r.bad_lines.len() }
     let ruta = archivo_importacion(datos)
-    // Lo leído se guarda aparte mientras dura; sin sitio para ello se importa igual, sin poder retomarla.
-    ajustar(MARCHA, if (try { std.sys.Fs.write("$ruta.tmp", [b for b in std.bytes.of_str(std.json.encode(r.items))])?; std.sys.Fs.rename("$ruta.tmp", ruta)? }) is .Ok(_) { std.json.encode(m) } else { "" }) ?? ()
+    // Lo leído se guarda aparte mientras dura. Si no se puede, se importa igual, sin poder retomarla; pero sin sitio ni se empieza.
+    let guardado = (try { std.sys.Fs.write("$ruta.tmp", [b for b in std.bytes.of_str(std.json.encode(r.items))])?; std.sys.Fs.rename("$ruta.tmp", ruta)? }) is .Ok(_)
+    if !guardado { std.sys.Fs.remove("$ruta.tmp") ?? (); if (macos.libre(datos) ?? macos.HOLGURA) < macos.HOLGURA { return Importados { fuera: r.items.len() } } }
+    ajustar(MARCHA, if guardado { std.json.encode(m) } else { "" }) ?? ()
     seguir_importando(r.items, m, canal, datos)
 }
 
-pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
     let carpetas: Map<str, i64> = Map.new()
     let titulo = "$IMPORTAR ${n_enlaces(items.len())}"
     while m.hechos < items.len() {
@@ -78,7 +81,12 @@ pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync
         // Cada parte entra de una vez, con su apunte para deshacerla: es veinte veces más rápido que enlace a enlace.
         let previas = carpetas.clone()
         let hecha = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<Marcha, sql.Error> { carpetas = previas.clone(); provide { sql.InTx(tx.id()) } { try importar_parte(titulo, suyos, m, mut carpetas) } })
-        // Las carpetas creadas en una parte perdida se han ido con ella.
+        // Las carpetas creadas en una parte perdida se han ido con ella. Lo que no ha entrado por falta de sitio no se da por perdido: espera apuntado.
+        // Se mira el archivo y no el apunte, porque sin sitio la biblioteca puede no dejarse ni leer.
+        if hecha is .Err(_) && (macos.libre(datos) ?? macos.HOLGURA) < macos.HOLGURA && (std.sys.Fs.exists(archivo_importacion(datos)) ?? false) {
+            ajustar("a_medias", "") ?? ()
+            return Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera, esperan: items.len() - m.hechos }
+        }
         if hecha is .Ok(y) { m = y } else { m = Marcha { fuera: m.fuera + suyos.len(), hechos: hasta, ..m }; carpetas = previas }
         va_por(IMPORTAR, m.hechos, items.len(), canal)
     }
@@ -101,7 +109,9 @@ priv fn importar_parte(titulo: str, suyos: [exchange.Item], m: Marcha, mut carpe
 }
 
 /// Lo que se cuenta al acabar: cuántos han entrado y, si venían sin carpeta, que se están ordenando.
-priv fn acabar_importacion(n: Importados, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.Client } {
+priv fn acabar_importacion(n: Importados, canal: std.sync.Channel<Resultado>, datos: str) needs { sql.Db, std.sys.Clock, http.Client, macos.Sys } {
+    if n.esperan > 0 { let _ = canal.try_send(.Haz([.Importado(contar_importados(n), false, false), .EsperanSitio])); return }
+    if n.nuevos + n.estaban == 0 && n.fuera > 0 && (macos.libre(datos) ?? macos.HOLGURA) < macos.HOLGURA { let _ = canal.try_send(.Haz([.Terminado("No queda sitio en el disco para importar. No se ha cambiado nada: haz sitio y vuelve a elegir el archivo", false)])); return }
     let sueltos = importados_por_ordenar() ?? 0
     let ordena = sueltos > 0 && (ajuste("ordenar") ?? "") != "no"
     let que = if !ordena { "" } else if localizar_modelo() is .None { ". Los ordenaré cuando esté listo el modelo" } else if sueltos >= n.nuevos.to_i64() { if sueltos == 1 { ". Lo estoy ordenando" } else { ". Los estoy ordenando" } } else { ". Ordeno los ${cifra(sueltos)} sin carpeta" }

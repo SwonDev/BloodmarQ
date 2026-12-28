@@ -4,40 +4,92 @@ namespace bloodmarq
 /// Lo que se espera callando: menos que esto no merece enseñar nada.
 priv const PACIENCIA_NS: u64 = 350_000_000
 
-pub enum Averia { Restaurar, Ensenar, Salir, Late }
+pub enum Averia { Restaurar, Reintentar, Ensenar, Salir, Late }
 
-priv enum Aviso_previo { Preparando, Averiada }
+/// Cómo ha quedado la biblioteca al abrirla. `SinSitio`: lo que hace falta y lo que hay, en bytes; no se ha tocado nada.
+@derive(Copy, Eq, Show)
+pub enum Puesta { Bien, SinSitio(i64, i64), Ocupada, Danada }
+
+priv enum Aviso_previo { Preparando, SinSitio(i64, i64), Ocupada, Averiada }
 priv struct Previo { que: Aviso_previo, l: Idioma, tema: u64, tenida: bool = false, copia: Option<backup.Copy> = .None, fallo: str = "", elige: Option<Averia> = .None, fin: bool = false }
 
 /// Pone la biblioteca al día. Si tarda, abre una ventana pequeña que lo cuenta: nunca hay un rato sin nada en pantalla.
-pub fn preparar_biblioteca() -> bool needs { Maquina, std.tasks.Tasks, macos.Sys, ui.WindowHost, Tintorero, sql.Db } {
-    let resultado = false
+pub fn preparar_biblioteca(datos: str) -> Puesta needs { Maquina, std.tasks.Tasks, macos.Sys, ui.WindowHost, Tintorero, sql.Db } {
+    let resultado = Puesta.Danada
     scope {
-        let canal = std.sync.Channel.unbounded<bool>()
+        let canal = std.sync.Channel.unbounded<Puesta>()
         defer std.sync.Channel.release(move canal)
-        let tarea = fork { let bien = (try { library.migrate()?; memoria_migrar()? }) is .Ok(_); let _ = canal.try_send(bien) }
+        let tarea = fork { let _ = canal.try_send(abrir_biblioteca(datos)) }
         defer std.tasks.Task.join_ok(move tarea)
-        if canal.recv_timeout(PACIENCIA_NS) is .Ok(bien) { resultado = bien; return resultado }
+        if canal.recv_timeout(PACIENCIA_NS) is .Ok(como) { resultado = como; return resultado }
         let s = Previo { que: .Preparando, l: Idioma.de(idioma_de("", macos.idiomas())), tema: 0 }
         let r = ui.app.Runner.open<ui.app.Main, Averia>()
         defer r.close()
         while r.next(mut s, { s, mut sh => marco_previo(s, mut sh) }, { _, s, mut v => ver_previo(s, mut v) }, { mut _, move _, mut _ => {} }) {
             if !s.tenida { let w = r.window_handle(ui.app.MAIN); if w != 0 { s.tenida = tenir(w, s.tema, 1) } }
-            if canal.try_recv() is .Ok(bien) { resultado = bien; break }
+            if canal.try_recv() is .Ok(como) { resultado = como; break }
             r.invalidate(ui.app.MAIN)
         }
     }
     resultado
 }
 
-/// La biblioteca no se abre: se explica y se ofrece la última copia buena.
-pub fn contar_averia(datos: str, fallo: str) -> Averia needs { Maquina, macos.Sys, ui.WindowHost, Tintorero } {
-    let s = Previo { que: .Averiada, l: Idioma.de(idioma_de("", macos.idiomas())), tema: 0, fallo: fallo.clone() }
-    s.copia = mejor_copia(datos)
+/// Una biblioteca de otra versión se guarda antes como está. Sin esa copia, o sin sitio para acabar, no se empieza: se queda intacta.
+pub fn abrir_biblioteca(datos: str) -> Puesta needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, macos.Sys } {
+    let pide = library.upgrade_pending() catch { _ => return que_pasa(datos, 0) }
+    // Rehacer la búsqueda y las direcciones escribe de nuevo casi toda la biblioteca antes de soltar lo viejo.
+    let mide = if (try std.sys.Fs.stat(std.path.join(datos, "biblioteca.sqlite"))) is .Ok(x) { x.len.to_i64() } else { 0 }
+    let hacen_falta = match pide { .Nada => 0, .Ligera => macos.APURO, .Entera => mide + macos.APURO }
+    if pide != .Nada {
+        if macos.libre(datos) is .Some(hay) { if hay < hacen_falta { return .SinSitio(hacen_falta, hay) } }
+        match try backup.make_upgrade(datos, ahora()) {
+            .Ok(_) => {}
+            // En un disco que no sabe clonar, la copia ocupa lo que la biblioteca.
+            .Err(e) => return if e is .NoSpace { .SinSitio(hacen_falta + mide, macos.libre(datos) ?? 0) } else { que_pasa(datos, hacen_falta) }
+        }
+    }
+    match try { library.migrate()?; memoria_migrar()? } { .Ok(_) => .Bien, .Err(e) => { std.sys.Stdio.eprintln("Al poner al día la biblioteca: $e"); que_pasa(datos, hacen_falta) } }
+}
+
+/// Por qué no se ha podido. Dañada solo se dice si lo está: asustar sin motivo lleva a volver a una copia vieja.
+pub fn que_pasa(datos: str, hacen_falta: i64) -> Puesta needs { std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let hay = macos.libre(datos) ?? macos.HOLGURA
+    if hay < std.num.max<i64>(hacen_falta, macos.APURO) { return .SinSitio(std.num.max<i64>(hacen_falta, macos.HOLGURA), hay) }
+    if backup.verify(std.path.join(datos, "biblioteca.sqlite")) { .Ocupada } else { .Danada }
+}
+
+/// Avisa cuando el disco se llena y cuando vuelve a haber sitio. Mientras no lo hay, lo que la app hace sola espera: así ni se pierde ni se gasta en balde.
+pub fn vigilar_sitio(datos: str, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>) needs { std.sys.Clock, macos.Sys } {
+    let lleno = false
+    while true {
+        let hay = macos.libre(datos) ?? macos.HOLGURA
+        if !lleno && hay < macos.APURO { lleno = true; let _ = canal.try_send(.Haz([.DiscoLleno(true)])) }
+        else if lleno && hay >= macos.HOLGURA { lleno = false; let _ = canal.try_send(.Haz([.DiscoLleno(false)])); let _ = trabajos.try_send(.Repasar) }
+        std.sys.Clock.sleep(std.time.seconds(5))
+    }
+}
+
+/// Si ya se puede abrir y escribir en ella, y no hay que ponerla al día. Se prueba sin cerrar la ventana que lo cuenta.
+priv fn se_deja(datos: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    (try { provide { sql.sqlite.Open(std.path.join(datos, "biblioteca.sqlite"), .{ busy_ms: 2000 }) } { if library.upgrade_pending()? != .Nada { fail sql.Error.Busy }; sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = ''")? })? } }) is .Ok(_)
+}
+
+/// La biblioteca no se abre: se explica por qué. Sin sitio se espera a que lo haya; dañada, se ofrece la última copia buena.
+pub fn contar_averia(datos: str, como: Puesta, fallo: str) -> Averia needs { Maquina, macos.Sys, ui.WindowHost, Tintorero } {
+    let que: Aviso_previo = match como { .SinSitio(a, b) => .SinSitio(a, b), .Ocupada => .Ocupada, _ => .Averiada }
+    let mirado = ahora()
+    let s = Previo { que, l: Idioma.de(idioma_de("", macos.idiomas())), tema: 0, fallo: fallo.clone() }
+    if s.que is .Averiada { s.copia = mejor_copia(datos) }
     let r = ui.app.Runner.open<ui.app.Main, Averia>()
     defer r.close()
     while r.next(mut s, { s, mut sh => marco_previo(s, mut sh) }, { _, s, mut v => ver_previo(s, mut v) }, { mut s, move m, mut _ => if !(m is .Late) { s.elige = .Some(move m) } }) {
         if !s.tenida { let w = r.window_handle(ui.app.MAIN); if w != 0 { s.tenida = tenir(w, s.tema, 1); r.invalidate(ui.app.MAIN) } }
+        // En cuanto hay sitio, o la suelta quien la tenía, sigue sola.
+        if !(s.que is .Averiada) && ahora() - mirado > 4000 {
+            if s.que is .SinSitio(faltan, _) { let hay = macos.libre(datos) ?? faltan; if hay >= faltan { return .Reintentar }; s.que = .SinSitio(faltan, hay) }
+            if se_deja(datos) { return .Reintentar }
+            mirado = ahora()
+        }
         if std.mem.take(mut s.elige) is .Some(e) {
             if e is .Ensenar { let _ = correr("/usr/bin/open", [datos.clone()], 10); continue }
             return e
@@ -49,16 +101,20 @@ pub fn contar_averia(datos: str, fallo: str) -> Averia needs { Maquina, macos.Sy
 /// La copia más nueva que esté bien y tenga algo dentro. Si todas están vacías, la más nueva.
 pub fn mejor_copia(datos: str) -> Option<backup.Copy> needs { std.sys.Fs, std.sys.Clock } {
     let vacia: Option<backup.Copy> = .None
-    for c in backup.list(datos) {
+    let todas = backup.list(datos)
+    for c in backup.list_before(datos) { todas.push(c.clone()) }
+    for c in backup.list_upgrades(datos) { todas.push(c.clone()) }
+    todas.sort_by { a, b => if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal } }
+    for c in todas {
         if !backup.verify(c.path) { continue }
-        if c.bookmarks > 0 { return .Some(c.clone()) }
+        if c.bookmarks != 0 { return .Some(c.clone()) }
         if vacia is .None { vacia = .Some(c.clone()) }
     }
     vacia
 }
 
 /// Aparta la biblioteca dañada, sin borrarla, y pone en su sitio la última copia buena.
-pub fn recuperar(datos: str, copia: backup.Copy, ahora_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn recuperar(datos: str, copia: backup.Copy, ahora_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock, macos.Sys } {
     let base = std.path.join(datos, "biblioteca.sqlite")
     let aparte = std.path.join(datos, "copias/danada-$ahora_ms.sqlite")
     for cola in ["", "-wal", "-shm"] { if std.sys.Fs.exists("$base$cola") ?? false { std.sys.Fs.rename("$base$cola", "$aparte$cola") catch { _ => return false } } }
@@ -88,10 +144,22 @@ priv fn ver_previo(s: Previo, mut v: ui.View<Averia>) {
                     v.text("titulo", di(t, "Poniendo al día tu biblioteca"), v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
                     v.text_box("detalle", di(t, "Solo pasa una vez. Tus enlaces no se tocan."), .Hug, .Hug, v.style(t.texto(13.5, 0u8, t.media)))
                 }
+                .SinSitio(faltan, hay) => {
+                    icono(mut v, p, "datos", .Datos, 92.0, 0.9)
+                    v.text("titulo", di(t, "No queda sitio en el disco"), v.style(t.texto(20.0, ui.FACE_BOLD, t.tinta)))
+                    v.text_box("detalle", di(t, "Tu biblioteca está intacta. Para abrirla hacen falta ${decir_bytes(faltan, t.idioma)} libres y hay ${decir_bytes(hay, t.idioma)}. En cuanto haya sitio, sigo."), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.parrafo(13.5, t.media) }))
+                    v.row("botones", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v => boton(mut v, t, p, "reintentar", .Restaurar, di(t, "Reintentar"), .Reintentar) }
+                }
+                .Ocupada => {
+                    icono(mut v, p, "datos", .Datos, 92.0, 0.9)
+                    v.text("titulo", di(t, "Tu biblioteca está ocupada"), v.style(t.texto(20.0, ui.FACE_BOLD, t.tinta)))
+                    v.text_box("detalle", di(t, "Está intacta, pero otro programa la está usando y no deja abrirla. En cuanto la suelte, sigo."), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.parrafo(13.5, t.media) }))
+                    v.row("botones", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v => boton(mut v, t, p, "reintentar", .Restaurar, di(t, "Reintentar"), .Reintentar) }
+                }
                 .Averiada => {
                     icono(mut v, p, "roto", .Roto, 104.0, 0.4)
                     v.text("titulo", di(t, "No se ha podido abrir tu biblioteca"), v.style(t.texto(20.0, ui.FACE_BOLD, t.tinta)))
-                    let detalle = if s.copia is .Some(c) && c.bookmarks > 0 { di(t, "El archivo está dañado o lo está usando otro programa. Tu última copia buena es del ${di(t, dia_dicho(c.day))} y tiene ${c.bookmarks} enlaces.") } else if s.copia is .Some(_) { di(t, "El archivo está dañado o lo está usando otro programa, y la única copia que hay está vacía.") } else { di(t, "El archivo está dañado o lo está usando otro programa, y no hay ninguna copia buena todavía.") }
+                    let detalle = if s.copia is .Some(c) && c.bookmarks > 0 { di(t, "El archivo está dañado. Tu última copia buena es del ${di(t, dia_dicho(c.day))} y tiene ${c.bookmarks} enlaces.") } else if s.copia is .Some(_) { di(t, "El archivo está dañado, y la única copia que hay está vacía.") } else { di(t, "El archivo está dañado, y no hay ninguna copia buena todavía.") }
                     v.text_box("detalle", detalle, .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.parrafo(13.5, t.media) }))
                     if !s.fallo.is_empty() { v.text_box("fallo", di(t, s.fallo), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.parrafo(13.0, t.acento_texto) })) }
                     v.row("botones", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v =>

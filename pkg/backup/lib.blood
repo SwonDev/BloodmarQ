@@ -15,7 +15,10 @@ pub struct Copy {
 pub enum Error {
     Io(str),
     Damaged(str),
+    /// No cabe en el disco.
     NoSpace,
+    /// No se puede escribir en esa carpeta.
+    Denied,
 }
 
 @derive(sql.Row)
@@ -23,10 +26,13 @@ priv struct Tabla {
     pub name: str,
 }
 
-/// Sin permiso de escritura no hay copia posible; lo demás es un fallo de E/S.
+/// 28 es ENOSPC, el disco lleno; 69, EDQUOT, el cupo de la persona.
 priv fn io_a(e: std.sys.IoError, path: str) -> Error {
-    if e.kind is .Denied { .NoSpace } else { .Io(path.clone()) }
+    match e.kind { .Denied | .NotPermitted => .Denied, .Other { code } => if code == 28 || code == 69 { .NoSpace } else { .Io(path.clone()) }, _ => .Io(path.clone()) }
 }
+
+/// Lo que ha fallado al dejar lista una copia: con el disco lleno no está dañada, es que no ha cabido.
+priv fn a_medias(path: str) -> Error needs { macos.Sys } { if macos.apurado(std.path.parent(path) ?? path.clone()) { .NoSpace } else { .Damaged(path.clone()) } }
 
 /// Un fallo de consulta sobre un archivo que se abre es daño; de apertura, E/S.
 priv fn sql_a(e: sql.Error, path: str) -> Error {
@@ -87,11 +93,12 @@ priv fn volcar(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
+/// Cuántos enlaces tiene; -1 si ahora no se puede mirar, como con el disco lleno, que ni para abrirla hay sitio.
 priv fn conteo_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
     // Lo de la papelera no cuenta, como en la app. Las copias más viejas no la tenían.
     match (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT count(*) FROM bookmarks WHERE deleted_ms = 0".scalar<i64>() catch { _ => sql"SELECT count(*) FROM bookmarks".scalar<i64>()? } } }) {
         .Ok(v) => v,
-        .Err(_) => 0,
+        .Err(_) => -1,
     }
 }
 
@@ -116,46 +123,50 @@ priv fn nombre_diario_valido(nombre: str) -> Option<str> {
     .Some(nombre[0..10].clone())
 }
 
+priv fn quitar_copia(path: str) needs { std.sys.Fs } { for cola in ["", "-wal", "-shm"] { quitar_quiet("$path$cola") } }
+
+/// Un archivo de la biblioteca en otro sitio. Clonado no ocupa ni tarda; escrito aparte, aguanta que se estropee el original.
+priv fn llevar(de: str, a: str, clona: bool) needs { std.sys.Fs, macos.Sys } fails { Error } {
+    if clona && macos.clonar(de, a) { return }
+    escribir(a, leer(de)?)?
+    sincronizar_a(a)?
+}
+
 /// Copia coherente: una transacción de lectura fija el WAL (un volcado no puede mover
 /// marcos mientras dura), se copian `main`, `-wal` y `-shm`, se sincronizan, se vuelca
 /// la copia y se verifica; solo entonces se renombra a `final`. Si algo falla, `final`
 /// queda como estaba y el temporal se borra.
-priv fn copiar_coherente(fuente: str, temp: str, final: str) -> (i64, u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    quitar_quiet(temp)
-    quitar_quiet("$temp-wal")
-    quitar_quiet("$temp-shm")
+priv fn copiar_coherente(fuente: str, temp: str, final: str, clona: bool = true) -> (i64, u64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+    quitar_copia(temp)
     let conteo: i64 = try { provide { sql.sqlite.Open(fuente, .{}) } {
             sql.tx(|mut tx: sql.Tx| -> i64 {
                 let n: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM bookmarks")?
-                escribir(temp, leer(fuente)?)?
-                sincronizar_a(temp)?
+                llevar(fuente, temp, clona)?
                 for sufijo in ["-wal", "-shm"] {
                     if existe("$fuente$sufijo") {
-                        escribir("$temp$sufijo", leer("$fuente$sufijo")?)?
-                        sincronizar_a("$temp$sufijo")?
+                        llevar("$fuente$sufijo", "$temp$sufijo", clona)?
                     }
                 }
                 n
             })?
         }
     } catch {
-        Error.Io(s) => fail .Io(s),
-        Error.Damaged(s) => fail .Damaged(s),
-        Error.NoSpace => fail .NoSpace,
+        Error.Io(s) => { quitar_copia(temp); fail .Io(s) }
+        Error.Damaged(s) => { quitar_copia(temp); fail .Damaged(s) }
+        Error.NoSpace => { quitar_copia(temp); fail .NoSpace }
+        Error.Denied => { quitar_copia(temp); fail .Denied }
         sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.NotFound | sql.Error.Usage => fail .Io(fuente.clone()),
         _ => fail .Damaged(fuente.clone()),
     }
     if !volcar(temp) {
-        quitar_quiet(temp)
-        quitar_quiet("$temp-wal")
-        quitar_quiet("$temp-shm")
-        fail .Damaged(temp.clone())
+        let e = a_medias(temp)
+        quitar_copia(temp)
+        fail e
     }
     if !verify(temp) {
-        quitar_quiet(temp)
-        quitar_quiet("$temp-wal")
-        quitar_quiet("$temp-shm")
-        fail .Damaged(temp.clone())
+        let e = a_medias(temp)
+        quitar_copia(temp)
+        fail e
     }
     try { std.sys.Fs.rename(temp, final)? } catch { e => fail io_a(e, final) }
     quitar_quiet("$temp-wal")
@@ -195,14 +206,17 @@ pub fn due(carpeta: str, now_ms: i64, bookmarks: i64 = 0) -> bool needs { std.sy
 }
 
 /// Copia de hoy, reemplazando la anterior solo si la nueva pasa `verify`.
-pub fn make(carpeta: str, now_ms: i64) -> Copy needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn make(carpeta: str, now_ms: i64) -> Copy needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
     limpiar_temporales(copias)
     let fuente = ruta_fuente(carpeta)
     if !existe(fuente) { fail .Io(fuente) }
     let dia = dia_de(now_ms)
-    let (conteo, bytes) = copiar_coherente(fuente, std.path.join(copias, "$dia.tmp"), std.path.join(copias, "$dia.sqlite"))?
+    // La de cada día es un archivo aparte. Si no cabe, mejor una clonada que ninguna.
+    let mide = (std.sys.Fs.stat(fuente) catch { e => fail io_a(e, fuente) }).len.to_i64()
+    let clona = if macos.libre(carpeta) is .Some(hay) { hay < mide * 2 + macos.HOLGURA } else { false }
+    let (conteo, bytes) = copiar_coherente(fuente, std.path.join(copias, "$dia.tmp"), std.path.join(copias, "$dia.sqlite"), clona)?
     Copy { path: std.path.join(copias, "$dia.sqlite"), day: dia, made_ms: now_ms, bytes, bookmarks: conteo }
 }
 
@@ -237,7 +251,7 @@ pub fn list(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } {
 priv const ANTES: str = "antes-de-restaurar-"
 
 /// Guarda cómo está ahora la biblioteca antes de volver a una copia.
-pub fn keep_current(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn keep_current(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
     let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES$now_ms.tmp"), std.path.join(copias, "$ANTES$now_ms.sqlite"))?
@@ -248,7 +262,7 @@ priv const ANTES_DE_CAMBIAR: str = "antes-de-cambiar-"
 priv const MAX_DE_CAMBIOS: u64 = 5
 
 /// Guarda cómo está la biblioteca antes de importar o de cambiar muchos enlaces.
-pub fn make_before(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn make_before(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
     let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.sqlite"))?
@@ -257,6 +271,25 @@ pub fn make_before(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock 
 }
 
 pub fn list_before(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } { las_de(carpeta, ANTES_DE_CAMBIAR) }
+
+priv const ANTES_DE_ACTUALIZAR: str = "antes-de-actualizar-"
+priv const MAX_DE_ACTUALIZAR: u64 = 3
+
+/// Guarda la biblioteca como está antes de que una versión nueva la ponga al día. Si ya se guardó y desde entonces nadie la ha tocado, vale esa.
+pub fn make_upgrade(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+    let copias = ruta_copias(carpeta)
+    let fuente = ruta_fuente(carpeta)
+    try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
+    let hay = list_upgrades(carpeta)
+    let tocada: i64 = 0
+    for cola in ["", "-wal"] { if (try std.sys.Fs.stat("$fuente$cola")) is .Ok(x) { if x.len > 0 { tocada = std.num.max<i64>(tocada, x.modified.ns / 1_000_000) } } }
+    if !hay.is_empty() && hay[0].made_ms > tocada && verify(hay[0].path) { return }
+    let _ = copiar_coherente(fuente, std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.sqlite"))?
+    let todas = list_upgrades(carpeta)
+    for i in MAX_DE_ACTUALIZAR..std.num.max<u64>(MAX_DE_ACTUALIZAR, todas.len()) { quitar_quiet(todas[i].path) }
+}
+
+pub fn list_upgrades(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } { las_de(carpeta, ANTES_DE_ACTUALIZAR) }
 
 /// Las que se guardaron al volver a una copia, la más nueva primero.
 pub fn list_kept(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } { las_de(carpeta, ANTES) }
@@ -278,6 +311,8 @@ priv fn las_de(carpeta: str, empieza: str) -> Vec<Copy> needs { std.sys.Fs, std.
 /// los `antes-de-restaurar` ni archivos ajenos. Devuelve cuántas borró.
 pub fn rotate(carpeta: str, keep: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let limite = if keep == 0 { 1 } else { keep }
+    // Si ninguna se deja comprobar, el problema es del disco y no de las copias: no se toca nada.
+    if !list(carpeta).any({ c => verify(c.path) }) { return 0 }
     let guardadas: u64 = 0
     let borradas: u64 = 0
     for c in list(carpeta) {
@@ -296,7 +331,7 @@ pub fn rotate(carpeta: str, keep: u64) -> u64 needs { std.sys.Fs, std.sys.Clock 
 /// Verifica la copia primero: si falla no se toca nada. Luego guarda la actual
 /// como `antes-de-restaurar-<ms>.sqlite`, quita su WAL y renombra la etapa
 /// verificada sobre la biblioteca; un corte deja la antigua o la nueva, ambas buenas.
-pub fn restore(carpeta: str, copy: Copy, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn restore(carpeta: str, copy: Copy, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let ruta_copia = copy.path.clone()
     if !verify(ruta_copia) { fail .Damaged(ruta_copia) }
     let copias = ruta_copias(carpeta)

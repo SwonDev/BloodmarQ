@@ -1,0 +1,191 @@
+/// Cómo viaja cada enlace cuando la lista cambia: al abrir o cerrar un panel, al tirar, al deshacer o al llegar uno nuevo. Cada pieza sale de donde
+/// se la ve, con la velocidad que lleva, y va a su sitio; solo se mueve lo que cambia. Aquí no se dibuja: se calcula dónde está cada una.
+namespace bloodmarq
+
+/// Lo mismo que tarda el panel de la derecha, para que las filas y su borde lleguen juntos.
+const VIAJE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.36, bounce: 0.0 }, exit: motion.Spring { duration: 0.36, bounce: 0.0 } }
+/// Mantiene la ventana pintando mientras algo viaja: dura un poco más que el viaje más largo.
+const BOMBEO: motion.Token = motion.Token { enter: motion.Spring { duration: 0.70, bounce: 0.0 }, exit: motion.Spring { duration: 0.70, bounce: 0.0 } }
+/// Pasado esto, todo está en su sitio.
+pub const VIAJE_NS: u64 = 850_000_000
+/// Lo que tarda en irse la que se tira, y lo que esperan las demás antes de cerrar el hueco.
+priv const IDA_NS: u64 = 140_000_000
+priv const ESPERA_NS: u64 = 90_000_000
+/// Una pieza que viene de muy lejos sale de justo fuera de la vista, no de donde estaba.
+priv const LEJOS: f32 = 60.0
+
+/// Lo que le falta a una medida para llegar, y a qué velocidad va.
+@derive(Copy)
+pub struct Paso { pub d: f32 = 0.0, pub v: f32 = 0.0 }
+
+pub fn Paso.a(p: Paso, ns: u64) -> Paso {
+    if ns >= VIAJE_NS || (p.d == 0.0 && p.v == 0.0) { return Paso {} }
+    let x = motion.sample(VIAJE.enter, p.d, p.v, 0.0, ns.to_f32() / 1.0e9)
+    Paso { d: x.x, v: x.v }
+}
+priv fn Paso.quieto(p: Paso) -> bool { std.f32.abs(p.d) < 0.05 && std.f32.abs(p.v) < 1.0 }
+
+@derive(Copy)
+pub struct Viajera { pub x: Paso = Paso {}, pub y: Paso = Paso {}, pub w: Paso = Paso {} }
+
+/// El enlace que se acaba de ir: se encoge y se apaga donde estaba.
+pub struct Ida { pub fila: library.Bookmark, pub en: ui.Rect, pub nace_ns: u64 }
+
+pub struct Mudanza { pub cual: u64 = 0, pub nace_ns: u64 = 0, pub espera_ns: u64 = 0, pub piezas: Map<i64, Viajera> = Map.new(), pub llegan: Set<i64> = Set.new(), pub idas: Vec<Ida> = [] }
+
+/// Cuánto hace que las piezas echaron a andar.
+priv fn Mudanza.lleva(m: Mudanza, ahora_ns: u64) -> u64 { ahora_ns.saturating_sub(m.nace_ns + m.espera_ns) }
+
+pub fn Mudanza.en_marcha(m: Mudanza, ahora_ns: u64) -> bool { m.nace_ns != 0 && m.lleva(ahora_ns) < VIAJE_NS }
+
+priv fn Mudanza.pieza(m: Mudanza, id: i64, ahora_ns: u64) -> Viajera {
+    if !m.en_marcha(ahora_ns) { return Viajera {} }
+    let p = m.piezas.lookup(id) ?? return Viajera {}
+    let t = m.lleva(ahora_ns)
+    Viajera { x: p.x.a(t), y: p.y.a(t), w: p.w.a(t) }
+}
+
+/// Dónde se ve ahora la que tiene su sitio en `r`.
+pub fn Mudanza.caja(m: Mudanza, id: i64, r: ui.Rect, ahora_ns: u64) -> ui.Rect {
+    let p = m.pieza(id, ahora_ns)
+    ui.Rect.new(r.x + p.x.d, r.y + p.y.d, std.num.max<f32>(1.0, r.w + p.w.d), r.h)
+}
+
+/// Lo asomada que está una que llega, de 0 a 1: primero le abren el hueco y luego aparece.
+pub fn Mudanza.asoma(m: Mudanza, id: i64, ahora_ns: u64) -> f32 {
+    if m.llegan.is_empty() || !m.llegan.contains(id) { return 1.0 }
+    suavizar(ahora_ns.saturating_sub(m.nace_ns + 100_000_000).to_f32() / 200_000_000.0)
+}
+
+/// Lo que se ve aún de una que se va, de 1 a 0.
+pub fn Ida.queda(i: Ida, ahora_ns: u64) -> f32 { 1.0 - suavizar(ahora_ns.saturating_sub(i.nace_ns).to_f32() / IDA_NS.to_f32()) }
+
+fn suavizar(x: f32) -> f32 { let e = ui.clamp01(x); e * e * (3.0 - 2.0 * e) }
+
+/// Cómo estaba la lista antes de atender un mensaje.
+pub struct Plano { pases: u64, vista: Vista, orden: library.Sort, consulta: str, alcance: library.Scope, n: u64, w: f32, desplazado: f32, avisaba: bool, ids: Vec<i64>, cols: Vec<Vec<Sitio>>, vistas: Vec<(library.Bookmark, ui.Rect)> }
+
+/// Si lo que ocupa el centro es la lista de enlaces.
+pub fn Estado.lista_delante(s: Estado) -> bool { s.leyendo == 0 && s.copia == 0 && !s.web.viendo && !s.equis.viendo && !(s.alcance is .WithHighlights) }
+
+/// El sitio de una fila dentro del recuadro de la lista, contando lo rodado.
+pub fn caja_de(s: Estado, k: u64, x: Sitio, w: f32) -> ui.Rect { ui.Rect.new(s.vista.margen() + k.to_f32() * (w + HUECO), x.y - s.desplazado, w, x.h) }
+
+pub fn plano(s: Estado, ahora_ns: u64) -> Plano {
+    let cols = repartir(s)
+    let (n, w) = s.columnas()
+    let (_, alto) = s.area()
+    let vistas: Vec<(library.Bookmark, ui.Rect)> = []
+    for a in asomadas(s, cols, ahora_ns) { let r = s.mudanza.caja(s.filas[a.i].id, a.en, ahora_ns); if r.y + r.h > 0.0 && r.y < alto { vistas.push((s.filas[a.i].clone(), r)) } }
+    Plano { pases: s.pases, vista: s.vista, orden: s.orden, consulta: s.consulta.clone(), alcance: s.alcance.clone(), n, w, desplazado: s.desplazado, avisaba: s.aviso is .Some(_), ids: [b.id for b in s.filas], cols, vistas }
+}
+
+/// Una que hay que dibujar: cuál es de la lista y dónde está su sitio.
+@derive(Copy)
+pub struct Asomada { pub i: u64, pub en: ui.Rect }
+
+/// Las que se ven o están de paso, en el orden en que se leen.
+pub fn asomadas(s: Estado, cols: [Vec<Sitio>], ahora_ns: u64) -> Vec<Asomada> {
+    let (_, w) = s.columnas()
+    let (_, alto) = s.area()
+    let de_paso = s.mudanza.en_marcha(ahora_ns) && !s.mudanza.piezas.is_empty()
+    let out: Vec<Asomada> = []
+    for k in 0..cols.len() {
+        let (a, b) = a_la_vista(cols[k], s.desplazado, alto)
+        if !de_paso { for j in a..b { out.push(Asomada { i: cols[k][j].i, en: caja_de(s, k, cols[k][j], w) }) }; continue }
+        for j in 0..cols[k].len() {
+            let en = caja_de(s, k, cols[k][j], w)
+            let dentro = j >= a && j < b
+            if !dentro {
+                let id = s.filas[cols[k][j].i].id
+                if !s.mudanza.piezas.contains(id) { continue }
+                let r = s.mudanza.caja(id, en, ahora_ns)
+                if r.y + r.h < 0.0 || r.y > alto { continue }
+            }
+            out.push(Asomada { i: cols[k][j].i, en })
+        }
+    }
+    if cols.len() > 1 { out.sort_by { a, b => a.i.cmp(b.i) } }
+    out
+}
+
+pub fn Plano.otra_lista(p: Plano, s: Estado) -> bool { p.pases != s.pases || p.vista != s.vista || p.orden != s.orden || p.consulta != s.consulta || !mismo(p.alcance, s.alcance) }
+
+/// Compara cómo estaba la lista con cómo ha quedado y echa a andar lo que ha cambiado de sitio. Cambiar de sección, de vista, de orden o de búsqueda
+/// no mueve piezas: es otra lista.
+pub fn mudar(mut s: Estado, antes: Plano, ahora_ns: u64) {
+    if antes.otra_lista(s) || s.quieto || !s.lista_delante() { s.mudanza = Mudanza { cual: s.mudanza.cual }; return }
+    let cols = repartir(s)
+    let (n, w) = s.columnas()
+    let (_, alto) = s.area()
+    let ids: Vec<i64> = [b.id for b in s.filas]
+    let mismas = ids == antes.ids
+    let ancho = n != antes.n || w != antes.w
+    if ancho {
+        // Al cambiar de columnas, lo que se estaba mirando se queda a la misma altura.
+        let ancla = if s.elegido != 0 { s.elegido } else { s.ficha_era }
+        // Si es justo el que se ha tirado, su vecino más cercano de los que quedan.
+        if !ids.contains(ancla) {
+            let centro = alto / 2.0
+            for (b, r) in antes.vistas { if b.id == ancla { centro = r.y + r.h / 2.0 } }
+            let cerca: f32 = 1.0e9
+            for (b, r) in antes.vistas { let d = std.f32.abs(r.y + r.h / 2.0 - centro); if d < cerca && ids.contains(b.id) { cerca = d; ancla = b.id } }
+        }
+        let (vieja, nueva): (Option<f32>, Option<f32>) = (.None, .None)
+        for c in antes.cols { for x in c { if antes.ids[x.i] == ancla { vieja = .Some(x.y - antes.desplazado) } } }
+        for c in cols { for x in c { if ids[x.i] == ancla { nueva = .Some(x.y) } } }
+        // Quien está arriba del todo sigue arriba.
+        if s.elegido == 0 && antes.desplazado < 1.0 { s.desplazado = 0.0 } else if vieja is .Some(v) && nueva is .Some(y) && v > 0.0 - 200.0 && v < alto { s.desplazado = y - v }
+    }
+    // En una ventana estrecha la ficha tapa la lista: debajo no hay nada que apartar, y al volver está como se dejó.
+    if s.estrecha() && s.lateral == .Ficha && !ancho && mismas && antes.vistas.any({ x => x.0.id == s.elegido }) { s.desplazado = antes.desplazado }
+    s.desplazado = std.f32.clamp(s.desplazado, 0.0, s.fondo(cols))
+    if ancho && s.elegido != 0 { mostrar(mut s, s.elegido) }
+    // Un aviso no puede tapar la fila en la que se acaba de actuar.
+    if s.aviso is .Some(_) && !antes.avisaba && s.elegido != 0 && antes.vistas.any({ x => x.0.id == s.elegido }) { mostrar(mut s, s.elegido) }
+    // Un aviso que se va o que llega aparta la lista con suavidad; rodar y recorrerla con el teclado no esperan a nada.
+    let aparta = antes.avisaba != (s.aviso is .Some(_)) && antes.desplazado != s.desplazado
+    if mismas && !ancho && !aparta && mismos_sitios(antes.cols, cols) { return }
+
+    let antiguas: Map<i64, ui.Rect> = Map.new()
+    for k in 0..antes.cols.len() { for x in antes.cols[k] { antiguas.insert(antes.ids[x.i], ui.Rect.new(s.vista.margen() + k.to_f32() * (antes.w + HUECO), x.y - antes.desplazado, antes.w, x.h)) } }
+    let vistas: Map<i64, ui.Rect> = Map.new()
+    for (b, r) in antes.vistas { vistas.insert(b.id, r) }
+    let ahora: Set<i64> = Set.new()
+    for i in ids { ahora.insert(i) }
+
+    let m = Mudanza { cual: s.mudanza.cual + 1, nace_ns: ahora_ns }
+    for i in s.mudanza.idas { if i.queda(ahora_ns) > 0.0 && !ahora.contains(i.fila.id) { m.idas.push(Ida { fila: i.fila.clone(), ..i }) } }
+    let se_van: u64 = 0
+    for (b, r) in antes.vistas { if !ahora.contains(b.id) { m.idas.push(Ida { fila: b.clone(), en: r, nace_ns: ahora_ns }); se_van += 1 } }
+    let (caben, en_viaje): (u64, bool) = (0, false)
+    for k in 0..cols.len() {
+        let (a, z) = a_la_vista(cols[k], s.desplazado, alto)
+        caben += z - a
+        for j in 0..cols[k].len() {
+            let id = ids[cols[k][j].i]
+            let dentro = j >= a && j < z
+            if !dentro && !vistas.contains(id) { continue }
+            let r = caja_de(s, k, cols[k][j], w)
+            let lleva = s.mudanza.pieza(id, ahora_ns)
+            let de = if vistas.lookup(id) is .Some(v) { v } else if antiguas.lookup(id) is .Some(v) { ui.Rect.new(v.x, std.f32.clamp(v.y, 0.0 - v.h - LEJOS, alto + LEJOS), v.w, v.h) } else { m.llegan.insert(id); continue }
+            let q = Viajera { x: Paso { d: de.x - r.x, v: lleva.x.v }, y: Paso { d: de.y - r.y, v: lleva.y.v }, w: Paso { d: de.w - r.w, v: lleva.w.v } }
+            if !lleva.x.quieto() || !lleva.y.quieto() || !lleva.w.quieto() { en_viaje = true }
+            if q.x.quieto() && q.y.quieto() && q.w.quieto() { continue }
+            m.piezas.insert(id, q)
+        }
+    }
+    // Si casi todo es otro, no hay nada que seguir con la vista.
+    if se_van + m.llegan.len() > 3 && m.llegan.len() * 3 > caben * 2 { s.mudanza = Mudanza { cual: s.mudanza.cual }; return }
+    if se_van > 0 && !en_viaje && !ancho { m.espera_ns = ESPERA_NS }
+    s.mudanza = move m
+}
+
+priv fn mismos_sitios(a: [Vec<Sitio>], b: [Vec<Sitio>]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if a[k].len() != b[k].len() { return false }
+        for j in 0..a[k].len() { if a[k][j].i != b[k][j].i || std.f32.abs(a[k][j].y - b[k][j].y) > 0.5 { return false } }
+    }
+    true
+}

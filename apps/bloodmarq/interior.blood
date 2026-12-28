@@ -1,0 +1,112 @@
+/// Lo que se sabe de un archivo por dentro y no es texto: quién lo firma, cuánto dura y cómo suena. Con ello se compone su cartel cuando no trae portada.
+namespace bloodmarq
+
+/// `onda` son `BARRAS` letras, de «a» a «z»: el volumen de cada tramo. Vacía si no suena o no se ha podido medir.
+@derive(sql.Row, Eq, Show)
+pub struct Interior { pub id: i64, pub autor: str, pub dura_ms: i64, pub onda: str }
+
+pub const BARRAS: u64 = 40
+/// Más largo que esto no se mide: habría que recorrerlo entero.
+priv const MAX_ONDA_MS: i64 = 14_400_000
+
+pub fn interior_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS interior(id INTEGER PRIMARY KEY, autor TEXT NOT NULL DEFAULT '', dura_ms INTEGER NOT NULL DEFAULT 0, onda TEXT NOT NULL DEFAULT '');")?
+}
+
+pub fn apuntar_interior(x: Interior) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO interior(id, autor, dura_ms, onda) VALUES(${x.id}, ${x.autor}, ${x.dura_ms}, ${x.onda}) ON CONFLICT(id) DO UPDATE SET autor = excluded.autor, dura_ms = excluded.dura_ms, onda = excluded.onda".exec()?
+}
+
+pub fn interiores() -> Map<i64, Interior> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Interior> = Map.new()
+    for x in sql"SELECT id, autor, dura_ms, onda FROM interior WHERE autor <> '' OR dura_ms > 0".query_as<Interior>()? { out.insert(x.id, x.clone()) }
+    out
+}
+
+/// Los que se guardaron antes de que se mirara esto.
+priv fn sin_interior() -> Vec<library.Bookmark> needs { sql.Db } {
+    let out: Vec<library.Bookmark> = []
+    for x in sql"SELECT id FROM bookmarks WHERE deleted_ms = 0 AND file <> '' AND kind IN ('audio', 'video', 'book') AND id NOT IN (SELECT id FROM interior)".query_as<Un_numero>() ?? [] { if (library.get(x.id) ?? .None) is .Some(b) { out.push(b.clone()) } }
+    out
+}
+
+pub fn completar_interiores(datos: str) needs { sql.Db, std.sys.Process } {
+    let imagenes = std.path.join(datos, "imagenes")
+    for b in sin_interior() {
+        let r = std.json.decode<Abierto>(aparte(std.path.join(imagenes, "abridor"), ["abrir", ruta_archivo(datos, b.file), "${b.id}", imagenes.clone()], true)) catch { _ => Abierto {} }
+        apuntar_interior(Interior { id: b.id, autor: r.autor.clone(), dura_ms: r.dura_ms, onda: r.onda.clone() }) ?? ()
+    }
+}
+
+/// El volumen de un sonido por tramos. macOS lo pasa a un WAV pequeño, de ocho bits y un canal, y aquí solo se mide.
+pub fn onda_de(ruta: str, dura_ms: i64, paso: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if dura_ms <= 0 || dura_ms > MAX_ONDA_MS { return "" }
+    defer std.sys.Fs.remove(paso) ?? ()
+    if correr("/usr/bin/afconvert", ["-f", "WAVE", "-d", "UI8@4000", "-c", "1", ruta.clone(), paso.clone()], 45) is .None { return "" }
+    medir_onda(std.sys.Fs.read(paso) ?? [])
+}
+
+pub fn medir_onda(wav: [u8]) -> str {
+    let desde: u64 = 0
+    let i: u64 = 12
+    while i + 8 <= wav.len() {
+        let mide = wav[i + 4].to_u64() | (wav[i + 5].to_u64() << 8) | (wav[i + 6].to_u64() << 16) | (wav[i + 7].to_u64() << 24)
+        if wav[i] == 'd' && wav[i + 1] == 'a' && wav[i + 2] == 't' && wav[i + 3] == 'a' { desde = i + 8; break }
+        i += 8 + mide + mide % 2
+    }
+    if desde == 0 || wav.len() < desde + BARRAS * 8 { return "" }
+    let largo = wav.len() - desde
+    let niveles: Vec<f64> = []
+    let mayor: f64 = 0.0
+    for k in 0..BARRAS {
+        let (a, b) = (desde + largo * k / BARRAS, desde + largo * (k + 1) / BARRAS)
+        // Con unos miles de muestras por tramo basta.
+        let salto = std.num.max<u64>(1, (b - a) / 6000)
+        let suma: f64 = 0.0
+        let n: f64 = 0.0
+        let j = a
+        while j < b { let x = wav[j].to_f64() - 128.0; suma += x * x; n += 1.0; j += salto }
+        let nivel = std.f64.sqrt(suma / std.f64.max(1.0, n))
+        niveles.push(nivel)
+        mayor = std.f64.max(mayor, nivel)
+    }
+    if mayor < 0.8 { return "" }
+    let out = std.bytes.Bytes.new()
+    for x in niveles { out.push_byte('a' + (x / mayor * 25.0).to_u8()) }
+    out.to_str() ?? ""
+}
+
+/// El sonido de un archivo, dibujado con sangre: cada tramo es una gota tan alta como suena. `y` es dónde empieza.
+fn ver_onda(mut v: ui.View<Msg>, p: Pulso, onda: str, w: f32, h: f32, y: f32, vivo: f32) {
+    // El sombreador guarda aire alrededor de cada figura: la gota que se ve es más fina que su caja.
+    let paso: f32 = 9.0
+    let n = std.num.min<u64>(onda.len(), std.num.max<f32>(6.0, (w - 40.0) / paso).to_u64())
+    let x0 = (w - n.to_f32() * paso) / 2.0
+    for k in 0..n {
+        let nivel = (onda.byte(k * onda.len() / n) - 'a').to_f32() / 25.0
+        let alto = 11.0 + (h - 11.0) * nivel
+        piel(mut v, Pulso { fase: p.fase + k.to_f32() * 0.7, ..p }, ui.Rect.new(x0 + k.to_f32() * paso, (h - alto) / 2.0 + y, paso + 1.0, alto), 5.0, 0.10 + 0.5 * vivo, 0.5, 0.0)
+    }
+}
+
+/// La cubierta de un libro que no la trae: su título y quien lo firma, con la letra de leer y un lomo de sangre.
+fn ver_cubierta(mut v: ui.View<Msg>, t: Tema, p: Pulso, titulo: str, autor: str, w: f32, h: f32, arriba: f32, vivo: f32) {
+    piel(mut v, p, ui.Rect.new(-8.0, -10.0, 22.0, h + 20.0), 6.0, 0.25 + 0.5 * vivo, 0.7, 0.0)
+    let pt = std.f32.clamp(w * 0.092 - (titulo.len().to_f32() - 24.0) * 0.07, 14.0, 24.0)
+    v.col_rev("cubierta", rev_de([titulo.clone(), autor.clone()], (w * 4.0).to_u64() * 64 + t.indice + arriba.to_u64() * 1_000_000), ui.Box { h: .Fixed { pt: h }, gap: 7.0, justify: .Center, pad: ui.Insets { left: 34.0, top: arriba, right: 16.0, bottom: 10.0 } }) { mut v =>
+        v.text_box("titulo", una_linea(titulo, 84), .Fill, .Hug, v.style(ui.Style { font: ui.Font { size_pt: pt, face: CARA_SERIFA_GRUESA }, color: .Some(t.tinta) }))
+        if !autor.is_empty() { v.text_box("autor", una_linea(autor, 48), .Fill, .Fixed { pt: 18.0 }, v.style(ui.Style { font: ui.Font { size_pt: 13.0, face: CARA_SERIFA }, color: .Some(t.media) })) }
+    }
+}
+
+/// Lo que se dice de un archivo bajo su título: «M4A · 0:09 · 80 KB».
+pub fn Estado.senas(s: Estado, b: library.Bookmark) -> str {
+    let dura = if s.interiores.lookup(b.id) is .Some(x) { if x.dura_ms > 0 { " · ${decir_duracion(x.dura_ms)}" } else { "" } } else { "" }
+    "${b.site}$dura"
+}
+
+/// La descripción de un sonido llevaba dentro su duración, que ya se dice en sus señas.
+pub fn sin_duracion(d: str, dura_ms: i64) -> str {
+    let dura = decir_duracion(dura_ms)
+    if dura_ms <= 0 { d.clone() } else if d == dura { "" } else if d.ends_with(" · $dura") { d[0..d.len() - dura.len() - " · ".len()].clone() } else { d.clone() }
+}

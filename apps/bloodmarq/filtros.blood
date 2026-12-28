@@ -1,0 +1,254 @@
+/// El buscador con sus filtros: lo que ya es un filtro completo se ve como una pastilla que se quita o se corrige, y al escribir «:» se enseñan los que
+/// hay y lo que vale cada uno en esta biblioteca. La consulta sigue siendo un texto, el mismo que entiende el asistente.
+namespace bloodmarq
+
+/// Algo que se puede poner. `pone` es el trozo de consulta; si acaba en «:», falta elegir su valor.
+pub struct Sugerencia { pub icono: Icono, pub nombre: str, pub pone: str, pub cuenta: i64 = 0 }
+
+priv struct Filtro { col: str, icono: Icono, nombre: str, en: str }
+
+/// Los que se ofrecen, por el orden en que más sirven. Los demás que entiende la búsqueda se pueden escribir igual.
+priv const FILTROS: [Filtro; 9] = [
+    Filtro { col: "site", icono: .Mundo, nombre: "Sitio", en: "site" }, Filtro { col: "tags", icono: .Etiqueta, nombre: "Etiqueta", en: "tag" }, Filtro { col: "collection", icono: .Coleccion, nombre: "Colección", en: "collection" }
+    Filtro { col: "type", icono: .Archivo, nombre: "Tipo", en: "type" }, Filtro { col: "created", icono: .Calendario, nombre: "Creado", en: "created" }, Filtro { col: "❤", icono: .Favorito, nombre: "Favorito", en: "favorite" }
+    Filtro { col: "read", icono: .PorLeer, nombre: "Leído", en: "read" }, Filtro { col: "broken", icono: .Roto, nombre: "Roto", en: "broken" }, Filtro { col: "duplicate", icono: .Repetidos, nombre: "Repetido", en: "duplicate" }
+]
+/// Las fechas que se dicen con palabras: en la lengua de quien escribe y como se leen.
+priv const CUANDO: [(str, str, str); 5] = [("hoy", "today", "hoy"), ("ayer", "yesterday", "ayer"), ("semana", "week", "la última semana"), ("mes", "month", "el último mes"), ("año", "year", "el último año")]
+priv const TIPOS: [(str, str, str); 6] = [("article", "artículo", "Artículos"), ("video", "vídeo", "Vídeos"), ("image", "imagen", "Imágenes"), ("document", "documento", "Documentos"), ("audio", "audio", "Audio"), ("book", "libro", "Libros")]
+priv const MAX_SUGERENCIAS: u64 = 9
+
+priv fn es_si_o_no(col: str) -> bool { col == "❤" || col == "read" || col == "broken" || col == "duplicate" }
+
+/// Cómo se escribe un filtro: en español o, en los demás idiomas, en inglés, que la búsqueda entiende igual.
+priv fn escrito_en(f: Filtro, l: Idioma) -> str { if l == .Es { std.text.lower(f.nombre) } else { f.en.clone() } }
+
+// Partir y juntar
+
+/// Las comillas sin cerrar aún se están escribiendo.
+priv fn cerrado(x: str) -> bool { let n: u64 = 0; for b in std.bytes.of_str(x) { if b == '"' { n += 1 } }; n % 2 == 0 }
+
+/// De una consulta, los filtros completos y el resto del texto.
+pub fn partir_consulta(q: str) -> (Vec<str>, str) {
+    let ps: Vec<str> = []
+    let resto: Vec<str> = []
+    for x in library.pieces(q) { if cerrado(x) && library.as_filter(x) is .Some(_) { ps.push(x.clone()) } else { resto.push(x.clone()) } }
+    (ps, std.text.join(resto, " "))
+}
+
+pub fn unir_consulta(ps: [str], escrito: str) -> str { let a = std.text.join([p.clone() for p in ps], " "); if a.is_empty() { escrito.clone() } else if escrito.is_empty() { a } else { "$a $escrito" } }
+
+/// Lo que se ve en el buscador: las pastillas y lo que se está escribiendo. Si la consulta la ha puesto otro —el asistente, un atajo—, sale de ella.
+pub fn Estado.buscador(s: Estado) -> (Vec<str>, str) { if unir_consulta(s.pastillas, s.escrito) == s.consulta { (s.pastillas.clone(), s.escrito.clone()) } else { partir_consulta(s.consulta) } }
+
+/// Lo escrito, con los filtros que ya se han acabado aparte: un filtro se acaba con un espacio.
+pub fn escribir_en(ps: [str], texto: str) -> (Vec<str>, str) {
+    // Los dos puntos de un teclado chino son otros.
+    let x = texto.replace("：", ":")
+    let quedan: Vec<str> = [p.clone() for p in ps]
+    if !x.ends_with(" ") || !cerrado(x) { return (quedan, x) }
+    let (nuevas, resto) = partir_consulta(x)
+    if nuevas.is_empty() { return (quedan, x) }
+    for n in nuevas { if !quedan.contains(n) { quedan.push(n.clone()) } }
+    (quedan, if resto.is_empty() { "" } else { "$resto " })
+}
+
+/// Dónde empieza el trozo que se está escribiendo.
+priv fn ultimo_trozo(x: str) -> u64 {
+    if x.is_empty() || (x.ends_with(" ") && cerrado(x)) { return x.len() }
+    let ts = library.pieces(x)
+    if ts.is_empty() { x.len() } else { x.len() - ts[ts.len() - 1].len() }
+}
+
+// Sugerir
+
+@derive(sql.Row)
+priv struct Con_cuantos { pub name: str, pub count: i64 }
+
+/// Con comillas si lleva espacios.
+priv fn valor_escrito(v: str) -> str { if v.contains(" ") { "\"$v\"" } else { v.clone() } }
+
+/// Lo que se puede poner donde se está escribiendo; nada si no se está escribiendo un filtro.
+pub fn sugerencias_para(s: Estado, escrito: str) -> Vec<Sugerencia> needs { sql.Db } {
+    let l = Idioma.de(s.idioma)
+    let trozo = escrito[ultimo_trozo(escrito)..escrito.len()].clone()
+    let menos = if trozo.starts_with("-") { "-" } else { "" }
+    let x = trozo[menos.len()..trozo.len()].clone()
+    let dos = if x.starts_with("#") { 0 } else { x.find(":") ?? return [] }
+    let op = x[0..dos].clone()
+    if ["http", "https", "file", "localhost"].any({ y => y == op }) { return [] }
+    let val = library.sin_tildes(x[dos + 1..x.len()].clone().replace("\"", ""))
+    let col = if x.starts_with("#") { "tags" } else { library.filter_column(op) }
+    let out: Vec<Sugerencia> = []
+    if col.is_empty() {
+        // Con otra cosa delante —una hora, «std::vector»— no se está pidiendo un filtro.
+        if !val.is_empty() { return [] }
+        for b in std.bytes.of_str(op) { if b < 128 && !std.text.is_ascii_alpha(b) { return [] } }
+        for f in FILTROS { out.push(Sugerencia { icono: f.icono, nombre: decir_en(l, f.nombre), pone: "$menos${escrito_en(f, l)}:" }) }
+        return out
+    }
+    let clave = if x.starts_with("#") { "#" } else { "$op:" }
+    let hay: Vec<(str, str, i64)> = []
+    let icono: Icono = .Busqueda
+    for f in FILTROS { if f.col == col { icono = f.icono } }
+    match col {
+        "site" => for r in sql"SELECT site AS name, count(*) AS count FROM bookmarks WHERE deleted_ms = 0 AND file = '' AND site <> '' GROUP BY site ORDER BY count(*) DESC, site".query_as<Con_cuantos>() ?? [] { hay.push((r.name.clone(), r.name.clone(), r.count)) }
+        "tags" => { for e in s.etiquetas { hay.push((e.name.clone(), e.name.clone(), e.count)) }; hay.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { a.0.cmp(b.0) } } }
+        "collection" => { hay.push((decir_en(l, "Bandeja"), if l == .Es { "bandeja" } else { "inbox" }, s.cuenta_bandeja)); for c in s.colecciones { hay.push((c.name.clone(), c.name.clone(), c.count)) } }
+        "type" => for (k, es, nombre) in TIPOS { for c in s.resumen.kinds { if c.name == k { hay.push((decir_en(l, nombre), if l == .Es { es.clone() } else { k.clone() }, c.count)) } } }
+        "created" | "lastUpdate" => {
+            for (es, en, nombre) in CUANDO { hay.push((decir_en(l, nombre), if l == .Es { es.clone() } else { en.clone() }, 0)) }
+            for m in s.resumen.months { hay.push((m.name.clone(), m.name.clone(), if col == "created" { m.count } else { 0 })) }
+        }
+        _ => if es_si_o_no(col) { for (si, es, en) in [(true, "sí", "yes"), (false, "no", "no")] { hay.push((nombre_si_o_no(col, si, l), if l == .Es { es.clone() } else { en.clone() }, 0)) } }
+    }
+    // Lo que empieza así va antes que lo que solo lo contiene.
+    for delante in [true, false] { for (nombre, v, n) in hay {
+        let (a, b) = (library.sin_tildes(nombre), library.sin_tildes(v))
+        let empieza = a.starts_with(val) || b.starts_with(val)
+        if out.len() < MAX_SUGERENCIAS && empieza == delante && (empieza || a.contains(val)) { out.push(Sugerencia { icono, nombre: nombre.clone(), pone: "$menos$clave${valor_escrito(v)}", cuenta: n }) }
+    } }
+    // Si ya está escrito entero no hay nada que sugerir.
+    if out.len() == 1 && out[0].pone == trozo { [] } else { out }
+}
+
+priv fn nombre_si_o_no(col: str, si: bool, l: Idioma) -> str {
+    decir_en(l, match col { "❤" => if si { "Favorito" } else { "No favorito" }, "read" => if si { "Leído" } else { "Por leer" }, "broken" => if si { "Roto" } else { "No roto" }, _ => if si { "Repetido" } else { "No repetido" } })
+}
+
+/// Una pastilla dicha para leerla: «Sitio youtube.com», «Por leer», «Creado: ayer», «sin Tipo Vídeos».
+pub fn decir_pastilla(p: str, l: Idioma) -> (Icono, str) {
+    let .Some((col, v)) = library.as_filter(p) else { return (.Busqueda, p.clone()) }
+    let menos = p.starts_with("-")
+    for f in FILTROS {
+        if f.col != col { continue }
+        if es_si_o_no(col) { return (f.icono, nombre_si_o_no(col, !["no", "false", "0"].any({ x => x == library.sin_tildes(v) }) != menos, l)) }
+        let dice = v.clone()
+        for (es, en, nombre) in CUANDO { if col == "created" && (v == es || v == en) { dice = decir_en(l, nombre) } }
+        for (k, es, nombre) in TIPOS { if col == "type" && (library.sin_tildes(v) == library.sin_tildes(es) || v == k) { dice = decir_en(l, nombre) } }
+        let suyo = if col == "tags" { "#$dice" } else if col == "created" { "${decir_en(l, f.nombre)}: $dice" } else { dice }
+        return (f.icono, if menos { decir_en(l, "sin $suyo") } else { suyo })
+    }
+    (.Busqueda, p.clone())
+}
+
+// Lo que cambia al usarlo
+
+/// Pone las pastillas y el texto, y busca. Devuelve lo que hay que buscar.
+pub fn poner_en_buscador(mut s: Estado, move ps: Vec<str>, move escrito: str) -> str needs { sql.Db } {
+    s.pastillas = move ps
+    s.escrito = move escrito
+    s.sugerencias = sugerencias_para(s, s.escrito)
+    s.sugerida = 0
+    unir_consulta(s.pastillas, s.escrito)
+}
+
+/// Pone una sugerencia en el sitio de lo que se estaba escribiendo. Si le falta el valor, se queda escrita y se ofrecen los suyos.
+pub fn tomar_sugerencia(mut s: Estado, pone: str) -> str needs { sql.Db } {
+    let (ps, escrito) = s.buscador()
+    let antes = escrito[0..ultimo_trozo(escrito)].trim().clone()
+    if pone.ends_with(":") { return poner_en_buscador(mut s, ps, if antes.is_empty() { pone.clone() } else { "$antes $pone" }) }
+    if !ps.contains(pone) { ps.push(pone.clone()) }
+    poner_en_buscador(mut s, ps, if antes.is_empty() { "" } else { "$antes " })
+}
+
+/// Quita del texto lo que no es un filtro de verdad, para poner otro en su lugar.
+pub fn sin_dudas(q: str) -> str { std.text.join([x.clone() for x in library.pieces(q) if library.not_understood(x).is_empty() && !x.ends_with(":")], " ") }
+
+// Cómo se ve
+
+priv const ALTO_PASTILLA: f32 = 24.0
+
+priv fn ancho_pastilla(mut v: ui.View<Msg>, p: str, l: Idioma) -> f32 { std.num.min<f32>(170.0, v.measure_text(decir_pastilla(p, l).1, letra(12.5, ui.FACE_MEDIUM)) + 25.0) }
+
+/// El buscador de la cabecera. Crece con sus pastillas hasta donde le deje el título; las que no caben se cuentan.
+fn ver_buscador(s: Estado, t: Tema, p: Pulso, base: f32, tope: f32, mut v: ui.View<Msg>) {
+    let (ps, escrito) = s.buscador()
+    let anchos: Vec<f32> = [ancho_pastilla(mut v, x, t.idioma) + 5.0 for x in ps]
+    let suma: f32 = 0.0
+    for a in anchos { suma += a }
+    let campo_min: f32 = if ps.is_empty() { 0.0 } else { 84.0 }
+    let ancho = std.num.max<f32>(base, std.num.min<f32>(tope, 38.0 + suma + campo_min + (if s.consulta.is_empty() { 0.0 } else { 30.0 })))
+    // Se enseñan las últimas, que son las que se acaban de poner.
+    let cabe = ancho - 38.0 - campo_min - 30.0
+    let desde: u64 = 0
+    while desde + 1 < ps.len() && suma > cabe - (if desde > 0 { 30.0 } else { 0.0 }) { suma -= anchos[desde]; desde += 1 }
+    v.row("busqueda", ui.Box { w: .Fixed { pt: v.spring("buscador", ancho, VIAJE) }, h: .Fixed { pt: 34.0 }, gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(t.elevada), border_w: 1.0, border: .Some(t.velo(0.07)), hover_border: .Some(t.velo(0.16)), radius: 10.0, squircle: true }) }) { mut v =>
+        let busca = v.spring("busca", if s.consulta.is_empty() { 0.0 } else { 1.0 }, motion.SETTLE)
+        icono(mut v, p, "lupa", .Busqueda, 21.0, busca, 0.25 + 0.75 * busca)
+        if desde > 0 { v.text("mas", "+$desde", v.style(t.texto(12.0, ui.FACE_SEMIBOLD, t.suave))) }
+        for k in desde..ps.len() {
+            let (_, dice) = decir_pastilla(ps[k], t.idioma)
+            v.row("p${ps[k]}", ui.Box { w: .Fixed { pt: anchos[k] - 5.0 }, h: .Fixed { pt: ALTO_PASTILLA }, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(t.foco(ui.Style { bg: .Some(t.sangre_fina.with_alpha(if t.claro { 0.14 } else { 0.24 })), hover_bg: .Some(t.sangre_fina.with_alpha(if t.claro { 0.22 } else { 0.34 })), radius: 8.0, squircle: true })) }) { mut v =>
+                v.text_box("dice", dice, .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.acento_texto)))
+                v.row("quitar", ui.Box { w: .Fixed { pt: 17.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => aspa(mut v, t.media, 8.0) }
+                v.on_click(.QuitarPastilla(k))
+                al_oido(mut v, di(t, "Quitar el filtro $dice"))
+            }
+            v.on_click(.CorregirPastilla(k))
+            al_oido(mut v, di(t, "Cambiar el filtro $dice"))
+        }
+        v.field("consulta", if ps.is_empty() { di(t, "Buscar") } else { "" }, escrito, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(campo(t, 13.5, escrito.is_empty())) }) { move q => .EscribirBusqueda(move q) }
+        v.on_key(.Enter, ui.Mods {}, .EntrarBusqueda)
+        if s.hay_sugerencias() {
+            v.on_key(.Down, ui.Mods {}, .MoverSugerencia(1))
+            v.on_key(.Up, ui.Mods {}, .MoverSugerencia(-1))
+            v.on_key(.Tab, ui.Mods {}, .EntrarBusqueda)
+            v.on_key(.Escape, ui.Mods {}, .CerrarSugerencias)
+        }
+        if escrito.is_empty() && !ps.is_empty() { v.on_key(.Backspace, ui.Mods {}, .QuitarPastilla(ps.len() - 1)) }
+        if !s.consulta.is_empty() {
+            v.row("limpiar", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(t.control(false)) }) { mut v => aspa(mut v, t.media) }
+            v.on_click(.Buscar(""))
+            al_oido(mut v, di(t, "Limpiar búsqueda"))
+        }
+    }
+}
+
+/// Solo valen para lo que se está escribiendo ahora.
+pub fn Estado.hay_sugerencias(s: Estado) -> bool { !s.sugerencias.is_empty() && unir_consulta(s.pastillas, s.escrito) == s.consulta }
+
+fn ver_sugerencias(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    if !s.hay_sugerencias() { return }
+    v.col("tras-sugerencias", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 76.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("fuera", ui.Box { h: .Fill }) { mut _v => }
+        v.on_click(.CerrarSugerencias)
+        al_oido(mut v, di(t, "Cerrar las sugerencias"))
+    }
+    v.col("ancla-sugerencias", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 68.0, right: if s.apretada() { 108.0 } else { 154.0 }, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed { pt: 262.0 }, pad: ui.Insets.all(6.0), style: v.style(hoja_flotante(t)) }) { mut v =>
+            for k in 0..s.sugerencias.len() {
+                let x = s.sugerencias[k]
+                v.row_ix(k, ui.Box { h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(t.control(k == s.sugerida)) }) { mut v =>
+                    let vivo = v.spring("vivo", if encima(mut v) || k == s.sugerida { 1.0 } else { 0.0 }, motion.POP)
+                    icono(mut v, p, "icono", x.icono, 18.0 + 2.0 * vivo, ui.clamp01(vivo))
+                    v.text_box("nombre", una_linea(x.nombre, 60), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, if k == s.sugerida { ui.FACE_SEMIBOLD } else { 0u8 }, t.tinta)))
+                    if x.pone.ends_with(":") { v.text("forma", x.pone, v.style(t.texto(12.0, 0u8, t.suave))) } else if x.cuenta > 0 { v.text("cuenta", cifra(x.cuenta), v.style(t.texto(12.0, 0u8, t.suave))) }
+                }
+                v.on_click(.TomarSugerencia(k))
+                nombrar_elegido(mut v, t.idioma, x.nombre, k == s.sugerida)
+            }
+        }
+    }
+}
+
+/// Los filtros que hay, para pulsarlos: donde se ha escrito uno que no existe es donde hacen falta.
+fn pastillas_de_filtros(t: Tema, p: Pulso, ancho: f32, mut v: ui.View<Msg>) {
+    let caben = std.num.max<u64>(2, std.num.min<u64>(5, (ancho / 104.0).to_u64()))
+    v.col("filtros", ui.Box { w: .Hug, gap: 7.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for fila in 0..(FILTROS.len() + caben - 1) / caben {
+            v.row_ix(fila, ui.Box { w: .Hug, gap: 7.0 }) { mut v =>
+                for i in fila * caben..std.num.min<u64>(FILTROS.len(), (fila + 1) * caben) {
+                    let f = FILTROS[i]
+                    v.row(f.en, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }, style: v.style(t.foco(ui.Style { bg: .Some(t.velo(0.08)), hover_bg: .Some(t.velo(0.14)), pressed_bg: .Some(t.velo(0.18)), radius: 10.0, squircle: true })) }) { mut v =>
+                        let vivo = v.spring("vivo", if encima(mut v) { 1.0 } else { 0.0 }, motion.POP)
+                        icono(mut v, p, "icono", f.icono, 17.0 + 2.0 * vivo, ui.clamp01(vivo))
+                        v.text("texto", di(t, f.nombre), v.style(t.texto(12.5, ui.FACE_MEDIUM, t.tinta)))
+                    }
+                    v.on_click(.PonerFiltro("${escrito_en(f, t.idioma)}:"))
+                    al_oido(mut v, di(t, "Filtrar por ${f.nombre}"))
+                }
+            }
+        }
+    }
+}

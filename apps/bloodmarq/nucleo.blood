@@ -28,6 +28,7 @@ pub fn recargar(mut s: Estado) needs { sql.Db } {
         s.guardado = library.usage()?
         s.interiores = interiores()?
         s.subrayadas = sql"SELECT count(*) FROM highlights WHERE bookmark IN (SELECT id FROM bookmarks WHERE deleted_ms = 0)".scalar<i64>()?
+        s.marcha_copias = marcha_copias()?
         s.error = .None
     } catch { _ => { s.error = .Some(NO_SE_LEE.clone()); return } }
     relistar(mut s)
@@ -78,6 +79,12 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
         s.hay_mas = s.filas.len() > s.tope
         s.total = if !s.hay_mas { s.filas.len().to_i64() } else if total is .Some(n) { n } else { library.count_matching(s.alcance, busca, true)? }
         if s.hay_mas { let _ = s.filas.pop() ?? s.filas[0].clone() }
+        let mezcla = es_frase(s.consulta) && s.afines_de == s.consulta && !s.hay_mas && s.orden is .Relevance
+        if mezcla && !s.sobran.is_empty() {
+            let antes = s.filas.len()
+            s.filas = [b.clone() for b in s.filas if !s.sobran.contains(b.id)]
+            s.total -= (antes - s.filas.len()).to_i64()
+        }
         library.localize(mut s.filas, s.idioma)?
         s.en_media = library.media_matches(s.filas, busca)?
         for b in s.filas { if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) } }
@@ -89,6 +96,18 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
                 let cabe = match s.alcance { .All => true, .Inbox => b.collection == 0, .Collection(c) => b.collection == c, .Favorites => b.favorite, .Unread => !b.read, _ => false }
                 if cabe && b.deleted_ms == 0 { s.filas.push(b.clone()); s.por_sentido += 1 }
             }
+            if mezcla {
+                let puesto: Map<i64, u64> = Map.new()
+                let literales: Vec<i64> = [s.filas[i].id for i in 0..s.filas.len() - s.por_sentido]
+                let orden = mezclar_ordenes(literales, s.afines)
+                for i in 0..orden.len() { puesto.insert(orden[i], i) }
+                s.filas.sort_by { a, b => if (puesto.lookup(a.id) ?? 0) < (puesto.lookup(b.id) ?? 0) { .Less } else { .Greater } }
+                // «Tratan de eso» empieza donde ya solo quedan parecidos: el que se ha ganado un sitio más arriba cuenta como hallado.
+                let habia = s.por_sentido
+                s.por_sentido = 0
+                while s.por_sentido < s.filas.len() && !literales.contains(s.filas[s.filas.len() - 1 - s.por_sentido].id) { s.por_sentido += 1 }
+                s.total += (habia - s.por_sentido).to_i64()
+            }
         }
         if s.filas.is_empty() && !s.consulta.is_empty() && !(s.alcance is .All) {
             s.fuera = library.count_matching(.All, s.consulta, true)?
@@ -96,7 +115,7 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
         }
         if s.dichos_de != s.consulta { s.dichos = Map.new() }
         // El porqué era de aquella búsqueda.
-        if s.consulta.is_empty() || s.por_sentido == 0 { s.motivos = Map.new() }
+        if s.consulta.is_empty() || s.afines_de != s.consulta { s.motivos = Map.new() }
         s.pasajes = if s.alcance is .WithHighlights { [library.highlights_of(b.id)? for b in s.filas] } else { [] }
         if s.alcance is .WithHighlights {
             s.frases = 0
@@ -219,6 +238,7 @@ pub fn en_pantalla(s: Estado) -> str {
 priv fn traer_guardado(mut s: Estado, id: i64) needs { sql.Db } {
     s.copias_web = library.copies_of(id) ?? []
     s.sin_copia = copia_pendiente(id) ?? .None
+    s.lectura_dentro = como_va_la_lectura(id, Idioma.de(s.idioma)) ?? ""
     s.capitulos = library.chapters_of(id) ?? []
     let f = library.stored_file(id) ?? .None
     s.pesa = if f is .Some(x) { x.bytes } else { 0 }
@@ -305,7 +325,7 @@ priv fn guardar_traido(mut s: Estado, cosas: [Cosa], x: f32, y: f32, trabajos: s
     else if urls.is_empty() && !hay {
         // Un texto sin enlaces es algo que contarle al asistente.
         if !escrito.trim().is_empty() { s.barra = recortar(escrito.trim(), MAX_PEGADO); s.leyendo = 0; s.web.viendo = false; s.equis.viendo = false; cmds.focus(id_barra(s.estrecha() && s.lateral == .Agente)) }
-        else if otros > 0 { fallar(mut s, "Ese tipo de archivo no se puede guardar. Valen PDF, EPUB, imágenes, audio, vídeo y texto", mut cmds) }
+        else if otros > 0 { fallar(mut s, "Ese tipo de archivo no se puede guardar. Valen PDF, Word, EPUB, imágenes, audio, vídeo y texto", mut cmds) }
     }
 }
 
@@ -836,6 +856,19 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .Limite(k) => { s.limite = LIMITES[std.num.min<u64>(k, LIMITES.len() - 1)]; ajustar("limite_guardado", "${s.limite}") ?? () }
         .CopiarPaginas(si) => { s.copiar_paginas = si; ajustar("copiar_paginas", if si { "" } else { "no" }) ?? () }
+        .GuardarPestanas => {
+            avisar(mut s, "Leyendo las pestañas. Si macOS pregunta, permítelo: solo miro sus títulos y direcciones", mut cmds)
+            encargar(mut s, trabajos, .Pestanas)
+        }
+        .PestanasLeidas(p) => {
+            recargar(mut s)
+            if p.nuevas > 0 || p.estaban > 0 { avisar(mut s, contar_pestanas(p), mut cmds) } else { fallar(mut s, contar_pestanas(p), mut cmds) }
+            if p.nuevas > 0 { ofrecer_vuelta(mut s, .Deshacer) }
+            if !p.sin_permiso.is_empty() { ofrecer(mut s, "Abrir Ajustes", .AbrirAutomatizacion, mut cmds) }
+        }
+        .AbrirAutomatizacion => { let _ = macos.abrir("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") }
+        .EnCompartir(si) => { s.en_compartir = si; ajustar("compartir", if si { "si" } else { "" }) ?? (); encargar(mut s, trabajos, .Compartir(si)) }
+        .CopiarImportado(si) => { s.copiar_importado = si; ajustar("copiar_importado", if si { "" } else { "no" }) ?? () }
         .VerAqui(id) => if (library.get(id) ?? .None) is .Some(b) {
             if !b.file.is_empty() { cmds.send(.Leer(id)); return }
             let motivo = motivo_de(id) ?? ""
@@ -1142,7 +1175,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             avisar(mut s, if n == 1 { "1 enlace borrado para siempre" } else { "$n enlaces borrados para siempre" }, mut cmds)
             recargar(mut s)
         }
-        .Quiso(de, x) => if de == s.consulta { s.quiso = move x; s.afines = []; s.afines_de = move de; s.buscando = false; relistar(mut s) }
+        .Quiso(de, x) => if de == s.consulta { s.quiso = move x; s.afines = []; s.sobran = []; s.afines_de = move de; s.buscando = false; relistar(mut s) }
         .AvisoEscrito(x) => { s.aviso_escrito = move x; s.fecha_mala = "" }
         .PonerAviso => match leer_fecha(s.aviso_escrito, ahora() + s.desfase * 1000) {
             .Some(local) => { s.aviso_escrito = ""; recordar_enlace(mut s, s.elegido, local, mut cmds) }
@@ -1390,7 +1423,7 @@ priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql
     match r {
         .Biblioteca | .Visitado(_) => s.novedades = true
         .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
-        .Guardado(id) => { s.guardado = library.usage() ?? s.guardado; if id == s.elegido { traer_guardado(mut s, id) } }
+        .Guardado(id) => { s.guardado = library.usage() ?? s.guardado; s.marcha_copias = marcha_copias() ?? s.marcha_copias; if id == s.elegido { traer_guardado(mut s, id) } }
         .Laminas => { reintentar(mut s); s.lectura_de = 0; s.novedades = true }
         .Portada(id) => {
             // La que se está viendo se queda hasta que llegue la nueva.
@@ -1429,10 +1462,10 @@ priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql
         .Haz(ms) => for m in ms { cmds.send(m.clone()) }
         .Motivos { consulta, de, frases } => if de != 0 { if de == s.elegido { s.motivos_ficha = frases.clone() } } else if consulta == s.consulta {
             // Quien lleva las palabras escritas no necesita otro porqué.
-            for i in s.filas.len() - std.num.min<u64>(s.por_sentido, s.filas.len())..s.filas.len() { if frases.lookup(s.filas[i].id) is .Some(x) { s.motivos.insert(s.filas[i].id, x.clone()) } }
+            for b in s.filas { if frases.lookup(b.id) is .Some(x) { s.motivos.insert(b.id, x.clone()) } }
         }
         .Dichos { consulta, frases } => if consulta == s.consulta { s.dichos = frases.clone(); s.dichos_de = consulta.clone() }
-        .Semejantes { consulta, ids } => if consulta == s.consulta { s.buscando = false; if s.quiso.is_empty() { s.afines = ids.clone(); s.afines_de = consulta.clone(); relistar(mut s) } }
+        .Semejantes { consulta, ids, sobran } => if consulta == s.consulta { s.buscando = false; if s.quiso.is_empty() { s.afines = ids.clone(); s.sobran = sobran.clone(); s.afines_de = consulta.clone(); relistar(mut s) } }
         .DeX { leidos, raros, nuevos, carpetas } => {
             s.equis.leidos += leidos
             s.equis.raros += raros

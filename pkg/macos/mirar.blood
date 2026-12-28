@@ -6,10 +6,14 @@ namespace macos
 @derive(std.Json)
 pub struct Hoja { pub n: i64, pub texto: str }
 
-/// Con más páginas o más texto se lee lo primero. Reconocer una página dibujada cuesta cien veces más que copiar una con texto.
-priv const MAX_HOJAS: u64 = 200
+/// Lo leído de un PDF de una vez. `sigue` es la página por la que continuar; 0, si se ha llegado al final. De la primera, `propio` es el título que
+/// lleva puesto el documento y `titular`, lo que está escrito más grande.
+pub struct Leido { pub hojas: Vec<Hoja>, pub sigue: u64, pub total: u64, pub propio: str, pub titular: str }
+
+/// Lo que se lee de una vez; lo demás, en la siguiente. Reconocer una página dibujada cuesta cien veces más que copiar una con texto.
+priv const MAX_HOJAS: u64 = 1000
 priv const MAX_DIBUJADAS: u64 = 40
-priv const MAX_LETRAS: u64 = 300_000
+priv const MAX_LETRAS: u64 = 1_000_000
 /// El lado mayor de lo que se le da a Vision.
 priv const LADO: u64 = 3200
 
@@ -17,6 +21,9 @@ priv fn cargar(marco: std.ffi.CStr) -> bool needs { Sys } { Sys.abrir_marco(marc
 
 /// Acaba con este proceso si a los `segundos` sigue vivo. Vision se queda colgado alguna vez, esperando a la gráfica neuronal para siempre.
 pub fn caducar(segundos: u32) needs { Sys } { let _ = Sys.alarma(segundos) }
+
+/// Si la app que arrancó este proceso ya no está: al morir ella, lo adopta el sistema.
+pub fn huerfano() -> bool needs { Sys } { Sys.padre() == 1 }
 
 /// Lo que pone en una imagen, línea a línea. Nada si no es una imagen o Vision no funciona; vacío si no pone nada.
 pub fn texto_de_imagen(bytes: [u8]) -> Option<str> needs { Sys } {
@@ -27,35 +34,89 @@ pub fn texto_de_imagen(bytes: [u8]) -> Option<str> needs { Sys } {
     reconocer(cg)
 }
 
-/// Las páginas con texto de un PDF. Nada si no se puede abrir.
-pub fn texto_de_pdf(bytes: [u8]) -> Option<Vec<Hoja>> needs { Sys } {
+/// Las páginas con texto de un PDF, desde la `primera` (la 0 es la que abre). Nada si no se puede abrir.
+pub fn texto_de_pdf(bytes: [u8], primera: u64 = 0) -> Option<Leido> needs { Sys } {
     if !cargar(c"/System/Library/Frameworks/PDFKit.framework/PDFKit") { return .None }
     let r = Sys.reserva_abrir()
     defer Reserva.cerrar(move r)
     let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
     Sys.datos_poner(datos, bytes, bytes.len())
     let pdf = Sys.autorelease(Sys.pdf_init(Sys.alloc(Sys.clase(c"PDFDocument") ?? return .None), datos) ?? return .None)
-    let hojas: Vec<Hoja> = []
+    let total = Sys.pdf_cuantas(pdf)
+    let r = Leido { hojas: [], sigue: 0, total, propio: if primera == 0 { titulo_de(pdf) } else { "" }, titular: "" }
     let dibujadas: u64 = 0
     let letras: u64 = 0
-    for i in 0..std.num.min<u64>(Sys.pdf_cuantas(pdf), MAX_HOJAS) {
-        if letras >= MAX_LETRAS { break }
+    for i in primera..total {
+        if i - primera >= MAX_HOJAS || letras >= MAX_LETRAS || dibujadas >= MAX_DIBUJADAS { r.sigue = i; break }
         let suya = Sys.reserva_abrir()
         defer Reserva.cerrar(move suya)
         let .Some(hoja) = Sys.pdf_hoja(pdf, i) else { continue }
         let t = compuesto(Sys.texto_de(hoja))
-        if !legible(t) && dibujadas < MAX_DIBUJADAS {
+        if i == 0 { r.titular = titular(hoja) }
+        if !legible(t) {
             dibujadas += 1
             // Un tamaño mayor que la página no la amplía sin más: la vuelve a dibujar, y una letra pequeña se lee.
             if Sys.dibujo_tiff(Sys.pdf_dibujar(hoja, Punto { x: 2200.0, y: 2200.0 }, 1)) is .Some(tiff) {
                 if reducir_datos(tiff, LADO, 1) is .Some(cg) { defer Sys.cf_soltar(cg); if reconocer(cg) is .Some(x) { if x.len() > t.len() || !legible(t) { t = x } } }
             }
         }
-        t = t[0..t.floor_char_boundary(std.num.min<u64>(t.len(), MAX_LETRAS - letras))].trim().clone()
+        t = t.trim().clone()
         letras += t.len()
-        if !t.is_empty() { hojas.push(Hoja { n: i.to_i64() + 1, texto: t }) }
+        if !t.is_empty() { r.hojas.push(Hoja { n: i.to_i64() + 1, texto: t }) }
     }
-    .Some(hojas)
+    .Some(r)
+}
+
+/// Lo que está escrito más grande en una página: en la primera es su título. Vacío si nada destaca.
+priv fn titular(hoja: Obj) -> str needs { Sys } {
+    let a = Sys.pdf_con_letra(hoja) ?? return ""
+    let todo = Sys.texto_de(a) ?? return ""
+    let clave = texto("NSFont") ?? return ""
+    let tramos: Vec<(f64, str)> = []
+    let n = Sys.datos_largo(a)
+    let i: u64 = 0
+    while i < n && i < 6000 {
+        let t = Vec.filled<u64>(2, 0)
+        let m = Sys.letra_en(a, i, mut t.items.slice_mut(0, 2))
+        if t[1] == 0 { break }
+        if Sys.mapa_dato(m, clave) is .Some(f) { tramos.push((Sys.letra_mide(f), compuesto(.Some(Sys.texto_tramo(todo, Tramo { desde: t[0], largo: t[1] }))))) }
+        i = t[0] + t[1]
+    }
+    lo_mas_grande(tramos)
+}
+
+/// De una página, tramo a tramo con el tamaño de su letra, lo mayor que diga algo.
+pub fn lo_mas_grande(tramos: [(f64, str)]) -> str {
+    let juntos: Vec<(f64, str)> = []
+    for (mide, t) in tramos {
+        let k = juntos.len()
+        // Un espacio entre dos palabras puede venir con otra letra.
+        if k > 0 && (t.trim().is_empty() || std.f64.abs(juntos[k - 1].0 - mide) < 0.3) { juntos[k - 1].1.push(t) } else if !t.trim().is_empty() { juntos.push((mide, t.clone())) }
+    }
+    // El tamaño corriente es el que más letras tiene.
+    let corriente: f64 = 0.0
+    let suyas: u64 = 0
+    for (mide, _) in juntos {
+        let n: u64 = 0
+        for (otra, t) in juntos { if std.f64.abs(otra - mide) < 0.3 { n += t.len() } }
+        if n > suyas { suyas = n; corriente = mide }
+    }
+    let mejor = ""
+    let mayor = corriente * 1.15
+    for (mide, t) in juntos {
+        let x = std.text.join([p.clone() for p in t.replace("\n", " ").replace("\t", " ").split(" ") if !p.is_empty()], " ")
+        // arXiv estampa su número en el margen, más grande que el título.
+        if mide <= mayor || x.len() < 6 || x.len() > 300 || !tiene_letras(x) || x.starts_with("arXiv:") { continue }
+        mayor = mide
+        mejor = x
+    }
+    mejor
+}
+
+priv fn tiene_letras(t: str) -> bool {
+    let (n, i): (u64, u64) = (0, 0)
+    while i < t.len() { let d = std.text.decode_char(t, i); i += d.len; if std.text.is_alphanumeric(d.c) && !(d.c >= 48 && d.c <= 57) { n += 1 } }
+    n >= 4
 }
 
 /// Si el texto que trae una página sirve: algo más que un número suelto y no la sopa de signos que deja una letra mal incrustada.
@@ -102,8 +163,7 @@ priv fn ampliar(cg: Obj) -> Option<Obj> needs { Sys } {
     let (w, h) = (std.num.max<u64>(1, (w0 * escala).to_u64()), std.num.max<u64>(1, (h0 * escala).to_u64()))
     let espacio = Sys.espacio_rgb(texto("kCGColorSpaceSRGB") ?? return .None) ?? return .None
     defer Sys.cf_soltar(espacio)
-    let px = Vec.filled<u8>(w * h * 4, 0)
-    let c = Sys.lienzo(mut px.items.slice_mut(0, w * h * 4), w, h, 8, w * 4, espacio, RGBA) ?? return .None
+    let c = Sys.lienzo_suyo(0, w, h, 8, w * 4, espacio, RGBA) ?? return .None
     defer Sys.cf_soltar(c)
     Sys.lienzo_color(c, 1.0, 1.0, 1.0, 1.0)
     Sys.lienzo_llenar(c, 0.0, 0.0, w.to_f64(), h.to_f64())

@@ -25,7 +25,8 @@ priv const PALABRAS_COPIA: u64 = 25
 priv const MAX_TEXTO_COPIA: u64 = 120_000
 
 pub fn copia_migrar() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS por_copiar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, motivo TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS sobrantes(nombre TEXT PRIMARY KEY, ms INTEGER NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS por_copiar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, motivo TEXT NOT NULL DEFAULT '', calma INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS sobrantes(nombre TEXT PRIMARY KEY, ms INTEGER NOT NULL);")?
+    if !sql"PRAGMA table_info(por_copiar)".query_as<Columna>()?.any({ c => c.name == "calma" }) { sql.exec_script("ALTER TABLE por_copiar ADD COLUMN calma INTEGER NOT NULL DEFAULT 0;")? }
 }
 
 pub fn carpeta_paginas(datos: str) -> str { std.path.join(datos, "paginas") }
@@ -108,21 +109,22 @@ pub fn copiar_y_decir() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
 
 // En la app
 
-/// Apunta que hay que copiar una página. Con `otra` se hace aunque ya haya una, y se vuelve a probar lo que no se pudo.
-pub fn encargar_copia(id: i64, otra: bool) needs { sql.Db } fails { sql.Error } {
+/// Apunta que hay que copiar una página. Con `otra` se hace aunque ya haya una, y se vuelve a probar lo que no se pudo. Con `calma` espera a los
+/// ratos libres.
+pub fn encargar_copia(id: i64, otra: bool, calma: bool = false) needs { sql.Db } fails { sql.Error } {
     let b = library.get(id)? ?? return
     if !b.file.is_empty() || (!otra && !library.copies_of(id)?.is_empty()) { return }
     let no = no_copiable(b.url)
     if otra { let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()? }
-    let _ = sql"INSERT INTO por_copiar(id, motivo) VALUES($id, $no) ON CONFLICT(id) DO NOTHING".exec()?
+    let _ = sql"INSERT INTO por_copiar(id, motivo, calma) VALUES($id, $no, $calma) ON CONFLICT(id) DO NOTHING".exec()?
 }
 
 @derive(sql.Row)
-pub struct PorCopiar { pub id: i64, pub url: str }
+pub struct PorCopiar { pub id: i64, pub url: str, pub calma: bool }
 
 /// La siguiente, primero lo último que se guardó. Lo que tiene `motivo` ya no se intenta: se queda apuntado para decirlo en su ficha.
 pub fn por_copiar(ahora_ms: i64) -> Option<PorCopiar> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT c.id AS id, b.url AS url FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.deleted_ms = 0 AND c.motivo = '' AND c.despues <= $ahora_ms ORDER BY c.intentos, c.id DESC LIMIT 1".query_opt<PorCopiar>()?
+    sql"SELECT c.id AS id, b.url AS url, c.calma AS calma FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.deleted_ms = 0 AND c.motivo = '' AND c.despues <= $ahora_ms ORDER BY c.calma, c.intentos, c.id DESC LIMIT 1".query_opt<PorCopiar>()?
 }
 
 /// Cómo está la copia de un enlace que no la tiene: nada si no toca, vacío si está en camino y, si no se puede, por qué.
@@ -154,12 +156,67 @@ pub fn cabe_guardar(bytes: i64) -> bool needs { sql.Db } {
     g == 0 || u.file_bytes + u.copy_bytes + bytes <= g * 1_000_000_000
 }
 
-pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+/// Lo que va de copiar lo importado: páginas hechas, las que faltan y lo que suele ocupar cada una.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct MarchaCopias { pub hechas: i64 = 0, pub faltan: i64 = 0, pub cada: i64 = 0 }
+
+/// Lo que ocupa una página corriente con sus imágenes, mientras no haya bastantes copias propias con que calcularlo.
+priv const PAGINA_MEDIA: i64 = 2_500_000
+
+pub fn marcha_copias() -> MarchaCopias needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0) AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada".query_one<MarchaCopias>()?
+}
+
+/// Lo importado deja libre una décima parte del límite, para que lo que se guarde a partir de ahora siga teniendo su copia.
+pub fn Estado.sin_hueco(s: Estado) -> bool { s.limite != 0 && s.guardado.file_bytes + s.guardado.copy_bytes >= s.limite * 900_000_000 }
+
+/// Lo que se dice antes de importar: cuánto van a ocupar las copias y, si no caben, hasta dónde se llegará.
+pub fn anuncio_copias(s: Estado, enlaces: i64, l: Idioma) -> str {
+    if !s.copiar_paginas || !s.copiar_importado || enlaces == 0 { return "" }
+    let ocupa = enlaces * std.num.max<i64>(s.marcha_copias.cada, 1)
+    let queda = s.limite * 900_000_000 - s.guardado.file_bytes - s.guardado.copy_bytes
+    let dicho = decir_en(l, "Guardaré una copia de cada página en los ratos libres: unos ${decir_bytes(ocupa, l)}")
+    if s.limite != 0 && ocupa > queda { "$dicho. ${decir_en(l, "Pararé antes de llenar tu límite de ${s.limite} GB")}" } else { dicho }
+}
+
+/// Si es buen momento para lo que no corre prisa: enchufado, sin conversación, con sitio en el disco y con una red que no se pague por lo que gasta.
+priv fn hay_calma(datos: str) -> bool needs { std.sys.Process, std.sys.Clock, macos.Sys } {
+    if !(correr("/usr/bin/pmset", ["-g", "batt"], 5) ?? "").contains("AC Power") { return false }
+    // La cuarta columna es lo que queda, en kilobytes.
+    let df = (correr("/bin/df", ["-k", datos.clone()], 5) ?? "").split("\n")
+    let columnas: Vec<str> = if df.len() > 1 { [x.clone() for x in df[1].split(" ") if !x.is_empty()] } else { [] }
+    if columnas.len() < 4 || (std.num.parse_i64(columnas[3]) ?? 0) < 10_000_000 { return false }
+    // Al pedir un trozo, macOS no usa ni una red de pago ni una con los datos reducidos.
+    (try macos.obtener("https://captive.apple.com/hotspot-detect.html", 10_000, 8_000, false, "0-99")) is .Ok(_)
+}
+
+/// Con alguien delante, una página de vez en cuando; si no, seguidas.
+priv const SIN_NADIE_MS: i64 = 120_000
+priv const ENTRE_COPIAS_MS: i64 = 30_000
+
+pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, macos.Sys } {
     let dir = carpeta_paginas(datos)
+    // Lo que se importó antes de que se copiara solo, una sola vez. Lo que no se pueda copiar se sabrá al llegarle el turno.
+    if (ajuste("copias_importadas") ?? "").is_empty() {
+        let _ = sql"INSERT INTO por_copiar(id, calma) SELECT id, 1 FROM bookmarks WHERE source = 'importado' AND deleted_ms = 0 AND file = '' AND id NOT IN (SELECT id FROM visitas) AND id NOT IN (SELECT bookmark FROM page_copies) ON CONFLICT(id) DO NOTHING".exec() ?? 0
+        ajustar("copias_importadas", "si") ?? ()
+        let _ = canal.try_send(.Biblioteca)
+    }
+    let mirado: i64 = 0
+    let calma = false
+    let ultima: i64 = 0
     while true {
         std.sys.Clock.sleep(std.time.seconds(5))
         if (ajuste("copiar_paginas") ?? "") == "no" { continue }
         let v = (por_copiar(ahora()) ?? .None) ?? continue
+        if v.calma {
+            if (ajuste("copiar_importado") ?? "") == "no" || conversando() || !cabe_guardar(limite_guardado() * 100_000_000) { continue }
+            if macos.sin_tocar_ms() < SIN_NADIE_MS && ahora() - ultima < ENTRE_COPIAS_MS { continue }
+            if ahora() - mirado > 300_000 { calma = hay_calma(datos); mirado = ahora() }
+            if !calma { continue }
+            let no = no_copiable(v.url)
+            if !no.is_empty() { copia_fallida(v.id, Copiada { falta: no }, ahora()) ?? (); continue }
+        }
         // Al llegar al límite no se borra nada de lo guardado: se deja de copiar, y Ajustes lo dice.
         if !cabe_guardar(0) { std.sys.Clock.sleep(std.time.seconds(60)); continue }
         std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Clock.sleep(std.time.seconds(60)); continue } }
@@ -170,6 +227,7 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sq
         let r = std.json.decode<Copiada>(dicho) catch { _ => Copiada { falta: "La página no se deja copiar", volver: true } }
         if r.sin_red { std.sys.Clock.sleep(std.time.seconds(60)); continue }
         if r.falta.is_empty() { copia_hecha(v.id, "$nombre.${r.tipo}", r, t) ?? () } else { copia_fallida(v.id, r, ahora()) ?? () }
+        ultima = ahora()
         limpiar_copias(dir, v.id)
         let _ = canal.try_send(.Guardado(v.id))
     }

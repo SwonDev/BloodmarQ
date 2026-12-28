@@ -3,7 +3,7 @@
 namespace bloodmarq
 
 pub fn solo_migrar() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS por_ordenar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS vectores(id INTEGER PRIMARY KEY, sello INTEGER NOT NULL, v BLOB NOT NULL); CREATE TABLE IF NOT EXISTS temas(coleccion INTEGER PRIMARY KEY, que TEXT NOT NULL); CREATE TABLE IF NOT EXISTS iconos(sitio TEXT PRIMARY KEY, mirado INTEGER NOT NULL, mide INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS salud(id INTEGER PRIMARY KEY, mirada INTEGER NOT NULL, fallos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS por_mirar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS por_ordenar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS vectores(id INTEGER PRIMARY KEY, sello INTEGER NOT NULL, v BLOB NOT NULL); CREATE TABLE IF NOT EXISTS temas(coleccion INTEGER PRIMARY KEY, que TEXT NOT NULL); CREATE TABLE IF NOT EXISTS iconos(sitio TEXT PRIMARY KEY, mirado INTEGER NOT NULL, mide INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS salud(id INTEGER PRIMARY KEY, mirada INTEGER NOT NULL, fallos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS por_mirar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, desde INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS leidas(id INTEGER PRIMARY KEY, hojas INTEGER NOT NULL, total INTEGER NOT NULL);")?
 }
 
 /// Coge la siguiente visita y la aparta dos minutos, para que otro hilo no la repita. Si la app se cierra a medias, vuelve a salir; pero cuenta: a la
@@ -285,7 +285,7 @@ pub fn parecido(a: [u8], b: [u8]) -> f64 {
 }
 
 @derive(sql.Row)
-priv struct PorEntender { id: i64, sello: i64, texto: str }
+priv struct PorEntender { id: i64, sello: i64, texto: str, cuerpo: str, ficha: str }
 @derive(sql.Row)
 priv struct Entendido { id: i64, v: Vec<u8> }
 
@@ -294,7 +294,7 @@ priv fn sentido_pedido() -> i64 needs { sql.Db } { std.num.parse_i64(ajuste("sen
 /// Entiende unos cuantos enlaces. Dice si quedaba alguno; nada si no hay modelo que conteste.
 priv fn entender_unos(reciente: bool) -> Option<bool> needs { sql.Db, http.Client } {
     // Lo que ha cambiado se vuelve a entender cuando el modelo ya está despierto: no merece levantarlo por eso.
-    let faltan = sql"SELECT b.id AS id, b.updated_ms AS sello, b.title || char(10) || substr(b.description, 1, 500) || char(10) || substr(b.note, 1, 400) || char(10) || substr(b.body, 1, 700) || char(10) || coalesce((SELECT e.title || ' ' || e.summary || ' ' || e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS texto FROM bookmarks b LEFT JOIN vectores v ON v.id = b.id WHERE b.deleted_ms = 0 AND (b.title <> '' OR b.note <> '') AND (v.id IS NULL OR ($reciente AND v.sello < b.updated_ms)) ORDER BY b.id DESC LIMIT 24".query_as<PorEntender>() ?? []
+    let faltan = sql"SELECT b.id AS id, b.updated_ms AS sello, b.title || char(10) || substr(b.description, 1, 500) || char(10) || substr(b.note, 1, 400) AS texto, substr(b.body, 1, 6000) AS cuerpo, coalesce((SELECT e.title || ' ' || e.summary || ' ' || e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS ficha FROM bookmarks b LEFT JOIN vectores v ON v.id = b.id WHERE b.deleted_ms = 0 AND (b.title <> '' OR b.note <> '') AND (v.id IS NULL OR v.sello < 0 OR ($reciente AND v.sello < b.updated_ms)) ORDER BY b.id DESC LIMIT 24".query_as<PorEntender>() ?? []
     if faltan.is_empty() { return .Some(false) }
     // Lo de X va por muestras de cada parte: el hilo entero no cabe en lo que lee el modelo de una vez.
     let textos: Vec<str> = [con_lo_de_x(f) for f in faltan]
@@ -303,10 +303,26 @@ priv fn entender_unos(reciente: bool) -> Option<bool> needs { sql.Db, http.Clien
     .Some(true)
 }
 
-priv fn con_lo_de_x(f: PorEntender) -> str needs { sql.Db } { let m = muestra_de_x(f.id, 1600); if m.is_empty() { f.texto.clone() } else { "${f.texto}\n$m" } }
+priv fn con_lo_de_x(f: PorEntender) -> str needs { sql.Db } { let m = muestra_de_x(f.id, 1600); let suyo = "${f.texto}\n${frases_de(f.cuerpo, 700)}\n${f.ficha}"; if m.is_empty() { suyo } else { "$suyo\n$m" } }
+
+/// Lo que dice una página, sin sus menús, botones y listas de archivos: los renglones de cinco palabras o más.
+pub fn frases_de(cuerpo: str, tope: u64) -> str {
+    let out = ""
+    for l in cuerpo.split("\n") {
+        let n: u64 = 0
+        for p in l.split(" ") { if !p.is_empty() { n += 1 } }
+        // El chino y el japonés no separan las palabras.
+        if n < 5 && !(l.len() > 40 && n < 3 && l.byte(0) >= 0xE3) { continue }
+        out.push("$l\n")
+        if out.len() >= tope { break }
+    }
+    recortar(out, tope)
+}
 
 /// Mantiene entendida la biblioteca. Si el Mac no tiene quien lo haga, levanta el modelo de la app solo mientras quede algo o se esté buscando.
 pub fn entender_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, http.Client } {
+    // De GitHub se entendían sobre todo sus botones: se vuelven a leer, sin perder mientras lo que ya había.
+    if (ajuste("entendido") ?? "").is_empty() { let _ = sql"UPDATE vectores SET sello = -1 WHERE id IN (SELECT id FROM bookmarks WHERE site = 'github.com')".exec() ?? 0; ajustar("entendido", "2") ?? () }
     while true {
         let pedido = sentido_pedido()
         let quedaba = entender_unos(ahora() - pedido < SIESTA)
@@ -343,31 +359,70 @@ pub fn parecidos_a(id: i64, cuantos: u64, idioma: str) -> Vec<library.Bookmark> 
     out
 }
 
+/// Una frase, y no unas palabras sueltas ni un filtro: cuatro palabras o más. En ella lo que se quiere decir cuenta tanto como las palabras.
+pub fn es_frase(consulta: str) -> bool {
+    let n: u64 = 0
+    for p in consulta.split(" ") { if !p.is_empty() { n += 1; if p.starts_with("-") { return false } } }
+    n >= 4 && !consulta.contains(":") && !consulta.contains("#") && !consulta.contains("\"")
+}
+
+/// Une el orden de lo que casa por sus palabras con el de lo que se parece por su sentido. Lo que está en los dos gana; si no, el sentido pesa un poco más.
+pub fn mezclar_ordenes(literales: [i64], afines: [i64]) -> Vec<i64> {
+    let puntos: Vec<(i64, f64)> = []
+    for i in 0..afines.len() { puntos.push((afines[i], 1.5 / (i.to_f64() + 2.0))) }
+    for i in 0..literales.len() {
+        let suyo = 1.0 / (i.to_f64() + 2.0)
+        let ya = false
+        for k in 0..puntos.len() { if puntos[k].0 == literales[i] { puntos[k].1 += suyo; ya = true } }
+        if !ya { puntos.push((literales[i], suyo)) }
+    }
+    puntos.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    [id for (id, _) in puntos]
+}
+
 /// Los enlaces que tratan de lo mismo que `consulta`, aunque no compartan ni una palabra.
 /// Con `amplio` caben también los dudosos: es para el asistente, que sabe apartarlos.
-pub fn semejantes(consulta: str, amplio: bool = false) -> Vec<i64> needs { sql.Db, std.sys.Clock, http.Client } {
+pub fn semejantes(consulta: str, amplio: bool = false) -> Vec<i64> needs { sql.Db, std.sys.Clock, http.Client } { por_sentido(consulta, amplio).0 }
+
+/// Lo mismo y, aparte, los que tratan claramente de otra cosa.
+pub fn por_sentido(consulta: str, amplio: bool = false) -> (Vec<i64>, Vec<i64>) needs { sql.Db, std.sys.Clock, http.Client } {
     // Así pide EmbeddingGemma que se le presente una búsqueda frente a los textos entre los que busca.
     let pregunta = ["task: search result | query: $consulta"]
     let respuesta = sentidos(pregunta)
     ajustar("sentido_pedido", "${ahora()}") ?? ()
     // Si estaba dormido, tarda un instante en despertar.
     for _ in 0..12u64 { if respuesta is .None { std.sys.Clock.sleep(std.time.millis(400)); respuesta = sentidos(pregunta) } }
-    let vs = respuesta ?? return []
-    elegir_semejantes(vs[0], sql"SELECT v.id AS id, v.v AS v FROM vectores v JOIN bookmarks b ON b.id = v.id WHERE b.deleted_ms = 0".query_as<Entendido>() ?? [], amplio)
+    let vs = respuesta ?? return ([], [])
+    let notas = puntuar(vs[0], sql"SELECT v.id AS id, v.v AS v FROM vectores v JOIN bookmarks b ON b.id = v.id WHERE b.deleted_ms = 0".query_as<Entendido>() ?? [])
+    (elegir_semejantes(notas, amplio), [id for (id, p) in notas if p < OTRA_COSA])
 }
 
-/// De todos los entendidos, los que tratan de lo que se pide, del más al menos parecido.
-fn elegir_semejantes(pregunta: [u8], todos: [Entendido], amplio: bool = false) -> Vec<i64> {
-    let n = todos.len().to_f64()
+/// Por debajo de este parecido, un enlace trata de otra cosa.
+priv const OTRA_COSA: f64 = 0.15
+
+/// Lo que para este modelo tienen en común cincuenta textos cualesquiera, de temas y en idiomas distintos, y cuánto pesa. Hace de fondo mientras
+/// hay pocos enlaces: sin él, tres fotos sin texto se parecían a cualquier búsqueda.
+priv const FONDO: str = "d3x9fYCFfoOGTXV2e4GEeJV7h4N6gHmKdXx+dXXmgXuFeoCBfoeLe4OCfoSHgn59fXqPdn9+gYt+gIiDjIN9iHOAhIGHfomKkId7gG6Ig4N4doB/g3N5h3GJkIZ9hYNueYKFiniBfoJ/fHyFhXyEAYGIfq2EdpOKdouKfHuEiIWCgYGCh39+e3l8nXh4f4SCfI98d4eBeX17eXuGi3SDgHZ/e4SBfn2CeH94hnqMh4V6foV8f3mDe4aFhXlxgIZ9gX19e416gouGhYOCc4GCjYiAjnF9f4CBhZ18eYOHh3t4gZCFfIuBeYh4jX55hoSRc3uBfYJ0e4h8e4p/fH2Jeg=="
+priv const FONDO_MIDE: f64 = 0.828994
+/// A cuántos enlaces equivale ese fondo. Se va retirando, y con cuarenta la biblioteca ya se basta sola.
+priv const FONDO_PESA: f64 = 10.0
+
+/// Cuánto se parece cada enlace a lo que se pide, del que más al que menos.
+fn puntuar(pregunta: [u8], todos: [Entendido]) -> Vec<(i64, f64)> {
     let q = unitario(pregunta)
     let largo = q.len()
     let vs: Vec<Vec<f64>> = [unitario(e.v) for e in todos if e.v.len() == largo]
     let ids: Vec<i64> = [e.id for e in todos if e.v.len() == largo]
     if vs.is_empty() { return [] }
     // Para este modelo dos textos cualesquiera ya se parecen mucho. Lo que tienen en común todos los enlaces no dice nada: se resta, y queda lo
-    // que distingue a cada uno. Con muy pocos enlaces no hay nada en común que medir.
-    let comun: Vec<f64> = [0.0 for _ in 0..largo]
-    if vs.len() >= 20 { for v in vs { for k in 0..largo { comun[k] += v[k] / n } } }
+    // que distingue a cada uno.
+    let crudo: Vec<u8> = []
+    let _ = std.enc.base64_decode(std.bytes.of_str(FONDO), .Standard, mut crudo.items) ?? 0
+    let pesa = if crudo.len() == largo { std.f64.max(0.0, FONDO_PESA * (1.0 - vs.len().to_f64() / 40.0)) } else { 0.0 }
+    let fondo = unitario(crudo)
+    let comun: Vec<f64> = [if pesa > 0.0 { fondo[k] * FONDO_MIDE * pesa } else { 0.0 } for k in 0..largo]
+    for v in vs { for k in 0..largo { comun[k] += v[k] } }
+    for k in 0..largo { comun[k] /= vs.len().to_f64() + pesa }
     let pide: Vec<f64> = [q[k] - comun[k] for k in 0..largo]
     let mide = std.f64.sqrt(producto(pide, pide))
     let out: Vec<(i64, f64)> = []
@@ -375,17 +430,21 @@ fn elegir_semejantes(pregunta: [u8], todos: [Entendido], amplio: bool = false) -
         let ab: f64 = 0.0
         let aa: f64 = 0.0
         for k in 0..largo { let x = vs[j][k] - comun[k]; ab += x * pide[k]; aa += x * x }
-        let p = if aa <= 0.0 || mide <= 0.0 { 0.0 } else { ab / (std.f64.sqrt(aa) * mide) }
-        let i = out.len()
-        while i > 0 && out[i - 1].1 < p { i -= 1 }
-        if i < 24 { out.insert(i, (ids[j], p)) ?? (); if out.len() > 24 { let _ = out.pop() ?? (0, 0.0) } }
+        out.push((ids[j], if aa <= 0.0 || mide <= 0.0 { 0.0 } else { ab / (std.f64.sqrt(aa) * mide) }))
     }
-    // Entre muchos enlaces siempre hay alguno que se parece por casualidad: el listón sube con cuántos hay. Medido con veintiséis búsquedas sobre
-    // cincuenta enlaces y quince sobre tres mil cuatrocientos.
-    let liston = if vs.len() < 20 { 0.635 } else { 0.127 + 0.055 * std.f64.log10(n) }
-    let cerca = if vs.len() < 20 { out[0].1 - 0.04 } else { (if amplio { 0.55 } else { 0.8 }) * std.f64.min(out[0].1, 0.42) }
-    let corte = std.f64.max(if amplio { liston - 0.05 } else { liston }, cerca)
-    [id for (id, p) in out if p >= corte]
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    out
+}
+
+/// De los puntuados, los que tratan de lo que se pide.
+fn elegir_semejantes(notas: [(i64, f64)], amplio: bool = false) -> Vec<i64> {
+    if notas.is_empty() { return [] }
+    // Entre muchos enlaces siempre hay alguno que se parece por casualidad: el listón sube con cuántos hay. Con muy pocos, lo que tienen en común se
+    // conoce peor y también se exige más. Medido con cincuenta y tres búsquedas en bibliotecas de tres a cincuenta enlaces, y quince sobre tres mil
+    // cuatrocientos.
+    let liston = if notas.len() < 20 { 0.26 } else { 0.127 + 0.055 * std.f64.log10(notas.len().to_f64()) }
+    let corte = std.f64.max(if amplio { liston - 0.05 } else { liston }, (if amplio { 0.55 } else { 0.8 }) * std.f64.min(notas[0].1, 0.42))
+    [notas[i].0 for i in 0..std.num.min<u64>(24, notas.len()) if notas[i].1 >= corte]
 }
 
 fn unitario(v: [u8]) -> Vec<f64> {

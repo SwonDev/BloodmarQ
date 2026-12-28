@@ -4,14 +4,14 @@ namespace bloodmarq.barra
 
 priv const APP: str = "es.bloodmarq.app"
 priv const ANCHO: f32 = 340.0
-priv const ALTO: f32 = 452.0
+priv const ALTO: f32 = 494.0
 /// Cuánto se queda el aviso de «guardado».
 priv const DURA: i64 = 2200
 
 @derive(Copy, Eq)
 priv enum Ventana { Panel, Aviso }
 
-priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(str), AbreApp, Captura, Sesion, Late, Nada }
+priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(str), AbreApp, Captura, Sesion, Pestanas, Late, Nada }
 
 priv struct Estado {
     abierto: bool = false
@@ -38,6 +38,8 @@ priv struct Estado {
     viva: bool = false
     sesion: i64 = 0
     pide: str = ""
+    /// Se están pidiendo las pestañas de los navegadores.
+    leyendo: bool = false
     delante: bool = false
     abierto_ms: i64 = 0
     /// El motor se presenta en el Dock con su primera ventana: la primera es invisible, y después se quita de ahí.
@@ -127,6 +129,8 @@ priv fn atender(mut s: Estado, m: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, s
         .AbreApp => { let _ = macos.abrir_app(APP); s.abierto = false; s.vuelve_a = 0 }
         .Captura => { s.capturar = !s.capturar; bloodmarq.ajustar("capturar", if s.capturar { "si" } else { "no" }) ?? (); s.cambios = macos.cambios_portapapeles() }
         .Sesion => { let si = s.sesion != 1; let _ = macos.poner_con_la_sesion(si); bloodmarq.ajustar("barra_sesion", if si { "si" } else { "no" }) ?? (); s.sesion = macos.con_la_sesion() }
+        // El permiso de macOS sale por delante y se llevaría el panel: se cierra antes.
+        .Pestanas => if !s.leyendo { s.leyendo = true; s.pide = "pestañas"; s.abierto = false; s.vuelve_a = 0; s.aviso = "Leyendo las pestañas"; s.aviso_ms = bloodmarq.ahora() }
         .Late | .Nada => {}
     }
 }
@@ -193,6 +197,12 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
                     bloodmarq.nombrar_elegido(mut v, t.idioma, bloodmarq.di(t, "Abrir ${bloodmarq.titulo_corto(b)}"), elegida)
                 }
             }
+            v.row("pestanas", ui.Box { h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(bloodmarq.base_fila(t, false)) }) { mut v =>
+                bloodmarq.icono(mut v, p, "icono", .Mundo, 18.0)
+                v.text_box("texto", bloodmarq.di(t, "Guardar las pestañas abiertas"), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, ui.FACE_MEDIUM, t.media)))
+            }
+            v.on_click(.Pestanas)
+            bloodmarq.al_oido(mut v, bloodmarq.di(t, "Guardar las pestañas abiertas"))
             v.row("pie", ui.Box { h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 bloodmarq.boton(mut v, t, p, "abrir", .Biblioteca, bloodmarq.di(t, if s.viva { "Ir a BloodmarQ" } else { "Abrir BloodmarQ" }), .AbreApp)
                 bloodmarq.enlace_texto(mut v, t, "sesion", bloodmarq.di(t, if s.sesion == 1 { "Siempre activa" } else { "Activar siempre" }), if s.sesion == 1 { t.suave } else { t.acento_texto }, .Sesion)
@@ -209,7 +219,17 @@ pub fn main() -> u8 {
             provide { sql.sqlite.Open(std.path.join(datos, "biblioteca.sqlite"), .{ busy_ms: 4000 }) } {
                 library.migrate()?
                 bloodmarq.memoria_migrar()?
-                vivir(std.path.join(datos, "imagenes"))
+                let pedidos = std.sync.Channel.unbounded<bool>()
+                defer std.sync.Channel.release(move pedidos)
+                let hechas = std.sync.Channel.unbounded<bloodmarq.Pestanas>()
+                defer std.sync.Channel.release(move hechas)
+                scope {
+                    // Aparte: macOS puede tardar en contestar lo que tarde la persona.
+                    let lector = fork { while true { let _ = pedidos.recv() catch { _ => break }; let _ = hechas.try_send(bloodmarq.guardar_pestanas()) } }
+                    defer std.tasks.Task.join_ok(move lector)
+                    defer std.sync.Channel.close(pedidos)
+                    vivir(std.path.join(datos, "imagenes"), pedidos, hechas)
+                }
             }
         } catch { _ => return 1 }
     }
@@ -229,7 +249,7 @@ priv fn traer_sellos(mut s: Estado, ventana: u64, dir: str) -> bool needs { std.
     traidos
 }
 
-priv fn vivir(imagenes: str) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
+priv fn vivir(imagenes: str, pedidos: std.sync.Channel<bool>, hechas: std.sync.Channel<bloodmarq.Pestanas>) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
     let s = Estado { cambios: macos.cambios_portapapeles(), sesion: macos.con_la_sesion() }
     releer(mut s)
     let r = ui.app.Runner.open<Ventana, Msg>()
@@ -266,6 +286,8 @@ priv fn vivir(imagenes: str) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost
         }
         if barra is .Some(b) { if b.pulsada() { if s.abierto { s.abierto = false } else { s.x = (macos.puntero_x() - 170.0).to_f32(); s.y = 34.0; s.vuelve_a = 0; abrir(mut s) }; r.invalidate_all() } }
         for recado in macos.recoger() { if recado[0] == "atajo" { alternar_con_atajo(mut s); r.invalidate_all() } }
+        if s.pide == "pestañas" { s.pide = ""; let _ = pedidos.try_send(true) }
+        if hechas.try_recv() is .Ok(x) { s.leyendo = false; s.aviso = bloodmarq.contar_pestanas(x); s.aviso_ms = t; releer(mut s); r.invalidate_all() }
         if s.idioma != hablado { hablado = s.idioma.clone(); let _ = macos.completar_voz(hablado) }
         if t - mirada > 900 { mirada = t; vigilar(mut s); if !copiado.is_empty() { s.x = 900.0; guardar(mut s, std.mem.take(mut copiado)); r.invalidate_all() } }
         if !s.aviso.is_empty() && t - s.aviso_ms > DURA { s.aviso = ""; r.invalidate_all() }

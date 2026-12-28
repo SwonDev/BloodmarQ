@@ -2,8 +2,9 @@
 /// deshacer se toca únicamente lo que sigue como lo dejó la acción: lo que se haya cambiado después se respeta.
 namespace library
 
-/// Cada dato, por su sitio: «b|12|note» es la nota del enlace 12; «c|3|fila», la colección 3 entera; «h|7|fila», un subrayado.
-pub struct Photo { cells: Map<str, str>, ids: Vec<i64> }
+/// Cada dato, por su sitio: «b|12|note» es la nota del enlace 12; «c|3|fila», la colección 3 entera; «h|7|fila», un subrayado;
+/// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada.
+pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false }
 
 /// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo.
 pub struct Undone { pub title: str, pub ids: Vec<i64>, pub steps: u64, pub skipped: u64 }
@@ -35,6 +36,31 @@ pub fn photo(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
     sql.tx(|mut tx: sql.Tx| -> Photo { foto_en(mut tx, ids)? })?
 }
 
+/// Como `photo`, y además en qué puesto del orden manual está cada uno. Recorre la biblioteca entera: solo para lo que cambia el orden.
+pub fn photo_order(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Photo { let f = foto_en(mut tx, ids)?; f.orden = true; foto_orden(mut tx, mut f)?; f })?
+}
+
+/// Qué colecciones están desplegadas.
+pub fn photo_folds() -> Photo needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Photo { let f = foto_en(mut tx, [])?; f.pliegues = true; foto_pliegues(mut tx, mut f)?; f })?
+}
+
+/// El siguiente de cada uno en el orden manual; 0 si es el último.
+priv fn foto_orden(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
+    let previo: i64 = 0
+    for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY position, created_ms DESC, id DESC")? {
+        if previo != 0 { f.cells.insert("o|$previo|antes", "${r.id}") }
+        previo = if f.ids.contains(r.id) { r.id } else { 0 }
+    }
+    if previo != 0 { f.cells.insert("o|$previo|antes", "0") }
+}
+
+priv fn foto_pliegues(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
+    for c in tx.query_as<Id>(sql"SELECT id FROM collections WHERE expanded <> 0")? { f.cells.insert("p|${c.id}|abierta", "1") }
+    for c in tx.query_as<Id>(sql"SELECT id FROM collections WHERE expanded = 0")? { f.cells.insert("p|${c.id}|abierta", "0") }
+}
+
 priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
     let m: Map<str, str> = Map.new()
     let l = lista_ids(ids)
@@ -61,10 +87,14 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
 pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let ahora_ = foto_en(mut tx, before.ids)?
+        if before.orden { foto_orden(mut tx, mut ahora_)? }
+        if before.pliegues { foto_pliegues(mut tx, mut ahora_)? }
         let cambios: Vec<Cambio> = []
+        // Dos que se mueven juntos siguen seguidos: aun así hay que apuntar a los dos para devolverlos.
+        let movido = before.orden && ahora_.cells.entries().any({ x => x.0.starts_with("o|") && (before.cells.lookup(x.0) ?? "") != x.1 })
         for (k, v) in ahora_.cells.entries() {
             match before.cells.lookup(k) {
-                .Some(x) => if x != v { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
+                .Some(x) => if x != v || (movido && k.starts_with("o|")) { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
                 // Un enlace nuevo no se borra al deshacer: va a la papelera, de donde se puede sacar.
                 .None => if !k.starts_with("b|") { cambios.push(Cambio { c: k.clone(), a: "", d: v.clone() }) } else if k.ends_with("|deleted_ms") { cambios.push(Cambio { c: k.clone(), a: "$now_ms", d: v.clone() }) }
             }
@@ -96,8 +126,13 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
 
 /// Apunta que se acaba de guardar un enlace: deshacerlo lo lleva a la papelera.
 pub fn record_added(title: str, id: i64, batch: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let antes = photo([])?
-    record(title, Photo { cells: antes.cells, ids: [id] }, batch, "", now_ms)?
+    record_many(title, photo([])?, [id], batch, now_ms)?
+}
+
+/// Lo mismo con varios a la vez: `before` es cómo estaban los que ya existían y `added`, los que se acaban de crear.
+pub fn record_many(title: str, move before: Photo, added: [i64], batch: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for i in added { before.ids.push(i) }
+    record(title, before, batch, "", now_ms)?
 }
 
 /// Deshace la última acción, o la última tanda entera. Nada si no queda ninguna.
@@ -137,13 +172,17 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
     for x in cambios {
         let id = numero(x.c)
         if x.c.starts_with("b|") { if !ids.contains(id) { ids.push(id) } }
+        if x.c.starts_with("o|") { if !ids.contains(id) { ids.push(id) } }
         if x.c.starts_with("h|") {
             let suyo = (std.json.decode<FilaSubrayado>(if x.a.is_empty() { x.d } else { x.a }) catch { _ => continue }).bookmark
             if !ids.contains(suyo) { ids.push(suyo) }
         }
     }
     let hay = foto_en(mut tx, ids)?
+    if cambios.any({ x => x.c.starts_with("o|") }) { foto_orden(mut tx, mut hay)?; volver_orden(mut tx, cambios, hay, atras, mut r)? }
+    if cambios.any({ x => x.c.starts_with("p|") }) { foto_pliegues(mut tx, mut hay)? }
     for x in cambios {
+        if x.c.starts_with("o|") { continue }
         let (debe, pone) = if atras { (x.d.clone(), x.a.clone()) } else { (x.a.clone(), x.d.clone()) }
         let id = numero(x.c)
         let tiene = hay.cells.lookup(x.c)
@@ -155,12 +194,14 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
             poner_celda(mut tx, id, x.c, pone, now_ms)?
         } else {
             if (tiene ?? "") != debe { r.skipped += 1; continue }
-            if x.c.starts_with("c|") {
-                let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?
-                if !pone.is_empty() {
-                    let c = std.json.decode<FilaColeccion>(pone) catch { _ => continue }
-                    let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide})")?
-                }
+            if x.c.starts_with("p|") {
+                // Una colección que se creó después no tenía pliegue que recordar.
+                if !pone.is_empty() { let _ = tx.exec(sql"UPDATE collections SET expanded = ${pone == "1"} WHERE id = $id")? }
+            } else if x.c.starts_with("c|") {
+                if pone.is_empty() { let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?; continue }
+                let c = std.json.decode<FilaColeccion>(pone) catch { _ => continue }
+                // Si sigue ahí se retoca en su sitio: así conserva si estaba plegada.
+                let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent = excluded.parent, position = excluded.position, icon = excluded.icon, view = excluded.view, sort = excluded.sort, hide = excluded.hide")?
             } else {
                 let _ = tx.exec(sql"DELETE FROM highlights WHERE id = $id")?
                 if !pone.is_empty() {
@@ -171,6 +212,26 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
         }
     }
     for id in ids { if !r.ids.contains(id) { r.ids.push(id) } }
+}
+
+/// Devuelve cada enlace a delante del que tenía detrás. Se empieza por el último, para que los que iban seguidos vuelvan a ir seguidos;
+/// si alguno se ha movido después, no se toca ninguno.
+priv fn volver_orden(mut tx: sql.Tx, cambios: [Cambio], hay: Photo, atras: bool, mut r: Undone) needs { sql.Db } fails { sql.Error } {
+    let suyos: Vec<(i64, i64)> = []
+    for x in cambios {
+        if !x.c.starts_with("o|") { continue }
+        let (debe, pone) = if atras { (x.d.clone(), x.a.clone()) } else { (x.a.clone(), x.d.clone()) }
+        if (hay.cells.lookup(x.c) ?? "") != debe { r.skipped += 1; return }
+        suyos.push((numero(x.c), std.num.parse_i64(pone) ?? 0))
+    }
+    // El que va delante de otro de la tanda tiene que esperar a que ese esté en su sitio.
+    while !suyos.is_empty() {
+        let k = suyos.len() - 1
+        for i in 0..suyos.len() { if !suyos.any({ x => x.0 == suyos[i].1 }) { k = i } }
+        let (id, antes) = suyos[k]
+        recolocar(mut tx, [id], antes)?
+        suyos = [suyos[i] for i in 0..suyos.len() if i != k]
+    }
 }
 
 priv fn numero(clave: str) -> i64 {

@@ -11,11 +11,22 @@ priv const DURA: i64 = 2200
 @derive(Copy, Eq)
 priv enum Ventana { Panel, Aviso }
 
-priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Abre(str), AbreApp, Captura, Sesion, Late, Nada }
+priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(str), AbreApp, Captura, Sesion, Late, Nada }
 
 priv struct Estado {
     abierto: bool = false
     x: f32 = 0.0
+    y: f32 = 34.0
+    /// La fila que abrirá Intro.
+    cual: u64 = 0
+    /// Se abrió con el atajo desde otra app: al cerrarlo se vuelve a ella.
+    vuelve_a: i64 = 0
+    /// El atajo que está puesto, como se guarda en los ajustes.
+    atajo: str = "?"
+    atajo_nombre: str = ""
+    idioma: str = "es"
+    /// Los iconos de sitio que ya están en la ventana del panel; se van con ella.
+    sellos: Map<str, ui.ImageId> = Map.new()
     texto: str = ""
     filas: Vec<library.Bookmark> = []
     total: i64 = 0
@@ -39,8 +50,11 @@ priv fn carpeta() -> str needs { std.sys.Env } {
 }
 
 priv fn releer(mut s: Estado) needs { sql.Db } {
-    s.filas = library.list_sorted(.All, s.texto.trim(), if s.texto.trim().is_empty() { .Newest } else { .Relevance }, true, 7, 0) ?? []
+    let idioma = bloodmarq.ajuste("idioma_en_uso") ?? ""
+    s.idioma = if idioma.is_empty() { "es" } else { idioma }
+    s.filas = bloodmarq.en_idioma(library.list_sorted(.All, s.texto.trim(), if s.texto.trim().is_empty() { .Newest } else { .Relevance }, true, 7, 0) ?? [], s.idioma)
     s.total = library.count(.All) ?? 0
+    s.cual = 0
     s.capturar = (bloodmarq.ajuste("capturar") ?? "") != "no"
     s.tema = std.num.parse_u64(bloodmarq.ajuste("tema") ?? "") ?? 0
 }
@@ -54,16 +68,63 @@ priv fn guardar(mut s: Estado, url: str) needs { sql.Db, std.sys.Clock } {
     releer(mut s)
 }
 
-priv fn atender(mut s: Estado, m: Msg) needs { sql.Db, std.sys.Clock, macos.Sys } {
+priv fn id_campo() -> ui.Id { ui.key("raiz").child("cuerpo").child("campo").child("texto") }
+
+/// Cierra el panel y, si se abrió con el atajo, devuelve el sitio a la app en que se estaba.
+priv fn cerrar(mut s: Estado) needs { macos.Sys } {
+    s.abierto = false
+    if s.vuelve_a != 0 { macos.volver_a(s.vuelve_a); s.vuelve_a = 0 }
+}
+
+/// Pone el atajo que digan los ajustes y deja escrito cómo ha ido, para que la app lo cuente.
+priv fn revisar_atajo(mut s: Estado) needs { sql.Db, macos.Sys } {
+    let quiere = bloodmarq.ajuste("atajo") ?? return
+    if quiere == s.atajo { return }
+    s.atajo = quiere.clone()
+    s.atajo_nombre = ""
+    if bloodmarq.leer_atajo(quiere) is .Some(a) {
+        let bien = macos.poner_atajo(a.codigo, a.mandos)
+        if bien { s.atajo_nombre = a.nombre.clone() }
+        bloodmarq.ajustar("atajo_estado", if bien { "ok" } else { "ocupado" }) ?? ()
+    } else { macos.quitar_atajo(); bloodmarq.ajustar("atajo_estado", "") ?? () }
+}
+
+/// El atajo abre el panel en el centro de la pantalla en que se trabaja, listo para escribir; otra vez, lo cierra.
+priv fn alternar_con_atajo(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if s.abierto { cerrar(mut s); return }
+    let (x, w, h) = macos.pantalla()
+    s.vuelve_a = macos.quien_esta_delante()
+    s.x = (x + w / 2.0).to_f32() - ANCHO / 2.0
+    s.y = (h * 0.2).to_f32()
+    abrir(mut s)
+}
+
+priv fn abrir(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    s.abierto = true
+    s.abierto_ms = bloodmarq.ahora()
+    s.delante = false
+    s.texto = ""
+    s.sesion = macos.con_la_sesion()
+    releer(mut s)
+}
+
+priv fn atender(mut s: Estado, m: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
     match m {
-        .Info(i) => { if s.delante && !i.focused && bloodmarq.ahora() - s.abierto_ms > 500 { s.abierto = false }; s.delante = i.focused }
+        .Info(i) => {
+            if s.delante && !i.focused && bloodmarq.ahora() - s.abierto_ms > 500 { s.abierto = false; s.vuelve_a = 0 }
+            // Se abre para escribir: el cursor ya está en el campo.
+            if i.focused && !s.delante { cmds.focus(id_campo()) }
+            s.delante = i.focused
+        }
+        .Mueve(d) => if !s.filas.is_empty() { let n = s.filas.len().to_i64(); s.cual = ((s.cual.to_i64() + d + n) % n).to_u64() }
+        .Cierra => if s.texto.is_empty() { cerrar(mut s) } else { s.texto = ""; releer(mut s) }
         .Escribe(x) => { s.texto = x.clone(); releer(mut s) }
         .Entra => {
-            if bloodmarq.es_enlace(s.texto) { let u = s.texto.clone(); s.texto = ""; guardar(mut s, u); s.abierto = false }
-            else if !s.filas.is_empty() { let _ = macos.abrir(s.filas[0].url); s.abierto = false }
+            if bloodmarq.es_enlace(s.texto) { let u = s.texto.clone(); s.texto = ""; guardar(mut s, u); cerrar(mut s) }
+            else if s.cual < s.filas.len() { let _ = macos.abrir(s.filas[s.cual].url); s.abierto = false; s.vuelve_a = 0 }
         }
-        .Abre(u) => { let _ = macos.abrir(u); s.abierto = false }
-        .AbreApp => { let _ = macos.abrir_app(APP); s.abierto = false }
+        .Abre(u) => { let _ = macos.abrir(u); s.abierto = false; s.vuelve_a = 0 }
+        .AbreApp => { let _ = macos.abrir_app(APP); s.abierto = false; s.vuelve_a = 0 }
         .Captura => { s.capturar = !s.capturar; bloodmarq.ajustar("capturar", if s.capturar { "si" } else { "no" }) ?? (); s.cambios = macos.cambios_portapapeles() }
         .Sesion => { let si = s.sesion != 1; let _ = macos.poner_con_la_sesion(si); bloodmarq.ajustar("barra_sesion", if si { "si" } else { "no" }) ?? (); s.sesion = macos.con_la_sesion() }
         .Late | .Nada => {}
@@ -73,6 +134,7 @@ priv fn atender(mut s: Estado, m: Msg) needs { sql.Db, std.sys.Clock, macos.Sys 
 /// Una vez por segundo: lo copiado, si la app grande está cerrada. Con ella abierta ya se encarga ella.
 priv fn vigilar(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
     s.viva = macos.esta_abierta(APP)
+    revisar_atajo(mut s)
     let n = macos.cambios_portapapeles()
     if n == s.cambios { return }
     s.cambios = n
@@ -81,13 +143,13 @@ priv fn vigilar(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
 }
 
 priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
-    let t = bloodmarq.Tema.de(s.tema)
+    let t = bloodmarq.Tema { idioma: bloodmarq.Idioma.de(s.idioma), ..bloodmarq.Tema.de(s.tema) }
     let p = bloodmarq.Pulso.de(v.now_ns, s.tema)
     if w == .Aviso {
         v.row("aviso", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 16.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(t.elevada), color: .Some(t.tinta), radius: 16.0, squircle: true, border_w: 1.0, border: .Some(t.sangre) }) }) { mut v =>
             let entra = v.spring("entra", 1.0, motion.POP)
             bloodmarq.icono(mut v, p, "gota", .Gota, 22.0 + 6.0 * entra, 1.0 - ui.clamp01(entra) * 0.6)
-            v.text_box("texto", s.aviso, .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.5, ui.FACE_SEMIBOLD, t.tinta)))
+            v.text_box("texto", bloodmarq.di(t, s.aviso), .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.5, ui.FACE_SEMIBOLD, t.tinta)))
         }
         return
     }
@@ -99,31 +161,41 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
                 bloodmarq.icono(mut v, p, "marca", .Marca, 34.0, 0.2)
                 v.col("textos", ui.Box {}) { mut v =>
                     v.text_box("nombre", "BloodmarQ", .Fill, .Fixed { pt: 19.0 }, v.style(t.texto(15.5, ui.FACE_BOLD, t.tinta)))
-                    v.text_box("cuantos", "${bloodmarq.cifra(s.total)} enlaces", .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, ui.FACE_MEDIUM, t.suave)))
+                    v.text_box("cuantos", "${bloodmarq.di(t, "${bloodmarq.cifra(s.total)} enlaces")}${if s.atajo_nombre.is_empty() { "" } else { " · ${s.atajo_nombre}" }}", .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, ui.FACE_MEDIUM, t.suave)))
                 }
-                bloodmarq.boton_icono(mut v, t, p, "captura", .Portapapeles, if s.capturar { "Guardo los enlaces que copias. Pulsa para dejar de hacerlo" } else { "Guardar los enlaces que copie" }, s.capturar, .Captura)
+                bloodmarq.boton_icono(mut v, t, p, "captura", .Portapapeles, bloodmarq.di(t, "Guardar los enlaces que copie"), s.capturar, .Captura)
+                v.describe(if s.capturar { ui.CHECKED } else { 0u8 }, bloodmarq.di(t, if s.capturar { "activado" } else { "desactivado" }))
             }
             v.row("campo", ui.Box { h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: v.style(ui.Style { bg: .Some(t.elevada), border_w: 1.0, border: .Some(t.velo(0.12)), radius: 12.0, squircle: true }) }) { mut v =>
                 let enlace = bloodmarq.es_enlace(s.texto)
                 bloodmarq.icono(mut v, p, "icono", if enlace { .Bandeja } else { .Busqueda }, 19.0, if enlace { 0.8 } else { 0.0 })
-                v.field("texto", "Busca o pega un enlace", s.texto, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bloodmarq.campo(t, 13.5, s.texto.is_empty())) }) { move x => .Escribe(move x) }
+                v.field("texto", bloodmarq.di(t, "Busca o pega un enlace"), s.texto, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bloodmarq.campo(t, 13.5, s.texto.is_empty())) }) { move x => .Escribe(move x) }
                 v.on_key(.Enter, ui.Mods {}, .Entra)
+                v.on_key(.Down, ui.Mods {}, .Mueve(1))
+                v.on_key(.Up, ui.Mods {}, .Mueve(-1))
+                v.on_key(.Escape, ui.Mods {}, .Cierra)
             }
             v.col("filas", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-                if s.filas.is_empty() { v.text_box("nada", if s.total == 0 { "Copia un enlace en cualquier app y aparecerá aquí." } else { "Nada coincide." }, .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.media))) }
-                for b in s.filas {
-                    v.row("f${b.id}", ui.Box { h: .Fixed { pt: 36.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(bloodmarq.base_fila(t, false)) }) { mut v =>
+                if s.filas.is_empty() { v.text_box("nada", if s.total == 0 { bloodmarq.di(t, "Copia un enlace en cualquier app y aparecerá aquí.") } else { bloodmarq.di(t, "Nada coincide") }, .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.media))) }
+                for k in 0..s.filas.len() {
+                    let b = s.filas[k]
+                    let elegida = k == s.cual && !bloodmarq.es_enlace(s.texto)
+                    v.row("f${b.id}", ui.Box { h: .Fixed { pt: 36.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(bloodmarq.base_fila(t, elegida)) }) { mut v =>
                         let vivo = v.spring("vivo", if bloodmarq.encima(mut v) { 1.0 } else { 0.0 }, motion.POP)
-                        bloodmarq.icono(mut v, p, "icono", .Eslabon, 17.0 + 3.0 * vivo, ui.clamp01(vivo))
+                        v.row("sello", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, squircle: true, clip_children: true, bg: .Some(if s.sellos.contains(b.site) { bloodmarq.HUESO } else { t.velo(0.12 + 0.05 * vivo) }) }) }) { mut v =>
+                            if s.sellos.lookup(b.site) is .Some(i) { v.image("icono", ui.Size { w: 15.0, h: 15.0 }, i) } else { v.text("inicial", bloodmarq.inicial(b.site), v.style(t.texto(11.0, ui.FACE_BOLD, t.media))) }
+                        }
+                        v.decorative()
                         v.text_box("titulo", bloodmarq.titulo_corto(b), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, ui.FACE_MEDIUM, t.tinta)))
+                        v.text("sitio", bloodmarq.sitio_corto(b.site), v.style(t.texto(11.5, 0u8, t.suave)))
                     }
                     v.on_click(.Abre(b.url.clone()))
-                    v.describe_click_label("Abrir ${bloodmarq.titulo_corto(b)}")
+                    bloodmarq.nombrar_elegido(mut v, t.idioma, bloodmarq.di(t, "Abrir ${bloodmarq.titulo_corto(b)}"), elegida)
                 }
             }
             v.row("pie", ui.Box { h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                bloodmarq.boton(mut v, t, p, "abrir", .Biblioteca, if s.viva { "Ir a BloodmarQ" } else { "Abrir BloodmarQ" }, .AbreApp)
-                bloodmarq.enlace_texto(mut v, t, "sesion", if s.sesion == 1 { "Siempre activa" } else { "Activar siempre" }, if s.sesion == 1 { t.suave } else { t.acento_texto }, .Sesion)
+                bloodmarq.boton(mut v, t, p, "abrir", .Biblioteca, bloodmarq.di(t, if s.viva { "Ir a BloodmarQ" } else { "Abrir BloodmarQ" }), .AbreApp)
+                bloodmarq.enlace_texto(mut v, t, "sesion", bloodmarq.di(t, if s.sesion == 1 { "Siempre activa" } else { "Activar siempre" }), if s.sesion == 1 { t.suave } else { t.acento_texto }, .Sesion)
             }
         }
     }
@@ -137,14 +209,27 @@ pub fn main() -> u8 {
             provide { sql.sqlite.Open(std.path.join(datos, "biblioteca.sqlite"), .{ busy_ms: 4000 }) } {
                 library.migrate()?
                 bloodmarq.memoria_migrar()?
-                vivir()
+                vivir(std.path.join(datos, "imagenes"))
             }
         } catch { _ => return 1 }
     }
     0
 }
 
-priv fn vivir() needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
+/// Trae los iconos de los sitios que se ven; al cerrar el panel desaparecen con su ventana.
+priv fn traer_sellos(mut s: Estado, ventana: u64, dir: str) -> bool needs { std.sys.Fs, macos.Sys, ui.WindowHost } {
+    let traidos = false
+    for b in s.filas {
+        if s.sellos.contains(b.site) { continue }
+        let a = bloodmarq.archivo_sitio(dir, b.site) ?? continue
+        let i = macos.leer_imagen(std.sys.Fs.read(a) catch { _ => continue }, 48) ?? continue
+        s.sellos.insert(b.site.clone(), ui.ImageId { raw: ui.WindowHost.image(ventana, 0, i.rgba, i.w, i.h).to_u32() })
+        traidos = true
+    }
+    traidos
+}
+
+priv fn vivir(imagenes: str) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
     let s = Estado { cambios: macos.cambios_portapapeles(), sesion: macos.con_la_sesion() }
     releer(mut s)
     let r = ui.app.Runner.open<Ventana, Msg>()
@@ -152,6 +237,7 @@ priv fn vivir() needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.T
     r.set_quit_policy(.Explicit)
     let barra: Option<macos.Barra> = .None
     let mirada: i64 = 0
+    let hablado = ""
     let tenidas: [bool; 2] = [false, false]
     // Para las pruebas: abre el panel al arrancar.
     // Tiene que estar cuando la app no está: se abre con la sesión salvo que la persona lo haya quitado.
@@ -161,24 +247,29 @@ priv fn vivir() needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.T
     let probar = std.sys.Env.var("BLOODMARQ_BARRA") is .Some(_)
     while r.next(mut s, { s, mut sh =>
         // Las ventanas solo existen mientras se ven: en reposo no queda nada de la tarjeta gráfica en memoria.
-        if s.abierto { sh.window_with(.Panel, "BloodmarQ", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size.new(ANCHO, ALTO), origin: .Some(ui.app.Point { x: s.x, y: 34.0 }), focus: .Activating }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 1024 })
+        if s.abierto { sh.window_with(.Panel, "BloodmarQ", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size.new(ANCHO, ALTO), origin: .Some(ui.app.Point { x: s.x, y: s.y }), focus: .Activating }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 1024 })
         sh.on_change() { info => .Info(info) } }
         let sale = !s.aviso.is_empty() && !s.abierto
         if sale || !s.lista { sh.window_with(.Aviso, "Guardado", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(300.0, 52.0), origin: .Some(ui.app.Point { x: s.x, y: 40.0 }), ignores_mouse: true, visible: s.lista }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
         if s.abierto || sale { sh.every("latido", std.time.millis(42), .Late) } else if s.lista { sh.every("vigila", std.time.seconds(1), .Late) }
-    }, { w, s, mut v => dibujar(s, w, mut v) }, { mut s, move m, mut _ => atender(mut s, m) }) {
+    }, { w, s, mut v => dibujar(s, w, mut v) }, { mut s, move m, mut c => atender(mut s, m, mut c) }) {
         let t = bloodmarq.ahora()
         if barra is .None {
             macos.vivir_en_la_barra()
             barra = macos.Barra.poner("BloodmarQ")
             s.lista = true
             if probar { s.abierto = true; s.abierto_ms = t; s.x = 900.0 }
+            revisar_atajo(mut s)
+            if std.sys.Env.var("BLOODMARQ_ATAJO") is .Some(_) { std.sys.Stdio.eprintln("atajo ${s.atajo_nombre}: ${if macos.fingir_atajo() { "llega" } else { "no llega" }}") }
             r.invalidate_all()
             continue
         }
-        if barra is .Some(b) { if b.pulsada() { s.abierto = !s.abierto; s.x = (macos.puntero_x() - 170.0).to_f32(); if s.abierto { s.abierto_ms = t; s.delante = false; s.texto = ""; s.sesion = macos.con_la_sesion(); releer(mut s) }; r.invalidate_all() } }
+        if barra is .Some(b) { if b.pulsada() { if s.abierto { s.abierto = false } else { s.x = (macos.puntero_x() - 170.0).to_f32(); s.y = 34.0; s.vuelve_a = 0; abrir(mut s) }; r.invalidate_all() } }
+        for recado in macos.recoger() { if recado[0] == "atajo" { alternar_con_atajo(mut s); r.invalidate_all() } }
+        if s.idioma != hablado { hablado = s.idioma.clone(); let _ = macos.completar_voz(hablado) }
         if t - mirada > 900 { mirada = t; vigilar(mut s); if !copiado.is_empty() { s.x = 900.0; guardar(mut s, std.mem.take(mut copiado)); r.invalidate_all() } }
         if !s.aviso.is_empty() && t - s.aviso_ms > DURA { s.aviso = ""; r.invalidate_all() }
+        if !r.is_open(.Panel) { if !s.sellos.is_empty() { s.sellos = Map.new() } } else if traer_sellos(mut s, r.window_handle(.Panel), imagenes) { r.invalidate_all() }
         for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso)] { if !r.is_open(w) { tenidas[k] = false } else if !tenidas[k] { tenidas[k] = bloodmarq.tenir(r.window_handle(w)) } }
     }
 }

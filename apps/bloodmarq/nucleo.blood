@@ -125,6 +125,15 @@ pub fn en_pantalla(s: Estado) -> str {
 
 /// Suelta lo arrastrado donde esté el puntero. Fuera de un sitio que lo admita no pasa nada.
 priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    if hueco_lista(s, a) is .Some(h) {
+        colocar_enlaces(mut s, en_orden(s, a.ids), h.antes, mut cmds)
+        return
+    }
+    if en_la_lista(s, a.x, a.y) && a.coleccion == 0 && s.orden != .Manual && s.consulta.is_empty() && !(s.alcance is .Trash) {
+        avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds)
+        return
+    }
+    if hueco_coleccion(s, a) is .Some(h) { mover_coleccion(mut s, a.coleccion, h.madre, h.antes, mut cmds); return }
     let .Some(d) = destino_bajo(s, a) else { return }
     if a.coleccion != 0 {
         let madre: i64 = if d.alcance is .Collection(c) { c } else { 0 }
@@ -142,6 +151,90 @@ priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sq
         _ => false
     }
     if hecho { desmarcar(mut s); avisar(mut s, "$n en «${d.nombre}»", mut cmds) }
+}
+
+priv fn colocar_enlaces(mut s: Estado, ids: Vec<i64>, antes: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    if ids.is_empty() || ya_estaba(s, ids, antes) { return }
+    if !cambiar(mut s, mut cmds, try library.reorder_many(ids, antes)) { return }
+    avisar(mut s, if ids.len() == 1 { "1 enlace colocado" } else { "${cifra(ids.len().to_i64())} enlaces colocados" }, mut cmds)
+}
+
+priv fn mover_coleccion(mut s: Estado, id: i64, madre: i64, antes: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    if !cambiar(mut s, mut cmds, try library.move_collection(id, madre, antes)) || madre == 0 { return }
+    // Que se vea dónde ha quedado.
+    library.set_expanded(madre, true) ?? ()
+    recargar(mut s)
+}
+
+/// Guarda lo que se ha soltado de otra app en el sitio donde cayó. Los archivos se miran uno a uno, porque importar pide confirmación.
+priv fn guardar_traido(mut s: Estado, cosas: [Cosa], x: f32, y: f32, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
+    let .Some(a) = destino_traido(s, x, y) else { return }
+    let urls: Vec<(str, str)> = []
+    let otros: u64 = 0
+    let escrito = ""
+    for c in cosas {
+        match c {
+            .Enlace { url, titulo } => urls.push((url.clone(), titulo.clone()))
+            .Texto(t) => { let hay = enlaces_en(t); if hay.is_empty() { escrito = t.clone() }; for u in hay { urls.push((u.clone(), "")) } }
+            .Archivo(ruta) => match clase_archivo(ruta) {
+                .Importable => s.por_importar.push((ruta.clone(), if a is .Collection(c) { c } else { 0 }))
+                .Acceso => {
+                    let u = if std.text.lower(ruta).ends_with(".url") { direccion_de_url(leer_corto(ruta)) } else { macos.direccion_de_webloc(ruta) }
+                    if es_enlace(u) { urls.push((u, "")) } else { otros += 1 }
+                }
+                .Otro => otros += 1
+            }
+        }
+    }
+    if !urls.is_empty() { guardar_varios(mut s, urls, a, trabajos, mut cmds) }
+    if !s.por_importar.is_empty() { siguiente_archivo(mut s, trabajos, mut cmds) }
+    else if urls.is_empty() {
+        // Un texto sin enlaces es algo que contarle al asistente.
+        if !escrito.trim().is_empty() { s.barra = recortar(escrito.trim(), 2000); s.leyendo = 0; s.web.viendo = false; s.equis.viendo = false; cmds.focus(id_barra()) }
+        else if otros > 0 { avisar(mut s, "Ese archivo no se puede guardar aquí. Valen HTML, CSV, JSON, TXT, ENEX, ZIP y accesos directos", mut cmds) }
+    }
+}
+
+/// Un acceso directo ocupa unas líneas; lo que pase de 64 KB no lo es y no se lee.
+priv fn leer_corto(ruta: str) -> str needs { std.sys.Fs } {
+    let d = std.sys.Fs.stat(ruta) catch { _ => return "" }
+    if d.len > 65_536 { "" } else { std.sys.Fs.read_text(ruta) ?? "" }
+}
+
+priv fn siguiente_archivo(mut s: Estado, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    if s.por_importar.is_empty() || s.importacion is .Some(_) { return }
+    let (ruta, en) = s.por_importar[0].clone()
+    s.por_importar.drop_front(1)
+    s.importar_en = en
+    avisar(mut s, "Leyendo el archivo", mut cmds)
+    encargar(mut s, trabajos, .LeerImportacion(ruta))
+}
+
+/// Guarda varios de golpe en un sitio; deshacerlo los quita a todos y deja los que ya estaban como estaban.
+priv fn guardar_varios(mut s: Estado, urls: [(str, str)], a: library.Scope, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    let t = ahora()
+    let habia: Vec<i64> = []
+    for (u, _) in urls { if (library.id_of(u) ?? .None) is .Some(i) { if !habia.contains(i) { habia.push(i) } } }
+    let foto = try library.photo(habia)
+    let coleccion: i64 = if a is .Collection(c) { c } else { 0 }
+    let etiquetas: Vec<str> = if a is .Tag(e) { [e.clone()] } else { [] }
+    let nuevos: Vec<i64> = []
+    let tocados: Vec<i64> = []
+    let sitio = ""
+    for (u, titulo) in urls {
+        let (id, nuevo) = library.add(library.NewBookmark { url: u.clone(), title: titulo.clone(), source: "soltado", collection: coleccion, tags: etiquetas.clone() }, t) catch { _ => continue }
+        if nuevo { nuevos.push(id); apuntar_visita(id) ?? (); encargar(mut s, trabajos, .Visitar { id, url: u.clone() }) }
+        if !tocados.contains(id) { tocados.push(id) }
+        sitio = library.site_of(u)
+    }
+    if tocados.is_empty() { avisar(mut s, "Esa dirección no es válida", mut cmds); return }
+    // Soltarlo sobre una colección es querer que esté ahí, aunque ya estuviera en otra.
+    if coleccion != 0 { library.move_many(tocados, coleccion, t) ?? () }
+    if a is .Favorites { library.favorite_many(tocados, true, t) ?? () }
+    let donde = nombre_de(s, a)
+    avisar(mut s, if nuevos.is_empty() { if tocados.len() == 1 { "Ya lo tenías: ahora en «$donde»" } else { "Ya los tenías: ahora en «$donde»" } } else if tocados.len() == 1 { "Guardado en «$donde» · $sitio" } else { "${tocados.len()} enlaces en «$donde»" }, mut cmds)
+    if foto is .Ok(f) { if library.record_many(if tocados.len() == 1 { "Guardar $sitio" } else { "Guardar ${tocados.len()} enlaces" }, library.Photo { ..f }, nuevos, 0, t) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    recargar(mut s)
 }
 
 priv fn traer_subrayados(mut s: Estado, id: i64) needs { sql.Db } {
@@ -199,7 +292,13 @@ priv fn cambiar(mut s: Estado, mut cmds: ui.Cmds<Msg>, r: Result<(), sql.Error>)
 priv fn ofrecer_vuelta(mut s: Estado, v: Vuelta) { if s.aviso is .Some(a) { s.aviso = .Some(Aviso { vuelta: v, ..a.clone() }) } }
 
 /// Lo que un mensaje va a cambiar en la biblioteca y cómo se llamará al deshacerlo. `seguido` une lo que se escribe letra a letra.
-priv struct Cambio_previsto { titulo: str, ids: Vec<i64>, seguido: str = "" }
+priv struct Cambio_previsto { titulo: str, ids: Vec<i64>, seguido: str = "", que: Que_cambia = .Datos }
+
+/// El orden y los pliegues se miran aparte: recorren la biblioteca entera y casi nada los toca.
+@derive(Copy, Eq)
+priv enum Que_cambia { Datos, Orden, Pliegues }
+
+priv fn titulo_lote(x: Lote, n: str) -> str { match x { .Favorito(_) => "Cambiar favoritos: $n", .Leido(_) => "Cambiar lo leído: $n", .Mover(_) => "Mover $n", .Etiquetar | .Poner(_) => "Etiquetar $n", .QuitarEtiqueta(e) => "Quitar «$e»: $n", .Tirar => "Tirar $n", .Restaurar => "Restaurar $n" } }
 
 priv fn cambio_previsto(s: Estado, msg: Msg) -> Option<Cambio_previsto> needs { sql.Db } {
     let abierto = if s.leyendo != 0 { s.leyendo } else { s.elegido }
@@ -217,8 +316,19 @@ priv fn cambio_previsto(s: Estado, msg: Msg) -> Option<Cambio_previsto> needs { 
         .PonerEtiqueta => Cambio_previsto { titulo: "Etiquetar", ids: [s.elegido] }
         .QuitarEtiqueta(e) => Cambio_previsto { titulo: "Quitar «$e»", ids: [s.elegido] }
         .Mover(_) | .CrearColeccion => Cambio_previsto { titulo: "Mover 1 enlace", ids: [s.elegido] }
-        .Lote(x) => Cambio_previsto { titulo: match x { .Favorito(_) => "Cambiar favoritos: $n", .Leido(_) => "Cambiar lo leído: $n", .Mover(_) => "Mover $n", .Etiquetar => "Etiquetar $n", .Tirar => "Tirar $n", .Restaurar => "Restaurar $n" }, ids: s.marcados.clone() }
-        .Soltar => { let a = s.arrastre.clone() ?? return .None; Cambio_previsto { titulo: if a.coleccion != 0 { "Mover una colección" } else { "Arrastrar enlaces" }, ids: a.ids.clone() } }
+        .Lote(x) => Cambio_previsto { titulo: titulo_lote(x, n), ids: s.marcados.clone() }
+        .LoteDe(ids, x) => Cambio_previsto { titulo: titulo_lote(x, n_enlaces(ids.len())), ids: ids.clone() }
+        .MoverANueva(ids, _) => Cambio_previsto { titulo: "Mover ${n_enlaces(ids.len())}", ids: ids.clone() }
+        .Colocar(ids, _) => Cambio_previsto { titulo: "Colocar ${n_enlaces(ids.len())}", ids: ids.clone(), que: .Orden }
+        .Desplazar(_) => Cambio_previsto { titulo: "Colocar 1 enlace", ids: [s.elegido], que: .Orden }
+        .MoverColeccion(_, _, _) => Cambio_previsto { titulo: "Mover una colección", ids: [] }
+        .RenombrarColeccion(_, _) => Cambio_previsto { titulo: "Cambiar el nombre de una colección", ids: [] }
+        .FusionarColeccion(id, _) => Cambio_previsto { titulo: "Fusionar dos colecciones", ids: dentro_de(id) }
+        .PlegarTodas(si) => Cambio_previsto { titulo: if si { "Desplegar todas las colecciones" } else { "Plegar todas las colecciones" }, ids: [], que: .Pliegues }
+        .RenombrarEtiqueta(e, _) => Cambio_previsto { titulo: "Cambiar el nombre de «$e»", ids: library.ids_with_tag(e) ?? [] }
+        .FusionarEtiqueta(e, en) => Cambio_previsto { titulo: "Fusionar «$e» con «$en»", ids: library.ids_with_tag(e) ?? [] }
+        .BorrarEtiqueta(e) => Cambio_previsto { titulo: "Borrar la etiqueta «$e»", ids: library.ids_with_tag(e) ?? [] }
+        .Soltar => { let a = s.arrastre.clone() ?? return .None; Cambio_previsto { titulo: if a.coleccion != 0 { "Mover una colección" } else { "Arrastrar enlaces" }, ids: a.ids.clone(), que: if hueco_lista(s, a) is .Some(_) { .Orden } else { .Datos } } }
         .NuevaColeccion(_) => Cambio_previsto { titulo: "Crear una colección", ids: [] }
         .NombreColeccion(_) => Cambio_previsto { titulo: "Cambiar el nombre de una colección", ids: [], seguido: "nombre-${s.titulo_alcance()}" }
         .IconoColeccion(_) | .IconoDe(_, _) => Cambio_previsto { titulo: "Cambiar un icono", ids: [] }
@@ -240,9 +350,11 @@ pub fn dentro_de(id: i64) -> Vec<i64> needs { sql.Db } {
 }
 
 /// Todo cambio de la persona pasa por aquí: se mira cómo estaba antes y, si algo ha cambiado, se puede deshacer.
-pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
+    // Hacer algo quita el rótulo; el latido y lo que llega solo, no.
+    if s.rotulo is .Some(_) && !(msg is .Rotular(_, _, _) | .QuitarRotulo(_) | .VerRotulo(_) | .Latido | .Sondeo | .Nada | .Portapapeles) { quitar_rotulo(mut s, 0) }
     let .Some(x) = cambio_previsto(s, msg) else { atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados); return }
-    let foto = try library.photo(x.ids)
+    let foto = match x.que { .Datos => try library.photo(x.ids), .Orden => try library.photo_order(x.ids), .Pliegues => try library.photo_folds() }
     let primero = s.siguiente_aviso
     atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
     if foto is .Ok(f) {
@@ -282,13 +394,13 @@ pub fn Estado.novedad(mut s: Estado, resultados: std.sync.Channel<Resultado>) ->
     .None
 }
 
-priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
     match move msg {
         .Latido | .Nada => {}
         .Ventana(i) => {
             if i.focused && !s.delante { encargar(mut s, trabajos, .Despertar) }
             s.delante = i.focused
-            s.quieto = macos.reducir_movimiento()
+            s.quieto = s.sin_movimiento || macos.reducir_movimiento()
             s.desfase = macos.desfase(ahora())
         }
         .Sondeo => {
@@ -356,16 +468,18 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .VerOrdenes => { s.ordenes = !s.ordenes; s.menu = false }
         .VerBiblioteca => { s.menu = !s.menu; s.ordenes = false }
-        .Pedir(x) => { s.menu = false; s.pide = .Some(move x) }
+        .Pedir(x) => { s.menu = false; if !(x is .Barra) { s.ajustes = false }; s.pide = .Some(move x) }
         .Archivo(ruta) => {
+            s.importar_en = 0
             avisar(mut s, "Leyendo el archivo", mut cmds)
             encargar(mut s, trabajos, .LeerImportacion(move ruta))
         }
         .ConfirmarImportar => if std.mem.take(mut s.importacion) is .Some(r) {
             avisar(mut s, "Importando ${r.items.len()} enlaces", mut cmds)
-            encargar(mut s, trabajos, .Importar(r))
+            encargar(mut s, trabajos, .Importar(meter_en(r, camino(s.colecciones, s.importar_en))))
+            siguiente_archivo(mut s, trabajos, mut cmds)
         }
-        .CancelarImportar => s.importacion = .None
+        .CancelarImportar => { s.importacion = .None; siguiente_archivo(mut s, trabajos, mut cmds) }
         .Ordenar(o) => { s.orden = o; for i in 0..ORDENES.len() { if ORDENES[i].0 == o { ajustar("orden", "$i") ?? () } }; s.ordenes = false; s.desplazado = 0.0; relistar(mut s) }
         .Vecino(dx, dy) => {
             let id = vecino(s, dx, dy)
@@ -393,7 +507,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .BuscarSentido(q) => if q == s.consulta { let _ = trabajos.try_send(.Semejantes(q)) }
         .Elegir(id) => elegir(mut s, id)
-        .CerrarLateral => if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto != 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None } else { s.lateral = .Nada; s.elegido = 0 }
+        .CerrarLateral => if s.arrastre is .Some(_) { s.arrastre = .None } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto != 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
         .VerAgente => s.lateral = if s.lateral == .Agente { .Nada } else { .Agente }
         .Escribir(t) => { s.barra = move t; s.ultimo_uso = ahora() }
         .Sugerir(t) => preguntar(mut s, t, ordenes)
@@ -588,13 +702,78 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             s.lateral = .Nada
         }
         .Desmarcar => desmarcar(mut s)
-        .VerDestinos => s.eligiendo_destino = !s.eligiendo_destino
+        .VerDestinos => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 110.0, y: s.alto - 78.0, sube: true } }; let m0 = s.marcados[0]; elegir_destino(mut s, m0, mut cmds) }
         .EtiquetaLote(x) => s.etiqueta_lote = move x
-        .Lote(x) => lote(mut s, x, mut cmds)
-        .Avisar(local) => recordar_enlace(mut s, local, mut cmds)
+        .Lote(x) => { let ids = s.marcados.clone(); lote(mut s, ids, x, mut cmds) }
+        .LoteDe(ids, x) => lote(mut s, ids, x, mut cmds)
+        .MoverANueva(ids, nombre) => match try library.ensure_collection(nombre, 0) {
+            .Ok(c) => lote(mut s, ids, .Mover(c), mut cmds)
+            .Err(_) => avisar(mut s, "No se ha podido crear la colección", mut cmds)
+        }
+        .Avisar(local) => recordar_enlace(mut s, s.elegido, local, mut cmds)
+        .AvisarDe(id, local) => recordar_enlace(mut s, id, local, mut cmds)
+        .Colocar(ids, antes) => colocar_enlaces(mut s, ids, antes, mut cmds)
+        .Desplazar(d) => if s.elegido != 0 {
+            if !s.se_ordena_a_mano() { avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds); return }
+            let (antes, despues) = junto_a(s, s.elegido)
+            if d < 0 && antes != 0 { colocar_enlaces(mut s, [s.elegido], antes, mut cmds) } else if d > 0 && despues >= 0 { colocar_enlaces(mut s, [s.elegido], despues, mut cmds) }
+            mostrar(mut s, s.elegido)
+        }
+        .MoverColeccion(id, madre, antes) => mover_coleccion(mut s, id, madre, antes, mut cmds)
+        .RenombrarColeccion(id, nombre) => { let _ = cambiar(mut s, mut cmds, try library.rename_collection(id, nombre)) }
+        .FusionarColeccion(id, en) => if cambiar(mut s, mut cmds, try library.merge_collections([id], en, ahora())) {
+            if s.alcance is .Collection(c) { if c == id { s.alcance = .Collection(en); recargar(mut s) } }
+            avisar(mut s, "Fusionada con «${nombre_coleccion(en, s.colecciones)}»", mut cmds)
+        }
+        .PlegarTodas(si) => if cambiar(mut s, mut cmds, try library.set_all_expanded(si)) { s.nav_rodada = std.f32.clamp(s.nav_rodada, 0.0, fondo_nav(s)); avisar(mut s, if si { "Colecciones desplegadas" } else { "Colecciones plegadas" }, mut cmds) }
+        .RenombrarEtiqueta(e, nombre) | .FusionarEtiqueta(e, nombre) => if cambiar(mut s, mut cmds, try library.rename_tag(e, nombre)) {
+            // Si se estaba viendo, se sigue viendo con su nombre nuevo.
+            if s.alcance is .Tag(x) { if x == e { s.alcance = .Tag(library.tag_name(nombre)); relistar(mut s) } }
+            avisar(mut s, "«$e» es ahora «${library.tag_name(nombre)}»", mut cmds)
+        }
+        .BorrarEtiqueta(e) => if cambiar(mut s, mut cmds, try library.delete_tag(e)) {
+            if s.alcance is .Tag(x) { if x == e { s.alcance = .All; relistar(mut s) } }
+            avisar(mut s, "Etiqueta «$e» borrada. Sus enlaces siguen aquí", mut cmds)
+        }
+        .AbrirMenu(de, x, y) => { s.arrastre = .None; abrir_menu(mut s, de, x, y, false, ahora()); cmds.focus(ui.Id.none()) }
+        .MenuTeclado(de) => { let (x, y) = donde_esta(s, de); abrir_menu(mut s, de, x, y, true, ahora()); cmds.focus(foco_menu(s)) }
+        .MenuDeAhora => cmds.send(.MenuTeclado(sujeto_de_ahora(s)))
+        .CerrarMenu => if std.mem.take(mut s.menu_ctx) is .Some(m) { cmds.focus(if m.teclado { foco_de(s, m.de) } else { ui.Id.none() }) }
+        .MoverMenu(d) => { mover_menu(mut s, d); cmds.focus(foco_menu(s)) }
+        .MenuEn(k) => if std.mem.take(mut s.menu_ctx) is .Some(m) { s.menu_ctx = .Some(Menu { cual: if k < m.filas.len() && m.filas[k].sirve() { k.to_i64() } else { -1 }, ..m }) }
+        .RodarMenu(dy) => rodar_menu(mut s, dy)
+        .TextoMenu(x) => if std.mem.take(mut s.menu_ctx) is .Some(m) { s.menu_ctx = .Some(Menu { texto: x.clone(), cual: 0, desde: 0, ..m }); llenar_menu(mut s, ahora()) }
+        .RefrescarMenu => { llenar_menu(mut s, ahora()); cmds.focus(foco_menu(s)) }
+        .VolverMenu => if s.menu_ctx is .Some(m) { if m.pagina != m.raiz { ir_a_pagina(mut s, .Principal, ahora()); cmds.focus(foco_menu(s)) } }
+        .EntrarSubmenu => if s.menu_ctx is .Some(m) { if m.cual >= 0 && m.filas[m.cual.to_u64()].va is .Some(_) { cmds.send(.EntrarMenu) } }
+        .EntrarMenu => if s.menu_ctx is .Some(m) { if m.cual >= 0 { cmds.send(.ElegirMenu(m.cual.to_u64())) } }
+        .ElegirMenu(k) => if s.menu_ctx is .Some(m) {
+            if k >= m.filas.len() || !m.filas[k].sirve() { return }
+            if m.filas[k].va is .Some(p) { ir_a_pagina(mut s, p, ahora()); cmds.focus(foco_menu(s)); return }
+            let ms = m.filas[k].ms.clone()
+            let sigue = m.filas[k].sigue
+            if !sigue { cmds.send(.CerrarMenu) }
+            for x in move ms { cmds.send(move x) }
+            if sigue { cmds.send(.RefrescarMenu) }
+        }
+        .Traen(que, x, y) => { if s.traen is .None { s.menu_ctx = .None; s.menu = false; s.ordenes = false }; s.traen = .Some(Traido { que, x, y }) }
+        .NoTraen => s.traen = .None
+        .Traido(cosas, x, y) => { s.traen = .None; guardar_traido(mut s, cosas, x, y, trabajos, mut cmds) }
+        .Borde => {
+            let (lista, nav) = rodar_al_borde(s)
+            if lista != 0.0 { s.desplazado = std.f32.clamp(s.desplazado + lista, 0.0, s.fondo(repartir(s))) }
+            if nav != 0.0 { s.nav_rodada = std.f32.clamp(s.nav_rodada + nav, 0.0, fondo_nav(s)) }
+        }
+        .VerAjustes => { s.ajustes = !s.ajustes; s.grabando = false; s.menu = false; s.menu_ctx = .None; cmds.focus(ui.Id.none()); if s.ajustes { mirar_atajo(mut s) } }
+        .GrabarAtajo(si) => { s.grabando = si; cmds.focus(id_grabador()) }
+        .TeclaAtajo(k, m) => if s.grabando {
+            if formar_atajo(k, m, macos.tecla_de_ahora()) is .Some(a) { s.grabando = false; poner_atajo_global(mut s, a, mut cmds) }
+        }
+        .EncenderAtajo(si) => { s.grabando = false; poner_atajo_global(mut s, if si { ATAJO_PRIMERO.clone() } else { SIN_ATAJO.clone() }, mut cmds) }
+        .MirarAtajo => mirar_atajo(mut s)
         .AvisoEscrito(x) => s.aviso_escrito = move x
         .PonerAviso => match leer_fecha(s.aviso_escrito, ahora() + s.desfase * 1000) {
-            .Some(local) => { s.aviso_escrito = ""; recordar_enlace(mut s, local, mut cmds) }
+            .Some(local) => { s.aviso_escrito = ""; recordar_enlace(mut s, s.elegido, local, mut cmds) }
             .None => avisar(mut s, "No entiendo esa fecha. Prueba con «31/12 18:30» o «mañana»", mut cmds)
         }
         .Leer(id) => { if id != 0 { s.suelto = library.get_localized(id, s.idioma) ?? .None }; s.sub_abierto = 0; s.leyendo = id; s.tramo = .None; if id != 0 { s.lateral = .Nada; traer_subrayados(mut s, id) } }
@@ -613,17 +792,24 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if cambiar(mut s, mut cmds, try library.tag_many([s.elegido], nuevas, [], ahora())) { s.etiqueta_nueva = "" }
         }
         .QuitarEtiqueta(e) => if s.elegido != 0 { let _ = cambiar(mut s, mut cmds, try library.tag_many([s.elegido], [], [e], ahora())) }
-        .VerColecciones => { s.eligiendo_coleccion = !s.eligiendo_coleccion; s.coleccion_nueva = "" }
+        .VerColecciones => if s.elegido != 0 { let e = s.elegido; elegir_destino(mut s, e, mut cmds) }
+        .Anclar(x, y, sube) => { s.ancla = Ancla { x, y, sube }; cmds.send(if sube { .VerDestinos } else { .VerColecciones }) }
+        .AjustesEn(x) => { s.ajustes_en = x; s.grabando = false }
+        .ModeloDesdeAjustes => { s.ajustes = false; if !s.viendo_modelos { cmds.send(.VerModelos) } else { s.lateral = .Agente } }
+        .SinMovimiento(si) => { s.sin_movimiento = si; ajustar("quieta", if si { "si" } else { "no" }) ?? (); s.quieto = si || macos.reducir_movimiento() }
+        .Rotular(x, teclas, en) => rotular(mut s, x, teclas, en, ahora(), mut cmds)
+        .QuitarRotulo(x) => if s.rotulo is .Some(r) { if r.texto == x { quitar_rotulo(mut s, ahora()) } }
+        .VerRotulo(id) => if std.mem.take(mut s.rotulo) is .Some(r) { s.rotulo = .Some(Rotulo { visto: r.visto || r.id == id, ..r }) }
         .ColeccionNueva(x) => s.coleccion_nueva = move x
         .CrearColeccion => if s.elegido != 0 && !s.coleccion_nueva.trim().is_empty() {
             match try library.ensure_collection(s.coleccion_nueva, 0) {
-                .Ok(c) => if cambiar(mut s, mut cmds, try library.move_to(s.elegido, c, ahora())) { s.eligiendo_coleccion = false; s.coleccion_nueva = "" }
+                .Ok(c) => if cambiar(mut s, mut cmds, try library.move_to(s.elegido, c, ahora())) { s.coleccion_nueva = "" }
                 .Err(_) => avisar(mut s, "No se ha podido crear la colección", mut cmds)
             }
         }
         .Plegar(id) => for c in s.colecciones { if c.id == id { let _ = cambiar(mut s, mut cmds, try library.set_expanded(id, !c.expanded)); break } }
         .BorrarColeccion(id) => if cambiar(mut s, mut cmds, try library.delete_collection(id)) { avisar(mut s, "Colección quitada. Sus enlaces están en la Bandeja", mut cmds) }
-        .Vaciar => s.vaciando = !s.vaciando && s.cuenta_papelera > 0
+        .Vaciar => { s.vaciando = !s.vaciando && s.cuenta_papelera > 0; cmds.focus(if s.vaciando { id_confirmar() } else { ui.Id.none() }) }
         .ConfirmarVaciar => {
             s.vaciando = false
             match try library.empty_trash() {
@@ -639,7 +825,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             }
             recargar(mut s)
         }
-        .Mover(c) => if s.elegido != 0 { let _ = cambiar(mut s, mut cmds, try library.move_to(s.elegido, c, ahora())); s.eligiendo_coleccion = false }
+        .Mover(c) => if s.elegido != 0 { let _ = cambiar(mut s, mut cmds, try library.move_to(s.elegido, c, ahora())) }
         .Tema(i) => { s.tema = i; ajustar("tema", "$i") ?? () }
         .Decidir(permitido) => if std.mem.take(mut s.pendiente) is .Some(llamada) {
             s.pensando = true
@@ -668,8 +854,8 @@ priv fn editar(mut s: Estado, mut cmds: ui.Cmds<Msg>, titulo: Option<str>, descr
 }
 
 /// Pone o, con 0, quita el recordatorio del enlace elegido. `local` va en hora de este Mac.
-priv fn recordar_enlace(mut s: Estado, local: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
-    let .Some(b) = s.fila(s.elegido) else { return }
+priv fn recordar_enlace(mut s: Estado, id: i64, local: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let .Some(b) = s.fila(id) else { return }
     let clave = "enlace-${b.id}"
     if local == 0 {
         macos.quitar_aviso(clave)
@@ -683,17 +869,53 @@ priv fn recordar_enlace(mut s: Estado, local: i64, mut cmds: ui.Cmds<Msg>) needs
     avisar(mut s, "Te avisaré ${decir_fecha(local, ahora() + s.desfase * 1000)}", mut cmds)
 }
 
+/// A qué colección mover: el mismo buscador del menú contextual, pegado a su botón.
+priv fn elegir_destino(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    let Ancla { x, y, sube } = s.ancla
+    s.ancla = Ancla {}
+    let (px, py) = if x == 0.0 { donde_esta(s, .Enlace(id)) } else { (x, y) }
+    abrir_menu(mut s, .Enlace(id), px, py, false, ahora())
+    if std.mem.take(mut s.menu_ctx) is .Some(m) { s.menu_ctx = .Some(Menu { raiz: .Mover, sube, ..m }) }
+    ir_a_pagina(mut s, .Mover, ahora())
+    cmds.focus(foco_menu(s))
+}
+
+/// La miniapp lo lee de los ajustes y contesta en ellos: aquí solo se escribe y, al poco, se mira qué ha dicho.
+priv fn poner_atajo_global(mut s: Estado, a: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    s.atajo = a.clone()
+    s.atajo_estado = ""
+    ajustar("atajo", a) ?? ()
+    ajustar("atajo_estado", "") ?? ()
+    cmds.after(std.time.millis(1500), .MirarAtajo)
+}
+
+priv fn mirar_atajo(mut s: Estado) needs { sql.Db, macos.Sys } {
+    s.atajo = ajuste("atajo") ?? ""
+    s.atajo_estado = if macos.esta_abierta("es.bloodmarq.barra") { ajuste("atajo_estado") ?? "" } else { "sin barra" }
+}
+
+/// Lleva una importación dentro de una colección, con sus carpetas debajo.
+pub fn meter_en(move r: exchange.Summary, dentro: Vec<str>) -> exchange.Summary {
+    if dentro.is_empty() { return move r }
+    for i in 0..r.items.len() {
+        let suya = r.items[i].folder.clone()
+        let todas = dentro.clone()
+        if !(suya.len() == 1 && (es_bandeja(suya[0]) || std.text.lower(suya[0]) == "unsorted")) { for x in suya { todas.push(x.clone()) } }
+        r.items[i].folder = todas
+    }
+    move r
+}
+
 priv fn poner_nota(mut s: Estado, n: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
     for i in 0..s.filas.len() { if s.filas[i].id == s.elegido { s.filas[i].note = n.clone() } }
     if s.suelto is .Some(b) { if b.id == s.elegido { s.suelto = .Some(library.Bookmark { note: n.clone(), ..b.clone() }) } }
     if (try library.set_note(s.elegido, n, ahora())) is .Err(_) { avisar(mut s, "No se ha podido guardar la nota", mut cmds) }
 }
 
-priv fn desmarcar(mut s: Estado) { s.marcados = []; s.eligiendo_destino = false; s.etiqueta_lote = "" }
+priv fn desmarcar(mut s: Estado) { s.marcados = []; s.etiqueta_lote = "" }
 
-/// Aplica algo a todos los marcados y dice a cuántos.
-priv fn lote(mut s: Estado, x: Lote, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
-    let ids = s.marcados.clone()
+/// Aplica algo a varios y dice a cuántos.
+priv fn lote(mut s: Estado, ids: Vec<i64>, x: Lote, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
     if ids.is_empty() { return }
     let cuantos = if ids.len() == 1 { "1 enlace" } else { "${cifra(ids.len().to_i64())} enlaces" }
     let t = ahora()
@@ -706,13 +928,15 @@ priv fn lote(mut s: Estado, x: Lote, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std
             if nuevas.is_empty() { return }
             (cambiar(mut s, mut cmds, try library.tag_many(ids, nuevas, [], t)), "$cuantos con ${std.text.join(nuevas, ", ")}")
         }
+        .Poner(e) => (cambiar(mut s, mut cmds, try library.tag_many(ids, [e.clone()], [], t)), "$cuantos con $e")
+        .QuitarEtiqueta(e) => (cambiar(mut s, mut cmds, try library.tag_many(ids, [], [e.clone()], t)), "$cuantos sin $e")
         .Tirar => (cambiar(mut s, mut cmds, try library.trash_many(ids, t)), "$cuantos en la papelera")
         .Restaurar => (cambiar(mut s, mut cmds, try library.restore_many(ids, t)), "$cuantos de vuelta")
     }
     if !hecho { return }
     avisar(mut s, dicho, mut cmds)
     // Etiquetar o mover suele ser el primero de varios cambios: la selección se queda. Tras tirarlos ya no están.
-    if x is .Tirar | .Restaurar { desmarcar(mut s) } else { s.etiqueta_lote = ""; s.eligiendo_destino = false }
+    if x is .Tirar | .Restaurar { desmarcar(mut s) } else { s.etiqueta_lote = "" }
 }
 
 priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
@@ -721,7 +945,6 @@ priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
     // Si aún no tiene ficha, la suya es la siguiente.
     ajustar("foco", "$id") ?? ()
     s.lateral = .Ficha
-    s.eligiendo_coleccion = false
     s.linea_nota = -1
     s.editando_titulo = false
     s.viendo_datos = false
@@ -737,7 +960,7 @@ priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
 priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
     match r {
         .Biblioteca | .Visitado(_) => s.novedades = true
-        .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None }
+        .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
         .Laminas => { reintentar(mut s); s.lectura_de = 0; s.novedades = true }
         .Hecho(t) => decir(mut s, .Accion, t)
         .Nota(t) => avisar(mut s, t, mut cmds)

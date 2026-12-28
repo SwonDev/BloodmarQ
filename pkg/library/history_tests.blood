@@ -96,3 +96,105 @@ test "deshacer un guardado lo lleva a la papelera" {
         assert count(.All)? == 1
     }
 }
+
+priv fn orden_manual() -> Vec<i64> needs { sql.Db } fails { sql.Error } { [b.id for b in list_sorted(.All, "", .Manual, true, 100, 0)?] }
+
+test "el orden manual de varios enlaces se deshace y se rehace" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        prepare_history()?
+        let ids: Vec<i64> = []
+        for i in 0..6i64 { ids.push(add(NewBookmark { url: "https://a.example/$i" }, 600 - i)?.0) }
+        assert orden_manual()? == ids
+        // Dos que no iban seguidos pasan juntos al principio.
+        let antes = photo_order([ids[2], ids[4]])?
+        reorder_many([ids[2], ids[4]], ids[0])?
+        let queda: Vec<i64> = [ids[2], ids[4], ids[0], ids[1], ids[3], ids[5]]
+        assert orden_manual()? == queda
+        assert record("Colocar 2 enlaces", antes, 0, "", 700)?
+        let _ = undo(800)?
+        assert orden_manual()? == ids
+        let _ = redo(900)?
+        assert orden_manual()? == queda
+        // Al final, y seguidos: el deshacer los devuelve pegados.
+        let otra = photo_order([ids[2], ids[4]])?
+        reorder_many([ids[2], ids[4]], 0)?
+        assert orden_manual()? == [ids[0], ids[1], ids[3], ids[5], ids[2], ids[4]]
+        let _ = record("Colocar 2 enlaces", otra, 0, "", 1000)?
+        let _ = undo(1100)?
+        assert orden_manual()? == queda
+        // Delante de sí mismo no cambia nada.
+        let nada = photo_order([ids[2]])?
+        reorder_many([ids[2]], ids[2])?
+        assert !record("Colocar", nada, 0, "", 1200)?
+    }
+}
+
+test "deshacer el orden respeta lo recolocado después" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        prepare_history()?
+        let ids: Vec<i64> = []
+        for i in 0..4i64 { ids.push(add(NewBookmark { url: "https://a.example/$i" }, 600 - i)?.0) }
+        let antes = photo_order([ids[3]])?
+        reorder(ids[3], ids[0])?
+        let _ = record("Colocar 1 enlace", antes, 0, "", 700)?
+        reorder(ids[3], ids[2])?
+        let .Some(d) = undo(800)? else { assert false; return }
+        assert d.skipped == 1 && orden_manual()? == [ids[0], ids[1], ids[3], ids[2]]
+    }
+}
+
+test "plegar todas se deshace, y deshacer un nombre no despliega la colección" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        prepare_history()?
+        let a = ensure_collection("A", 0)?
+        let b = ensure_collection("B", 0)?
+        set_expanded(b, false)?
+        let antes = photo_folds()?
+        set_all_expanded(false)?
+        assert record("Plegar", antes, 0, "", 100)?
+        let _ = undo(200)?
+        assert collections()?.any({ c => c.id == a && c.expanded }) && collections()?.any({ c => c.id == b && !c.expanded })
+        let nombre = photo([])?
+        rename_collection(b, "Be")?
+        let _ = record("Nombre", nombre, 0, "", 300)?
+        let _ = undo(400)?
+        assert collections()?.any({ c => c.id == b && c.name == "B" && !c.expanded })
+    }
+}
+
+test "guardar varios se deshace de una vez y no tira los que ya estaban" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        prepare_history()?
+        let c = ensure_collection("Cocina", 0)?
+        let (viejo, _) = add(NewBookmark { url: "https://a.example/viejo" }, 100)?
+        assert id_of("https://a.example/viejo/")? is .Some(x) && x == viejo
+        let antes = photo([viejo])?
+        move_to(viejo, c, 200)?
+        let (nuevo, _) = add(NewBookmark { url: "https://a.example/nuevo", collection: c }, 200)?
+        assert record_many("Guardar 2 enlaces", antes, [nuevo], 0, 200)?
+        let _ = undo(300)?
+        assert count(.Collection(c))? == 0 && count(.Inbox)? == 1 && count(.Trash)? == 1
+    }
+}
+
+test "renombrar, fusionar y borrar una etiqueta se deshacen" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        prepare_history()?
+        let (a, _) = add(NewBookmark { url: "https://a.example/1", tags: ["rojo", "azul"] }, 100)?
+        let (b, _) = add(NewBookmark { url: "https://a.example/2", tags: ["rojo"] }, 100)?
+        assert tags_in([a, b])?.any({ t => t.name == "rojo" && t.count == 2 }) && tag_name(" #Rojo ") == "rojo"
+        for paso in 0..3u64 {
+            let antes = photo(ids_with_tag("rojo")?)?
+            if paso == 0 { rename_tag("rojo", "granate")? } else if paso == 1 { merge_tags(["rojo"], "azul")? } else { delete_tag("rojo")? }
+            assert ids_with_tag("rojo")?.is_empty()
+            let _ = record("Etiqueta", antes, 0, "", 200)?
+            let _ = undo(300)?
+            assert tags_of(a)? == ["azul", "rojo"] && tags_of(b)? == ["rojo"] && list(.All, "rojo", 10, 0)?.len() == 2
+        }
+    }
+}

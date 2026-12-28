@@ -6,4 +6,6 @@ V=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
 [ -x .tools/blood/bin/blood ] && [ -d ".tools/blood/toolchains/v$V" ] && { echo "Blood $V ya está"; exit 0; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 curl -sfL -o "$T/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$V/tools/install/install.sh"
+# Solo se ejecuta si es el que se revisó. Al cambiar de versión hay que poner aquí su suma.
+[ "$(shasum -a 256 "$T/install.sh" | cut -c1-64)" = 274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3 ] || { echo "El instalador de Blood $V no es el esperado" >&2; exit 1; }
 sh "$T/install.sh" --version "$V" --root "$PWD/.tools/blood"

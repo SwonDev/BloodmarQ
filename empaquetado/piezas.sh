@@ -1,26 +1,37 @@
 #!/bin/sh
-# Trae a .tools/motor la última versión de lo que mueve al asistente: omp, Splash y llama.cpp. Solo se queda lo que cuadra con la suma que publica
-# cada proyecto.  Uso: empaquetado/piezas.sh
+# Trae a .tools/motor lo que mueve al asistente: omp, Splash y llama.cpp, en la versión y con la suma que dice empaquetado/piezas.lock.
+# Uso: empaquetado/piezas.sh             lo que dice el .lock
+#      empaquetado/piezas.sh actualizar  apunta en el .lock lo último de cada proyecto, para revisarlo antes de guardarlo
 set -eu
-cd "$(dirname "$0")/.."; M=.tools/motor; mkdir -p $M
-ultima() { u=$(curl -sIL -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest"); echo "${u##*/}"; }
-# pieza repo versión archivo destino
-pieza() {
-  suma=$(curl -sfL "https://github.com/$1/releases/expanded_assets/$2" | grep -o "/$3\"\|sha256:[0-9a-f]*" | grep -A1 "/$3" | sed -n 's/sha256://p' | head -1)
-  [ ${#suma} = 64 ] || { echo "sin suma publicada: $3" >&2; exit 1; }
-  curl -sfL --retry 5 -o "$4" "https://github.com/$1/releases/download/$2/$3"
-  [ "$(shasum -a 256 "$4" | cut -c1-64)" = "$suma" ] || { echo "la suma no cuadra: $3" >&2; rm -f "$4"; exit 1; }
-}
-puesta() { [ "$(cat "$M/$1.version" 2>/dev/null)" = "$2" ] && [ -e "$M/$1" ]; }
+cd "$(dirname "$0")/.."; M=.tools/motor; L=empaquetado/piezas.lock; mkdir -p $M
 
-v=$(ultima can1357/oh-my-pi)
-puesta omp "$v" || { pieza can1357/oh-my-pi "$v" omp-darwin-arm64 $M/omp.nuevo; chmod 755 $M/omp.nuevo; $M/omp.nuevo --version >/dev/null; mv $M/omp.nuevo $M/omp; echo "$v" > $M/omp.version; }
+if [ "${1:-}" = actualizar ]; then
+  ultima() { u=$(curl -sIL -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest"); echo "${u##*/}"; }
+  # pieza repo versión archivo
+  apunta() {
+    suma=$(curl -sfL "https://github.com/$2/releases/expanded_assets/$3" | grep -o "/$4\"\|sha256:[0-9a-f]*" | grep -A1 "/$4" | sed -n 's/sha256://p' | head -1)
+    [ ${#suma} = 64 ] || { echo "sin suma publicada: $4" >&2; exit 1; }
+    echo "$1 $2 $3 $4 $suma"
+  }
+  v=$(ultima can1357/oh-my-pi); apunta omp can1357/oh-my-pi "$v" omp-darwin-arm64 > $L.nuevo
+  v=$(ultima incoai/splash); apunta splash incoai/splash "$v" "splash-$v-arm64-macos26.tar.gz" >> $L.nuevo
+  # La estable de llama.cpp apunta a la compilación que le corresponde.
+  e=$(ultima ggml-org/llama.cpp); v=$(curl -sfL "https://github.com/ggml-org/llama.cpp/releases/download/$e/nightly-tag.txt" || echo "$e")
+  apunta llama ggml-org/llama.cpp "$v" "llama-$v-bin-macos-arm64.tar.gz" >> $L.nuevo
+  mv $L.nuevo $L; cat $L; exit
+fi
 
-[ -s $M/omp.LICENSE ] || curl -sfL -o $M/omp.LICENSE "https://raw.githubusercontent.com/can1357/oh-my-pi/$v/LICENSE"
-
-v=$(ultima incoai/splash)
-puesta splash "$v" || { pieza incoai/splash "$v" "splash-$v-arm64-macos26.tar.gz" $M/splash.tgz; rm -rf $M/splash; tar xzf $M/splash.tgz -C $M; mv "$M/splash-$v-arm64-macos26" $M/splash; $M/splash/python/bin/python3 --version >/dev/null; rm $M/splash.tgz; echo "$v" > $M/splash.version; }
-
-e=$(ultima ggml-org/llama.cpp); v=$(curl -sfL "https://github.com/ggml-org/llama.cpp/releases/download/$e/nightly-tag.txt" || echo "$e")
-puesta llama "$v" || { pieza ggml-org/llama.cpp "$v" "llama-$v-bin-macos-arm64.tar.gz" $M/llama.tgz; rm -rf $M/llama; tar xzf $M/llama.tgz -C $M; mv "$M/llama-$v" $M/llama; $M/llama/llama-server --version >/dev/null 2>&1; rm $M/llama.tgz; echo "$v" > $M/llama.version; }
-head -1 $M/*.version
+while read -r pieza repo v archivo suma; do
+  [ "$(cat "$M/$pieza.version" 2>/dev/null)" = "$v" ] && [ -e "$M/$pieza" ] && continue
+  T="$M/$pieza.bajando"
+  curl -sfL --retry 5 -o "$T" "https://github.com/$repo/releases/download/$v/$archivo"
+  [ "$(shasum -a 256 "$T" | cut -c1-64)" = "$suma" ] || { echo "la suma no cuadra: $archivo" >&2; rm -f "$T"; exit 1; }
+  rm -rf "${M:?}/$pieza"
+  case $pieza in
+    omp) chmod 755 "$T"; mv "$T" $M/omp; $M/omp --version >/dev/null; curl -sfL -o $M/omp.LICENSE "https://raw.githubusercontent.com/$repo/$v/LICENSE" ;;
+    *) tar xzf "$T" -C $M; rm "$T"
+       case $pieza in splash) mv "$M/splash-$v-arm64-macos26" $M/splash ;; llama) mv "$M/llama-$v" $M/llama ;; esac ;;
+  esac
+  echo "$v" > "$M/$pieza.version"
+done < $L
+cut -d' ' -f1,3 $L

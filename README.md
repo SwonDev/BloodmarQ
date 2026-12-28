@@ -21,6 +21,8 @@
 </tr>
 </table>
 
+<p align="center"><img src="arte/cifras.gif" width="88%" alt="BloodmarQ pesa 23 MB (Raindrop, 279), usa 98 MB de memoria (Raindrop, 136) y abre en 0,25 s (Raindrop, 0,45)"><br><sub>Diciembre de 2026, mismo Mac, apps recién instaladas y vacías. Raindrop 5.8.7 · Readwise Reader 0.1.3855 · Obsidian 1.16.2. El motor de IA son 710 MB más.</sub></p>
+
 <p align="center"><img src="arte/asistente.gif" width="49%" alt=""> <img src="arte/buscar.gif" width="49%" alt=""></p>
 <p align="center"><img src="arte/sangres.gif" width="72%" alt=""></p>
 <p align="center"><img src="arte/iconos.png" width="88%" alt=""></p>

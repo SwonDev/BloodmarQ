@@ -35,6 +35,10 @@ cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Cont
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
   mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign - --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
   tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$L/ligera" BloodmarQ.app
+  # Firmada con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
+  (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
+  /usr/bin/openssl dgst -sha256 -sign "$L/clave" -out "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"; rm "$L/clave"
+  /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"
 }
 codesign --sign - --force "$A"; codesign --verify --deep "$A"
 [ "${1:-}" != publicar ] || {

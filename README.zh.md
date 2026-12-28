@@ -21,6 +21,8 @@
 </tr>
 </table>
 
+<p align="center"><img src="arte/cifras.gif" width="88%" alt="BloodmarQ 体积 23 MB（Raindrop 279），内存 98 MB（Raindrop 136），0.25 秒打开（Raindrop 0.45）"><br><sub>2026 年 12 月，同一台 Mac，均为全新安装的空应用。Raindrop 5.8.7 · Readwise Reader 0.1.3855 · Obsidian 1.16.2。AI 引擎另占 710 MB。</sub></p>
+
 <p align="center"><img src="arte/asistente.gif" width="49%" alt=""> <img src="arte/buscar.gif" width="49%" alt=""></p>
 <p align="center"><img src="arte/sangres.gif" width="72%" alt=""></p>
 <p align="center"><img src="arte/iconos.png" width="88%" alt=""></p>

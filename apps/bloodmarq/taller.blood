@@ -81,7 +81,11 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
         match trabajos.recv() catch { _ => return } {
             // Al volver a la ventana se mira otra vez si queda algo atrasado.
             .Despertar => {}
-            .Visitar { id, url } => { let _ = visitar_y_guardar(imagenes, id, url, true, canal) }
+            .Visitar { id, url } => {
+                // Está apuntada también para los hilos de las visitas: que no la repitan a la vez.
+                let _ = sql"UPDATE visitas SET despues = ${ahora() + 120_000} WHERE id = $id".exec() ?? 0
+                let _ = visitar_y_guardar(imagenes, id, url, true, canal)
+            }
             .LeerImportacion(ruta) => { let _ = canal.try_send(leer_importacion(ruta)) }
             .Importar(r) => { let _ = canal.try_send(.Haz([.Terminado(contar_importados(importar(r, ahora(), canal)), false)])) }
             .Varios { titulo, dicho, ids, x } => {
@@ -179,6 +183,9 @@ pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: s
     let traido: Option<library.Bookmark> = if es_tuit(url) { library.get(id) ?? .None } else { .None }
     let pagina = if traido is .Some(b) && b.source == "x" { Pagina { url: url.clone(), titulo: b.title.clone(), descripcion: b.description.clone(), portada: b.cover.clone(), texto: b.description.clone() } } else { visitar(url) catch { f => {
         if !(f is .SinConexion) { visita_fallida(id, ahora()) ?? () }
+        // Muchos sitios solo contestan a un navegador, y de otros se sabe dónde está la imagen sin entrar.
+        let merece = match f { .Privada | .SinConexion => false, .Estado(n) => n != 404 && n != 410, .Red(_) => true }
+        if merece { let _ = poner_portada(imagenes, id, url, Pagina { url: url.clone() }, avisa, canal) }
         if avisa { let _ = canal.try_send(.Nota(f.texto())) }
         return !(f is .SinConexion)
     } } }
@@ -187,7 +194,8 @@ pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: s
     let titulo = if !previo.title.is_empty() { previo.title.clone() } else if pagina.titulo.is_empty() { if extension_de(url).is_empty() { url.clone() } else { "" } } else { pagina.titulo.clone() }
     let descripcion = if previo.description.is_empty() { pagina.descripcion.clone() } else { previo.description.clone() }
     if pagina.portada.is_empty() { pagina.portada = previo.cover.clone() }
-    let (texto, clase) = guardar_lectura(imagenes, id, pagina)
+    let (texto, clase, dentro) = guardar_lectura(imagenes, id, pagina)
+    for d in dentro { if !pagina.otras.contains(d) { pagina.otras.push(d.clone()) } }
     // `avisa` es que lo ha pedido la persona: entonces se vuelve a probar con lo que no se pudo transcribir.
     if !es_tuit(url) && (clase == "video" || clase == "audio" || medios_de(pagina.url, pagina.fuente).algo()) { apuntar_habla(id, avisa) ?? () }
     if !texto.is_empty() { pagina.texto = texto }
@@ -196,18 +204,49 @@ pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: s
     library.set_published(id, pagina.publicado) ?? ()
     visita_hecha(id) ?? ()
     let _ = canal.try_send(.Biblioteca)
-    if !pagina.portada.is_empty() {
-        let (w, h) = guardar_portada(pagina.portada, archivo_portada(imagenes, id)) ?? (0, 0)
-        anotar_portada(id, w, h) ?? ()
-        // Con la misma portada no hay nada nuevo que leer.
-        if w > 0 && (pagina.portada != previo.cover || !(library.has_media_text(id) ?? false)) { apuntar_mirada(id) ?? () }
-    } else if clase == "document" && !(library.has_media_text(id) ?? false) { apuntar_mirada(id) ?? () }
+    macos.despertar()
+    let buscada = medida_portada(id) is .Some(_)
+    let puesta = poner_portada(imagenes, id, url, pagina, avisa, canal)
+    // Con la misma portada no hay nada nuevo que leer. De un documento se lee el documento.
+    if (puesta && pagina.portada != previo.cover) || ((puesta || clase == "document") && !(library.has_media_text(id) ?? false)) { apuntar_mirada(id) ?? () }
     if archivo_sitio(imagenes, library.site_of(url)) is .Some(a) { if !(std.sys.Fs.exists(a) ?? false) { let _ = guardar_icono(pagina, library.site_of(url), a) } }
     let _ = canal.try_send(.Laminas)
-    // Lo importado ya trae su orden; lo demás espera a que el modelo lo coloque.
-    if previo.source != "importado" && previo.collection == 0 { apuntar_orden(id) ?? () }
+    // Lo importado ya trae su orden; lo demás espera a que el modelo lo coloque, una sola vez.
+    if previo.source != "importado" && previo.collection == 0 && (avisa || !buscada) { apuntar_orden(id) ?? () }
     let _ = canal.try_send(.Visitado(id))
     true
+}
+
+/// Busca la mejor imagen que ofrezca el enlace y, si no hay ninguna que valga, pide una foto de la página. Lo que ya se enseñaba no se pierde.
+/// Dice si ha puesto una nueva.
+priv fn poner_portada(imagenes: str, id: i64, url: str, p: Pagina, avisa: bool, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let habia = medida_portada(id)
+    let tuit = es_tuit(url)
+    let urls = candidatas(url, p)
+    let repetidas: Vec<str> = if tuit { [] } else { [u.clone() for u in urls if (sql"SELECT count(*) FROM bookmarks WHERE site = ${library.site_of(url)} AND cover = $u AND id <> $id AND deleted_ms = 0".scalar<i64>() ?? 0) > 1] }
+    let puesta = if habia is .Some((w, _)) { w > 0 } else { false }
+    let nueva = false
+    let hecha = guardar_portada(urls, repetidas, archivo_portada(imagenes, id), puesta)
+    if hecha is .Some(x) && (x.buena || tuit) {
+        anotar_portada(id, x.w, x.h) ?? ()
+        quitar_retrato(id) ?? ()
+        nueva = true
+    } else {
+        let (w, h): (u64, u64) = if hecha is .Some(x) { (x.w, x.h) } else { (0, 0) }
+        if !(habia is .Some(_)) { anotar_portada(id, 0, 0) ?? () }
+        // De un tuit sin imagen ya se enseña lo que dice, y una portada digna no se cambia por una foto porque hoy la suya no haya llegado.
+        let digna = if habia is .Some((a, b)) { a * b >= 45_000 && repetidas.is_empty() } else { false }
+        if !tuit && !digna { apuntar_retrato(id, w, h, avisa) ?? () }
+    }
+    let _ = canal.try_send(.Portada(id))
+    macos.despertar()
+    nueva
+}
+
+/// Lo que mide la portada anotada; nada si aún no se ha buscado.
+priv fn medida_portada(id: i64) -> Option<(i64, i64)> needs { sql.Db } {
+    let m = (sql"SELECT id, w, h FROM portadas WHERE id = $id".query_opt<Medida>() ?? .None) ?? return .None
+    .Some((m.w, m.h))
 }
 
 layer SinHerramientas: agent.Toolbox {

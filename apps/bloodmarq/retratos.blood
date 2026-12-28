@@ -1,0 +1,170 @@
+/// Las portadas de los enlaces que no traen imagen, o solo un logotipo: una foto de la propia página. Se hacen de una en una, detrás y sin
+/// prisa; quedan apuntadas en la biblioteca hasta conseguirlas. WebKit solo se toca desde el hilo de la ventana; lo demás va en el suyo.
+namespace bloodmarq
+
+/// Una página que retratar, ya comprobada.
+pub struct Pose { pub url: str, pub sitio: str }
+
+pub enum Revelado { Foto { foto: macos.Foto, url: str, titulo: str }, Salto(str), Estado(i64), Reservada, Fallo }
+
+/// La foto en marcha. Solo la toca el hilo de la ventana.
+pub struct Estudio { pub actual: Option<macos.Retrato> = .None, pub empezada: i64 = 0, pub disparada: bool = false, pub estado: i64 = 200, pub titulo: str = "" }
+
+priv const PLAZO_RETRATO: i64 = 15_000
+/// Lo que se espera tras cada fallo; después del último se deja.
+priv const ESPERAS: [i64; 4] = [600_000, 7_200_000, 86_400_000, 604_800_000]
+
+pub fn retratos_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS retratos(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, caidas INTEGER NOT NULL DEFAULT 0, w INTEGER NOT NULL DEFAULT 0, h INTEGER NOT NULL DEFAULT 0);")?
+}
+
+/// Los que se quedaron sin una portada digna antes de saber hacer fotos se visitan de nuevo. Una sola vez.
+pub fn repasar_portadas() needs { sql.Db } fails { sql.Error } {
+    if ajuste("retratos_repaso")? == "si" { return }
+    let _ = sql"INSERT INTO visitas(id) SELECT b.id FROM bookmarks b LEFT JOIN portadas p ON p.id = b.id WHERE b.deleted_ms = 0 AND b.url LIKE 'http%' AND NOT (b.site = 'x.com' AND b.url LIKE '%/status/%') AND (COALESCE(p.w * p.h, 0) < 45000 OR (b.cover <> '' AND (b.site, b.cover) IN (SELECT site, cover FROM bookmarks WHERE deleted_ms = 0 GROUP BY site, cover HAVING count(DISTINCT url) > 2))) ON CONFLICT(id) DO NOTHING".exec()?
+    ajustar("retratos_repaso", "si")?
+}
+
+/// Pide la foto de un enlace. `w` por `h` es lo que mide la imagen floja que hay guardada, por si al final no se consigue nada mejor.
+/// Si ya estaba pedida sigue con sus plazos, salvo que `de_nuevo` lo pida la persona.
+pub fn apuntar_retrato(id: i64, w: u64, h: u64, de_nuevo: bool) needs { sql.Db } fails { sql.Error } {
+    if de_nuevo { quitar_retrato(id)? }
+    let _ = sql"INSERT INTO retratos(id, w, h) VALUES($id, ${w.to_i64()}, ${h.to_i64()}) ON CONFLICT(id) DO UPDATE SET w = excluded.w, h = excluded.h".exec()?
+}
+
+pub fn quitar_retrato(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM retratos WHERE id = $id".exec()? }
+
+@derive(sql.Row)
+pub struct PorRetratar { pub id: i64, pub url: str, pub intentos: i64, pub w: i64, pub h: i64, pub reciente: i64 }
+
+/// El siguiente, primero lo recién guardado. Cuenta como caída hasta que se acaba: a la tercera vez que la app cae con él, se deja.
+pub fn tomar_retrato(ahora_ms: i64) -> Option<PorRetratar> needs { sql.Db } fails { sql.Error } {
+    let p = sql"SELECT b.id AS id, b.url AS url, r.intentos AS intentos, r.w AS w, r.h AS h, CASE WHEN r.intentos = 0 AND b.created_ms > ${ahora_ms - 600_000} THEN 1 ELSE 0 END AS reciente FROM retratos r JOIN bookmarks b ON b.id = r.id WHERE b.deleted_ms = 0 AND r.despues <= $ahora_ms AND r.caidas < 3 AND r.intentos <= ${ESPERAS.len().to_i64()} ORDER BY r.intentos, b.created_ms DESC, b.id DESC LIMIT 1".query_opt<PorRetratar>()? ?? return .None
+    let _ = sql"UPDATE retratos SET caidas = caidas + 1 WHERE id = ${p.id}".exec()?
+    .Some(p)
+}
+
+/// Se probará más tarde, cada vez con más calma. `nunca` es para lo que no va a cambiar: una página que ya no existe o que pide entrar.
+pub fn retrato_fallido(p: PorRetratar, nunca: bool, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let n = if nunca { ESPERAS.len().to_i64() } else { p.intentos }
+    let espera = ESPERAS[std.num.min<u64>(n.to_u64(), ESPERAS.len() - 1)]
+    let _ = sql"UPDATE retratos SET intentos = ${n + 1}, despues = ${ahora_ms + espera}, caidas = 0 WHERE id = ${p.id}".exec()?
+    // Mientras tanto, más vale la imagen floja que ninguna.
+    if p.w > 0 { anotar_portada(p.id, p.w.to_u64(), p.h.to_u64())? }
+}
+
+/// Direcciones que son una llave —de un solo uso, firmadas o de una cuenta—: abrirlas en un navegador podría gastarlas o enseñar algo privado.
+pub fn es_reservado(url: str) -> bool {
+    let u = std.text.lower(url)
+    let sitio = library.site_of(url)
+    for s in ["mail.google.com", "docs.google.com", "drive.google.com", "calendar.google.com", "accounts.google.com", "onetimesecret.com", "privnote.com", "we.tl", "wetransfer.com", "dropbox.com", "onedrive.live.com", "1drv.ms", "sharepoint.com", "paypal.com", "zoom.us", "meet.google.com", "teams.microsoft.com"] { if sitio == s || sitio.ends_with(".$s") { return true } }
+    let ruta = ruta_de(u)
+    for t in ruta.split("/") {
+        if ["login", "logout", "signin", "signout", "oauth", "oauth2", "sso", "checkout", "reset-password", "password-reset", "password_reset", "verify", "verify-email", "confirm", "confirmation", "invite", "invitation", "invitations", "unsubscribe", "magic", "magic-link", "activate", "activation", "wp-admin"].any({ x => x == t }) { return true }
+    }
+    // Lo que va tras la interrogación o la almohadilla.
+    let i = (u.find("://") ?? 0) + 3 + servidor(u).len() + ruta.len()
+    if i >= u.len() { return false }
+    let cola = u[i..u.len()].clone()
+    let datos = cola.replace("?", "&").replace("#", "&").replace(";", "&").clone()
+    for par in datos.split("&") {
+        let igual = par.find("=") ?? continue
+        let clave = par[0..igual].clone()
+        if igual + 1 == par.len() { continue }
+        if ["token", "key", "apikey", "api_key", "auth", "code", "sid", "session", "sessionid", "password", "pwd", "pass", "secret", "sig", "signature", "sign", "hash", "otp", "ticket", "nonce", "jwt", "state", "invite", "invitation", "email", "resourcekey", "expires", "authuser"].any({ x => x == clave }) || ["token", "signature", "credential", "secret", "password"].any({ x => clave.contains(x) }) { return true }
+    }
+    false
+}
+
+/// Va pidiendo fotos a la ventana y guardando lo que devuelve.
+pub fn retratar_siempre(imagenes: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    std.sys.Clock.sleep(std.time.seconds(3))
+    repasar_portadas() ?? ()
+    while true {
+        let p = (tomar_retrato(ahora()) ?? .None) ?? { std.sys.Clock.sleep(std.time.millis(1000)); continue }
+        let r = if es_reservado(p.url) { Revelado.Reservada } else { retratar(p.url, poses, reveladas) }
+        match r {
+            .Foto { foto, titulo, .. } => {
+                if guardar_retrato(imagenes, p, foto) {
+                    let _ = quitar_retrato(p.id) ?? ()
+                    // A veces el sitio solo se abre a un navegador de verdad: de la visita fallida se salva el título.
+                    if (library.get(p.id) ?? .None) is .Some(b) { if (b.title.is_empty() || b.title == b.url) && !titulo.is_empty() { library.edit(p.id, b.url, titulo, b.description, b.cover, ahora()) ?? (); apuntar_mirada(p.id) ?? (); let _ = canal.try_send(.Biblioteca) } }
+                } else { retrato_fallido(p, false, ahora()) ?? () }
+            }
+            .Reservada => retrato_fallido(p, true, ahora()) ?? ()
+            .Estado(n) => retrato_fallido(p, n == 404 || n == 410 || n == 415 || n == 401, ahora()) ?? ()
+            .Salto(_) => retrato_fallido(p, false, ahora()) ?? ()
+            .Fallo => if hay_conexion() { retrato_fallido(p, false, ahora()) ?? () } else { let _ = sql"UPDATE retratos SET caidas = 0 WHERE id = ${p.id}".exec() ?? 0; std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        }
+        let _ = canal.try_send(.Portada(p.id))
+        macos.despertar()
+        // Lo que se acaba de guardar corre prisa; lo atrasado no.
+        if p.reciente == 0 { std.sys.Clock.sleep(std.time.seconds(4)) }
+    }
+}
+
+/// La página puede llevar a otra: cada una se comprueba antes de cargarla, y la última otra vez antes de quedarse con la foto.
+priv fn retratar(url: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) -> Revelado needs { http.HostLookup, macos.Sys } {
+    let actual = url.clone()
+    for _ in 0..3u64 {
+        match donde_lleva(actual) { .Internet => {}, .Privado => return .Reservada, .SinResolver => return .Fallo }
+        if poses.try_send(Pose { url: actual.clone(), sitio: sitio_de_pose(actual) }) is .Err(_) { return .Fallo }
+        match reveladas.recv() catch { _ => return .Fallo } {
+            .Salto(u) => { if es_reservado(u) { return .Reservada }; actual = u.clone() }
+            .Foto { foto, url, titulo } => { if !(donde_lleva(url) is .Internet) { foto.tirar(); return .Reservada }; return .Foto { foto, url: url.clone(), titulo: titulo.clone() } }
+            .Estado(n) => return .Estado(n)
+            .Reservada => return .Reservada
+            .Fallo => return .Fallo
+        }
+    }
+    .Fallo
+}
+
+priv fn sitio_de_pose(url: str) -> str { let s = std.text.lower(servidor(url)); if s.starts_with("www.") { s[4..s.len()].clone() } else { s } }
+
+/// Falso si en la foto no se ve nada.
+priv fn guardar_retrato(imagenes: str, p: PorRetratar, foto: macos.Foto) -> bool needs { sql.Db, macos.Sys, std.sys.Fs } {
+    let (jpeg, i) = foto.guardar(960) ?? return false
+    if llaneza(i.rgba) > 0.985 { return false }
+    std.sys.Fs.write(archivo_portada(imagenes, p.id), jpeg) catch { _ => return false }
+    (try anotar_portada(p.id, i.w, i.h)) is .Ok(_)
+}
+
+/// En cada vuelta de la ventana: empieza la foto que toque, la dispara cuando la página dice que está y la entrega. Sin nada pendiente no hace nada.
+pub fn mover_estudio(mut e: Estudio, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) needs { std.sys.Clock, macos.Sys } {
+    if e.actual is .None {
+        if poses.len() == 0 || !macos.retratos_listos() { return }
+        let p = poses.try_recv() catch { _ => return }
+        e = Estudio { actual: macos.Retrato.nuevo(p.url, p.sitio), empezada: ahora() }
+        if e.actual is .None { let _ = reveladas.try_send(.Fallo) }
+        return
+    }
+    let .Some(w) = e.actual else { return }
+    let sale: Option<Revelado> = .None
+    if e.disparada {
+        if macos.revelar_foto() is .Some(f) { sale = .Some(if f is .Some(foto) { Revelado.Foto { foto, url: w.url(), titulo: e.titulo.clone() } } else { .Fallo }) }
+    } else {
+        for m in w.recoger() {
+            if !(sale is .None) || e.disparada { break }
+            if m.starts_with("LISTA\n") {
+                let q = std.json.decode<Vista_pagina>(m[6..m.len()]) catch { _ => Vista_pagina { clave: false, reto: true, titulo: "" } }
+                if e.estado >= 400 { sale = .Some(.Estado(e.estado)) } else if q.clave { sale = .Some(.Reservada) } else if q.reto { sale = .Some(.Fallo) } else { e.titulo = recortar(q.titulo, 300); e.disparada = true; w.disparar() }
+            }
+            else if m.starts_with("SALTO\n") { sale = .Some(.Salto(m[6..m.len()].clone())) }
+            else if m.starts_with("ESTADO\n") {
+                e.estado = std.num.parse_i64(m[7..m.len()]) ?? 0
+                if e.estado >= 400 && e.estado != 403 && e.estado != 429 && e.estado != 503 { sale = .Some(.Estado(e.estado)) }
+            }
+            else { sale = .Some(.Fallo) }
+        }
+    }
+    if sale is .None && ahora() - e.empezada > PLAZO_RETRATO { sale = .Some(.Fallo) }
+    if sale is .Some(x) {
+        w.cerrar()
+        e = Estudio {}
+        let _ = reveladas.try_send(x)
+    }
+}
+
+@derive(std.Json)
+priv struct Vista_pagina { clave: bool, reto: bool, titulo: str }

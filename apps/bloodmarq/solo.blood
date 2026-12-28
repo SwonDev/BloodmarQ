@@ -180,7 +180,10 @@ priv fn una_tanda(cfg: agent.Config, quedan: [SinOrden], cs: [library.Collection
 
 // Buscar por lo que significa
 
-priv const SENTIDO: str = "http://127.0.0.1:8737/v1/embeddings"
+/// Si este Mac ya tiene un servicio de EmbeddingGemma 2, se usa; si no, el que pone la app. Es el mismo modelo: lo que calcula uno vale para el otro.
+priv const SENTIDOS: [str; 2] = ["http://127.0.0.1:8737/v1/embeddings", "http://127.0.0.1:18798/v1/embeddings"]
+/// Tras este rato sin buscar ni quedar nada por entender, el modelo se cierra.
+priv const SIESTA: i64 = 120_000
 priv const LARGO: u64 = 256
 
 @derive(std.Json)
@@ -193,11 +196,15 @@ priv struct UnSentido { embedding: Vec<f64> }
 /// Cada texto, resumido en 256 números entre -127 y 127.
 fn sentidos(textos: [str]) -> Option<Vec<Vec<u8>>> needs { http.Client } {
     let cuerpo = std.json.encode(PideSentido { model: "embeddinggemma-2", input: [t.clone() for t in textos], dimensions: LARGO })
-    let r = http.Client.execute(http.ClientRequest.post(SENTIDO).with_json_body(cuerpo).with_timeout(http.ClientTimeout { total_ms: 30_000 })) catch { _ => return .None }
-    if r.status != 200 { return .None }
-    let d = std.json.decode<DaSentido>(r.text() ?? return .None) catch { _ => return .None }
-    if d.data.len() != textos.len() { return .None }
-    .Some([empaquetar(x.embedding) for x in d.data])
+    for sitio in SENTIDOS {
+        let r = http.Client.execute(http.ClientRequest.post(sitio).with_json_body(cuerpo.clone()).with_timeout(http.ClientTimeout { total_ms: 30_000 })) catch { _ => continue }
+        if r.status != 200 { continue }
+        let d = std.json.decode<DaSentido>(r.text() ?? continue) catch { _ => continue }
+        if d.data.len() != textos.len() { continue }
+        // Los primeros números ya son el resumen: hay servidores que los dan todos.
+        return .Some([empaquetar(x.embedding[0..std.num.min<u64>(LARGO, x.embedding.len())]) for x in d.data])
+    }
+    .None
 }
 
 pub fn empaquetar(v: [f64]) -> Vec<u8> {
@@ -221,14 +228,39 @@ priv struct PorEntender { id: i64, sello: i64, texto: str }
 @derive(sql.Row)
 priv struct Entendido { id: i64, v: Vec<u8> }
 
-pub fn entender_siempre(canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.Client } {
+priv fn sentido_pedido() -> i64 needs { sql.Db } { std.num.parse_i64(ajuste("sentido_pedido") ?? "0") ?? 0 }
+
+/// Entiende unos cuantos enlaces. Dice si quedaba alguno; nada si no hay modelo que conteste.
+priv fn entender_unos(reciente: bool) -> Option<bool> needs { sql.Db, http.Client } {
+    // Lo que ha cambiado se vuelve a entender cuando el modelo ya está despierto: no merece levantarlo por eso.
+    let faltan = sql"SELECT b.id AS id, b.updated_ms AS sello, b.title || char(10) || substr(b.description, 1, 500) || char(10) || substr(b.note, 1, 400) || char(10) || substr(b.body, 1, 700) || char(10) || coalesce((SELECT e.title || ' ' || e.summary || ' ' || e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS texto FROM bookmarks b LEFT JOIN vectores v ON v.id = b.id WHERE b.deleted_ms = 0 AND (b.title <> '' OR b.note <> '') AND (v.id IS NULL OR ($reciente AND v.sello < b.updated_ms)) ORDER BY b.id DESC LIMIT 24".query_as<PorEntender>() ?? []
+    if faltan.is_empty() { return .Some(false) }
+    let textos: Vec<str> = [f.texto.clone() for f in faltan]
+    let vs = sentidos(textos) ?? return .None
+    for i in 0..faltan.len() { let _ = sql"INSERT INTO vectores(id, sello, v) VALUES(${faltan[i].id}, ${faltan[i].sello}, ${vs[i]}) ON CONFLICT(id) DO UPDATE SET v = excluded.v, sello = excluded.sello".exec() ?? 0 }
+    .Some(true)
+}
+
+/// Mantiene entendida la biblioteca. Si el Mac no tiene quien lo haga, levanta el modelo de la app solo mientras quede algo o se esté buscando.
+pub fn entender_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, http.Client } {
     while true {
-        let faltan = sql"SELECT b.id AS id, b.updated_ms AS sello, b.title || char(10) || substr(b.description, 1, 500) || char(10) || substr(b.note, 1, 400) || char(10) || substr(b.body, 1, 700) || char(10) || coalesce((SELECT e.title || ' ' || e.summary || ' ' || e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS texto FROM bookmarks b LEFT JOIN vectores v ON v.id = b.id WHERE b.deleted_ms = 0 AND (b.title <> '' OR b.note <> '') AND v.id IS NULL ORDER BY b.id DESC LIMIT 24".query_as<PorEntender>() ?? []
-        if faltan.is_empty() { std.sys.Clock.sleep(std.time.seconds(8)); continue }
-        let textos: Vec<str> = [f.texto.clone() for f in faltan]
-        let .Some(vs) = sentidos(textos) else { std.sys.Clock.sleep(std.time.seconds(120)); continue }
-        for i in 0..faltan.len() { let _ = sql"INSERT INTO vectores(id, sello, v) VALUES(${faltan[i].id}, ${faltan[i].sello}, ${vs[i]}) ON CONFLICT(id) DO UPDATE SET v = excluded.v, sello = excluded.sello".exec() ?? 0 }
-        std.sys.Clock.sleep(std.time.millis(250))
+        let pedido = sentido_pedido()
+        let quedaba = entender_unos(ahora() - pedido < SIESTA)
+        if quedaba is .Some(true) { std.sys.Clock.sleep(std.time.millis(250)); continue }
+        if quedaba is .Some(false) && (ahora() - pedido >= SIESTA || sentidos(["hola"]) is .Some(_)) {
+            for _ in 0..12u64 { std.sys.Clock.sleep(std.time.millis(700)); if sentido_pedido() != pedido { break } }
+            continue
+        }
+        let .Some(hijo) = despertar_sentido(datos, canal) else { std.sys.Clock.sleep(std.time.seconds(120)); continue }
+        while true {
+            let reciente = ahora() - sentido_pedido() < SIESTA
+            match entender_unos(reciente) {
+                .Some(true) => std.sys.Clock.sleep(std.time.millis(250))
+                .Some(false) => if reciente { std.sys.Clock.sleep(std.time.seconds(5)) } else { break }
+                .None => break
+            }
+        }
+        std.sys.PipeChild.abort(move hijo)
     }
 }
 
@@ -248,9 +280,14 @@ pub fn parecidos_a(id: i64, cuantos: u64, idioma: str) -> Vec<library.Bookmark> 
 }
 
 /// Los enlaces que tratan de lo mismo que `consulta`, aunque no compartan ni una palabra.
-pub fn semejantes(consulta: str) -> Vec<i64> needs { sql.Db, http.Client } {
+pub fn semejantes(consulta: str) -> Vec<i64> needs { sql.Db, std.sys.Clock, http.Client } {
     // Así pide EmbeddingGemma que se le presente una búsqueda frente a los textos entre los que busca.
-    let vs = sentidos(["task: search result | query: $consulta"]) ?? return []
+    let pregunta = ["task: search result | query: $consulta"]
+    let respuesta = sentidos(pregunta)
+    ajustar("sentido_pedido", "${ahora()}") ?? ()
+    // Si estaba dormido, tarda un instante en despertar.
+    for _ in 0..12u64 { if respuesta is .None { std.sys.Clock.sleep(std.time.millis(400)); respuesta = sentidos(pregunta) } }
+    let vs = respuesta ?? return []
     let out: Vec<(i64, f64)> = []
     let suma: f64 = 0.0
     let n: f64 = 0.0
@@ -265,9 +302,11 @@ pub fn semejantes(consulta: str) -> Vec<i64> needs { sql.Db, http.Client } {
     if out.is_empty() { return [] }
     // Para este modelo dos textos cualesquiera ya se parecen algo: lo que cuenta es cuánto se separa cada uno del montón.
     let media = suma / n
-    // Medido con esta biblioteca: lo que sí trata del tema llega a 0,72 o más; lo que no, se queda por debajo de 0,69.
-    if out[0].1 < 0.705 || out[0].1 - media < 0.09 { return [] }
-    let corte = std.f64.max(0.67, media + (out[0].1 - media) * 0.55)
+    // Entre muchos enlaces siempre hay alguno que se parece por casualidad: el listón sube con cuántos hay. Medido con cincuenta (lo que está llega
+    // a 0,64 o más; lo que no, se queda en 0,61) y con tres mil cuatrocientos (0,72 y 0,69).
+    let liston = 0.575 + 0.0355 * std.f64.log10(n)
+    if out[0].1 < liston || out[0].1 - media < 0.075 { return [] }
+    let corte = std.f64.max(liston - 0.03, media + (out[0].1 - media) * 0.55)
     [id for (id, p) in out if p >= corte]
 }
 

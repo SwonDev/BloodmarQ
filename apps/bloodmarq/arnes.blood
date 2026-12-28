@@ -2,7 +2,7 @@
 /// compactación, los reintentos y las herramientas de sistema; `motor.blood` lo maneja igual que a omp, con el que comparte protocolo.
 ///
 /// Lo que pi-blood no trae lo pone una extensión nuestra, que no toca su código: las herramientas de BloodmarQ, la lectura de documentos, un
-/// tope para las órdenes que se cuelgan y los servidores MCP que la persona ya tenga puestos.
+/// tope para las órdenes que se cuelgan, una copia de cada archivo antes de cambiarlo y los servidores MCP que la persona ya tenga puestos.
 namespace bloodmarq
 
 /// Su configuración y sus conversaciones: ni lee ni toca la que haya de pi en el Mac.
@@ -34,6 +34,13 @@ priv fn servidores_mcp() -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
+/// Lo que hay que saber para conectarlos, tal como lo tiene escrito la persona.
+fn conexiones_mcp() -> str needs { std.sys.Fs, std.sys.Env } {
+    let c = std.json.Cursor.new(std.bytes.of_str(std.sys.Fs.read_text(servidores_mcp()) ?? ""))
+    let v = (c.get_field("mcpServers") ?? .None) ?? return "{}"
+    std.text.from_utf8_slice(v.raw() ?? return "{}") ?? "{}"
+}
+
 /// Si un archivo de configuración tiene algún servidor MCP que no sea el de BloodmarQ.
 pub fn hay_mcp(json: str) -> bool {
     let v = std.json.Value.parse(json) ?? return false
@@ -43,9 +50,42 @@ pub fn hay_mcp(json: str) -> bool {
 }
 
 /// La extensión entera: lo que cambia cada vez va delante, como datos.
-pub fn extension(defs: Vec<str>, libre: bool, mcp: str) -> str {
-    "const HERRAMIENTAS = [${std.text.join(defs, ",")}];\nconst LIBRE = $libre;\nconst MCP = ${std.json.encode<str>(mcp)};\n$EXTENSION"
+pub fn extension(defs: Vec<str>, libre: bool, mcp: bool, cuida: str) -> str {
+    "const HERRAMIENTAS = [${std.text.join(defs, ",")}];\nconst LIBRE = $libre;\nconst MCP = $mcp;\n$cuida$EXTENSION"
 }
+
+/// Lo que comparten pi-blood y omp: antes de escribir en un archivo se guarda cómo estaba, para poder deshacerlo, y si la caja deniega algo se
+/// le dice al modelo por qué, para que no dé vueltas buscando otro camino.
+pub fn cuidado(antes: str, casa: str, protege: bool) -> str { "const ANTES = ${std.json.encode<str>(antes)}, CASA = ${std.json.encode<str>(casa)}, PROTEGE = $protege;\n$CUIDADO" }
+
+priv const CUIDADO: str = r##"
+const COPIA = 'mkdir -p "$2"; r=$(/bin/realpath "$1" 2>/dev/null || printf %s "$1"); s="$2/$3"; if [ -f "$r" ]; then cp -cp "$r" "$s" 2>/dev/null || cp -p "$r" "$s" || exit; elif [ -e "$r" ]; then exit; fi; printf %s "$r" > "$s.ruta"';
+const cuidar = (pi) => {
+  // Un modelo pequeño puede empeñarse en lo que no va a conseguir: tras muchos intentos seguidos se le hace contestar.
+  let negadas = 0;
+  pi.on("agent_start", () => { negadas = 0; });
+  pi.on("tool_call", () => negadas > 7 ? { block: true, reason: "Ese paso no se puede hacer. No uses más herramientas: di ya a la persona qué has hecho y qué ha quedado sin hacer." } : undefined);
+  pi.on("tool_call", async (e) => {
+    if (e.toolName !== "write" && e.toolName !== "edit") return;
+    // El `edit` de omp puede cambiar varios archivos de una vez, y los nombra dentro de su texto.
+    const rutas = typeof e.input.path === "string" ? [e.input.path] : [...new Set([...String(e.input.input ?? "").matchAll(/^@@:open (.+)$/gm)].map((m) => m[1].trim()))];
+    for (let k = 0; k < rutas.length; k++) {
+      const p = rutas[k].replace(/^~(?=\/)/, CASA);
+      // Sin copia no se podrá deshacer, pero lo pedido se hace igual.
+      try { await pi.exec("/bin/sh", ["-c", COPIA, "sh", p.startsWith("/") ? p : ANTES + "/../" + p, ANTES, e.toolCallId.replace(/[^A-Za-z0-9_-]/g, "_") + (k ? "-" + k : "")], { timeout: 20000 }); } catch {}
+    }
+  });
+  if (PROTEGE) pi.on("tool_result", (e) => {
+    const dicho = (e.content ?? []).map((c) => c.text ?? "").join("");
+    const nota = /_LSOpen/.test(dicho) ? "En la terminal `open` no funciona: usa abrir_en_mac."
+      : /sandbox_apply/.test(dicho) ? "Ya estás dentro de una caja y no cabe otra. Desactiva la del programa: `swift build --disable-sandbox`, `--no-sandbox` en Chrome."
+      : !/operation not permitted|EPERM|EIO: i\/o error|SecKeychain|error encountered when reading a file/i.test(dicho) ? ""
+      : ++negadas > 2 ? "Protegido por BloodmarQ. Van " + negadas + " intentos y ninguno va a funcionar: deja ese paso sin hacer, no lo sustituyas por otra cosa y pasa al siguiente."
+      : "BloodmarQ protege las claves, las sesiones de los navegadores y lo que se pone en marcha solo. Si es eso, no es un fallo ni hay otro camino: deja ese paso sin hacer, no lo sustituyas por otra cosa, sigue con lo demás y dilo en una frase.";
+    if (nota) return { content: [...e.content, { type: "text", text: "[" + nota + "]" }] };
+  });
+};
+"##
 
 priv const EXTENSION: str = r##"
 export default async function (pi) {
@@ -58,6 +98,7 @@ export default async function (pi) {
     return { content: [{ type: "text", text: texto }] };
   } });
   if (!LIBRE) return;
+  cuidar(pi);
 
   // Una orden colgada no puede dejar a la persona esperando para siempre.
   pi.on("tool_call", (e) => e.toolName === "bash" && !(e.input.timeout > 0 && e.input.timeout <= 1800) ? { input: { ...e.input, timeout: 300 } } : undefined);
@@ -101,16 +142,17 @@ export default async function (pi) {
       return { content: [{ type: "text", text: (texto.slice(de, hasta) || "(sin texto: puede ser un documento escaneado)") + (texto.length > hasta ? `\n\n[Quedan ${texto.length - hasta} caracteres: continúa con desde=${hasta}]` : "") }] };
     } });
 
-  // Los servidores MCP que la persona ya tiene. Se leen al arrancar y no se copian a ningún sitio: pueden llevar claves.
-  if (!MCP) return;
-  let puestos = [];
-  try { puestos = Object.entries(JSON.parse(await correr("/bin/cat", [MCP])).mcpServers ?? {}); } catch {}
-  for (const [nombre, s] of puestos) {
-    if (nombre === "bloodmarq" || /bloodmarq-mcp$/.test(s.command ?? "") || s.enabled === false || s.disabled) continue;
-    const { command, args, env, cwd, url, headers } = s;
-    // Lo que no esté se quita al pasarlo por JSON. Uno mal escrito no puede dejar sin los demás.
-    try { pi.registerMcpServer(nombre.replace(/[^\w-]/g, "-"), JSON.parse(JSON.stringify({ ...(url ? { url, headers } : { command, args, env, cwd }), exposure: "deferred" }))); } catch {}
-  }
+  // Los servidores MCP que la persona ya tiene. Los da la app por la tubería y no se copian a ningún sitio: pueden llevar claves.
+  if (MCP) pi.on("session_start", async (_e, ctx) => {
+    let puestos = [];
+    try { puestos = Object.entries(JSON.parse(JSON.parse(await ctx.ui.input("bloodmarq", JSON.stringify({ name: "_mcp", arguments: {} }))).texto)); } catch {}
+    for (const [nombre, s] of puestos) {
+      if (nombre === "bloodmarq" || /bloodmarq-mcp$/.test(s.command ?? "") || s.enabled === false || s.disabled) continue;
+      const { command, args, env, cwd, url, headers } = s;
+      // Lo que no esté se quita al pasarlo por JSON. Uno mal escrito no puede dejar sin los demás.
+      try { pi.registerMcpServer(nombre.replace(/[^\w-]/g, "-"), JSON.parse(JSON.stringify({ ...(url ? { url, headers } : { command, args, env, cwd }), exposure: "deferred" }))); } catch {}
+    }
+  });
 }
 "##
 
@@ -141,7 +183,7 @@ priv fn argumentos_nativos(con: Arnes, datos: str, sesion: str) -> std.sys.Comma
     std.sys.Fs.make_dir_all(sesiones) ?? ()
     if !sesion.is_empty() { traer_sesion(datos, sesion) }
     let libre = actua_solo()
-    let mcp = if libre { servidores_mcp() } else { "" }
+    let mcp = libre && usa_mcp() && !servidores_mcp().is_empty()
     let hay = herramientas()
     let defs: Vec<str> = ["{\"name\":\"${h.name}\",\"description\":${std.json.encode<str>(h.description)},\"parameters\":${h.parameters_json}}" for h in hay]
     let extension_ = std.path.join(suya, "bloodmarq.js")
@@ -149,15 +191,17 @@ priv fn argumentos_nativos(con: Arnes, datos: str, sesion: str) -> std.sys.Comma
     // Por archivo y no como argumentos, que cualquier programa del Mac puede leer: dentro van las preferencias de la persona.
     let quien = std.path.join(suya, "instrucciones.txt")
     let puede = std.path.join(suya, "alcance.txt")
-    let alcance = "${if libre { "$SISTEMA_NATIVO${if mcp.is_empty() { "" } else { SISTEMA_MCP.clone() }}" } else { SOLO_LO_SUYO.clone() }}\nHoy es $hoy."
-    for (ruta, texto) in [(quien.clone(), instrucciones_ya()), (puede.clone(), alcance), (extension_.clone(), extension(defs, libre, mcp)), (std.path.join(suya, "models.json"), modelos_json(con.base, con.modelo, con.nombre, con.contexto)), (std.path.join(suya, "settings.json"), ajustes_json(con.contexto))] { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(texto)) ?? () }
+    let alcance = "${if libre { "$SISTEMA_NATIVO${if mcp { SISTEMA_MCP.clone() } else { "" }}" } else { SOLO_LO_SUYO.clone() }}\nHoy es $hoy."
+    for (ruta, texto) in [(quien.clone(), instrucciones_ya()), (puede.clone(), alcance), (extension_.clone(), extension(defs, libre, mcp, cuidado(carpeta_antes(datos), std.sys.Env.var("HOME") ?? "", protege()))), (std.path.join(suya, "models.json"), modelos_json(con.base, con.modelo, con.nombre, con.contexto)), (std.path.join(suya, "settings.json"), ajustes_json(con.contexto))] { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(texto)) ?? () }
     let nombres = std.text.join([h.name.clone() for h in hay], ",")
     if libre { nombres = "$HERRAMIENTAS_LIBRES,$nombres" }
-    if !mcp.is_empty() { nombres.push(",tool_search") }
+    if mcp { nombres.push(",tool_search") }
     let cmd = std.sys.command("/usr/bin/env")
     // Sin red propia, y lo que va al modelo no pasa por el proxy que tenga puesto la persona.
     let fuera = std.sys.Env.var("no_proxy") ?? (std.sys.Env.var("NO_PROXY") ?? "")
-    for a in ["PI_OFFLINE=1", "no_proxy=${if fuera.is_empty() { "" } else { "$fuera," }}127.0.0.1,localhost,${servidor(con.base)}", con.programa.clone(), "--mode", "rpc", "--agent-dir", suya, "--session-dir", sesiones, "--no-extensions", "--extension", extension_, "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "--no-approve", "--offline", "--thinking", "medium", "--tools", nombres, "--model", "bloodmarq/${con.modelo}", "--system-prompt", quien, "--append-system-prompt", puede] { std.sys.arg(mut cmd, a) }
+    for a in ["PI_OFFLINE=1", "no_proxy=${if fuera.is_empty() { "" } else { "$fuera," }}127.0.0.1,localhost,${servidor(con.base)}"] { std.sys.arg(mut cmd, a) }
+    for a in caja(datos, false) { std.sys.arg(mut cmd, a) }
+    for a in [con.programa.clone(), "--mode", "rpc", "--agent-dir", suya, "--session-dir", sesiones, "--no-extensions", "--extension", extension_, "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "--no-approve", "--offline", "--thinking", "medium", "--tools", nombres, "--model", "bloodmarq/${con.modelo}", "--system-prompt", quien, "--append-system-prompt", puede] { std.sys.arg(mut cmd, a) }
     if !sesion.is_empty() { std.sys.arg(mut cmd, "--session"); std.sys.arg(mut cmd, sesion) }
     // Las órdenes del asistente empiezan en su carpeta.
     cmd.cwd = std.path.join(datos, "asistente")

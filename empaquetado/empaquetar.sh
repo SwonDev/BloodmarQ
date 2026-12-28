@@ -9,6 +9,7 @@ cd "$(dirname "$0")/.."
 [ -f empaquetado/BloodmarQ.icns ] || sh empaquetado/icono.sh
 A=empaquetado/salida/BloodmarQ.app
 rm -rf "$A"; mkdir -p "$A/Contents/MacOS" "$A/Contents/Helpers" "$A/Contents/Resources"
+sh empaquetado/piezas.sh fijar
 .tools/blood/bin/blood build bloodmarq.main -o "$A/Contents/MacOS/BloodmarQ"
 # El puente MCP, para que otros agentes de este Mac usen la misma biblioteca.
 .tools/blood/bin/blood build bloodmarq.mcp.main -o "$A/Contents/Helpers/bloodmarq-mcp"

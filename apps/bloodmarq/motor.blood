@@ -144,6 +144,9 @@ struct Charla {
     dicho: str = ""
     /// Órdenes de shell y otras herramientas suyas sin acabar: mientras las haya, que calle no es que se haya colgado.
     en_marcha: u64 = 0
+    datos: str = ""
+    /// Si lo que tiene delante la persona es la sección de X.
+    en_x: bool = false
     /// Se le ha pedido que pare y aún no lo ha confirmado. Lo que se diga mientras tanto espera aquí: metido en lo que se está parando se perdería.
     parando: bool = false
     tras_parar: str = ""
@@ -172,8 +175,8 @@ priv fn instrucciones_ya() -> str needs { sql.Db } {
     instrucciones(["${p.id}. ${p.texto}" for p in preferencias() ?? []], ["${r.id}. ${decir_rutina(r)}: ${r.texto}" for r in rutinas() ?? []], nombre_idioma(idioma_en_uso()))
 }
 
-priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command needs { sql.Db, std.sys.Fs, std.sys.Process } {
-    let cmd = std.sys.command(if con.suyo { con.programa.clone() } else { "/usr/bin/env" })
+priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("/usr/bin/env")
     let proveedor = "local-mcode"
     if !con.suyo {
         // Con su propia carpeta: ni lee ni toca la configuración de omp que haya en el Mac.
@@ -181,13 +184,18 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command n
         std.sys.Fs.make_dir_all(suya) ?? ()
         std.sys.Fs.write_atomic(std.path.join(suya, "models.yml"), std.bytes.of_str(modelos_yml(con.base, con.modelo, con.nombre, con.contexto))) ?? ()
         std.sys.arg(mut cmd, "PI_CODING_AGENT_DIR=$suya")
-        std.sys.arg(mut cmd, con.programa)
         proveedor = "bloodmarq"
     }
+    for a in caja(datos, true) { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, con.programa)
+    let cuida = std.path.join(datos, "asistente/cuidado.js")
+    std.sys.Fs.write_atomic(cuida, std.bytes.of_str("${cuidado(carpeta_antes(datos), std.sys.Env.var("HOME") ?? "", protege())}export default cuidar;\n")) ?? ()
     // Fuera las reglas y extensiones de programar, que son de otros proyectos. El listado de skills pesa más que la conversación: se le dice
     // dónde están y lee la que necesite. Los servidores MCP los descubre omp.
-    for a in ["--mode", "rpc", "--no-ui", "--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--no-judge", "--no-spotlight", "--offline", "--thinking", "medium"] { std.sys.arg(mut cmd, a) }
+    for a in ["--mode", "rpc", "--no-ui", "--no-extensions", "--extension", cuida, "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--no-judge", "--no-spotlight", "--offline", "--thinking", "medium"] { std.sys.arg(mut cmd, a) }
     let libre = actua_solo()
+    // Ninguno se llama así: es la manera de que no conecte los que encuentre.
+    if !usa_mcp() { std.sys.arg(mut cmd, "--only-mcp=ninguno") }
     // Cuando la persona quiere que se le pregunte, pregunta la app (`despachar`) y nunca omp, que sin pantalla lo rechazaría todo. Lo que no pasa por
     // la app, como la terminal y los archivos, no se le ofrece.
     std.sys.arg(mut cmd, "--auto-approve")
@@ -266,7 +274,8 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
     defer despedir(move hijo, con.nativo)
     // omp avisa cuando está listo; pi-blood contesta en cuanto puede.
     if con.nativo { enviar(mut hijo, "{\"type\":\"get_state\"}") }
-    let c = Charla { nativo: con.nativo, primero: pedido.clone(), pedido: pedido.clone(), dichos: [texto.clone()], ha_leido: !sesion.is_empty(), ocupado: true }
+    let c = Charla { nativo: con.nativo, primero: pedido.clone(), pedido: pedido.clone(), dichos: [texto.clone()], ha_leido: !sesion.is_empty(), ocupado: true, datos: datos.clone(), en_x: viene_de_x(pedido) }
+    limpiar_antes(datos)
     let bufer = std.bytes.Bytes.new()
     let desde = ahora()
     let ultima = desde
@@ -306,6 +315,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                     c.decidido = []
                     c.pasos = 0
                     let m = mensaje(otro, visto)
+                    c.en_x = viene_de_x(m)
                     if c.ocupado { c.pedido.push("\n\n$m") } else { c.pedido = m.clone(); c.respondio = false }
                     if !c.lista { c.primero.push("\n\n$m") }
                     else if c.parando { if !c.tras_parar.is_empty() { c.tras_parar.push("\n\n") }; c.tras_parar.push(m) }
@@ -354,6 +364,8 @@ pub fn idioma_hablado(texto: str) -> str {
     }
     if en > es && en > 0 { "en" } else if es > en { "es" } else { "" }
 }
+
+priv fn viene_de_x(m: str) -> bool { m.contains("\n<en_pantalla>\nSección de X (") }
 
 priv fn primera_linea(mut b: std.bytes.Bytes) -> Option<str> {
     let v = b.view_of()
@@ -406,12 +418,12 @@ priv fn dato(c: std.json.Cursor, camino: [str]) -> str {
     dato(dentro, camino[1..camino.len()])
 }
 
-priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, macos.Sys, http.Client } {
+priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client } {
     let o = std.json.Cursor.new(std.bytes.of_str(linea))
     match dato(o, ["type"]) {
         "ready" => {
             let defs: Vec<str> = ["{\"name\":\"${h.name}\",\"description\":${std.json.encode<str>(h.description)},\"parameters\":${h.parameters_json},\"loadMode\":\"essential\"}" for h in herramientas()]
-            enviar(mut hijo, "{\"type\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\",\"agent_start\",\"tool_execution_start\"],\"messageUpdates\":\"delta\"}")
+            enviar(mut hijo, "{\"type\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\",\"agent_start\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}")
             enviar(mut hijo, "{\"type\":\"set_host_tools\",\"tools\":[${std.text.join(defs, ",")}]}")
             enviar(mut hijo, "{\"type\":\"get_state\"}")
         }
@@ -460,7 +472,8 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             despachar(mut c, mut hijo, trabajos, canal, mandos)
         }
         "extension_ui_request" => {
-            if pedida_nativa(o) is .Some(q) {
+            if pedida_nativa(o) is .Some(q) && q.name == "_mcp" { contestar(mut hijo, true, q.id, if usa_mcp() { conexiones_mcp() } else { "{}" }, false) }
+            else if pedida_nativa(o) is .Some(q) {
                 c.respondio = true
                 c.espera.push(q)
                 despachar(mut c, mut hijo, trabajos, canal, mandos)
@@ -468,7 +481,13 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             // Nada más tiene a quién preguntar aquí: sin respuesta se quedaría esperando.
             else if ["select", "confirm", "input", "editor"].any({ x => x == dato(o, ["method"]) }) { enviar(mut hijo, "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode<str>(dato(o, ["id"]))},\"cancelled\":true}") }
         }
-        "tool_execution_end" => { if c.en_marcha > 0 { c.en_marcha -= 1 } }
+        "tool_execution_end" => {
+            if c.en_marcha > 0 { c.en_marcha -= 1 }
+            let cual = dato(o, ["toolName"])
+            if (cual == "write" || cual == "edit") && !linea.contains("\"isError\":true") { apuntar_archivo(c.datos, dato(o, ["toolCallId"])) }
+            // Lo que ha leído por su cuenta cuenta igual que una página.
+            else if (o.get_field("result") ?? .None) is .Some(x) { c.leer(std.text.from_utf8_slice(x.raw() ?? std.bytes.of_str("")) ?? "") }
+        }
         "tool_execution_start" => {
             c.respondio = true
             // omp no avisa de cuándo acaban: con él solo cuenta el silencio.
@@ -477,8 +496,10 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             c.pasos += 1
             if c.pasos == 9 || c.pasos == 14 { enviar(mut hijo, "{\"type\":\"steer\",\"message\":${std.json.encode<str>(BASTA)}}") }
             let cual = dato(o, ["toolName"])
-            let que = una_linea(match cual { "bash" => dato(o, ["args", "command"]), "read" | "write" | "edit" | "leer_documento" | "ls" => dato(o, ["args", "path"]), "glob" | "grep" | "find" => dato(o, ["args", "pattern"]), _ => "" }, 110)
-            let dicho = match cual { "bash" => "Ha ejecutado: $que", "read" | "leer_documento" => "Ha leído $que", "write" | "edit" => "Ha escrito $que", "glob" | "grep" | "find" => "Ha buscado archivos: $que", "ls" => "Ha mirado la carpeta $que", _ => "" }
+            // Entero, para que quien lo repase vea también a dónde ha ido a parar cada cosa.
+            let args = std.text.from_utf8_slice(((o.get_field("args") ?? .None) ?? o).raw() ?? std.bytes.of_str("")) ?? ""
+            let que = recortar(match cual { "bash" => dato(o, ["args", "command"]), "edit" => { let r = dato(o, ["args", "path"]); if r.is_empty() { dato(o, ["args", "input"]).replace("@@:open ", "").clone() } else { r } }, "read" | "write" | "leer_documento" | "ls" => dato(o, ["args", "path"]), "glob" | "grep" | "find" => "${dato(o, ["args", "pattern"])} ${dato(o, ["args", "path"])}", _ => args }, 20_000).trim().clone()
+            let dicho = match cual { "bash" => "Ha ejecutado: $que", "read" | "leer_documento" => "Ha leído $que", "write" | "edit" => "Ha escrito $que", "glob" | "grep" | "find" => "Ha buscado archivos: $que", "ls" => "Ha mirado la carpeta $que", _ => if cual.starts_with("mcp__") { "Ha usado ${cual[5..cual.len()].clone().replace("__", " · ")}: $que" } else { "" } }
             // Con permiso solo para lo de la app, lo demás se le niega: no ha llegado a hacerlo.
             if !dicho.is_empty() && actua_solo() { let _ = canal.try_send(.Hecho(dicho)) }
         }
@@ -502,11 +523,15 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
 }
 
 /// Atiende por orden lo que ha pedido el modelo, hasta que algo necesite a la persona.
-priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, macos.Sys, http.Client } {
+priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client } {
     while c.pendiente is .None && !c.espera.is_empty() {
         let q = c.espera[0].clone()
         c.espera.drop_front(1)
-        if actua_solo() { responder(q, true, mut c, mut hijo, trabajos, canal, mandos); continue }
+        if actua_solo() {
+            let no = de_otro(q, c.dichos, c.pagina)
+            if no.is_empty() { responder(q, true, mut c, mut hijo, trabajos, canal, mandos) } else { let _ = canal.try_send(.Hecho("No lo has pedido tú: no lo ha hecho")); contestar(mut hijo, c.nativo, q.id, no, true) }
+            continue
+        }
         if !necesita_permiso(q, c.dichos, c.ha_leido) || ((q.name == "navegar" || q.name == "guardar_enlace") && enlace_leido(q, c.pagina)) { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
         let mismo = asunto(q)
         let ya: Option<bool> = .None
@@ -543,9 +568,12 @@ priv fn explicar_fallo(crudo: str) -> str {
 }
 
 /// Ejecuta una herramienta ya autorizada y le devuelve al arnés lo que tiene que leer el modelo.
-priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, macos.Sys, http.Client } {
+priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client } {
     if lee_de_fuera(q.name) { c.ha_leido = true }
-    let r = usar(q, permitido, trabajos, canal, mandos)
+    // En X está la cuenta de la persona: sin que la haya nombrado, ahí se lee y se siguen enlaces, pero no se escribe ni se pulsan botones.
+    let ajena = actua_solo() && en_su_cuenta(q) && !c.en_x && !nombra_x(c.dichos)
+    let r = usar(q, permitido && !ajena, trabajos, canal, mandos)
+    if ajena && r.starts_with("{\"permiso\"") { contestar(mut hijo, c.nativo, q.id, "La persona no ha hablado de X, así que con su cuenta no se escribe ni se pulsa nada. Sigue con lo demás.", true); return }
     // La propia página ha dicho que eso es un botón o un campo: se pregunta con las palabras exactas de lo que se va a tocar.
     if r.starts_with("{\"permiso\"") {
         let que = (std.json.Cursor.new(std.bytes.of_str(r)).str_or("permiso", "") ?? "").clone()
@@ -553,11 +581,13 @@ priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: s
         let _ = canal.try_send(.PreguntaWeb { llamada: q.clone(), texto: "¿Puedo $que?" })
         return
     }
-    if ["navegar", "ver_pagina", "pulsar", "escribir_en_pagina", "reunir", "buscar_repositorios", "buscar_enlaces"].any({ h => h == q.name }) {
-        c.pagina.push(r)
-        if c.pagina.len() > 240_000 { let i = c.pagina.floor_char_boundary(c.pagina.len() - 120_000); c.pagina = c.pagina[i..c.pagina.len()].clone() }
-    }
+    if lee_de_fuera(q.name) { c.leer(r) }
     contestar(mut hijo, c.nativo, q.id, r, r.starts_with("{\"error\""))
+}
+
+fn Charla.leer(mut c: Charla, texto: str) {
+    c.pagina.push(texto)
+    if c.pagina.len() > 240_000 { let i = c.pagina.floor_char_boundary(c.pagina.len() - 120_000); c.pagina = c.pagina[i..c.pagina.len()].clone() }
 }
 
 /// Si la dirección es, tal cual, la de un enlace de la página que se acaba de leer. Con algo añadido ya no lo es.

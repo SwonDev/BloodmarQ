@@ -2,8 +2,14 @@
 # Trae a .tools/motor lo que ejecuta el modelo, Splash y llama.cpp, y con `con-omp` también el arnés omp, en la versión y con la suma que dice empaquetado/piezas.lock.
 # Uso: empaquetado/piezas.sh [con-omp]   lo que dice el .lock
 #      empaquetado/piezas.sh actualizar  apunta en el .lock lo último de cada proyecto, para revisarlo antes de guardarlo
+#      empaquetado/piezas.sh fijar       lleva el .lock a la app, que solo baja lo que diga; lo hacen también los otros dos
 set -eu
 cd "$(dirname "$0")/.."; M=.tools/motor; L=empaquetado/piezas.lock; mkdir -p $M
+
+fijar() {
+  { printf '/// Las piezas que ejecuta la app, con su versión y su suma. Lo escribe `empaquetado/piezas.sh` a partir de piezas.lock.\nnamespace bloodmarq\n\nconst PIEZAS: str = r#"\n'; cat $L; printf '"#\n'; } > apps/bloodmarq/piezas.blood
+}
+[ "${1:-}" != fijar ] || { fijar; exit; }
 
 if [ "${1:-}" = actualizar ]; then
   ultima() { u=$(curl -sIL -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest"); echo "${u##*/}"; }
@@ -18,9 +24,10 @@ if [ "${1:-}" = actualizar ]; then
   # La estable de llama.cpp apunta a la compilación que le corresponde.
   e=$(ultima ggml-org/llama.cpp); v=$(curl -sfL "https://github.com/ggml-org/llama.cpp/releases/download/$e/nightly-tag.txt" || echo "$e")
   apunta llama ggml-org/llama.cpp "$v" "llama-$v-bin-macos-arm64.tar.gz" >> $L.nuevo
-  mv $L.nuevo $L; cat $L; exit
+  mv $L.nuevo $L; fijar; cat $L; exit
 fi
 
+fijar
 while read -r pieza repo v archivo suma; do
   [ "$pieza" != omp ] || [ "${1:-}" = con-omp ] || continue
   # Lo que ya está vale si se instaló desde un archivo con esta misma suma.

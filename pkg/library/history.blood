@@ -3,11 +3,12 @@
 namespace library
 
 /// Cada dato, por su sitio: «b|12|note» es la nota del enlace 12; «c|3|fila», la colección 3 entera; «h|7|fila», un subrayado;
-/// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada.
+/// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada; «f|/ruta», un archivo del
+/// disco, con dónde está su copia: quien deshace los cruza, porque aquí solo se toca la base de datos.
 pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false, nuevos: Vec<i64> = [] }
 
 /// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo. `done` son los datos que han vuelto a su sitio: con cero no se ha deshecho nada.
-pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0 }
+pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0, pub files: Vec<(str, str)> = [] }
 
 /// Lo que se desharía o reharía ahora: en cuántos apuntes está y cuánto ocupan, que es lo que se tardará.
 @derive(sql.Row)
@@ -127,7 +128,7 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
         }
         let texto = std.json.encode(cambios)
         let _ = tx.exec(sql"INSERT INTO history(batch, title, merge_key, at_ms, changes) VALUES($batch, $title, $merge_key, $now_ms, $texto)")?
-        let _ = tx.exec(sql"DELETE FROM history WHERE id < (SELECT min(desde) FROM (SELECT min(id) AS desde, max(id) AS hasta FROM history GROUP BY CASE WHEN batch = 0 THEN 'a' || id ELSE batch END ORDER BY hasta DESC LIMIT $GUARDADOS))")?
+        podar(mut tx)?
         true
     })?
 }
@@ -142,6 +143,38 @@ pub fn record_many(title: str, move before: Photo, added: [i64], batch: i64, now
     for i in added { before.nuevos.push(i) }
     record(title, before, batch, "", now_ms)?
 }
+
+priv fn podar(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM history WHERE id < (SELECT min(desde) FROM (SELECT min(id) AS desde, max(id) AS hasta FROM history GROUP BY CASE WHEN batch = 0 THEN 'a' || id ELSE batch END ORDER BY hasta DESC LIMIT $GUARDADOS))")?
+}
+
+/// Apunta que se ha escrito un archivo del disco: `copy` guarda cómo estaba y, si no existe, es que el archivo es nuevo.
+pub fn record_file(title: str, path: str, copy: str, batch: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let texto = std.json.encode<Vec<Cambio>>([Cambio { c: "f|$path", a: copy.clone(), d: "" }])
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1")?
+        let _ = tx.exec(sql"INSERT INTO history(batch, title, at_ms, changes) VALUES($batch, $title, $now_ms, $texto)")?
+        podar(mut tx)?
+    })?
+}
+
+/// La copia que ya hay de un archivo en una tanda; vacío si no hay.
+pub fn file_copy(path: str, batch: i64) -> str needs { sql.Db } fails { sql.Error } {
+    for t in sql"SELECT changes FROM history WHERE batch = $batch AND undone = 0 AND changes LIKE '[{\"c\":\"f|%'".query_as<Texto>()? {
+        for x in std.json.decode<Vec<Cambio>>(t.changes) catch { _ => continue } { if x.c == "f|$path" { return x.a.clone() } }
+    }
+    ""
+}
+
+/// Todas las copias que el historial aún puede necesitar.
+pub fn file_copies() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for t in sql"SELECT changes FROM history WHERE changes LIKE '[{\"c\":\"f|%'".query_as<Texto>()? { for x in std.json.decode<Vec<Cambio>>(t.changes) catch { _ => continue } { out.push(x.a.clone()) } }
+    out
+}
+
+@derive(sql.Row)
+priv struct Texto { pub changes: str }
 
 /// Deshace la última acción, o la última tanda entera. Nada si no queda ninguna.
 pub fn undo(now_ms: i64) -> Option<Undone> needs { sql.Db } fails { sql.Error } { recorrer(true, now_ms)? }
@@ -218,6 +251,7 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
     if cambios.any({ x => x.c.starts_with("p|") }) { foto_pliegues(mut tx, mut hay)? }
     for x in cambios {
         if x.c.starts_with("o|") { continue }
+        if x.c.starts_with("f|") { r.files.push((x.c[2..x.c.len()].clone(), x.a.clone())); r.done += 1; continue }
         let (debe, pone) = if atras { (x.d.clone(), x.a.clone()) } else { (x.a.clone(), x.d.clone()) }
         let id = numero(x.c)
         let tiene = hay.cells.lookup(x.c)

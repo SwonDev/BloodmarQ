@@ -22,7 +22,9 @@ if [ "${1:-}" = actualizar ]; then
 fi
 
 while read -r pieza repo v archivo suma; do
-  [ "$(cat "$M/$pieza.version" 2>/dev/null)" = "$v" ] && [ -e "$M/$pieza" ] && continue
+  # Lo que ya está vale si se instaló desde un archivo con esta misma suma.
+  [ "$(cat "$M/$pieza.suma" 2>/dev/null)" = "$suma" ] && [ -e "$M/$pieza" ] && continue
+  rm -f "$M/$pieza.suma"
   T="$M/$pieza.bajando"
   curl -sfL --retry 5 -o "$T" "https://github.com/$repo/releases/download/$v/$archivo"
   [ "$(shasum -a 256 "$T" | cut -c1-64)" = "$suma" ] || { echo "la suma no cuadra: $archivo" >&2; rm -f "$T"; exit 1; }
@@ -32,6 +34,6 @@ while read -r pieza repo v archivo suma; do
     *) tar xzf "$T" -C $M; rm "$T"
        case $pieza in splash) mv "$M/splash-$v-arm64-macos26" $M/splash ;; llama) mv "$M/llama-$v" $M/llama ;; esac ;;
   esac
-  echo "$v" > "$M/$pieza.version"
+  echo "$v" > "$M/$pieza.version"; echo "$suma" > "$M/$pieza.suma"
 done < $L
 cut -d' ' -f1,3 $L

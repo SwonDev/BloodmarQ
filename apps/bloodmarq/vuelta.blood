@@ -1,5 +1,5 @@
-/// Deshacer lo que el asistente escribe en los archivos de la persona. La extensión del arnés (`cuidado`) copia cada archivo antes de que `write`
-/// o `edit` lo cambien; aquí se apunta en el mismo historial que lo demás, y al deshacer se cruzan el archivo y su copia.
+/// Deshacer lo que el asistente escribe en los archivos de la persona. La extensión del arnés (`cuidado`) copia cada archivo antes de que `write`,
+/// `edit` o una orden de la terminal lo cambien; aquí se apunta en el mismo historial que lo demás, y al deshacer se cruzan el archivo y su copia.
 namespace bloodmarq
 
 pub fn carpeta_antes(datos: str) -> str { std.path.join(datos, "asistente/antes") }
@@ -13,18 +13,29 @@ priv fn marcar(copia: str, ruta: str) needs { std.sys.Fs } { std.sys.Fs.write_at
 /// primera copia, que es a donde se volverá.
 pub fn apuntar_archivo(datos: str, llamada: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let copia = std.path.join(carpeta_antes(datos), en_nombre(llamada))
-    apuntar_copia(copia)
+    let tanda = encargo_actual()
+    let previas = library.file_copies_in(tanda) ?? return
+    let nuevas: Vec<(str, str)> = []
     // Una sola llamada puede haber cambiado varios.
-    for k in 1..50u64 { if !(std.sys.Fs.exists("$copia-$k.ruta") ?? false) { break }; apuntar_copia("$copia-$k") }
+    for k in 0..MAX_POR_ORDEN {
+        let c = if k == 0 { copia.clone() } else { "$copia-$k" }
+        let ruta = std.sys.Fs.read_text("$c.ruta") catch { _ => break }
+        std.sys.Fs.remove("$c.ruta") ?? ()
+        if previas.lookup(ruta) is .Some(previa) { std.sys.Fs.remove(c) ?? (); marcar(previa, ruta) } else { marcar(c, ruta); nuevas.push((ruta, c)) }
+    }
+    if nuevas.is_empty() { return }
+    library.record_files(if nuevas.len() == 1 { "Escribir «${std.path.file_name(nuevas[0].0) ?? nuevas[0].0}»" } else { "Cambiar ${nuevas.len()} archivos" }, nuevas, tanda, ahora()) ?? ()
 }
 
-priv fn apuntar_copia(copia: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } {
-    let ruta = std.sys.Fs.read_text("$copia.ruta") catch { _ => return }
-    std.sys.Fs.remove("$copia.ruta") ?? ()
-    let previa = library.file_copy(ruta, encargo_actual()) ?? ""
-    if !previa.is_empty() { std.sys.Fs.remove(copia) ?? (); marcar(previa, ruta); return }
-    marcar(copia, ruta)
-    library.record_file("Escribir «${std.path.file_name(ruta) ?? ruta}»", ruta, copia, encargo_actual(), ahora()) ?? ()
+/// Los que puede cambiar una orden de la terminal y aun así deshacerse.
+priv const MAX_POR_ORDEN: u64 = 2000
+
+/// Lo que ha instalado una orden, según lo deja apuntado la extensión; vacío si nada.
+pub fn lo_instalado(datos: str, llamada: str) -> str needs { std.sys.Fs } {
+    let nota = "${std.path.join(carpeta_antes(datos), en_nombre(llamada))}.instalado"
+    let t = std.sys.Fs.read_text(nota) catch { _ => return "" }
+    std.sys.Fs.remove(nota) ?? ()
+    una_linea(t, 300)
 }
 
 /// El nombre que le da la extensión a la copia de una llamada.
@@ -34,20 +45,26 @@ pub fn en_nombre(llamada: str) -> str {
     out.into_str_lossy()
 }
 
-priv const CRUZAR: str = r#"o="$2.otra"; n="$1.bmq$$"; rm -f "$o"; if [ -e "$1" ]; then cp -cp "$1" "$o" 2>/dev/null || cp -p "$1" "$o" || exit 1; fi
-if [ -e "$2" ]; then { cp -cp "$2" "$n" 2>/dev/null || cp -p "$2" "$n"; } && mv -f "$n" "$1"; else rm -f "$1"; fi || { rm -f "$n"; exit 1; }
-rm -f "$2"; [ ! -e "$o" ] || mv "$o" "$2""#
+/// De dos en dos: el archivo y su copia. Dice el número de los que ha cruzado.
+priv const CRUZAR: str = r#"k=0; while [ $# -gt 1 ]; do (
+o="$2.otra"; n="$1.bmq$$"; rm -f "$o"; if [ -e "$1" ]; then cp -cp "$1" "$o" 2>/dev/null || cp -p "$1" "$o" || exit 1; fi
+if [ -e "$2" ]; then mkdir -p "$(dirname "$1")"; { cp -cp "$2" "$n" 2>/dev/null || cp -p "$2" "$n"; } && mv -f "$n" "$1"; else rm -f "$1"; fi || { rm -f "$n"; exit 1; }
+rm -f "$2"; [ ! -e "$o" ] || mv "$o" "$2" ) && echo $k; k=$((k+1)); shift 2; done"#
 
 /// Cruza cada archivo con su copia: sirve igual para deshacer que para rehacer. Devuelve los que no, porque la persona los ha cambiado después.
 /// Va en la misma caja que el asistente: con un enlace puesto a mala idea en el camino, deshacer no puede llegar a donde él no llega.
 pub fn cruzar_archivos(archivos: [(str, str)]) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let quedan: Vec<str> = []
-    for (ruta, copia) in archivos {
-        let i = copia.find("/asistente/antes/") ?? continue
-        let orden = caja(copia[0..i].clone(), quiere_omp())
-        for a in ["/bin/sh", "-c", CRUZAR.clone(), "sh", ruta.clone(), copia.clone()] { orden.push(a.clone()) }
-        if huella_archivo(ruta) == (std.sys.Fs.read_text("$copia.marca") ?? "") && correr(orden[0], orden[1..orden.len()], 60) is .Some(_) { marcar(copia, ruta) } else { quedan.push(std.path.file_name(ruta) ?? ruta.clone()) }
-    }
+    let van: Vec<(str, str)> = []
+    for (ruta, copia) in archivos { if huella_archivo(ruta) == (std.sys.Fs.read_text("$copia.marca") ?? "") { van.push((ruta.clone(), copia.clone())) } else { quedan.push(std.path.file_name(ruta) ?? ruta.clone()) } }
+    if van.is_empty() { return quedan }
+    let i = van[0].1.find("/asistente/antes/") ?? return quedan
+    let orden = caja(van[0].1[0..i].clone(), quiere_omp())
+    for a in ["/bin/sh", "-c", CRUZAR.clone(), "sh"] { orden.push(a.clone()) }
+    for (ruta, copia) in van { orden.push(ruta.clone()); orden.push(copia.clone()) }
+    // Acaba siempre bien: lo que cuenta es lo que ha dicho.
+    let hechos = [x.clone() for x in (correr(orden[0], orden[1..orden.len()], 300) ?? "").split("\n")]
+    for k in 0..van.len() { let (ruta, copia) = van[k].clone(); if hechos.contains("$k") { marcar(copia, ruta) } else { quedan.push(std.path.file_name(ruta) ?? ruta.clone()) } }
     quedan
 }
 
@@ -59,7 +76,7 @@ pub fn limpiar_antes(datos: str) needs { sql.Db, std.sys.Fs, std.sys.Process, st
     let sobran: Vec<str> = []
     for x in std.sys.Fs.list(dir) ?? [] {
         let ruta = std.path.join(dir, x.name)
-        if !valen.contains(ruta.replace(".marca", "")) && sobran.len() < 500 { sobran.push(ruta) }
+        if !valen.contains(ruta.replace(".marca", "")) && sobran.len() < 4000 { sobran.push(ruta) }
     }
     if sobran.is_empty() { return }
     let orden = caja(datos, quiere_omp())

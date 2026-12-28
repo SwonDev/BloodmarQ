@@ -1,0 +1,192 @@
+/// Dónde trabaja la terminal del asistente. Lo que instala va a una carpeta suya, npm, pnpm, yarn y pip reciben la configuración de la persona sin
+/// sus claves, y antes de cada orden se clonan los archivos que nombra, para que deshacer valga también para lo que hace un programa.
+namespace bloodmarq
+
+/// Lo que instala el asistente.
+pub fn carpeta_entorno(datos: str) -> str { std.path.join(datos, "asistente/entorno") }
+
+/// Un archivo de configuración sin las líneas que llevan claves.
+pub fn sin_claves(texto: str) -> str {
+    let out: Vec<str> = []
+    for l in texto.split("\n") {
+        let b = std.text.lower(l)
+        let secreta = ["_auth", "password", "passwd", "token", "secret", "apikey", "api_key", "api-key", "username", "certfile", "keyfile", "-----begin"].any({ x => b.contains(x) }) || (b.contains("://") && b.contains("@") && !b.trim().starts_with("@")) || b.trim().starts_with("key")
+        if !secreta { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Los ajustes de primer nivel de un `.yarnrc.yml`, como variables: yarn no deja decirle dónde está el de la persona.
+pub fn variables_yarn(texto: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in sin_claves(texto).split("\n") {
+        if l.is_empty() || !std.text.is_ascii_alnum(l.byte(0)) { continue }
+        let i = l.find(":") ?? continue
+        let valor = l[i + 1..l.len()].trim().replace("\"", "").replace("'", "").clone()
+        // La ruta del propio yarn es relativa a donde estaba escrita.
+        if valor.is_empty() || l.starts_with("yarnPath") { continue }
+        let clave = std.bytes.Bytes.new()
+        for c in std.bytes.of_str(l[0..i]) { if c >= 'A' && c <= 'Z' { clave.push_byte('_'); clave.push_byte(c) } else if c >= 'a' && c <= 'z' { clave.push_byte(c - 32) } else { clave.push_byte(c) } }
+        out.push("YARN_${clave.into_str_lossy()}=$valor")
+    }
+    out
+}
+
+/// Con las claves protegidas, npm, pnpm y pip no pueden leer su configuración: se les da una copia limpia.
+priv fn configuracion_limpia(datos: str) -> Vec<str> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !protege() { return [] }
+    let casa = std.sys.Env.var("HOME") ?? return []
+    let suya = sin_enlace(datos, "asistente/limpios")
+    let out: Vec<str> = []
+    for (variable, copia, sitios) in [("NPM_CONFIG_USERCONFIG", "npmrc", ".npmrc"), ("PIP_CONFIG_FILE", "pip.conf", ".config/pip/pip.conf|.pip/pip.conf|Library/Application Support/pip/pip.conf")] {
+        let texto = ""
+        for s in sitios.split("|") { if texto.is_empty() { texto = std.sys.Fs.read_text("$casa/$s") ?? "" } }
+        let ruta = std.path.join(suya, copia)
+        std.sys.Fs.write_atomic(ruta, std.bytes.of_str(sin_claves(texto))) ?? ()
+        out.push("$variable=$ruta")
+    }
+    for v in variables_yarn(std.sys.Fs.read_text("$casa/.yarnrc.yml") ?? "") { out.push(v.clone()) }
+    out
+}
+
+/// Para que cada gestor instale en la carpeta del asistente sin que él tenga que acordarse. pip lo hace porque la caja le cierra la del sistema.
+priv fn variables_de_instalar(e: str, camino: str) -> Vec<str> {
+    ["PATH=$camino:$e/bin:$e/pnpm:$e/pnpm/bin", "PYTHONUSERBASE=$e", "PIP_BREAK_SYSTEM_PACKAGES=1", "npm_config_prefix=$e", "PNPM_HOME=$e/pnpm", "CARGO_INSTALL_ROOT=$e", "GOBIN=$e/bin", "GEM_HOME=$e/gemas"
+        "UV_TOOL_DIR=$e/uv", "UV_TOOL_BIN_DIR=$e/bin", "PIPX_HOME=$e/pipx", "PIPX_BIN_DIR=$e/bin", "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1"]
+}
+
+/// Las variables con que arranca el arnés. Las de instalar solo valen en su terminal (`BASH_ENV`): los servidores MCP de la persona siguen con lo suyo.
+pub fn entorno(datos: str, nativo: bool) -> Vec<str> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let e = sin_enlace(datos, "asistente/entorno")
+    let casa = std.sys.Env.var("HOME") ?? ""
+    let camino = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    // Abierta desde el Finder, la app no hereda los sitios donde están los programas de la persona.
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "$casa/.local/bin"] { if !":$camino:".contains(":$d:") { camino.push(":$d") } }
+    let out = configuracion_limpia(datos)
+    let instalar = variables_de_instalar(e, camino)
+    if !nativo { for v in instalar { out.push(v.clone()) }; return out }
+    let guion = "$e/terminal.sh"
+    let lineas: Vec<str> = []
+    for v in instalar { let i = v.find("=") ?? continue; lineas.push("export ${v[0..i]}='${v[i + 1..v.len()].clone().replace("'", "'\\''")}'") }
+    std.sys.Fs.write_atomic(guion, std.bytes.of_str("${std.text.join(lineas, "\n")}\n")) ?? ()
+    out.push("BASH_ENV=$guion")
+    out
+}
+
+/// Donde están los programas que otros ejecutan fuera de la caja: se pueden añadir, pero no cambiar los que ya hay.
+priv const SITIOS_PROGRAMAS: [str; 4] = [".local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+
+/// Los programas que ya hay, y los archivos de verdad a los que llevan.
+pub fn programas_puestos(casa: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in SITIOS_PROGRAMAS { let d = if s.starts_with("/") { s.clone() } else { "$casa/$s" }; for x in std.sys.Fs.list(d) ?? [] { out.push("$d/${x.name}") } }
+    if out.is_empty() { return out }
+    let args: Vec<str> = ["-c", "/bin/realpath \"$@\" 2>/dev/null; true", "sh"]
+    for x in out { args.push(x.clone()) }
+    for r in (correr("/bin/sh", args, 10) ?? "").split("\n") { if !r.is_empty() && !out.contains(r) { out.push(r.clone()) } }
+    out
+}
+
+/// Lo que se hace antes y después de cada orden de la terminal. Va en Perl, que viene con macOS y sabe clonar sin arrancar un programa por archivo.
+///
+/// Antes: saca de la orden, y de los programas que nombra, las rutas de archivos y carpetas, y clona los archivos. De una carpeta, todos los suyos si no
+/// pasan de 400; si pasan, los del primer nivel, y si tampoco caben, solo los nombrados. Después: lo que sigue igual se descarta; de lo que ha cambiado
+/// o ya no está queda la copia, y lo que ha aparecido se apunta como nuevo. Además mira qué programas o paquetes se han instalado.
+pub const REPASO: str = r##"
+use strict; use Fcntl ':mode'; use Cwd 'realpath'; use File::Glob 'bsd_glob'; use File::Copy 'copy'; use Time::HiRes 'lstat';
+my ($modo, $antes, $id, $cwd, $casa, $ent, $orden) = @ARGV;
+my ($nota, $TOPE) = ("$antes/$id.orden", 400);
+my %fuera = map { $_ => 1 } qw(node_modules .git .venv venv __pycache__ target .next .blood DerivedData .DS_Store);
+sub huella { my @s = lstat($_[0]); @s && S_ISREG($s[2]) ? "$s[1]-$s[7]-$s[9]" : '' }
+# Lo del sistema, lo de los programas y lo suyo no son archivos de la persona.
+my $suyo = $ent; $suyo =~ s{/entorno$}{}; $_ = realpath($_) // $_ for $suyo, $casa;
+sub ajeno { $_[0] =~ m{^/(System|usr|bin|sbin|dev|opt|Library|Applications|cores|private/(var|etc))(/|$)} || $_[0] =~ m{^\Q$casa\E/(Library|\.[^/]+)(/|$)} || $_[0] =~ m{^\Q$suyo\E(/|$)} }
+sub dentro {
+  my ($d, $hondo) = @_; my @cola = ($d); my @out;
+  while (defined(my $x = shift @cola)) {
+    opendir(my $h, $x) or next;
+    for my $n (readdir $h) {
+      next if $n eq '.' || $n eq '..' || $fuera{$n} || $n =~ /\n/;
+      my @s = lstat("$x/$n") or next;
+      if (S_ISREG($s[2])) { push @out, "$x/$n"; return if @out > $TOPE } elsif (S_ISDIR($s[2]) && $hondo) { push @cola, "$x/$n"; return if @cola > $TOPE }
+    }
+    closedir $h;
+  }
+  return \@out;
+}
+sub instalado {
+  my %v;
+  for (bsd_glob("$ent/lib/python*/site-packages/*.dist-info"), bsd_glob("$ent/lib/python/site-packages/*.dist-info")) { m{([^/]+)-([^-/]+)\.dist-info$} and $v{"$1 $2"} = 1 }
+  for (bsd_glob("$ent/lib/node_modules/*"), bsd_glob("$ent/pnpm/global/*/node_modules/*"), bsd_glob("$ent/pnpm/global/*/*/node_modules/*")) { m{/node_modules/([^/.][^/]*)$} and $1 !~ /^@/ and $v{$1} = 1 }
+  for (bsd_glob("$ent/{lib,pnpm/global/*}/node_modules/@*/*")) { m{/node_modules/(.+)$} and $v{$1} = 1 }
+  for (bsd_glob("$ent/{uv,pipx/venvs}/*"), bsd_glob("$ent/gemas/gems/*"), bsd_glob("{/opt/homebrew,/usr/local}/{Cellar,Caskroom}/*"), bsd_glob("{/Applications,$casa/Applications}/*.app")) { m{([^/]+?)(\.app)?$} and $v{$1} = 1 }
+  $v{"orden $_"} = 1 for map { m{([^/]+)$} } bsd_glob("$ent/bin/*");
+  \%v;
+}
+
+if ($modo eq 'antes') {
+  mkdir $antes; my (%f, %d, %n, @bases, %vista);
+  my $trozos = sub {
+    my $t = shift; my @r; my %u;
+    $t =~ s/\\\n//g; $t =~ s/\$\{?HOME\}?/$casa/g;
+    my %v; $v{$1} = $2 while $t =~ /\b([A-Za-z_]\w*)=["']?([^\s"';&|]+)/g;
+    $t =~ s/\$\{?(\w+)\}?/exists $v{$1} ? $v{$1} : "\$$1"/ge;
+    push @r, $1 while $t =~ /"((?:[^"\\\n]|\\.){1,900})"/g;
+    push @r, $1 while $t =~ /'([^'\n]{1,900})'/g;
+    while ($t =~ /((?:[^\s"'`;|&<>()=,]|\\.)+)/g) { my $x = $1; $x =~ s/\\(.)/$1/g; push @r, $x }
+    grep { length && length() < 900 && !/^-/ && !m{^\w+://} && !$u{$_}++ } @r;
+  };
+  my $mirar = sub {
+    my ($solo, @ts) = @_; $#ts = 3999 if @ts > 4000;
+    for my $x (@ts) {
+      $x =~ s{^~(?=/|$)}{$casa};
+      for my $p ($x =~ m{^/} ? ($x) : map { "$_/$x" } @bases) {
+        for my $g ($p =~ /[*?\[{]/ ? (bsd_glob($p), $p =~ m{^([^*?\[\{]*)/} ? $1 : ()) : ($p)) {
+          next if $vista{"$solo$g"}++;
+          my $r = -e $g ? realpath($g) : undef;
+          if (!defined $r) { (my $m = $g) =~ s{/[^/]*$}{}; $n{$g} = 1 if !$solo && $m ne '' && -d $m && !ajeno($g); next }
+          if (-d $r) { $d{$r} = 1; push @bases, $r if $solo && @bases < 12 } elsif (!$solo && -f $r && $r !~ m{^/(System|usr|bin|sbin|dev|opt)/} && $r !~ m{^\Q$suyo\E/}) { $f{$r} = 1 }
+        }
+      }
+    }
+  };
+  my @t = $trozos->($orden); @bases = ($cwd); $mirar->(1, @t); $mirar->(0, @t);
+  # Un programa que él mismo ha escrito nombra dentro los archivos que toca.
+  my @programas = grep { -s $_ < 262144 && -T $_ } keys %f;
+  { my $x = $orden; while ($x =~ /([^\s"';|&<>()=]+\.(?:py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash))\b/g) { for my $b ('', map { "$_/" } @bases) { my $p = "$b$1"; $p =~ s{^~/}{$casa/}; push @programas, $p if $p =~ m{^/} && -f $p && -s $p < 262144 } } }
+  for my $p (@programas) { next unless $p =~ /\.(py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash)$/; next if $vista{"programa$p"}++; open(my $h, '<', $p) or next; local $/; my $x = <$h>; my @u = $trozos->($x); (my $b = $p) =~ s{/[^/]*$}{}; push @bases, $b; $mirar->(1, @u); $mirar->(0, @u) }
+  open(my $s, '>', $nota) or exit; my $k = 0;
+  for my $x (sort keys %d) {
+    next if $x =~ m{^(/|/Users|/Volumes|/Volumes/[^/]+|/private|/private/tmp|\Q$casa\E)$} || ajeno($x);
+    for my $hondo (1, 0) { my $l = dentro($x, $hondo) or next; print $s "D\t$hondo\t$x\n"; $f{$_} = 1 for @$l; last }
+  }
+  for my $x (sort keys %f) {
+    next if $x =~ /[\n\t]/; last if ++$k > 2 * $TOPE;
+    my ($c, $h) = ("$antes/$id.c$k", huella($x)); next if !$h;
+    my $bien = syscall(462, -2, $x, -2, $c, 0) == 0;
+    # En otro disco no se clona: se copia si no es grande.
+    if (!$bien && -s $x < 50_000_000 && copy($x, $c)) { my @s = stat $x; utime $s[8], $s[9], $c; chmod $s[2] & 07777, $c; $bien = 1 }
+    unlink $c if !$bien;
+    print $s "F\t$h\t" . ($bien ? $c : '-') . "\t$x\n";
+  }
+  for (sort keys %n) { print $s "N\t$_\n" unless /[\n\t]/ }
+  print $s "I\t$_\n" for sort keys %{ instalado() };
+  close $s;
+} else {
+  open(my $s, '<', $nota) or exit; my (%f, @d, @n, %i, @salen);
+  while (<$s>) { chomp; my ($q, @x) = split /\t/; if ($q eq 'F') { $f{$x[2]} = [@x] } elsif ($q eq 'D') { push @d, [@x] } elsif ($q eq 'N') { push @n, $x[0] } else { $i{$x[0]} = 1 } }
+  close $s; unlink $nota;
+  for my $x (sort keys %f) { my ($h, $c) = @{ $f{$x} }; next if $c eq '-'; if (huella($x) eq $h) { unlink $c } else { push @salen, [$x, $c] } }
+  my %nuevo;
+  for (@d) { my $l = dentro($_->[1], $_->[0]) || dentro($_->[1], 0) || []; $f{$_} || $nuevo{$_}++ for @$l }
+  for my $x (@n) { my $r = -e $x ? realpath($x) : next; my @l = -d $r ? @{ dentro($r, 1) || [] } : huella($r) ? ($r) : (); $f{$_} || $nuevo{$_}++ for @l }
+  push @salen, [$_, ''] for grep { !/[\n\t]/ && !ajeno($_) } sort keys %nuevo;
+  my $k = 0;
+  for (@salen) { my $b = "$antes/$id" . ($k ? "-$k" : ''); rename $_->[1], $b if $_->[1] ne ''; open(my $o, '>', "$b.ruta") or next; print $o $_->[0]; close $o; $k++ }
+  my %ya; my @puesto = grep { !/^orden / && !$i{$_} } sort keys %{ instalado() };
+  push @puesto, split /\n/, $orden;
+  @puesto = map { s/^orden //r } grep { /^orden / && !$i{$_} } sort keys %{ instalado() } if !@puesto;
+  @puesto = grep { (my $c = lc) =~ s/[ =@].*//; $c =~ tr/_/-/; !$ya{$c}++ } @puesto;
+  if (@puesto) { my $t = join ', ', @puesto[0 .. (@puesto > 6 ? 5 : $#puesto)]; $t .= ' +' . (@puesto - 6) if @puesto > 6; open(my $o, '>', "$antes/$id.instalado"); print $o $t; close $o; print $t }
+}
+"##

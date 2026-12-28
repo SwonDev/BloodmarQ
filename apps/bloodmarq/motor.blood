@@ -18,6 +18,8 @@ pub enum Orden {
     Cambiar(str)
     /// Vuelve a mirar qué modelos hay.
     Mirar
+    /// La persona empieza a escribir: que el modelo vaya leyendo sus instrucciones.
+    Calentar
     /// La persona elige modelo; vacío es que lo elija la aplicación.
     Usar(str)
 }
@@ -35,9 +37,11 @@ pub fn ruta_omp() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client } {
+pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client } {
     let siguiente: Option<Orden> = .None
-    let _ = mirar_modelos(datos, canal)
+    // Si el modelo ya está en memoria, dejarlo a punto no cuesta nada que se note.
+    calentar_uno([m.clone() for m in mirar_modelos(datos, canal) if m.activo], datos, avisos)
+    let caliente = ahora()
     while true {
         let o: Orden = if std.mem.take(mut siguiente) is .Some(x) { x.clone() } else { ordenes.recv() catch { _ => return } }
         match o {
@@ -78,14 +82,54 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Parar => { let _ = canal.try_send(.Acabado) }
             .Cambiar(sesion) => { ajustar("sesion", sesion) ?? () }
             .Usar(id) => { ajustar("modelo", id) ?? (); let _ = mirar_modelos(datos, canal) }
-            .Mirar => { let _ = mirar_modelos(datos, canal) }
+            .Mirar => { let _ = mirar_modelos(datos, canal, true) }
+            .Calentar => if ahora() - caliente > 60_000 { caliente = ahora(); calentar_uno(mirar_modelos(datos, canal), datos, avisos) }
         }
     }
 }
 
-/// Los modelos que se probarán, por orden. Si la persona ha elegido uno, solo ese: no se le cambia por otro sin decírselo.
-priv fn mirar_modelos(datos: str, canal: std.sync.Channel<Resultado>) -> Vec<Modelo> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
-    let ms = detectar_modelos(datos)
+priv fn calentar_uno(ms: Vec<Modelo>, datos: str, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ms.is_empty() || (ajuste("motor") ?? "") == "propio" { return }
+    let l = programas(datos, ms[0])
+    if !l.is_empty() && l[0].nativo { let _ = avisos.try_send(l[0].clone()) }
+}
+
+/// Antes de la primera palabra el modelo tiene que leer ocho mil fichas de instrucciones y herramientas, y eso son unos diez segundos. Una vez leídas las
+/// recuerda, así que se las lee otro arnés igual, sin guardar nada, mientras la persona escribe. Si pregunta antes de que acabe, las dos lecturas
+/// se juntan en una. En cuanto el modelo va a hablar, se le corta.
+pub fn calentar_siempre(datos: str, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    while true {
+        let con = avisos.recv() catch { _ => return }
+        let sujeto = Vec.new_linear<std.sys.PipeChild>()
+        sujetar_modelo(con, mut sujeto)
+        calentar(con, datos)
+        sujeto.drain_with { move p => std.sys.PipeChild.abort(move p) }
+    }
+}
+
+priv fn calentar(con: Arnes, datos: str) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let hijo = std.sys.spawn_stdin(argumentos_nativos(con, datos, "", true)) catch { _ => return }
+    defer std.sys.PipeChild.abort(move hijo)
+    enviar(mut hijo, "{\"type\":\"get_state\"}")
+    let bufer = std.bytes.Bytes.new()
+    let desde = ahora()
+    while ahora() - desde < PLAZO_MUDO {
+        if (std.sys.PipeChild.read_within(mut hijo, mut bufer, 1_000_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }) == 0 { return }
+        while primera_linea(mut bufer) is .Some(l) {
+            let o = std.json.Cursor.new(std.bytes.of_str(l))
+            match dato(o, ["type"]) {
+                "response" => if dato(o, ["command"]) == "get_state" { enviar(mut hijo, "{\"type\":\"prompt\",\"message\":\".\"}") }
+                "extension_ui_request" => if pedida_nativa(o) is .Some(q) { contestar(mut hijo, true, q.id, if q.name == "_mcp" && usa_mcp() { conexiones_mcp() } else { "{}" }, false) }
+                "message_update" | "agent_settled" => return
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Los modelos que se probarán, por orden. Con `todos` se pregunta de cada uno si cabe ahora, que es lo que tarda. Si la persona ha elegido uno, solo ese: no se le cambia por otro sin decírselo.
+priv fn mirar_modelos(datos: str, canal: std.sync.Channel<Resultado>, todos: bool = false) -> Vec<Modelo> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let ms = detectar_modelos(datos, todos)
     let fijo = ajuste("modelo") ?? ""
     if !fijo.is_empty() && !ms.is_empty() && !ms.any({ m => m.id == fijo }) && !(hace_falta() && receta(fijo) is .Some(_)) {
         fijo = ""
@@ -144,6 +188,9 @@ struct Charla {
     dicho: str = ""
     /// Órdenes de shell y otras herramientas suyas sin acabar: mientras las haya, que calle no es que se haya colgado.
     en_marcha: u64 = 0
+    /// Lo que ha instalado en este encargo, y lo último que ha dicho: si no lo cuenta él, lo cuenta la app.
+    instalado: Vec<str> = []
+    ultimo: str = ""
     datos: str = ""
     /// Si lo que tiene delante la persona es la sección de X.
     en_x: bool = false
@@ -186,6 +233,7 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command n
         std.sys.arg(mut cmd, "PI_CODING_AGENT_DIR=$suya")
         proveedor = "bloodmarq"
     }
+    if actua_solo() { for a in entorno(datos, false) { std.sys.arg(mut cmd, a) } }
     for a in caja(datos, true) { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, con.programa)
     let cuida = std.path.join(datos, "asistente/cuidado.js")
@@ -210,7 +258,7 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command n
 }
 
 /// Un arnés, y con qué modelo se le arranca.
-struct Arnes {
+pub struct Arnes {
     programa: str
     /// pi-blood, que viene con la app; si no, omp.
     nativo: bool = false
@@ -252,7 +300,7 @@ priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.
         let sano = ajuste("motor_sano") ?? ""
         if !sano.is_empty() { return ([m.clone() for m in ms if m.id == sano || m.base != "http://127.0.0.1:$PUERTO_PROPIO"], .None) }
         if ms.is_empty() && !dicho { dicho = true; let _ = canal.try_send(.Hecho("Estoy preparando el modelo de este Mac. Te contesto en cuanto esté")) }
-        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None) }, .Mirar => {}, _ => return ([], .Some(o.clone())) } }
+        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None) }, .Mirar | .Calentar => {}, _ => return ([], .Some(o.clone())) } }
         std.sys.Clock.sleep(std.time.millis(600))
         ms = mirar_modelos(datos, canal)
     }
@@ -339,7 +387,8 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                     if permitido { responder(q, true, mut c, mut hijo, trabajos, canal, mandos) } else { contestar(mut hijo, c.nativo, q.id, NO_AUTORIZADO, true) }
                     despachar(mut c, mut hijo, trabajos, canal, mandos)
                 }
-                .Mirar => { let _ = mirar_modelos(datos, canal) }
+                .Calentar => {}
+                .Mirar => { let _ = mirar_modelos(datos, canal, true) }
                 .Cambiar(_) | .Usar(_) => return .Sigue(.Some(o.clone()))
             }
         }
@@ -462,7 +511,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             _ => {}
         }
         "message_end" => if dato(o, ["message", "role"]) == "assistant" {
-            if !c.texto.trim().is_empty() { let _ = canal.try_send(.Dicho(c.texto.trim().clone())) }
+            if !c.texto.trim().is_empty() { c.ultimo = c.texto.trim().clone(); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
             c.texto = ""
             // El arnés reintenta por su cuenta: solo cuenta el fallo con el que termina.
             c.fallo = if dato(o, ["message", "stopReason"]) == "error" { explicar_fallo(dato(o, ["message", "errorMessage"])) } else { "" }
@@ -487,8 +536,13 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             if c.en_marcha > 0 { c.en_marcha -= 1 }
             let cual = dato(o, ["toolName"])
             if (cual == "write" || cual == "edit") && !linea.contains("\"isError\":true") { apuntar_archivo(c.datos, dato(o, ["toolCallId"])) }
+            else if cual == "bash" {
+                apuntar_archivo(c.datos, dato(o, ["toolCallId"]))
+                let puesto = lo_instalado(c.datos, dato(o, ["toolCallId"]))
+                if !puesto.is_empty() { c.instalado.push(puesto.clone()); let _ = canal.try_send(.Hecho("Ha instalado $puesto")) }
+            }
             // Lo que ha leído por su cuenta cuenta igual que una página.
-            else if (o.get_field("result") ?? .None) is .Some(x) { c.leer(std.text.from_utf8_slice(x.raw() ?? std.bytes.of_str("")) ?? "") }
+            if cual != "write" && cual != "edit" &&  (o.get_field("result") ?? .None) is .Some(x) { c.leer(std.text.from_utf8_slice(x.raw() ?? std.bytes.of_str("")) ?? "") }
         }
         "tool_execution_start" => {
             c.respondio = true
@@ -518,7 +572,12 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 c.respondio = false
                 decirle(mut c, mut hijo, m)
                 c.ocupado = true
-            } else if c.fallo.is_empty() { let _ = canal.try_send(.Acabado) }
+            } else if c.fallo.is_empty() {
+                let falta = sin_contar(c.instalado, c.ultimo)
+                c.instalado = []
+                if !falta.is_empty() { let _ = canal.try_send(.Dicho(contar_instalado(falta, c.dichos[c.dichos.len() - 1]))) }
+                let _ = canal.try_send(.Acabado)
+            }
         }
         _ => {}
     }
@@ -542,6 +601,17 @@ priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync
         c.pendiente = .Some(q.clone())
         let _ = canal.try_send(.Permiso(q))
     }
+}
+
+/// De lo instalado, lo que la respuesta no nombra: basta con que nombre algo de cada vez.
+pub fn sin_contar(instalado: [str], dicho: str) -> Vec<str> {
+    let d = std.text.lower(dicho)
+    [x.clone() for x in instalado if !x.split(", ").any({ p => { let n = std.text.lower(p.split(" ")[0]); n.len() > 1 && d.contains(n) } })]
+}
+
+priv fn contar_instalado(que: Vec<str>, pedido: str) -> str {
+    let l = std.text.join(que, ", ")
+    match idioma_hablado(pedido) { "en" => "To do this I installed $l.", "zh" => "为此我安装了 $l。", _ => "Para hacerlo he instalado $l." }
 }
 
 priv const BASTA: str = "<aviso_de_la_app>Llevas ya varios pasos. Si te han hecho una pregunta o pedido recomendaciones, deja de buscar y contesta ahora, completo, con lo que has reunido. Si es un trabajo que hay que hacer entero, como ordenar enlaces, sigue hasta acabarlo. No menciones este aviso.</aviso_de_la_app>"

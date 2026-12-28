@@ -1,0 +1,152 @@
+/// Listas ordenadas y resúmenes. Filtrar, ordenar y paginar lo hace SQLite; aquí solo llega la página que se enseña.
+namespace library
+
+/// Colecciones descendientes de `id`, sin ciclos.
+priv fn descendientes(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    let cola: Vec<i64> = [id]
+    while (try cola.pop()) is .Ok(actual) {
+        for r in sql"SELECT id FROM collections WHERE parent = $actual ORDER BY id".query_as<Id>()? {
+            if !out.contains(r.id) { out.push(r.id); cola.push(r.id) }
+        }
+    }
+    out
+}
+
+/// Los enlaces de un alcance que cumplen una consulta, como condición de SQL.
+priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let base = match scope {
+        .Collection(c) => {
+            if nested {
+                let todas = descendientes(c)?
+                todas.push(c)
+                sql"deleted_ms = 0 AND collection IN (${lista_ids(todas)})"
+            } else { donde(scope) }
+        }
+        .Duplicates => sql"id IN (${lista_ids(ids_copias()?)})"
+        _ => donde(scope)
+    }
+    sql"(${base}) AND (${filtro(q)})"
+}
+
+@derive(sql.Row)
+priv struct Clave { pub id: i64, pub texto: str }
+
+/// Para ordenar como se lee: sin mayúsculas ni tildes, y la eñe tras la ene.
+pub fn sin_tildes(s: str) -> str {
+    let m = minusculas(s)
+    for (de, a) in [("á", "a"), ("à", "a"), ("ä", "a"), ("â", "a"), ("é", "e"), ("è", "e"), ("ë", "e"), ("ê", "e"), ("í", "i"), ("ï", "i"), ("ó", "o"), ("ò", "o"), ("ö", "o"), ("ô", "o"), ("ú", "u"), ("ü", "u"), ("ç", "c"), ("ñ", "n~")] {
+        if m.contains(de) { m = m.replace(de, a) }
+    }
+    m
+}
+
+/// Cuántos enlaces daría `list_sorted` sin paginar.
+pub fn count_matching(scope: Scope, query: str, nested: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM bookmarks WHERE ${seleccion(scope, parse_query(query), nested)?}".scalar<i64>()?
+}
+
+/// Una página de enlaces. Con texto y sin otro orden, primero lo más relevante. `nested` incluye las colecciones hijas.
+pub fn list_sorted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u64, offset: u64) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    let q = parse_query(query)
+    let cual = seleccion(scope, q, nested)?
+    let (n, desde) = (limit.to_i64(), offset.to_i64())
+    let por_texto = sort is .TitleAsc | .TitleDesc
+    let por_relevancia = sort == .Relevance && !q.texto.is_empty()
+    if !por_texto && !por_relevancia {
+        let orden = match sort {
+            .Oldest => "created_ms, id"
+            .DomainAsc => "site, created_ms DESC, id DESC"
+            .DomainDesc => "site DESC, created_ms DESC, id DESC"
+            .Manual => "position, created_ms DESC, id DESC"
+            // Lo que no tiene fecha se ordena por cuándo se guardó.
+            .PublishedNewest => "CASE WHEN published_ms = 0 THEN created_ms ELSE published_ms END DESC, id DESC"
+            .PublishedOldest => "CASE WHEN published_ms = 0 THEN created_ms ELSE published_ms END, id"
+            _ => "created_ms DESC, id DESC"
+        }
+        return sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE $cual ORDER BY ${sql.frag(orden)} LIMIT $n OFFSET $desde".query_as<Bookmark>()?
+    }
+    // SQLite no sabe ordenar con tildes ni unir la relevancia: se ordenan aquí los identificadores y se lee solo la página.
+    let ids: Vec<i64> = []
+    if por_texto {
+        let claves = [Clave { id: c.id, texto: sin_tildes(c.texto) } for c in sql"SELECT id, CASE WHEN title = '' THEN url ELSE title END AS texto FROM bookmarks WHERE $cual ORDER BY id".query_as<Clave>()?]
+        claves.sort_by { a, b => a.texto.cmp(b.texto) }
+        if sort == .TitleDesc { claves.reverse() }
+        ids = [c.id for c in claves]
+    } else {
+        let valen: Set<i64> = Set.new()
+        for r in sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? { valen.insert(r.id) }
+        let textos: Vec<str> = if q.or_mode { q.palabras.clone() } else { [q.texto.clone()] }
+        for texto in textos {
+            for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()? { if valen.remove(r.id) { ids.push(r.id) } }
+        }
+        // Con «match:OR» pueden quedar enlaces que cumplen otra condición y no tienen relevancia.
+        for r in sql"SELECT id FROM bookmarks WHERE id IN (${lista_ids([x for x in valen.items_view()])}) ORDER BY created_ms DESC, id DESC".query_as<Id>()? { ids.push(r.id) }
+    }
+    let hasta = std.num.min<u64>(ids.len(), offset + limit)
+    if offset >= hasta { return [] }
+    let pagina: Vec<i64> = [ids[i] for i in offset..hasta]
+    let leidos = sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id IN (${lista_ids(pagina)})".query_as<Bookmark>()?
+    let out: Vec<Bookmark> = []
+    for id in pagina { for b in leidos { if b.id == id { out.push(b.clone()); break } } }
+    out
+}
+
+/// Fecha civil (año, mes) de una marca de tiempo, para los meses de `facets`.
+pub fn month_of(ms: i64) -> (i64, i64) {
+    let dias = if ms >= 0 { ms / 86400000 } else { (ms - 86399999) / 86400000 }
+    let z = dias + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let a = if m <= 2 { y + 1 } else { y }
+    (a, m)
+}
+
+@derive(sql.Row)
+priv struct Resumen { pub id: i64, pub created_ms: i64, pub favorita: i64, pub anotada: i64, pub recordada: i64, pub rota: i64, pub archivo: i64 }
+
+/// Cuántos enlaces de lo que se ve hay de cada clase, para ofrecer solo filtros que sirven.
+pub fn facets(scope: Scope, query: str) -> Facets needs { sql.Db } fails { sql.Error } {
+    let cual = seleccion(scope, parse_query(query), false)?
+    let f = Facets {}
+    f.kinds = sql"SELECT kind AS name, count(*) AS count FROM bookmarks WHERE $cual GROUP BY kind ORDER BY kind".query_as<TagCount>()?
+    let suyos: Set<i64> = Set.new()
+    let meses: Map<str, i64> = Map.new()
+    for r in sql"SELECT id, created_ms, favorite AS favorita, note <> '' AS anotada, reminder_ms <> 0 AS recordada, health = 'rota' AS rota, file <> '' AS archivo FROM bookmarks WHERE $cual".query_as<Resumen>()? {
+        suyos.insert(r.id)
+        let (a, m) = month_of(r.created_ms)
+        let clave = if m < 10 { "$a-0$m" } else { "$a-$m" }
+        meses.insert(clave.clone(), (meses.lookup(clave) ?? 0) + 1)
+        f.favorites += r.favorita
+        f.notes += r.anotada
+        f.reminders += r.recordada
+        f.broken += r.rota
+        f.files += r.archivo
+    }
+    f.untagged = suyos.len().to_i64()
+    let etiquetas: Map<str, i64> = Map.new()
+    let con_etiqueta: Set<i64> = Set.new()
+    for e in sql"SELECT bt.bookmark_id AS id, t.name AS texto FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id".query_as<Clave>()? {
+        if !suyos.contains(e.id) { continue }
+        con_etiqueta.insert(e.id)
+        etiquetas.insert(e.texto.clone(), (etiquetas.lookup(e.texto) ?? 0) + 1)
+    }
+    f.untagged -= con_etiqueta.len().to_i64()
+    f.tags = por_nombre(etiquetas)
+    f.months = por_nombre(meses)
+    f.months.reverse()
+    for r in sql"SELECT DISTINCT bookmark AS id FROM highlights".query_as<Id>()? { if suyos.contains(r.id) { f.highlights += 1 } }
+    for id in ids_copias()? { if suyos.contains(id) { f.duplicates += 1 } }
+    f
+}
+
+priv fn por_nombre(m: Map<str, i64>) -> Vec<TagCount> {
+    let out: Vec<TagCount> = [TagCount { name: k.clone(), count: v } for (k, v) in m.entries()]
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

@@ -1,0 +1,218 @@
+namespace agent
+
+priv struct FakeState {
+    calls: Vec<ToolCall>,
+    replies: Vec<str>,
+}
+
+priv layer FakeToolbox(state: std.sync.Shared<std.sync.Mutex<FakeState>>): Toolbox needs { http.ClientStubCtrl } {
+    fn needs_approval(call: ToolCall, _history: [Message]) -> bool { call.arguments_json.contains("vigilar") }
+    fn run(call: ToolCall) -> str {
+        state.with_mutex { mut st =>
+            st.calls.push(call.clone())
+            let reply: str = st.replies[0].clone()
+            st.replies.drop_front(1)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, reply.clone())
+            reply
+        }
+    }
+}
+
+priv fn loop_cfg() -> Config {
+    Config { base_url: "http://127.0.0.1:8080", model: "local", max_steps: 8 }
+}
+
+priv fn loop_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec { name: "segura", description: "Seguro", parameters_json: "{}", risky: false },
+        ToolSpec { name: "peligrosa", description: "Peligrosa", parameters_json: "{}", risky: true },
+        ToolSpec { name: "despues", description: "Después", parameters_json: "{}", risky: false },
+    ]
+}
+
+priv fn first_calls_body() -> str {
+    r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"u","type":"function","function":{"name":"falta","arguments":{}}},{"id":"s","type":"function","function":{"name":"segura","arguments":{}}}]}}]}"#
+}
+
+priv fn risky_calls_body() -> str {
+    r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"s","type":"function","function":{"name":"segura","arguments":{}}},{"id":"r","type":"function","function":{"name":"peligrosa","arguments":{}}},{"id":"d","type":"function","function":{"name":"despues","arguments":{}}}]}}]}"#
+}
+
+priv fn risky_first_body() -> str {
+    r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"r","type":"function","function":{"name":"peligrosa","arguments":{}}},{"id":"d","type":"function","function":{"name":"despues","arguments":{}}}]}}]}"#
+}
+
+priv fn done_body() -> str {
+    r#"{"choices":[{"message":{"content":"Listo"}}]}"#
+}
+
+test "turn atiende desconocidas y herramientas en orden y continúa" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        calls: [],
+        replies: [done_body()],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, first_calls_body())
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        let outcome: Outcome = turn(loop_cfg(), mut history, loop_tools())?
+        assert outcome == .Done("Listo")
+        assert history.len() == 5
+        assert history[2].role == .Tool && history[2].call_id == history[1].calls[0].id
+        assert history[2].content == r#"{"error":"Herramienta desconocida: falta"}"#
+        assert history[3].role == .Tool && history[3].call_id == history[1].calls[1].id
+        assert history[3].content == done_body()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    let calls: Vec<ToolCall> = state.with_mutex { st => st.calls.clone() }
+    assert calls.len() == 1 && calls[0].name == "segura"
+}
+
+test "una risky se detiene sin ejecutar y el rechazo anota el error y retoma pendientes" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        calls: [],
+        replies: [done_body(), done_body()],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, risky_calls_body())
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        let pending: Outcome = turn(loop_cfg(), mut history, loop_tools())?
+        let risky: ToolCall = history[1].calls[1].clone()
+        assert pending == .NeedsApproval(risky.clone())
+        let calls_before: Vec<ToolCall> = state.with_mutex { st => st.calls.clone() }
+        assert calls_before.len() == 1 && calls_before[0].name == "segura"
+        assert history.len() == 3
+        let outcome: Outcome = approve(loop_cfg(), mut history, loop_tools(), risky, false)?
+        assert outcome == .Done("Listo")
+        assert history[3].content == r#"{"error":"El usuario no ha autorizado esta acción."}"#
+        assert history[4].call_id == history[1].calls[2].id
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    let calls: Vec<ToolCall> = state.with_mutex { st => st.calls.clone() }
+    assert calls.len() == 2 && calls[0].name == "segura" && calls[1].name == "despues"
+}
+
+test "approve autorizada ejecuta risky y luego las pendientes" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        calls: [],
+        replies: [done_body(), done_body()],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, risky_first_body())
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        let pending: Outcome = turn(loop_cfg(), mut history, loop_tools())?
+        let risky: ToolCall = history[1].calls[0].clone()
+        assert pending == .NeedsApproval(risky.clone())
+        let outcome: Outcome = approve(loop_cfg(), mut history, loop_tools(), risky, true)?
+        assert outcome == .Done("Listo")
+        assert history[2].call_id == risky.id && history[3].call_id == history[1].calls[1].id
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    let calls: Vec<ToolCall> = state.with_mutex { st => st.calls.clone() }
+    assert calls.len() == 2 && calls[0].name == "peligrosa" && calls[1].name == "despues"
+}
+
+test "loop rechaz url con host lookalike userinfo o esquema no http" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        let bad: Vec<str> = [
+            "http://127.0.0.1.evil.com:8080",
+            "http://127.0.0.1@evil.com:8080",
+            "https://127.0.0.1:8080",
+            "http://localhost:8080/camino",
+        ]
+        for base in bad {
+            let cfg: Config = Config { base_url: base.clone(), model: "local" }
+            let history: Vec<Message> = []
+            let refused: bool = try {
+                let _ = turn(cfg, mut history, loop_tools())?
+                false
+            } catch {
+                Error.NotLoopback => true,
+                _ => false,
+            }
+            assert refused
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "turn distingue offline estado y límite de pasos" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        let history: Vec<Message> = []
+        let offline: bool = try {
+            let _ = turn(loop_cfg(), mut history, loop_tools())?
+            false
+        } catch {
+            Error.Offline => true,
+            _ => false,
+        }
+        assert offline
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503u16, "no")
+        let history2: Vec<Message> = []
+        let status: bool = try {
+            let _ = turn(loop_cfg(), mut history2, loop_tools())?
+            false
+        } catch {
+            Error.Status(code) => code == 503,
+            _ => false,
+        }
+        assert status
+        let zero: Config = Config { base_url: "http://localhost:8080", model: "local", max_steps: 0 }
+        let history3: Vec<Message> = []
+        let limited: bool = try {
+            let _ = turn(zero, mut history3, loop_tools())?
+            false
+        } catch {
+            Error.TooManySteps => true,
+            _ => false,
+        }
+        assert limited
+    }
+}
+
+test "un permiso no vale para otra llamada con el mismo identificador" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        calls: [],
+        replies: [r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"r","type":"function","function":{"name":"peligrosa","arguments":"{\"otra\":1}"}}]}}]}"#, done_body()],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"r","type":"function","function":{"name":"peligrosa","arguments":"{}"}}]}}]}"#)
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        let .NeedsApproval(primera) = turn(loop_cfg(), mut history, loop_tools())? else { assert false; return }
+        let .NeedsApproval(segunda) = approve(loop_cfg(), mut history, loop_tools(), primera, true)? else { assert false; return }
+        assert segunda.arguments_json.contains("otra")
+        assert state.with_mutex { mut st => st.calls.len() } == 1
+    }
+}
+
+test "dos llamadas con el mismo identificador se ejecutan las dos" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [done_body(), done_body()] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"segura","arguments":"{}"}},{"id":"c","type":"function","function":{"name":"despues","arguments":"{}"}}]}}]}"#)
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        let _ = turn(loop_cfg(), mut history, loop_tools())?
+        assert state.with_mutex { mut st => st.calls.len() } == 2
+    }
+}
+
+test "una herramienta corriente puede exigir permiso según lo que se le pida, y se puede cerrar sin decidir" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"segura","arguments":"{\"vigilar\":1}"}}]}}]}"#)
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        assert turn(loop_cfg(), mut history, loop_tools())? is .NeedsApproval(_)
+        assert state.with_mutex { mut st => st.calls.len() } == 0
+        close_pending(mut history)
+        assert history[history.len() - 1].role == .Tool
+    }
+}

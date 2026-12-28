@@ -1,0 +1,117 @@
+/// Imágenes con ImageIO, el descodificador del sistema: entiende JPEG, PNG, WebP, AVIF, HEIC, GIF e ICO. Los SVG los pinta AppKit.
+namespace macos
+
+/// Píxeles RGBA de ocho bits, sin premultiplicar.
+pub struct Imagen { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// `kCGImageAlphaPremultipliedLast`.
+priv const RGBA: u32 = 1
+
+/// Descodifica la primera imagen de `bytes` con su lado mayor reducido a `lado`. Nunca amplía ni abre lo que mida más de lo razonable.
+pub fn leer_imagen(bytes: [u8], lado: u64) -> Option<Imagen> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let cg = reducir(bytes, lado) ?? return .None
+    defer Sys.cf_soltar(cg)
+    let (w, h) = (Sys.imagen_ancho(cg), Sys.imagen_alto(cg))
+    let rgba = pintar(cg, w, h, .None) ?? return .None
+    // El lienzo entrega el color multiplicado por la opacidad y la ventana lo espera sin multiplicar.
+    for i in 0..w * h {
+        let a = rgba[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for k in 0..3u64 { rgba[i * 4 + k] = std.num.min<u32>(255, rgba[i * 4 + k].to_u32() * 255 / a).to_u8() }
+    }
+    .Some(Imagen { w, h, rgba })
+}
+
+/// Una copia pequeña para guardar: JPEG sobre blanco si es una foto, PNG con su transparencia si es un icono. Devuelve también su tamaño.
+pub fn miniatura(bytes: [u8], ancho: u64, alto: u64, icono: bool) -> Option<(Vec<u8>, u64, u64)> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    // ImageIO limita el lado mayor; se pide de sobra y se encaja después en `ancho` por `alto`.
+    let cg = reducir(bytes, std.num.max<u64>(ancho, alto) * 2) ?? return .None
+    defer Sys.cf_soltar(cg)
+    let (w0, h0) = (Sys.imagen_ancho(cg), Sys.imagen_alto(cg))
+    let escala = std.num.min<f64>(1.0, std.num.min<f64>(ancho.to_f64() / w0.to_f64(), alto.to_f64() / h0.to_f64()))
+    let w = std.num.max<u64>(1, (w0.to_f64() * escala).to_u64())
+    let h = std.num.max<u64>(1, (h0.to_f64() * escala).to_u64())
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    let _ = pintar(cg, w, h, .Some((datos, icono))) ?? return .None
+    let n = Sys.datos_largo(datos)
+    if n == 0 { return .None }
+    let out = Vec.filled<u8>(n, 0)
+    let _ = Sys.copiar(mut out.items.slice_mut(0, n), Sys.datos_bytes(datos), n)
+    .Some((out, w, h))
+}
+
+/// Quien llama suelta el resultado.
+priv fn reducir(bytes: [u8], lado: u64) -> Option<Obj> needs { Sys } {
+    if bytes.is_empty() { return .None }
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(datos, bytes, bytes.len())
+    if es_svg(bytes) { datos = de_svg(datos, lado) ?? return .None }
+    let fuente = Sys.imagen_fuente(datos, .None) ?? return .None
+    defer Sys.cf_soltar(fuente)
+    let n = Sys.imagen_cuantas(fuente)
+    if n == 0 { return .None }
+    let opciones = Sys.autorelease(Sys.nuevo(Sys.mapa_clase()))
+    Sys.mapa_poner(opciones, Sys.numero(Sys.numero_clase(), lado.to_i64()), texto("kCGImageSourceThumbnailMaxPixelSize") ?? return .None)
+    for clave in ["kCGImageSourceCreateThumbnailFromImageAlways", "kCGImageSourceCreateThumbnailWithTransform"] {
+        Sys.mapa_poner(opciones, Sys.si_o_no(Sys.numero_clase(), true), texto(clave) ?? return .None)
+    }
+    // Un ICO trae el mismo icono en varios tamaños: vale el mayor.
+    let mejor: Option<Obj> = .None
+    for i in 0..std.num.min<u64>(n, if es_ico(bytes) { 12 } else { 1 }) {
+        let .Some(cg) = Sys.imagen_reducida(fuente, i, opciones) else { continue }
+        match mejor {
+            .Some(m) => if Sys.imagen_ancho(cg) > Sys.imagen_ancho(m) { Sys.cf_soltar(m); mejor = .Some(cg) } else { Sys.cf_soltar(cg) }
+            .None => mejor = .Some(cg)
+        }
+    }
+    mejor
+}
+
+/// Si es un dibujo SVG: empieza por una marca y la etiqueta sale pronto.
+pub fn es_svg(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() && (b[i] <= 32 || b[i] == 0xef || b[i] == 0xbb || b[i] == 0xbf) { i += 1 }
+    if i >= b.len() || b[i] != '<' { return false }
+    for k in i..std.num.min<u64>(b.len(), 3000) { if k + 4 < b.len() && b[k] == '<' && b[k + 1] == 's' && b[k + 2] == 'v' && b[k + 3] == 'g' { return true } }
+    false
+}
+
+/// El dibujo, en píxeles y de `lado` por `lado`.
+priv fn de_svg(datos: Obj, lado: u64) -> Option<Obj> needs { Sys } {
+    let o = Sys.autorelease(Sys.dibujo_init(Sys.alloc(Sys.dibujo_clase()), datos) ?? return .None)
+    let l = std.num.clamp<u64>(lado, 16, 512).to_f64()
+    Sys.figura_medida(o, Sys.selector(c"setSize:"), l, l)
+    Sys.dibujo_tiff(o)
+}
+
+priv fn es_ico(b: [u8]) -> bool { b.len() > 4 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 }
+
+/// Pinta en un lienzo sRGB y, si se pide, lo escribe codificado en `guardar`.
+priv fn pintar(cg: Obj, w: u64, h: u64, guardar: Option<(Obj, bool)>) -> Option<Vec<u8>> needs { Sys } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+    let espacio = Sys.espacio_rgb(texto("kCGColorSpaceSRGB") ?? return .None) ?? return .None
+    defer Sys.cf_soltar(espacio)
+    let px = Vec.filled<u8>(w * h * 4, 0)
+    let c = Sys.lienzo(mut px.items.slice_mut(0, w * h * 4), w, h, 8, w * 4, espacio, RGBA) ?? return .None
+    defer Sys.cf_soltar(c)
+    if guardar is .Some((_, false)) {
+        Sys.lienzo_color(c, 1.0, 1.0, 1.0, 1.0)
+        Sys.lienzo_llenar(c, 0.0, 0.0, w.to_f64(), h.to_f64())
+    }
+    Sys.lienzo_pintar(c, 0.0, 0.0, w.to_f64(), h.to_f64(), cg)
+    if guardar is .Some((datos, icono)) {
+        let hecha = Sys.lienzo_imagen(c) ?? return .None
+        defer Sys.cf_soltar(hecha)
+        let d = Sys.salida(datos, texto(if icono { "public.png" } else { "public.jpeg" }) ?? return .None, 1, .None) ?? return .None
+        defer Sys.cf_soltar(d)
+        let opciones = Sys.autorelease(Sys.nuevo(Sys.mapa_clase()))
+        Sys.mapa_poner(opciones, Sys.decimal(Sys.numero_clase(), 0.82), texto("kCGImageDestinationLossyCompressionQuality") ?? return .None)
+        Sys.salida_sumar(d, hecha, .Some(opciones))
+        if !Sys.salida_cerrar(d) { return .None }
+    }
+    .Some(px)
+}

@@ -1,0 +1,158 @@
+namespace exchange
+
+priv const MAX_ZIP_ENTRADAS: u64 = 2000
+priv const MAX_ZIP_DESCOMPRIMIDO: u64 = 300_000_000
+
+priv fn unir_resumen(mut destino: Summary, origen: Summary) {
+    for item in origen.items { destino.items.push(item.clone()) }
+    destino.skipped += origen.skipped
+    destino.repeated += origen.repeated
+}
+
+priv fn parse_txt(data: [u8]) -> Summary fails { Error } {
+    let fuente = texto_utf8(data)?
+    let resumen = resumen_vacio()
+    for linea in fuente.lines() {
+        let texto = linea.trim()
+        if texto.is_empty() { continue }
+        if es_http(texto) {
+            agregar_item(mut resumen, Item { url: texto.clone() })
+            continue
+        }
+        let i: u64 = 0
+        let encontrados = false
+        while i < texto.len() {
+            let http = buscar_ci(texto, i, "http://")
+            let https = buscar_ci(texto, i, "https://")
+            let inicio = if http is .Some(p) && (https is .None || p < (https ?? texto.len())) { http } else { https }
+            if inicio is .None { break }
+            let desde = inicio ?? i
+            let fin = desde
+            while fin < texto.len() && !es_blanco_html(texto.byte(fin)) && texto.byte(fin) != '<' && texto.byte(fin) != '"' { fin += 1 }
+            let url = texto[desde..fin].clone()
+            if es_http(url) {
+                agregar_item(mut resumen, Item { url })
+                encontrados = true
+            }
+            i = fin
+        }
+        if !encontrados { resumen.skipped += 1 }
+    }
+    terminar_summary(mut resumen)
+    resumen
+}
+
+priv fn blanco_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12 }
+
+priv fn recorte_bytes(data: [u8]) -> [u8] {
+    let inicio: u64 = 0
+    let fin = data.len()
+    while inicio < fin && blanco_byte(data[inicio]) { inicio += 1 }
+    while fin > inicio && blanco_byte(data[fin - 1]) { fin -= 1 }
+    data[inicio..fin]
+}
+
+priv fn contiene_bytes_ci(data: [u8], aguja: str) -> bool {
+    if aguja.is_empty() { return true }
+    let i: u64 = 0
+    while i + aguja.len() <= data.len() {
+        let coincide = for k in 0..aguja.len() {
+            if minuscula(data[i + k]) != minuscula(aguja.byte(k)) { break false }
+        } else { true }
+        if coincide { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn contiene_byte(data: [u8], buscado: u8) -> bool {
+    for b in data { if b == buscado { return true } }
+    false
+}
+
+priv fn contiene_ancla_bytes(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 2 <= data.len() {
+        if data[i] == '<' && minuscula(data[i + 1]) == 'a' {
+            let fin = i + 2
+            if fin >= data.len() || blanco_byte(data[fin]) || data[fin] == '>' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn primera_linea_bytes(data: [u8]) -> [u8] {
+    let fin: u64 = 0
+    while fin < data.len() && data[fin] != '\n' && data[fin] != '\r' { fin += 1 }
+    recorte_bytes(data[0..fin])
+}
+
+priv fn extension(name: str, sufijo: str) -> bool {
+    std.text.lower(name).ends_with(std.text.lower(sufijo))
+}
+
+priv fn parse_contenido(name: str, data: [u8]) -> Summary fails { Error } {
+    if data.is_empty() { return resumen_vacio() }
+    let inicio: u64 = csv.bom_len(data)
+    let contenido = recorte_bytes(data[inicio..])
+    if contenido.is_empty() { return resumen_vacio() }
+    if contiene_bytes_ci(contenido, "<en-export") || (contiene_bytes_ci(contenido, "<note") && contiene_bytes_ci(contenido, "source-url")) {
+        return parse_enex(data)?
+    }
+    if contenido[0] == '{' || contenido[0] == '[' {
+        return parse_json(data)?
+    }
+    if contiene_bytes_ci(contenido, "netscape") || contiene_bytes_ci(contenido, "<dl") || contiene_bytes_ci(contenido, "<html") || contiene_bytes_ci(contenido, "<!doctype") || contiene_ancla_bytes(contenido) {
+        return parse_netscape(data)?
+    }
+    let primera = primera_linea_bytes(contenido)
+    let tiene_coma = contiene_byte(primera, ',')
+    let csv_reconocido = tiene_coma && (contiene_bytes_ci(primera, "url") || contiene_bytes_ci(primera, "href") || contiene_bytes_ci(primera, "title") || contiene_bytes_ci(primera, "folder") || contiene_bytes_ci(primera, "tags"))
+    if csv_reconocido || (extension(name, ".csv") && tiene_coma) {
+        return parse_table(data)?
+    }
+    parse_txt(data)?
+}
+
+priv fn error_zip(e: zip.Error) -> Error {
+    match e {
+        zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Error.TooLarge,
+        _ => Error.Malformed("ZIP malformado, truncado o no compatible"),
+    }
+}
+
+priv fn parse_zip(data: [u8]) -> Summary fails { Error } {
+    let opts = zip.Options {
+        max_entries: MAX_ZIP_ENTRADAS,
+        max_archive_bytes: std.u64.MAX,
+        max_entry_bytes: MAX_ZIP_DESCOMPRIMIDO,
+        max_inflated_bytes: MAX_ZIP_DESCOMPRIMIDO,
+        max_inflate_bytes: MAX_ZIP_DESCOMPRIMIDO,
+    }
+    let archivo = try { zip.Archive.from_bytes_with(data, opts)? } catch { e => fail error_zip(e) }
+    let resumen = resumen_vacio()
+    let entradas = zip.Archive.entries(archivo)
+    for i in 0..entradas.len() {
+        let nombre = entradas[i].path.clone()
+        if nombre.ends_with("/") { continue }
+        let bytes = try { zip.Archive.bytes_at(archivo, i, opts)? } catch { e => fail error_zip(e) }
+        let parte = try { parse_contenido(nombre, bytes)? } catch {
+            Error.TooLarge => fail Error.TooLarge,
+            Error.Unknown | Error.Malformed { .. } => {
+                resumen.skipped += 1
+                continue
+            },
+        }
+        unir_resumen(mut resumen, parte)
+    }
+    terminar_summary(mut resumen)
+    resumen
+}
+
+pub fn parse(name: str, data: [u8]) -> Summary fails { Error } {
+    if data.len() >= 4 && data[0] == 'P' && data[1] == 'K' && ((data[2] == 3 && data[3] == 4) || (data[2] == 5 && data[3] == 6) || (data[2] == 6 && data[3] == 6)) {
+        return parse_zip(data)?
+    }
+    parse_contenido(name, data)?
+}

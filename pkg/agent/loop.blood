@@ -1,0 +1,175 @@
+namespace agent
+
+@derive(std.Json)
+priv struct ErrorPayload {
+    priv error: str,
+}
+
+priv fn error_json(message: str) -> str {
+    std.json.encode<ErrorPayload>(ErrorPayload { error: message.clone() })
+}
+
+priv fn is_loopback(base_url: str) -> bool {
+    let url: http.Url = try { http.parse_url(base_url)? } catch { _ => return false }
+    if url.scheme != http.Scheme.Http { return false }
+    if url.host != "127.0.0.1" && url.host != "localhost" { return false }
+    if url.target != "/" { return false }
+    base_url == "http://${url.host}:${url.port}"
+}
+
+priv fn post_step(cfg: Config, history: [Message], tools: [ToolSpec]) -> Step needs { http.Client } fails { Error } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: cfg.timeout_ms,
+        headers_ms: cfg.timeout_ms,
+        total_ms: cfg.timeout_ms,
+        idle_ms: cfg.timeout_ms,
+    }
+    let req: http.ClientRequest = http.ClientRequest
+        .post("${cfg.base_url}/v1/chat/completions")
+        .with_json_body(request_json(cfg, history, tools))
+        .with_timeout(timeout)
+    let response: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Response { status, .. } => fail Error.Status(status.to_u64()),
+        _ => fail Error.Offline,
+    }
+    if !response.is_ok() {
+        fail Error.Status(response.status.to_u64())
+    }
+    let body: str = try { response.text()? } catch {
+        _ => fail Error.Malformed("No se pudo leer la respuesta como UTF-8"),
+    }
+    parse_step(body)?
+}
+
+priv fn calls_message(history: [Message]) -> Option<u64> {
+    let i: u64 = history.len()
+    while i > 0 {
+        i -= 1
+        if history[i].role == .Assistant && !history[i].calls.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_result(history: [Message], from: u64, call_id: str) -> bool {
+    let i: u64 = from
+    while i < history.len() {
+        if history[i].role == .Tool && history[i].call_id == call_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_tool(tools: [ToolSpec], name: str) -> Option<ToolSpec> {
+    for tool in tools {
+        if tool.name == name {
+            return .Some(tool.clone())
+        }
+    }
+    .None
+}
+
+priv fn add_result(mut history: Vec<Message>, call: ToolCall, result: str) {
+    history.push(Message {
+        role: .Tool,
+        content: result.clone(),
+        call_id: call.id.clone(),
+    })
+}
+
+/// Devuelve la siguiente llamada risky pendiente; las demás ya tienen su resultado en el historial.
+priv fn pending_call(
+    mut history: Vec<Message>,
+    tools: [ToolSpec],
+    approval_id: str,
+    approval_name: str,
+    has_approval: bool,
+    allowed: bool,
+) -> Option<ToolCall> needs { Toolbox } {
+    let .Some(at) = calls_message(history) else { return .None }
+    let count: u64 = history[at].calls.len()
+    for offset in 0..count {
+        let call: ToolCall = history[at].calls[offset].clone()
+        if has_result(history, at + 1, call.id) {
+            continue
+        }
+        let .Some(spec) = find_tool(tools, call.name) else {
+            add_result(mut history, call.clone(), error_json("Herramienta desconocida: ${call.name}"))
+            continue
+        }
+        let approved: bool = has_approval && approval_id == call.id && approval_name == call.name
+        let risky: bool = spec.risky || Toolbox.needs_approval(call, history)
+        if risky && !approved {
+            return .Some(call)
+        }
+        if risky && approved && !allowed {
+            add_result(mut history, call.clone(), error_json("El usuario no ha autorizado esta acción."))
+            continue
+        }
+        let result: str = Toolbox.run(call.clone())
+        add_result(mut history, call.clone(), result)
+    }
+    .None
+}
+
+priv fn run_loop(
+    cfg: Config,
+    mut history: Vec<Message>,
+    tools: [ToolSpec],
+    approval_id: str,
+    approval_name: str,
+    has_approval: bool,
+    allowed: bool,
+) -> Outcome needs { http.Client, Toolbox } fails { Error } {
+    if !is_loopback(cfg.base_url) {
+        fail Error.NotLoopback
+    }
+    if pending_call(mut history, tools, approval_id.clone(), approval_name.clone(), has_approval, allowed) is .Some(call) {
+        return .NeedsApproval(call)
+    }
+    loop (steps: u64 = 0) {
+        if steps >= cfg.max_steps {
+            fail Error.TooManySteps
+        }
+        let step: Step = post_step(cfg, history, tools)?
+        match step {
+            .Text(text) => {
+                history.push(Message { role: .Assistant, content: text.clone() })
+                return .Done(text)
+            },
+            .Calls(calls) => {
+                history.push(Message { role: .Assistant, content: "", calls: own_ids(calls, history.len()) })
+                // Un permiso vale para la llamada que se aprobó y para ninguna más: los modelos locales repiten identificadores.
+                if pending_call(mut history, tools, "", "", false, false) is .Some(call) {
+                    return .NeedsApproval(call)
+                }
+            },
+        }
+        continue(steps + 1)
+    }
+}
+
+pub fn turn(cfg: Config, mut history: Vec<Message>, tools: [ToolSpec]) -> Outcome needs { http.Client, Toolbox } fails { Error } {
+    run_loop(cfg, mut history, tools, "", "", false, false)?
+}
+
+pub fn approve(cfg: Config, mut history: Vec<Message>, tools: [ToolSpec], call: ToolCall, allowed: bool) -> Outcome needs { http.Client, Toolbox } fails { Error } {
+    run_loop(cfg, mut history, tools, call.id.clone(), call.name.clone(), true, allowed)?
+}
+
+/// Identificadores propios: hay modelos que repiten el suyo en dos llamadas del mismo paso o lo dejan vacío.
+priv fn own_ids(calls: [ToolCall], at: u64) -> Vec<ToolCall> {
+    [ToolCall { id: "llamada-$at-$i", name: calls[i].name.clone(), arguments_json: calls[i].arguments_json.clone() } for i in 0..calls.len()]
+}
+
+/// Cierra con un error las llamadas que quedaron sin resultado, para que se pueda seguir hablando con un historial válido.
+pub fn close_pending(mut history: Vec<Message>) {
+    let .Some(at) = calls_message(history) else { return }
+    for i in 0..history[at].calls.len() {
+        let call = history[at].calls[i].clone()
+        if !has_result(history, at + 1, call.id) { add_result(mut history, call, error_json("La acción no llegó a decidirse.")) }
+    }
+}

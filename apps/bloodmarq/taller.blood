@@ -1,0 +1,181 @@
+/// El trabajo que no puede esperar en la ventana: visitar enlaces, ordenarlos y hablar con el modelo local.
+namespace bloodmarq
+
+pub enum Trabajo {
+    Despertar
+    Visitar { id: i64, url: str }
+    Hablar(str)
+    /// Borra del disco las portadas de enlaces que ya no existen.
+    Limpiar
+    /// Buscar por lo que significa.
+    Semejantes(str)
+    LeerImportacion(str)
+    Importar(exchange.Summary)
+    Equis { cuerpo: str, carpeta: str, lote: i64 }
+    Exportar { ruta: str, alcance: library.Scope, consulta: str }
+    ExportarCitas { ruta: str, alcance: library.Scope, consulta: str }
+    Decidir { llamada: agent.ToolCall, permitido: bool }
+}
+
+/// Primero los puertos de Brida; después, los de cualquier otro motor que la persona tenga abierto: Ollama, LM Studio, llama.cpp y oMLX.
+priv const PUERTOS: [u64; 7] = [8790, 8792, 11434, 1234, 8080, 8000, PUERTO_PROPIO]
+priv const MAX_HISTORIA: u64 = 48_000
+
+/// Dónde responde un modelo en este Mac: el que ha elegido la persona, el que usa el asistente o, si no hay, el mejor de los que se anuncian.
+pub fn localizar_modelo() -> Option<agent.Config> needs { sql.Db, http.Client, std.sys.Clock } {
+    if hace_falta() { pedir_modelo() }
+    let elegido = ajuste("modelo") ?? ""
+    let usado = ajuste("modelo_auto") ?? ""
+    let fijo = ajuste("servidor") ?? ""
+    let candidatos: Vec<str> = if fijo.is_empty() { ["http://127.0.0.1:$p" for p in PUERTOS] } else { [fijo] }
+    for base in candidatos {
+        let r = http.Client.execute(http.ClientRequest.get("$base/v1/models").with_timeout(http.ClientTimeout { total_ms: 2_500 })) catch { _ => continue }
+        if r.status != 200 { continue }
+        let ms = leer_anunciados(r.text() ?? "")
+        ordenar_modelos(mut ms, false)
+        for m in ms { if m.id == (if elegido.is_empty() { usado } else { elegido }) { return .Some(agent.Config { base_url: base.clone(), model: m.id.clone() }) } }
+        if elegido.is_empty() && !ms.is_empty() { return .Some(agent.Config { base_url: base.clone(), model: ms[0].id.clone() }) }
+    }
+    .None
+}
+
+fn explicar(e: agent.Error) -> str {
+    match e {
+        .Offline => "El modelo local ha dejado de responder. Vuelve a intentarlo en un momento."
+        .Status(n) => "El servidor del modelo ha respondido con un error $n."
+        .Malformed(_) => "El modelo ha dado una respuesta que no se entiende. Prueba a pedirlo de otra forma."
+        .TooManySteps => "La tarea necesitaba demasiados pasos y la he detenido. Divídela en partes más pequeñas."
+        .NotLoopback => "El servidor configurado no está en este Mac, así que no se ha usado."
+    }
+}
+
+priv const SIN_MODELO: str = "Todavía no hay ningún modelo listo en este Mac. Mira en Ajustes cómo va; guardar y buscar siguen funcionando."
+
+/// `recuerdo` son los últimos turnos de la conversación que se ve en pantalla, para que el asistente también los tenga.
+pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, http.Client, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let historia: Vec<agent.Message> = [agent.Message { role: .System, content: "" }]
+    for t in recuerdo {
+        if t.voz == .Persona { historia.push(agent.Message { role: .User, content: t.texto.clone() }) }
+        if t.voz == .Asistente { historia.push(agent.Message { role: .Assistant, content: t.texto.clone() }) }
+    }
+    let copia_mirada: i64 = 0
+    while true {
+        // Una copia al día, con la app abierta el tiempo que sea, y las treinta últimas.
+        if ahora() - copia_mirada > 3_600_000 {
+            copia_mirada = ahora()
+            if backup.due(datos, ahora()) {
+                match try backup.make(datos, ahora()) {
+                    .Ok(_) => { let _ = backup.rotate(datos, 30) }
+                    .Err(_) => { let _ = canal.try_send(.Nota("Hoy no se ha podido hacer la copia de seguridad")) }
+                }
+            }
+        }
+        match trabajos.recv() catch { _ => return } {
+            // Al volver a la ventana se mira otra vez si queda algo atrasado.
+            .Despertar => {}
+            .Visitar { id, url } => { let _ = visitar_y_guardar(imagenes, id, url, true, canal) }
+            .LeerImportacion(ruta) => { let _ = canal.try_send(leer_importacion(ruta)) }
+            .Importar(r) => {
+                let (nuevos, estaban) = importar(r, ahora())
+                let _ = canal.try_send(.Biblioteca)
+                let _ = canal.try_send(.Nota(if estaban == 0 { "$nuevos enlaces importados" } else { "$nuevos enlaces importados; $estaban ya estaban" }))
+            }
+            .Exportar { ruta, alcance, consulta } => { let _ = canal.try_send(exportar(ruta, alcance, consulta)) }
+            .ExportarCitas { ruta, alcance, consulta } => { let _ = canal.try_send(exportar_citas(ruta, alcance, consulta)) }
+            .Equis { cuerpo, carpeta, lote } => {
+                let p = x.leer(cuerpo)
+                if std.sys.Env.var("BLOODMARQ_ENSAYO") is .Some(_) { std.sys.Stdio.eprintln("X: ${cuerpo.len()} bytes, ${p.tuits.len()} tuits, claves ${x.esqueleto(cuerpo)}") }
+                let nuevos = guardar_tuits(p.tuits, carpeta, lote) catch { _ => { let _ = canal.try_send(.Nota("No se han podido guardar los tuits")); 0 } }
+                let _ = canal.try_send(.DeX { leidos: p.tuits.len().to_i64(), nuevos, carpetas: p.carpetas })
+                if nuevos > 0 { let _ = canal.try_send(.Biblioteca) }
+                continue
+            }
+            .Semejantes(q) => { let _ = canal.try_send(.Semejantes { consulta: q.clone(), ids: semejantes(q) }); continue }
+            .Limpiar => limpiar_portadas(imagenes)
+            .Hablar(texto) => {
+                if localizar_modelo() is .Some(cfg) {
+                    agent.close_pending(mut historia)
+                    preparar(mut historia)
+                    historia.push(agent.Message { role: .User, content: texto })
+                    provide { Caja(canal, trabajos, mandos) } { contar(try agent.turn(cfg, mut historia, herramientas()), canal) }
+                } else { let _ = canal.try_send(.Fallo(SIN_MODELO.clone())) }
+            }
+            .Decidir { llamada, permitido } => {
+                if localizar_modelo() is .Some(cfg) {
+                    provide { Caja(canal, trabajos, mandos) } { contar(try agent.approve(cfg, mut historia, herramientas(), llamada, permitido), canal) }
+                } else {
+                    // La decisión no se ha podido aplicar: se vuelve a pedir en lugar de perderla.
+                    let _ = canal.try_send(.Nota(SIN_MODELO.clone()))
+                    let _ = canal.try_send(.Permiso(llamada.clone()))
+                }
+            }
+        }
+        let _ = canal.try_send(.Fin)
+    }
+}
+
+/// Solo toca los archivos que la app nombra así: `e<número>.jpg` y `a<número>.json`.
+priv fn limpiar_portadas(dir: str) needs { sql.Db, std.sys.Fs } {
+    let quedan: Set<i64> = Set.new()
+    for b in library.ids() catch { _ => return } { quedan.insert(b) }
+    for x in std.sys.Fs.list(dir) catch { _ => return } {
+        let fin: u64 = if x.name.starts_with("e") && x.name.ends_with(".jpg") { 4 } else if x.name.starts_with("a") && x.name.ends_with(".json") { 5 } else { continue }
+        let id = std.num.parse_i64(x.name[1..x.name.len() - fin]) catch { _ => continue }
+        if !quedan.contains(id) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }
+    }
+}
+
+priv fn contar(r: Result<agent.Outcome, agent.Error>, canal: std.sync.Channel<Resultado>) {
+    let _ = canal.try_send(match r {
+        .Ok(.Done(t)) => .Respuesta(t.clone())
+        .Ok(.NeedsApproval(c)) => .Permiso(c.clone())
+        .Err(e) => .Fallo(explicar(e))
+    })
+}
+
+/// El primer mensaje lleva siempre las preferencias y colecciones de ahora, no las de cuando empezó la conversación.
+priv fn preparar(mut historia: Vec<agent.Message>) needs { sql.Db } {
+    let gustos: Vec<str> = ["${p.id}. ${p.texto}" for p in preferencias() ?? []]
+    let colecciones: Vec<str> = [c.name.clone() for c in library.collections() ?? []]
+    let etiquetas: Vec<str> = [e.name.clone() for e in library.all_tags() ?? []]
+    let sistema = agent.Message { role: .System, content: agent.system_prompt(gustos, colecciones, etiquetas) }
+    if historia.is_empty() { historia.push(move sistema) } else { historia[0] = move sistema }
+    agent.compact(mut historia, MAX_HISTORIA)
+}
+
+/// Falso solo si no hay conexión. `avisa` es para lo que la persona acaba de pedir; lo atrasado se hace en silencio.
+pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let traido: Option<library.Bookmark> = if es_tuit(url) { library.get(id) ?? .None } else { .None }
+    let pagina = if traido is .Some(b) && b.source == "x" { Pagina { url: url.clone(), titulo: b.title.clone(), descripcion: b.description.clone(), portada: b.cover.clone(), texto: b.description.clone() } } else { visitar(url) catch { f => {
+        if !(f is .SinConexion) { visita_fallida(id, ahora()) ?? () }
+        if avisa { let _ = canal.try_send(.Nota(f.texto())) }
+        return !(f is .SinConexion)
+    } } }
+    let .Some(previo) = library.get(id) ?? .None else { return true }
+    // Lo que la persona escribió o trajo de otra aplicación manda sobre lo que diga la página.
+    let titulo = if !previo.title.is_empty() { previo.title.clone() } else if pagina.titulo.is_empty() { url.clone() } else { pagina.titulo.clone() }
+    let descripcion = if previo.description.is_empty() { pagina.descripcion.clone() } else { previo.description.clone() }
+    if pagina.portada.is_empty() { pagina.portada = previo.cover.clone() }
+    let (texto, clase) = guardar_lectura(imagenes, id, pagina)
+    if !texto.is_empty() { pagina.texto = texto }
+    if previo.kind == "link" && clase != "link" { library.set_kind(id, clase) ?? () }
+    library.set_details(id, titulo, descripcion, pagina.portada, pagina.texto, ahora()) catch { _ => return true }
+    library.set_published(id, pagina.publicado) ?? ()
+    visita_hecha(id) ?? ()
+    let _ = canal.try_send(.Biblioteca)
+    if !pagina.portada.is_empty() {
+        let (w, h) = guardar_portada(pagina.portada, archivo_portada(imagenes, id)) ?? (0, 0)
+        anotar_portada(id, w, h) ?? ()
+    }
+    if archivo_sitio(imagenes, library.site_of(url)) is .Some(a) { if !(std.sys.Fs.exists(a) ?? false) { let _ = guardar_icono(pagina, library.site_of(url), a) } }
+    let _ = canal.try_send(.Laminas)
+    // Lo importado ya trae su orden; lo demás espera a que el modelo lo coloque.
+    if previo.source != "importado" && previo.collection == 0 { apuntar_orden(id) ?? () }
+    let _ = canal.try_send(.Visitado(id))
+    true
+}
+
+layer SinHerramientas: agent.Toolbox {
+    fn run(call: agent.ToolCall) -> str { "{\"error\":\"no disponible\"}" }
+    fn needs_approval(call: agent.ToolCall, history: [agent.Message]) -> bool { true }
+}

@@ -1,0 +1,139 @@
+namespace library
+
+@derive(sql.Row, Copy)
+priv struct IdRow { pub id: i64 }
+
+/// Las colecciones en su orden, con cuántos enlaces tiene cada una sin contar los de sus hijas.
+pub fn collections() -> Vec<Collection> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded, (SELECT count(*) FROM bookmarks b WHERE b.collection = collections.id AND b.deleted_ms = 0) AS count FROM collections ORDER BY position, id".query_as<Collection>()?
+}
+
+pub fn ensure_collection(name: str, parent: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clean = nombre_limpio(name)
+    let buscado = minusculas(clean)
+    // Se compara aquí porque el lower() de SQLite no conoce las letras con tilde.
+    for c in collections()? { if c.parent == parent && minusculas(c.name) == buscado { return c.id } }
+    let pos = sql"SELECT count(*) FROM collections WHERE parent = $parent".scalar<i64>()?
+    sql"INSERT INTO collections(name, parent, position) VALUES($clean, $parent, $pos) RETURNING id".returning_one<IdRow>()?.id
+}
+
+pub fn rename_collection(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let clean = nombre_limpio(name)
+    if clean.is_empty() { return }
+    let _ = sql"UPDATE collections SET name = $clean WHERE id = $id".exec()?
+}
+
+/// Quita solo la colección: sus enlaces vuelven a la bandeja y sus hijas suben un nivel.
+pub fn delete_collection(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection = $id")?
+        quitar_en(mut tx, id)?
+    })?
+}
+
+priv fn quitar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = tx.query_opt<IdRow>(sql"SELECT parent AS id FROM collections WHERE id = $id")? else { return }
+    let _ = tx.exec(sql"UPDATE collections SET parent = ${c.id} WHERE parent = $id")?
+    let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?
+}
+
+priv fn es_descendiente(id: i64, de: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let actual = de
+    while actual != 0 {
+        if actual == id { return true }
+        let padre = sql"SELECT parent AS id FROM collections WHERE id = $actual".query_opt<IdRow>()?
+        if padre is .Some(p) { actual = p.id } else { break }
+    }
+    false
+}
+
+/// Mover una colección: rechaza ciclos (padre igual a sí misma o descendiente suya).
+pub fn move_collection(id: i64, parent: i64, before: i64) needs { sql.Db } fails { sql.Error } {
+    if parent == id || es_descendiente(id, parent)? { return }
+    let hermanos: Vec<IdRow> = sql"SELECT id FROM collections WHERE parent = $parent AND id <> $id ORDER BY position, id".query_as<IdRow>()?
+    let orden: Vec<i64> = []
+    for r in hermanos { orden.push(r.id) }
+    let pos: u64 = 0
+    if before != 0 {
+        for i in 0..orden.len() { if orden[i] == before { pos = i; break } }
+    } else { pos = orden.len() }
+    let fin: Vec<i64> = []
+    for i in 0..pos { fin.push(orden[i]) }
+    fin.push(id)
+    for i in pos..orden.len() { fin.push(orden[i]) }
+    let p: i64 = 0
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE collections SET parent = $parent WHERE id = $id")?
+        for x in fin { let _ = tx.exec(sql"UPDATE collections SET position = $p WHERE id = $x")?; p += 1 }
+    })?
+}
+
+/// Ordena por nombre las hijas de cada colección, sin que cuenten mayúsculas ni tildes.
+pub fn sort_collections() needs { sql.Db } fails { sql.Error } {
+    let todas = collections()?
+    todas.sort_by { a, b => sin_tildes(a.name).cmp(sin_tildes(b.name)) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for i in 0..todas.len() { let _ = tx.exec(sql"UPDATE collections SET position = ${i.to_i64()} WHERE id = ${todas[i].id}")? }
+    })?
+}
+
+/// Quita las colecciones sin enlaces en ellas ni en sus hijas, y devuelve cuántas eran.
+pub fn delete_empty_collections() -> i64 needs { sql.Db } fails { sql.Error } {
+    let todas = collections()?
+    let ocupadas: Set<i64> = Set.new()
+    for c in todas {
+        if c.count == 0 { continue }
+        let actual = c.id
+        // Un enlace mantiene viva su colección y a todas las que la contienen.
+        while actual != 0 && !ocupadas.contains(actual) {
+            ocupadas.insert(actual)
+            let padre: i64 = 0
+            for x in todas { if x.id == actual { padre = x.parent } }
+            actual = padre
+        }
+    }
+    let vacias: Vec<i64> = [c.id for c in todas if !ocupadas.contains(c.id)]
+    sql.tx_write(|mut tx: sql.Tx| -> () { for id in vacias { quitar_en(mut tx, id)? } })?
+    vacias.len().to_i64()
+}
+
+/// Pasa a `into` los enlaces y las hijas de las demás, y las quita.
+pub fn merge_collections(ids: [i64], into: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for id in ids {
+            if id == into { continue }
+            let _ = tx.exec(sql"UPDATE bookmarks SET collection = $into, updated_ms = $now_ms WHERE collection = $id")?
+            quitar_en(mut tx, id)?
+        }
+    })?
+}
+
+pub fn set_collection_look(id: i64, icon: str, view: str, sort: str, hide: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE collections SET icon = $icon, view = $view, sort = $sort, hide = $hide WHERE id = $id".exec()?
+}
+
+pub fn set_expanded(id: i64, on: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE collections SET expanded = $on WHERE id = $id".exec()?
+}
+
+/// Los enlaces de una colección y de las que contiene, también los de la papelera.
+pub fn ids_in_collection(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let todas = descendientes(id)?
+    todas.push(id)
+    [r.id for r in sql"SELECT id FROM bookmarks WHERE collection IN (${lista_ids(todas)})".query_as<Id>()?]
+}
+
+pub fn ids_with_tag(name: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [r.id for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $name".query_as<Id>()?]
+}
+
+/// Borra la colección y sus hijas; sus enlaces van a la papelera y, si se restauran, vuelven a la bandeja.
+pub fn trash_collection(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let todas = descendientes(id)?
+    todas.push(id)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE deleted_ms = 0 AND collection IN (${lista_ids(todas)})")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection IN (${lista_ids(todas)})")?
+        let _ = tx.exec(sql"DELETE FROM collections WHERE id IN (${lista_ids(todas)})")?
+    })?
+}

@@ -1,0 +1,213 @@
+namespace backup
+
+priv fn crear_esquema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE bookmarks(id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL); CREATE TABLE collections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0); CREATE TABLE tags(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); CREATE TABLE bookmark_tags(bookmark_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (bookmark_id, tag_id)); CREATE TABLE highlights(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0)")?
+}
+
+priv fn insertar_dos() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("INSERT INTO bookmarks(id, url, title, created_ms, updated_ms) VALUES(1, 'https://a.example/1', 'Uno', 100, 100); INSERT INTO bookmarks(id, url, title, created_ms, updated_ms) VALUES(2, 'https://a.example/2', 'Dos', 200, 200)")?
+}
+
+priv fn insertar_uno(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("INSERT INTO bookmarks(id, url, title, created_ms, updated_ms) VALUES(${id}, 'https://a.example/${id}', 'Enlace ${id}', 100, 100)")?
+}
+
+priv fn semilla(ruta: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(ruta, .{}) } {
+        crear_esquema()?
+        insertar_dos()?
+    }
+}
+
+priv fn conteo_en(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    match (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT count(*) FROM bookmarks".scalar<i64>()? } }) {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+priv fn chmod(ruta: str, modo: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, modo)
+    std.sys.arg(mut cmd, ruta)
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+test "copia con WAL pendiente de volcar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        provide { sql.sqlite.Open(fuente, .{}) } {
+            crear_esquema()?
+            insertar_dos()?
+            assert std.sys.Fs.exists("$fuente-wal")?
+            let c = make(dir, 1_700_000_000_000)?
+            assert c.day == "2023-11-14"
+            assert c.made_ms == 1_700_000_000_000
+            assert c.bookmarks == 2 && c.bytes > 0
+            assert verify(c.path)
+            assert conteo_en(c.path) == 2
+            assert !due(dir, 1_700_000_000_000)
+        }
+    }
+}
+
+test "dos copias el mismo día: la nueva solo si es buena" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-mismo-dia")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        provide { sql.sqlite.Open(fuente, .{}) } {
+            insertar_uno(3)?
+        }
+        let primera = make(dir, 1_700_000_000_000)?
+        assert primera.bookmarks == 3
+        std.sys.Fs.write(primera.path, std.bytes.of_str("basura"))?
+        assert due(dir, 1_700_000_000_000)
+        let segunda = make(dir, 1_700_000_000_100)?
+        assert segunda.path == primera.path
+        assert segunda.bookmarks == 3 && verify(segunda.path)
+        assert list(dir).len() == 1
+        assert list(dir)[0].bookmarks == 3
+    }
+}
+
+test "rotación con archivos ajenos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-rotacion")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        let _ = make(dir, 1_700_000_000_000)?
+        provide { sql.sqlite.Open(fuente, .{}) } { insertar_uno(3)? }
+        let _ = make(dir, 1_700_086_400_000)?
+        provide { sql.sqlite.Open(fuente, .{}) } { insertar_uno(4)? }
+        let _ = make(dir, 1_700_172_800_000)?
+        let copias = std.path.join(dir, "copias")
+        std.sys.Fs.write(std.path.join(copias, "notas.txt"), std.bytes.of_str("ajeno"))?
+        std.sys.Fs.write(std.path.join(copias, "2020-01-01.txt"), std.bytes.of_str("ajeno"))?
+        std.sys.Fs.write(std.path.join(copias, "2020-13-99.sqlite"), std.bytes.of_str("ajeno"))?
+        std.sys.Fs.write(std.path.join(copias, "antes-de-restaurar-42.sqlite"), std.bytes.of_str("ajeno"))?
+        let antes = std.path.join(copias, "antes-de-restaurar-42.sqlite")
+        assert rotate(dir, 2) == 1
+        assert list(dir).len() == 2
+        assert list(dir)[0].day == "2023-11-16"
+        assert list(dir)[1].day == "2023-11-15"
+        assert std.sys.Fs.exists(std.path.join(copias, "notas.txt"))?
+        assert std.sys.Fs.exists(antes)?
+        assert rotate(dir, 0) == 1
+        assert list(dir).len() == 1
+        assert std.sys.Fs.exists(antes)?
+    }
+}
+
+test "copia truncada o con basura rechazada" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-danada")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        let c = make(dir, 1_700_000_000_000)?
+        assert verify(c.path)
+        let bytes = std.sys.Fs.read(c.path)?
+        std.sys.Fs.write(c.path, bytes.slice(0, 10))?
+        assert !verify(c.path)
+        assert due(dir, 1_700_000_000_000)
+        let mala = std.path.join(dir, "mala.sqlite")
+        std.sys.Fs.write(mala, std.bytes.of_str("basura"))?
+        assert !verify(mala)
+        assert !verify(std.path.join(dir, "inexistente.sqlite"))
+    }
+}
+
+test "restaurar y comprobar que vuelven los datos exactos y la actual quedó guardada" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-restaurar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        let copia = make(dir, 1_700_000_000_000)?
+        provide { sql.sqlite.Open(fuente, .{}) } { insertar_uno(3)? }
+        assert conteo_en(fuente) == 3
+        restore(dir, copia, 1_700_086_400_000)?
+        assert conteo_en(fuente) == 2
+        let antes = std.path.join(std.path.join(dir, "copias"), "antes-de-restaurar-1700086400000.sqlite")
+        assert std.sys.Fs.exists(antes)?
+        assert conteo_en(antes) == 3
+        assert verify(fuente)
+        std.sys.Fs.write(copia.path, std.bytes.of_str("basura"))?
+        match (try { restore(dir, copia, 1_700_172_800_000)? }) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e is .Damaged(_),
+        }
+        assert conteo_en(fuente) == 2
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(dir, "copias"), "antes-de-restaurar-1700172800000.sqlite"))?
+    }
+}
+
+test "disco sin permiso de escritura" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-sin-permiso")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        let copias = std.path.join(dir, "copias")
+        std.sys.Fs.create_dir_mode(copias, 0o555u32)?
+        match (try { make(dir, 1_700_000_000_000)? }) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e is .NoSpace,
+        }
+        chmod(copias, "0755")?
+        let c = make(dir, 1_700_000_000_000)?
+        assert verify(c.path)
+    }
+}
+
+test "corte simulado: el temporal se ignora y make lo limpia" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-corte")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        semilla(fuente)?
+        let c = make(dir, 1_700_000_000_000)?
+        let copias = std.path.join(dir, "copias")
+        let temp = std.path.join(copias, "2023-11-14.tmp")
+        std.sys.Fs.write(temp, std.bytes.of_str("corte a mitad"))?
+        assert list(dir).len() == 1
+        let _ = make(dir, 1_700_000_000_100)?
+        assert !std.sys.Fs.exists(temp)?
+        assert verify(c.path)
+    }
+}
+
+test "biblioteca de 5.000 enlaces en menos de 2 s en release" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-5000")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let fuente = std.path.join(dir, "biblioteca.sqlite")
+        provide { sql.sqlite.Open(fuente, .{}) } {
+            crear_esquema()?
+            let script: str = ""
+            for i in 0..5000 {
+                script.push("INSERT INTO bookmarks(id, url, title, created_ms, updated_ms) VALUES(${i.to_i64() + 1}, 'https://a.example/${i}', 'Enlace ${i}', 100, 100);")
+            }
+            sql.exec_script(script)?
+            let inicio = std.time.Timer.start()
+            let c = make(dir, 1_700_000_000_000)?
+            let ms = std.time.Timer.elapsed_ms(inicio)
+            assert ms < 2000
+            assert c.bookmarks == 5000
+            assert verify(c.path)
+        }
+    }
+}

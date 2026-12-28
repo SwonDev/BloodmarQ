@@ -1,0 +1,193 @@
+/// Qué modelo usa el asistente en este Mac. No hay nada fijado a mano: se pregunta cada vez qué hay instalado, con qué motor va mejor y
+/// si cabe ahora en memoria. Los motores los mide y los elige Brida; aquí solo se ordena lo que ofrece.
+namespace bloodmarq
+
+pub struct Modelo {
+    pub id: str
+    pub nombre: str
+    pub motor: str
+    /// Sin censura: es lo que se prefiere, porque la biblioteca de cada cual puede tratar de cualquier cosa.
+    pub libre: bool = false
+    pub activo: bool = false
+    pub cabe: bool = true
+    /// Si ve imágenes. El que se elige solo siempre ve.
+    pub vista: bool = false
+    /// Dónde responde, si no es a través de Brida.
+    pub base: str = ""
+}
+
+/// Lo que ocupa el nombre sin paréntesis, casa ni detalles de cuantización.
+pub fn nombre_corto(nombre: str) -> str {
+    let x = nombre.clone()
+    if (try x.find(" (")) is .Ok(i) { x = x[0..i].clone() }
+    if (try x.find(" GSQ")) is .Ok(i) { x = x[0..i].clone() }
+    if (try x.find("/")) is .Ok(i) { x = x[i + 1..x.len()].clone() }
+    let bajo = std.text.lower(x)
+    if (try bajo.find(" sin censura")) is .Ok(i) { x = x[0..i].clone() }
+    x.replace("-", " ").trim().clone()
+}
+
+/// Los nombres con que la comunidad publica los modelos sin censura.
+pub fn es_libre(texto: str) -> bool {
+    let t = std.text.lower(texto)
+    ["sin censura", "sin-censura", "uncensored", "abliterated", "heretic"].any({ x => t.contains(x) })
+}
+
+/// Cuanto más, mejor. Sin censura pesa más que nada; después, en un portátil Qwen4, que gasta menos por respuesta, y en uno de sobremesa
+/// Muse Glimmer. Lo que no cabe queda al final, pero no se descarta: puede caber dentro de un rato.
+pub fn puntos(m: Modelo, portatil: bool) -> i64 {
+    let id = std.text.lower("${m.id} ${m.nombre}")
+    let n: i64 = if m.cabe || m.activo { 1000 } else { 0 }
+    if m.vista { n += 300 }
+    if m.libre { n += 100 }
+    if id.contains("qwen4") { n += 40 }
+    if id.contains("glimmer") { n += 20 }
+    if portatil && id.contains("a3b") { n += 10 }
+    if m.activo { n += 5 }
+    n
+}
+
+pub fn ordenar_modelos(mut ms: Vec<Modelo>, portatil: bool) {
+    for i in 1..std.num.max<u64>(1, ms.len()) {
+        let j = i
+        while j > 0 && puntos(ms[j], portatil) > puntos(ms[j - 1], portatil) {
+            let a = ms[j].clone()
+            ms[j] = ms[j - 1].clone()
+            ms[j - 1] = a
+            j -= 1
+        }
+    }
+}
+
+/// Lo que dice `modelos-control estado`. `catalogo` es el de Brida, donde consta si a un modelo se le ha quitado la censura con un añadido.
+pub fn leer_estado(json: str, catalogo: str) -> Vec<Modelo> {
+    let out: Vec<Modelo> = []
+    let raiz = std.json.Cursor.new(std.bytes.of_str(json))
+    let lista = (raiz.get_field("modelos") ?? .None) ?? return out
+    let fichas = std.json.Cursor.new(std.bytes.of_str(catalogo))
+    while (std.json.Cursor.next_elem(mut lista) ?? .None) is .Some(m) {
+        let id = m.str_or("id", "") ?? ""
+        let nombre = m.str_or("nombre", id) ?? id.clone()
+        if id.is_empty() || std.text.lower(id).contains("embed") { continue }
+        let ficha = if (fichas.get_field(id) ?? .None) is .Some(f) { std.text.from_utf8_slice(f.raw() ?? std.bytes.of_str("")) ?? "" } else { "" }
+        out.push(Modelo { id: id.clone(), nombre: nombre_corto(nombre), motor: nombre_motor(m.str_or("motor", "") ?? ""), libre: es_libre("$id $nombre $ficha"), activo: m.bool_or("activo", false) ?? false, vista: m.bool_or("vision", true) ?? true })
+    }
+    out
+}
+
+priv fn nombre_motor(m: str) -> str { match m { "splash" => "Splash", "llamacpp" => "llama.cpp", "mlx" => "MLX", "omlx" => "oMLX", "mtplx" => "MTPLX", "ollama" => "Ollama", "lmstudio" => "LM Studio", "strata" => "Strata", "magnitude" => "Magnitude", _ => m.clone() } }
+
+/// Si cabe con el contexto con que está configurado y sin echar a otro modelo que alguien esté usando.
+pub fn leer_prevision(json: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    if c.bool_or("requiere_liberar", false) ?? false { return false }
+    let evs = (c.get_field("evaluaciones") ?? .None) ?? return true
+    while (std.json.Cursor.next_elem(mut evs) ?? .None) is .Some(e) { if e.bool_or("configurado", false) ?? false { return e.bool_or("cabe_ahora", true) ?? true } }
+    true
+}
+
+priv fn preguntar_a(programa: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(programa)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 12_000_000_000)
+    let r = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    if r.timed_out { "" } else { r.stdout.clone() }
+}
+
+pub fn es_portatil() -> bool needs { std.sys.Process } { preguntar_a("/usr/bin/pmset", ["-g", "batt"]).contains("InternalBattery") }
+
+/// Los modelos de este Mac, el mejor primero, con el motor con que la persona los tenga puestos. Se mira Brida; si no está, los demás motores,
+/// que se despiertan si están instalados con algún modelo; y si no hay ninguno que vea imágenes, se pone el propio.
+pub fn detectar_modelos(datos: str) -> Vec<Modelo> needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let casa = std.sys.Env.var("HOME") ?? return []
+    let solo_propio = (std.sys.Env.var("BLOODMARQ_MOTOR") ?? "") == "propio"
+    if !solo_propio {
+        if de_brida(casa) is .Some(ms) { ajustar("motor_propio", "") ?? (); return ms }
+        let otros = de_otros(casa)
+        if otros.any({ m => m.vista }) { ordenar_modelos(mut otros, es_portatil()); ajustar("motor_propio", "") ?? (); return otros }
+    }
+    ajustar("motor_propio", "si") ?? ()
+    let dir = carpeta_modelos(datos)
+    let sano = ajuste("motor_sano") ?? ""
+    let out: Vec<Modelo> = []
+    for r in RECETAS { if receta_lista(dir, r) { out.push(Modelo { id: r.id.clone(), nombre: r.nombre.clone(), motor: if r.splash { "Splash" } else { "llama.cpp" }, libre: true, vista: true, activo: sano == r.id, base: "http://127.0.0.1:$PUERTO_PROPIO" }) } }
+    // Uno que solo lee también vale si la persona lo elige.
+    if !solo_propio { for m in de_otros(casa) { out.push(m.clone()) } }
+    out
+}
+
+/// Los motores que cada cual puede tener ya: Ollama, LM Studio, llama.cpp y oMLX.
+priv const OTROS: [u64; 4] = [11434, 1234, 8080, 8000]
+
+priv fn de_otros(casa: str) -> Vec<Modelo> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client } {
+    let out = preguntar_a_otros()
+    if !out.is_empty() { return out }
+    // Instalados pero dormidos: se despiertan sin ponerse delante.
+    let despertado = false
+    if (std.sys.Fs.exists("$casa/.ollama/models/manifests") ?? false) && (std.sys.Fs.exists("/Applications/Ollama.app") ?? false) { let _ = correr("/usr/bin/open", ["-g", "-j", "-a", "Ollama"], 10); despertado = true }
+    else if std.sys.Fs.exists("$casa/.lmstudio/bin/lms") ?? false { let _ = correr("$casa/.lmstudio/bin/lms", ["server", "start"], 25); despertado = true }
+    if !despertado { return [] }
+    std.sys.Clock.sleep(std.time.seconds(4))
+    preguntar_a_otros()
+}
+
+priv fn preguntar_a_otros() -> Vec<Modelo> needs { http.Client } {
+    let out: Vec<Modelo> = []
+    for p in OTROS {
+        let base = "http://127.0.0.1:$p"
+        let lista = pedir_json("$base/v1/models", "") ?? continue
+        let fichas = pedir_json("$base/api/v0/models", "") ?? ""
+        for m in leer_anunciados(lista) {
+            let ve = if p == 11434 { (pedir_json("$base/api/show", "{\"model\":${std.json.encode<str>(m.id)}}") ?? "").contains("\"vision\"") } else { ve_segun(fichas, m.id) }
+            out.push(Modelo { base: base.clone(), vista: ve, motor: match p { 11434 => "Ollama", 1234 => "LM Studio", 8000 => "oMLX", _ => "llama.cpp" }, ..m.clone() })
+        }
+    }
+    out
+}
+
+priv fn pedir_json(url: str, cuerpo: str) -> Option<str> needs { http.Client } {
+    let p = if cuerpo.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(cuerpo) }
+    let r = http.Client.execute(p.with_timeout(http.ClientTimeout { total_ms: 2_500 })) catch { _ => return .None }
+    if r.status != 200 { return .None }
+    .Some((r.text() ?? return .None).clone())
+}
+
+/// LM Studio dice de cada modelo si es «vlm»; de los demás solo queda el nombre.
+pub fn ve_segun(fichas: str, id: str) -> bool {
+    let datos = (std.json.Cursor.new(std.bytes.of_str(fichas)).get_field("data") ?? .None)
+    if datos is .Some(l) {
+        let lista = l
+        while (std.json.Cursor.next_elem(mut lista) ?? .None) is .Some(m) { if (m.str_or("id", "") ?? "") == id { return (m.str_or("type", "") ?? "") == "vlm" } }
+    }
+    let t = std.text.lower(id)
+    ["-vl", "vision", "llava", "glimmer", "qwen4", "qwen3.5", "qwen3.6", "gemma-3", "gemma-4", "gemma4", "pixtral"].any({ x => t.contains(x) })
+}
+
+/// Lo que hay en Brida. Nada solo si Brida no está: si está y no contesta, es cosa de Brida y no se pone otro motor encima.
+priv fn de_brida(casa: str) -> Option<Vec<Modelo>> needs { std.sys.Process, std.sys.Fs } {
+    let esta = false
+    for dir in ["$casa/.local/bin", "$casa/Applications/Brida.app/Contents/Resources/backend/bin", "/Applications/Brida.app/Contents/Resources/backend/bin"] {
+        if !(std.sys.Fs.exists("$dir/modelos-control") ?? false) { continue }
+        esta = true
+        let catalogo = std.sys.Fs.read_text("$casa/.minimax/modelos-locales.json") ?? "{}"
+        let ms = leer_estado(preguntar_a("$dir/modelos-control", ["estado"]), catalogo)
+        if ms.is_empty() { continue }
+        for i in 0..ms.len() { if !ms[i].activo { let id = ms[i].id.clone(); let p = preguntar_a("$dir/mcode-servidor", ["--prever", id]); if !p.is_empty() { ms[i].cabe = leer_prevision(p) } } }
+        ordenar_modelos(mut ms, es_portatil())
+        return .Some(ms)
+    }
+    if esta { .Some([]) } else { .None }
+}
+
+/// Los modelos que anuncia un servidor compatible con OpenAI.
+pub fn leer_anunciados(json: str) -> Vec<Modelo> {
+    let out: Vec<Modelo> = []
+    let datos = (std.json.Cursor.new(std.bytes.of_str(json)).get_field("data") ?? .None) ?? return out
+    while (std.json.Cursor.next_elem(mut datos) ?? .None) is .Some(m) {
+        let id = m.str_or("id", "") ?? ""
+        if !id.is_empty() && !std.text.lower(id).contains("embed") { out.push(Modelo { id: id.clone(), nombre: nombre_corto(id), motor: "", libre: es_libre(id) }) }
+    }
+    out
+}

@@ -1,0 +1,171 @@
+namespace agent
+
+@derive(std.Json)
+priv struct WireToolFunction {
+    priv name: str,
+    priv description: str,
+    @std.Json(raw) priv parameters: str,
+}
+
+@derive(std.Json)
+priv struct WireTool {
+    @std.Json(rename: "type") priv kind: str,
+    priv function: WireToolFunction,
+}
+
+@derive(std.Json)
+priv struct WireCallFunction {
+    priv name: str,
+    /// El protocolo lo manda como un texto que contiene JSON; algunos servidores locales, como el propio objeto.
+    @std.Json(raw) priv arguments: str,
+}
+
+@derive(std.Json)
+priv struct WireCall {
+    @std.Json(default: true) priv id: Option<str>,
+    @std.Json(rename: "type") priv kind: str = "function",
+    priv function: WireCallFunction,
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    priv role: str,
+    priv content: str = "",
+    @std.Json(rename: "tool_calls", omit_empty) priv calls: Vec<WireCall> = [],
+    @std.Json(rename: "tool_call_id", omit_empty) priv call_id: str = "",
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    priv model: str,
+    priv messages: Vec<WireMessage>,
+    @std.Json(omit_empty) priv tools: Vec<WireTool>,
+    @std.Json(omit_empty) priv tool_choice: str,
+    priv temperature: f64,
+    /// Cuánto razonar; vacío deja el valor del servidor.
+    @std.Json(omit_empty: true) priv reasoning_effort: str,
+}
+
+@derive(std.Json)
+priv struct WireAssistantMessage {
+    priv content: Option<str> = .None,
+    @std.Json(default: true) priv tool_calls: Option<Vec<WireCall>>,
+}
+
+@derive(std.Json)
+priv struct WireChoice {
+    priv message: WireAssistantMessage,
+}
+
+@derive(std.Json)
+priv struct WireResponse {
+    priv choices: Vec<WireChoice>,
+}
+
+priv fn role_name(role: Role) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+priv fn wire_call(call: ToolCall) -> WireCall {
+    WireCall {
+        id: .Some(call.id.clone()),
+        function: WireCallFunction {
+            name: call.name.clone(),
+            arguments: std.json.encode<str>(call.arguments_json),
+        },
+    }
+}
+
+/// El JSON de los argumentos, venga envuelto en un texto o suelto. Sin argumentos es un objeto vacío.
+priv fn argumentos(crudo: str) -> str {
+    let c = crudo.trim()
+    if c.starts_with("\"") {
+        let dentro = std.json.decode<str>(c) ?? ""
+        return if dentro.trim().is_empty() { "{}" } else { dentro }
+    }
+    if c.is_empty() || c == "null" { "{}" } else { c.clone() }
+}
+
+pub fn request_json(cfg: Config, history: [Message], tools: [ToolSpec]) -> str {
+    let messages: Vec<WireMessage> = []
+    for message in history {
+        let calls: Vec<WireCall> = []
+        for call in message.calls {
+            calls.push(wire_call(call.clone()))
+        }
+        messages.push(WireMessage {
+            role: role_name(message.role),
+            content: message.content.clone(),
+            calls,
+            call_id: message.call_id.clone(),
+        })
+    }
+    let wire_tools: Vec<WireTool> = []
+    for tool in tools {
+        wire_tools.push(WireTool {
+            kind: "function".clone(),
+            function: WireToolFunction {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters_json.clone(),
+            },
+        })
+    }
+    std.json.encode<WireRequest>(WireRequest {
+        model: cfg.model.clone(),
+        messages,
+        tools: wire_tools,
+        // Varios servidores rechazan una lista de herramientas vacía y la elección sin lista.
+        tool_choice: if tools.is_empty() { "" } else { "auto" },
+        temperature: cfg.temperature,
+        reasoning_effort: cfg.effort.clone(),
+    })
+}
+
+priv fn strip_think(content: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    // Hay plantillas que abren el razonamiento en la petición y en la respuesta solo aparece el cierre.
+    let cierre = content.find("</think>") ?? content.len()
+    if cierre < content.len() && (content.find("<think>") ?? content.len()) > cierre { at = cierre + 8 }
+    loop {
+        let start: u64 = try { content.find_from("<think>", at)? } catch {
+            NotFound { .. } => break,
+        }
+        out.push(content[at..start])
+        let close: u64 = try { content.find_from("</think>", start + 7)? } catch {
+            NotFound { .. } => return out,
+        }
+        at = close + 8
+    }
+    out.push(content[at..])
+    out
+}
+
+pub fn parse_step(body: str) -> Step fails { Error } {
+    let decoded: WireResponse = try { std.json.decode<WireResponse>(body)? } catch {
+        std.json.Bad { .. } => fail Error.Malformed("JSON de respuesta no válido"),
+    }
+    if decoded.choices.is_empty() {
+        fail Error.Malformed("La respuesta no contiene choices")
+    }
+    let message: WireAssistantMessage = decoded.choices[0].message.clone()
+    let pedidas = message.tool_calls.clone() ?? []
+    if !pedidas.is_empty() {
+        let calls: Vec<ToolCall> = []
+        for call in pedidas {
+            calls.push(ToolCall {
+                id: call.id.clone() ?? "",
+                name: call.function.name.clone(),
+                arguments_json: argumentos(call.function.arguments),
+            })
+        }
+        return .Calls(calls)
+    }
+    .Text(strip_think(message.content ?? ""))
+}

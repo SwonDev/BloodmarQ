@@ -1,0 +1,254 @@
+/// La lectura limpia: el artículo de cada enlace se guarda al visitarlo y se lee sin conexión, sin anuncios y con la letra que se quiera.
+namespace bloodmarq
+
+pub fn archivo_lectura(dir: str, id: i64) -> str { std.path.join(dir, "a$id.json") }
+
+/// Lo que merece leerse aquí; por debajo es una portada o un aviso.
+const PALABRAS_MINIMAS: u64 = 80
+
+/// Extrae y guarda el artículo. Devuelve su texto, vacío si no lo hay, y qué clase de enlace es.
+pub fn guardar_lectura(dir: str, id: i64, p: Pagina) -> (str, str) needs { std.sys.Fs } {
+    let clase = reader.kind_of(p.url, p.tipo, p.fuente)
+    if p.fuente.is_empty() { return ("", clase) }
+    let a = reader.extract(p.url, p.fuente)
+    if a.words < PALABRAS_MINIMAS { return ("", clase) }
+    // La portada de un sitio es una lista de titulares: su texto sirve para buscar, no para leer.
+    if absoluta(p.url, "/") == p.url || absoluta(p.url, "/") == "${p.url}/" { return (reader.plain_text(a), clase) }
+    // Muchos sitios no dicen que lo suyo es un artículo; con texto de sobra y fuera de la portada, lo es.
+    if clase == "link" && a.words > 250 { clase = "article" }
+    let datos: Vec<u8> = [b for b in std.bytes.of_str(std.json.encode<reader.Article>(a))]
+    std.sys.Fs.write(archivo_lectura(dir, id), datos) catch { _ => return ("", clase) }
+    (reader.plain_text(a), clase)
+}
+
+/// Trae al estado el artículo que se ha pedido leer. Se llama desde el bucle principal, que es quien puede leer el disco.
+pub fn abrir_lectura(mut s: Estado, dir: str) needs { std.sys.Fs } {
+    if s.leyendo == s.lectura_de { return }
+    s.lectura_de = s.leyendo
+    s.lectura = .None
+    if s.leyendo == 0 { return }
+    let texto = std.sys.Fs.read_text(archivo_lectura(dir, s.leyendo)) catch { _ => return }
+    if (try std.json.decode<reader.Article>(texto)) is .Ok(a) { s.lectura = .Some(a.clone()) }
+}
+
+priv const ANCHO_LECTURA: f32 = 620.0
+/// Alto de un renglón respecto a la letra.
+priv const AIRE: f32 = 1.55
+/// Lo que se dibuja de una vez. Un texto más largo se lee en el navegador.
+priv const MAX_BLOQUES_VISTOS: u64 = 1200
+
+fn lector(s: Estado, t: Tema, p: Pulso, ahora_ms: i64, mut v: ui.View<Msg>) {
+    let .Some(b) = s.fila(s.leyendo) else { return }
+    v.col("lector", ui.Box { h: .Fill }) { mut v =>
+        v.row("mandos", ui.Box { h: .Fixed { pt: 60.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 0.0 }, style: v.style(ui.Style {}) }) { mut v =>
+            boton_icono(mut v, t, p, "volver", .Volver, di(t, "Volver a ${s.titulo_alcance()}"), false, .Leer(0))
+            v.text("donde", s.titulo_alcance(), v.style(t.texto(13.0, ui.FACE_MEDIUM, t.media)))
+            v.space()
+            boton_letra(mut v, t, "menos", 12.0, di(t, "Letra más pequeña"), .Letra(-1))
+            boton_letra(mut v, t, "mas", 18.0, di(t, "Letra más grande"), .Letra(1))
+            selector_letra(s, t, mut v)
+            enlace_texto(mut v, t, "abrir", di(t, "Abrir original"), t.acento_texto, .Abrir(b.id))
+        }
+        let ancho = s.ancho_lectura()
+        v.scroll("texto-${b.id}", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 60.0 } }) { mut v =>
+            v.row("marco", ui.Box { justify: .Center }) { mut v =>
+                v.col("columna", ui.Box { w: .Fixed { pt: ancho }, gap: 14.0 }) { mut v =>
+                    if s.lamina(clave_portada(b.id, true)) is .Some(l) { imagen(s, mut v, t, "portada", l, ancho, std.num.min<f32>(300.0, ancho * l.h / l.w), 14.0) }
+                    match s.lectura {
+                        .Some(a) => articulo(s, t, a, b, mut v)
+                        .None => sin_lectura(t, p, b, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cuánto mide un texto con la letra del lector, según la propia ventana.
+priv fn medir(ventana: u64, texto: str, pt: f32, serif: bool, gruesa: bool, mut ya: Map<str, f32>) -> f32 needs { ui.WindowHost } {
+    let clave = if gruesa { "+$texto" } else { texto.clone() }
+    if ya.lookup(clave) is .Some(w) { return w }
+    let w = ui.WindowHost.measure_text(ventana, std.bytes.of_str(texto), pt, if gruesa { 3 } else { 0 }, std.bytes.of_str(if serif { "Charter" } else { "" }))
+    ya.insert(clave, w)
+    w
+}
+
+/// Parte un texto en renglones que caben en `ancho` y apunta dónde acaba cada palabra. El motor de interfaz no sabe dar aire entre
+/// líneas en macOS: por eso cada renglón se coloca aparte.
+priv fn partir_renglones(ventana: u64, texto: str, pt: f32, serif: bool, ancho: f32, hueco: f32, mut ya: Map<str, f32>) -> Vec<Linea> needs { ui.WindowHost } {
+    let out: Vec<Linea> = []
+    let l = Linea { texto: "", finales: [], primera: 0 }
+    let n: u64 = 0
+    let x: f32 = 0.0
+    for palabra in texto.split(" ") {
+        if palabra.is_empty() { continue }
+        let w = medir(ventana, palabra, pt, serif, false, mut ya)
+        if !l.finales.is_empty() && x + hueco + w > ancho { out.push(l.clone()); l = Linea { texto: "", finales: [], primera: n }; x = 0.0 }
+        if !l.finales.is_empty() { l.texto.push(" "); x += hueco }
+        l.texto.push(palabra)
+        x += w
+        l.finales.push(x)
+        n += 1
+    }
+    if !l.finales.is_empty() { out.push(l.clone()) }
+    out
+}
+
+priv fn Estado.ancho_lectura(s: Estado) -> f32 { let (sitio, _) = s.area(); std.num.min<f32>(ANCHO_LECTURA, sitio - 56.0) }
+
+/// Todo lo que cambia el reparto en renglones.
+priv fn Estado.rev_lectura(s: Estado) -> u64 { s.leyendo.to_u64() * 4096 + (s.letra * 2.0).to_u64() * 4 + (if s.serif { 1 } else { 0 }) + s.ancho_lectura().to_u64() * 1_000_000_007 }
+
+/// Reparte el artículo abierto en renglones si ha cambiado algo. Se llama desde el bucle principal.
+pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
+    let rev = s.rev_lectura()
+    let .Some(a) = s.lectura else { return }
+    if ventana == 0 || s.renglones_rev == rev { return }
+    s.renglones_rev = rev
+    let normal: Map<str, f32> = Map.new()
+    let ancho = s.ancho_lectura()
+    let hueco = medir(ventana, "a a", s.letra, s.serif, false, mut normal) - 2.0 * medir(ventana, "a", s.letra, s.serif, false, mut normal)
+    s.hueco = hueco
+    let out: Vec<Vec<Linea>> = []
+    for i in 0..std.num.min<u64>(a.blocks.len(), MAX_BLOQUES_VISTOS) {
+        out.push(match a.blocks[i] {
+            .Paragraph(x) => partir_renglones(ventana, x, s.letra, s.serif, ancho, hueco, mut normal)
+            .Item { text, .. } => partir_renglones(ventana, text, s.letra, s.serif, ancho - s.letra * 1.5 - 10.0, hueco, mut normal)
+            .Quote(x) => partir_renglones(ventana, x, s.letra, s.serif, ancho - s.letra * 2.8, hueco, mut normal)
+            _ => []
+        })
+    }
+    s.renglones = out
+    resituar(mut s)
+}
+
+/// El texto de cada bloque tal como se puede subrayar.
+pub fn texto_bloque(b: reader.Block) -> str { match b { .Paragraph(x) => x.clone(), .Quote(x) => x.clone(), .Item { text, .. } => text.clone(), _ => "" } }
+
+pub fn resituar(mut s: Estado) {
+    let .Some(a) = s.lectura else { return }
+    let textos: Vec<str> = [texto_bloque(b) for b in a.blocks]
+    s.situados = situar(textos, s.subrayados)
+}
+
+priv fn cara(s: Estado, gruesa: bool) -> u8 { if s.serif { if gruesa { CARA_SERIFA_GRUESA } else { CARA_SERIFA } } else if gruesa { ui.FACE_BOLD } else { ui.FACE_REGULAR } }
+
+/// Lo que cambia el dibujo de un párrafo, para no rehacer los demás mientras se subraya uno.
+priv fn rev_bloque(s: Estado, t: Tema, i: u64) -> u64 {
+    let h = s.renglones_rev * 8 + t.indice
+    for x in s.situados { if x.bloque == i { h = (h * 31 + x.desde * 4099 + x.hasta * 16 + (x.tinta ?? 9) + (if x.id == s.sub_abierto { 7777 } else { 0 })) % 0xffff_ffff_ffff } }
+    if s.tramo is .Some(x) { if x.bloque == i { h = (h * 31 + x.desde * 8191 + x.hasta + 1) % 0xffff_ffff_ffff } }
+    h * 4096 + i % 4096
+}
+
+/// Un párrafo por renglones, con sus subrayados debajo del texto. Arrastrar marca palabras; pulsar un subrayado lo abre.
+priv fn parrafo(s: Estado, mut v: ui.View<Msg>, t: Tema, i: u64, tinta: ui.Color) {
+    let alto = std.f32.round(s.letra * AIRE)
+    v.col("renglones", ui.Box {}) { mut v =>
+        v.col_rev("texto", rev_bloque(s, t, i), ui.Box {}) { mut v =>
+            for k in 0..s.renglones[i].len() {
+                let l = s.renglones[i][k]
+                v.row_ix(k, ui.Box { h: .Fixed { pt: alto }, align: .Center }) { mut v =>
+                    for x in s.situados { if x.bloque == i { if franja(l, x, s.hueco) is .Some(f) { trazo(mut v, t, tono(t, x), f, alto, if x.id == s.sub_abierto { 0.52 } else { 0.30 }) } } }
+                    if s.tramo is .Some(x) { if x.bloque == i { if franja(l, x, s.hueco) is .Some(f) { trazo(mut v, t, t.sangre_fina, f, alto, 0.48) } } }
+                    v.text("texto", l.texto, v.style(t_lectura(s, tinta)))
+                }
+            }
+        }
+    }
+    v.on_drag { e =>
+        let k = palabra_en(s.renglones[i], e.x - e.rect.x, e.y - e.rect.y, alto)
+        match e.kind { .Start => .Some(.TramoEmpieza(i, k, e.y)), .Move => .Some(.TramoSigue(k)), .End => .Some(.TramoAcaba), .Cancel => .Some(.NoSoltar) }
+    }
+}
+
+priv fn tono(t: Tema, x: Tramo) -> ui.Color { if x.tinta is .Some(i) { Tema.de(i).sangre_fina } else { t.sangre_fina } }
+
+/// Un brochazo de sangre: más denso abajo, donde se posa.
+priv fn trazo(mut v: ui.View<Msg>, t: Tema, color: ui.Color, f: (f32, f32), alto: f32, fuerza: f32) {
+    let w = f.1 - f.0 + 6.0
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(f.0 - 3.0, 2.0, w, alto - 4.0), fill: color.with_alpha(fuerza * (if t.claro { 0.9 } else { 0.62 })), radius: 4.0 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(f.0 - 3.0, alto - 4.5, w, 2.5), fill: color, radius: 1.25 })
+}
+
+priv fn t_lectura(s: Estado, tinta: ui.Color) -> ui.Style { ui.Style { font: letra(s.letra, cara(s, false)), color: .Some(tinta) } }
+
+/// Cada párrafo se declara una vez: los latidos del líquido no lo recalculan.
+priv fn articulo(s: Estado, t: Tema, a: reader.Article, b: library.Bookmark, mut v: ui.View<Msg>) {
+    v.col("articulo", ui.Box { gap: std.f32.round(s.letra * 0.8) }) { mut v =>
+        v.text_box("titulo", titulo_de(b), .Fill, .Hug, v.style(t.texto(s.letra * 1.75, cara(s, true), t.tinta)))
+        v.describe_heading()
+        let minutos = std.num.max<u64>(1, a.words / 220)
+        v.text_box("origen", if a.byline.is_empty() || a.byline.starts_with("http") { di(t, "${b.site} · $minutos min de lectura") } else { di(t, "${a.byline} · ${b.site} · $minutos min de lectura") }, .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.suave)))
+        for i in 0..s.renglones.len() {
+            match a.blocks[i] {
+                .Heading { level, text } => if text != b.title {
+                    v.col("b$i", ui.Box { pad: ui.Insets { left: 0.0, top: s.letra * 0.7, right: 0.0, bottom: 0.0 } }) { mut v => v.text_box("texto", text, .Fill, .Hug, v.style(t.texto(s.letra * (if level <= 2 { 1.35 } else { 1.15 }), cara(s, true), t.tinta))) }
+                    v.describe_heading()
+                }
+                .Paragraph(_) => v.col("b$i", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) }
+                .Item { ordered, .. } => v.row("b$i", ui.Box { gap: 10.0 }) { mut v =>
+                    v.row("marca", ui.Box { w: .Fixed { pt: s.letra * 1.5 }, h: .Fixed { pt: std.f32.round(s.letra * AIRE) }, align: .Center, justify: .End }) { mut v => v.text("texto", if ordered == 0 { "•" } else { "$ordered." }, v.style(t_lectura(s, t.acento_texto))) }
+                    v.col("texto", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) }
+                }
+                .Quote(_) => v.col("b$i", ui.Box { pad: ui.Insets.xy(s.letra * 1.4, 0.0) }) { mut v => parrafo(s, mut v, t, i, t.acento_texto) }
+                .Code(x) => v.row("b$i", ui.Box { pad: ui.Insets.all(14.0), style: v.style(ui.Style { bg: .Some(t.elevada), radius: 10.0, squircle: true }) }) { mut v => v.text_box("texto", recortar(x, 12000), .Fill, .Hug, v.style(t.texto(s.letra * 0.8, ui.FACE_MONO, t.media))) }
+                // Las imágenes del texto siguen en internet: traerlas avisaría al sitio de cada lectura.
+                .Image { .. } => {}
+            }
+        }
+    }
+}
+
+/// Color, anotación y borrado del subrayado abierto. Se guarda según se cambia.
+fn editor_subrayado(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    if s.leyendo == 0 || s.sub_abierto == 0 { return }
+    for h in s.subrayados {
+        if h.id != s.sub_abierto { continue }
+        v.col("ancla-subrayado", ui.Box { h: .Fill, align: .Center, justify: if s.sub_y > s.alto * 0.55 { .Start } else { .End }, pad: ui.Insets { left: 0.0, top: 70.0, right: 0.0, bottom: 22.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.row("editor", ui.Box { w: .Fixed { pt: 540.0 }, h: .Fixed { pt: 54.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { enter_dy: 14.0, ..hoja_flotante(t) }) }) { mut v =>
+                let suya = tinta_de(h.color) ?? t.indice
+                for (nombre, i) in TINTAS {
+                    v.row(nombre, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: v.style(t.control(i == suya)) }) { mut v =>
+                        let lado = v.spring("lado", if i == suya { 23.0 } else if encima(mut v) { 21.0 } else { 16.0 }, motion.POP)
+                        icono(mut v, Pulso { tema: i, ..p }, "gota", .Gota, lado, if i == suya { 0.7 } else { 0.0 })
+                    }
+                    v.on_click(.PintarSubrayado(h.id, nombre.clone()))
+                    v.describe_click_label(if i == suya { di(t, "$nombre, puesto") } else { di(t, "Pintarlo de $nombre") })
+                }
+                v.row("nota", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(marco_campo(t)) }) { mut v =>
+                    v.field("texto", di(t, "Añade una anotación"), h.note, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(campo(t, 13.5, h.note.is_empty())) }) { move x => .NotaSubrayado(h.id, move x) }
+                    v.on_key(.Enter, ui.Mods {}, .AbrirSubrayado(0))
+                }
+                boton_icono(mut v, t, p, "quitar", .Papelera, di(t, "Quitar el subrayado"), false, .QuitarSubrayado(h.id))
+                boton_icono(mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .AbrirSubrayado(0))
+            }
+        }
+    }
+}
+
+/// Dos opciones juntas; la activa se marca con la placa.
+priv fn selector_letra(s: Estado, t: Tema, mut v: ui.View<Msg>) {
+    v.row("tipo", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 2.0, align: .Center, pad: ui.Insets.all(2.0), style: v.style(ui.Style { radius: 9.0, squircle: true, border_w: 1.0, border: .Some(t.velo(0.12)) }) }) { mut v =>
+        for (con, nombre) in [(true, di(t, "Letra con serifa")), (false, di(t, "Letra sin serifa"))] {
+            v.row(nombre, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fill, align: .Center, justify: .Center, style: v.style(t.control(s.serif == con)) }) { mut v => v.text("muestra", di(t, "Aa"), v.style(t.texto(14.0, if con { CARA_SERIFA } else { ui.FACE_MEDIUM }, if s.serif == con { t.tinta } else { t.suave }))) }
+            v.on_click(if s.serif == con { .Nada } else { .Serif })
+            v.describe_click_label(if s.serif == con { di(t, "$nombre, activa") } else { nombre })
+        }
+    }
+}
+
+priv fn boton_letra(mut v: ui.View<Msg>, t: Tema, key: str, pt: f32, nombre: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: v.style(t.control(false)) }) { mut v => v.text("a", "A", v.style(t.texto(pt, ui.FACE_SEMIBOLD, t.media))) }
+    v.on_click(move msg)
+    v.describe_click_label(nombre)
+}
+
+priv fn sin_lectura(t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    v.col("sin", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0, 60.0) }) { mut v =>
+        icono(mut v, p, "icono", .PorLeer, 110.0, 0.2, 0.1)
+        v.text("titulo", di(t, "Aquí no hay un texto que leer"), v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
+        v.text("detalle", di(t, "Puede ser una portada, un vídeo o una página que aún no he visitado."), v.style(t.texto(13.5, 0u8, t.media)))
+        boton(mut v, t, p, "otra", .Restaurar, di(t, "Volver a visitarla"), .Revisitar(b.id))
+    }
+}

@@ -1,0 +1,143 @@
+/// El navegador de dentro de la app, para la persona y para el asistente: los dos ven la misma página. El asistente lee, pulsa y escribe con las
+/// manos de `macos.Web`; lo que pueda enviar, comprar o publicar algo vuelve como una pregunta antes de hacerse.
+namespace bloodmarq
+
+pub struct Navegador {
+    pub viendo: bool = false
+    pub url: str = ""
+    pub titulo: str = ""
+    /// Lo que se está escribiendo en la barra de direcciones; vacío si no se toca.
+    pub escrito: str = ""
+    pub cargando: bool = false
+    pub progreso: f32 = 0.0
+    pub atras: bool = false
+    pub adelante: bool = false
+    /// Lo que ha pedido la persona con los botones o la barra.
+    pub pide: PideWeb = .Nada
+    /// El asistente la está manejando ahora.
+    pub con_manos: i64 = 0
+}
+
+pub enum PideWeb { Nada, Ir(str), Volver, Avanzar, Recargar, Parar }
+
+/// Lo que el asistente hace en una página. `x` es la de X; si no, la del navegador.
+pub enum OrdenWeb {
+    Abrir { x: bool, url: str }
+    Ver { x: bool, desde: i64 }
+    Pulsar { x: bool, n: i64, permitido: bool }
+    Escribir { x: bool, n: i64, texto: str, enviar: bool, permitido: bool }
+    Bajar { x: bool, veces: i64 }
+    Atras { x: bool }
+}
+
+/// Una orden del asistente que espera respuesta.
+pub struct Espera { pub x: bool, pub desde: i64, pub mirar: i64, pub veces: i64 = 0 }
+
+pub const INICIO_WEB: str = "https://duckduckgo.com/"
+
+/// Lo escrito en la barra: una dirección si lo parece; si no, una búsqueda.
+pub fn direccion_o_busqueda(t: str) -> str {
+    let x = t.trim()
+    if x.starts_with("https://") || x.starts_with("http://") { return x.clone() }
+    if !x.contains(" ") && x.contains(".") && !x.starts_with(".") && !x.ends_with(".") { return "https://$x" }
+    busqueda_web(x)
+}
+
+pub fn busqueda_web(q: str) -> str { "https://duckduckgo.com/?q=${codificar(q)}" }
+pub fn busqueda_x(q: str) -> str { "https://x.com/search?q=${codificar(q)}&src=typed_query&f=live" }
+
+/// Un texto para ir dentro de una dirección.
+pub fn codificar(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) }
+        else { out.push_byte('%'); out.push_byte(hex.byte((b / 16).to_u64())); out.push_byte(hex.byte((b % 16).to_u64())) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn marco_web(s: Estado) -> macos.Marco { marco_x(s) }
+
+/// En cada vuelta de la ventana: crea la página si hace falta, la coloca, hace lo pedido y recoge lo que dicen las manos.
+pub fn mover_navegador(mut g: Paginas, mut s: Estado, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let t = ahora()
+    if s.web.viendo && g.nav is .None {
+        g.nav = macos.Web.nueva("*", "", !g.prueba.is_empty() || g.ensayo)
+        if g.nav is .Some(w) {
+            w.colocar(marco_web(s), true, s.alto.to_f64())
+            g.nav_delante = true
+            if s.web.pide is .Nada { w.ir(if s.web.url.is_empty() { INICIO_WEB.clone() } else { s.web.url.clone() }) }
+        }
+    }
+    let .Some(w) = g.nav else { return }
+    let toca = s.web.viendo && s.leyendo == 0 && s.arrastre is .None && !s.vaciando && s.importacion is .None && s.paleta is .None
+    let ancho = s.ancho - s.hueco_lateral()
+    if toca != g.nav_delante { w.colocar(marco_web(s), toca, s.alto.to_f64()); g.nav_delante = toca; g.nav_soltar = t }
+    else if toca && (ancho != g.nav_w || s.alto != g.nav_h) { w.mover(marco_web(s), s.alto.to_f64()) }
+    g.nav_w = ancho
+    g.nav_h = s.alto
+    match std.mem.replace(mut s.web.pide, .Nada) { .Ir(u) => w.ir(u), .Volver => w.volver(), .Avanzar => w.avanzar(), .Recargar => w.recargar(), .Parar => w.parar(), .Nada => {} }
+    let e = w.estado()
+    s.web.cargando = e.cargando
+    s.web.progreso = e.progreso.to_f32()
+    s.web.atras = e.atras
+    s.web.adelante = e.adelante
+    if !e.url.is_empty() && e.url != "about:blank" { s.web.url = e.url.clone() }
+    s.web.titulo = e.titulo.clone()
+    for m in w.recoger() { if m == "MUERTA" { w.recargar() } else { atender_manos(m, mut g, false, mandos) } }
+    if !toca && t - g.nav_soltar > 600_000 && g.espera is .None { w.cerrar(); g.nav = .None }
+}
+
+/// Entrega a quien espera lo que han visto las manos.
+pub fn atender_manos(m: str, mut g: Paginas, x: bool, mandos: std.sync.Channel<str>) {
+    if !m.starts_with("MANOS\n") { return }
+    if g.espera is .Some(e) { if e.x == x { g.espera = .None; let _ = mandos.try_send(m[6..m.len()].clone()) } }
+}
+
+/// Empieza una orden del asistente. La respuesta llega cuando la página ha terminado de cambiar.
+pub fn empezar_orden(o: OrdenWeb, mut g: Paginas, mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let t = ahora()
+    let x = match o { .Abrir { x, .. } => x, .Ver { x, .. } => x, .Pulsar { x, .. } => x, .Escribir { x, .. } => x, .Bajar { x, .. } => x, .Atras { x } => x }
+    s.leyendo = 0
+    s.equis.viendo = x
+    s.web.viendo = !x
+    s.web.con_manos = t
+    g.espera = .Some(Espera { x, desde: t, mirar: t + (if o is .Abrir { .. } { 2200 } else if o is .Atras { .. } { 1800 } else { 5000 }) })
+    if o is .Abrir { url, .. } {
+        if x { s.equis.orden = .Ir; s.equis.destino = url.clone() } else { s.web.pide = .Ir(url.clone()) }
+        return
+    }
+    let w = (if x { g.vista } else { g.nav }) ?? { g.espera = .Some(Espera { x, desde: t, mirar: t + 4000 }); return }
+    match o {
+        .Ver { desde, .. } => w.manos("ver($desde)")
+        .Pulsar { n, permitido, .. } => w.manos("pulsar($n,$permitido)")
+        .Escribir { n, texto, enviar, permitido, .. } => w.manos("escribir($n,${std.json.encode<str>(texto)},$enviar,$permitido)")
+        .Bajar { veces, .. } => w.manos("bajar($veces)")
+        .Atras { .. } => w.volver()
+        _ => {}
+    }
+}
+
+/// Si la página ha cambiado por el camino, la respuesta se perdió con ella: se vuelve a mirar cuando termina de cargar.
+pub fn insistir(mut g: Paginas, mandos: std.sync.Channel<str>) needs { std.sys.Clock, macos.Sys } {
+    let .Some(e) = g.espera else { return }
+    let t = ahora()
+    if t < e.mirar { return }
+    let w = (if e.x { g.vista } else { g.nav }) ?? { g.espera = .Some(Espera { mirar: t + 500, ..e }); return }
+    if e.veces >= 4 || t - e.desde > 28_000 { g.espera = .None; let _ = mandos.try_send("{\"error\":\"La página no responde.\"}"); return }
+    if w.estado().cargando && t - e.desde < 9_000 { g.espera = .Some(Espera { mirar: t + 400, ..e }); return }
+    w.manos("ver(0)")
+    g.espera = .Some(Espera { mirar: t + 2500, veces: e.veces + 1, ..e })
+}
+
+/// Desde el hilo del asistente: pide algo y espera a que ocurra en la ventana.
+pub fn pedir_web(o: OrdenWeb, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> str needs { std.sys.Clock } {
+    while mandos.try_recv() is .Ok(_) {}
+    let _ = canal.try_send(.Web(o.clone()))
+    for _ in 0..800u64 {
+        std.sys.Clock.sleep(std.time.millis(40))
+        if mandos.try_recv() is .Ok(r) { return r.clone() }
+    }
+    "{\"error\":\"La página no responde.\"}"
+}

@@ -1,0 +1,764 @@
+/// El lector limpio: de una web entera, solo el artículo. La entrada es ajena y puede estar rota; todo recorrido avanza siempre.
+namespace reader
+
+@derive(Eq, Show, std.Json)
+pub enum Block {
+    Heading { level: u64, text: str },
+    Paragraph(str),
+    Item { text: str, ordered: u64 },
+    Quote(str),
+    Code(str),
+    Image { url: str, alt: str },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Article {
+    pub title: str,
+    pub byline: str,
+    pub published_ms: i64,
+    pub language: str,
+    pub blocks: Vec<Block>,
+    pub words: u64,
+}
+
+priv const MAX_BLOQUES: u64 = 5000
+priv const TEXTO_SUFICIENTE: u64 = 50
+priv const TEXTO_MINIMO: u64 = 20
+
+priv struct Atributo {
+    name: str,
+    value: str,
+}
+
+priv struct Etiqueta {
+    name: str,
+    attrs: Vec<Atributo>,
+    closing: bool,
+    self_closing: bool,
+    next: u64,
+}
+
+priv struct Marco {
+    tag: str,
+    kind: u64,
+    level: u64,
+    ordered: u64,
+    skip: bool,
+}
+
+priv struct MarcoCandidato {
+    tag: str,
+    node: u64,
+    own: u64,
+    child_sum: u64,
+    pen: bool,
+    skip: bool,
+    oculto: bool,
+}
+
+priv struct Nodo {
+    tag: str,
+    start: u64,
+    end: u64,
+    total: u64,
+    pen_ancestors: u64,
+    penalizado: bool,
+    oculto: bool,
+}
+
+priv fn es_blanco(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+priv fn minuscula(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn contiene_ci(s: str, aguja: str) -> bool {
+    if aguja.is_empty() { return true }
+    let i: u64 = 0
+    while i + aguja.len() <= s.len() {
+        let coincide = for k in 0..aguja.len() {
+            if minuscula(s.byte(i + k)) != minuscula(aguja.byte(k)) { break false }
+        } else { true }
+        if coincide { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn atributo(attrs: [Atributo], nombre: str) -> Option<str> {
+    for a in attrs {
+        if a.name == nombre { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+priv fn atributo_presente(attrs: [Atributo], nombre: str) -> bool {
+    atributo(attrs, nombre).is_some()
+}
+
+priv fn decodificar_attr(valor: str) -> str {
+    if !contiene_ci(valor, "&") { return valor.clone() }
+    html.decode_entities_in(valor, .Attribute)
+}
+
+priv fn decodificar_texto(crudo: str) -> str {
+    if !contiene_ci(crudo, "&") { return crudo.clone() }
+    html.decode_entities(crudo)
+}
+
+priv fn a_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn compactar(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pendiente = false
+    let iniciado = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        // El espacio duro también separa: si no, quedan huecos dobles.
+        let duro = b == 0xc2 && i + 1 < s.len() && s.byte(i + 1) == 0xa0
+        if es_blanco(b) || duro {
+            if duro { i += 1 }
+            if iniciado { pendiente = true }
+        } else {
+            if pendiente { out.push_byte(' '); pendiente = false }
+            out.push_byte(b)
+            iniciado = true
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn contar_palabras(s: str) -> u64 {
+    let total: u64 = 0
+    let en_palabra = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if es_blanco(b) { en_palabra = false } else if !en_palabra { total += 1; en_palabra = true }
+        i += 1
+    }
+    total
+}
+
+/// Recorta solo saltos de línea: la sangría de un `pre` se conserva.
+priv fn recortar_pre(s: str) -> str {
+    let inicio: u64 = 0
+    let fin = s.len()
+    while inicio < fin && (s.byte(inicio) == '\n' || s.byte(inicio) == '\r') { inicio += 1 }
+    while fin > inicio && (s.byte(fin - 1) == '\n' || s.byte(fin - 1) == '\r') { fin -= 1 }
+    if inicio >= fin { return "" }
+    a_str(std.bytes.of_str(s[inicio..fin]))
+}
+
+priv fn abre_etiqueta(bytes: [u8], i: u64, limite: u64) -> bool {
+    if bytes[i] != '<' || i + 1 >= limite { return false }
+    let b = minuscula(bytes[i + 1])
+    b == '/' || b == '!' || b == '?' || (b >= 'a' && b <= 'z')
+}
+
+/// Lo de dentro de estas etiquetas no es HTML: se salta entero hasta su cierre.
+priv fn tras_crudo(bytes: [u8], tag: Etiqueta, limite: u64) -> u64 {
+    if tag.closing || !(tag.name == "script" || tag.name == "style" || tag.name == "textarea" || tag.name == "iframe") { return tag.next }
+    let n = tag.name.len()
+    let i = tag.next
+    while i + 2 + n <= limite {
+        if bytes[i] == '<' && bytes[i + 1] == '/' {
+            let igual = for k in 0..n { if minuscula(bytes[i + 2 + k]) != tag.name.byte(k) { break false } } else { true }
+            if igual { return i }
+        }
+        i += 1
+    }
+    limite
+}
+
+/// Dónde está en la pila la etiqueta que se cierra. Un cierre sin apertura se ignora, y uno que se salta a otras las cierra todas.
+priv fn abierta(cuantas: u64, es: |u64| -> bool) -> Option<u64> {
+    let k = cuantas
+    // Más allá de esto, buscar en cada cierre dejaría de ser lineal.
+    let fondo = if cuantas > 256 { cuantas - 256 } else { 0 }
+    while k > fondo { k -= 1; if es(k) { return .Some(k) } }
+    .None
+}
+
+priv fn parse_etiqueta(bytes: [u8], inicio: u64, limite: u64) -> Etiqueta {
+    let pos: u64 = inicio + 1
+    let closing = pos < limite && bytes[pos] == '/'
+    if closing { pos += 1 }
+    let nombre = std.bytes.Bytes.new()
+    while pos < limite && !es_blanco(bytes[pos]) && bytes[pos] != '>' && bytes[pos] != '/' {
+        nombre.push_byte(minuscula(bytes[pos]))
+        pos += 1
+    }
+    let attrs: Vec<Atributo> = []
+    let self_closing = false
+    while pos < limite && bytes[pos] != '>' {
+        if bytes[pos] == '/' {
+            if pos + 1 < limite && bytes[pos + 1] == '>' { pos += 1; break }
+            pos += 1
+            continue
+        }
+        if es_blanco(bytes[pos]) { pos += 1; continue }
+        let nom = std.bytes.Bytes.new()
+        while pos < limite && !es_blanco(bytes[pos]) && bytes[pos] != '=' && bytes[pos] != '>' && bytes[pos] != '/' {
+            nom.push_byte(minuscula(bytes[pos]))
+            pos += 1
+        }
+        let valor: str = ""
+        if pos < limite && bytes[pos] == '=' {
+            pos += 1
+            while pos < limite && es_blanco(bytes[pos]) { pos += 1 }
+            if pos < limite && (bytes[pos] == '"' || bytes[pos] == '\'') {
+                let comilla = bytes[pos]
+                pos += 1
+                let desde = pos
+                while pos < limite && bytes[pos] != comilla { pos += 1 }
+                let fin = pos
+                if pos < limite { pos += 1 }
+                valor = decodificar_attr(a_str(bytes[desde..fin]))
+            } else {
+                let desde = pos
+                while pos < limite && !es_blanco(bytes[pos]) && bytes[pos] != '>' { pos += 1 }
+                valor = decodificar_attr(a_str(bytes[desde..pos]))
+            }
+        }
+        if !nom.is_empty() { attrs.push(Atributo { name: nom.into_str_lossy(), value: valor }) }
+    }
+    if pos < limite && bytes[pos] == '>' { pos += 1 }
+    Etiqueta { name: nombre.into_str_lossy(), attrs, closing, self_closing, next: pos }
+}
+
+priv fn es_void(name: str) -> bool {
+    name == "br" || name == "img" || name == "input" || name == "meta" || name == "link" || name == "hr" || name == "base" || name == "wbr" || name == "source"
+}
+
+priv fn es_skip(name: str) -> bool {
+    name == "script" || name == "style" || name == "svg" || name == "noscript" || name == "template" || name == "head" || name == "title" || name == "textarea"
+}
+
+priv fn es_penalizado_etiqueta(name: str) -> bool {
+    name == "nav" || name == "footer" || name == "aside" || name == "header" || name == "form"
+}
+
+priv fn token_penalizado(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let desde = i
+        while i < s.len() && !es_blanco(s.byte(i)) && s.byte(i) != '-' && s.byte(i) != '_' { i += 1 }
+        if desde < i {
+            let tok = std.text.lower(s[desde..i])
+            if tok == "ad" || tok == "ads" || tok == "nav" || tok == "menu" || tok == "footer" || tok == "header" { return true }
+        }
+        if i < s.len() { i += 1 }
+    }
+    false
+}
+
+priv fn penalizado_por_atributos(attrs: [Atributo]) -> bool {
+    let clase = atributo(attrs, "class") ?? ""
+    let id = atributo(attrs, "id") ?? ""
+    if token_penalizado(clase) || token_penalizado(id) { return true }
+    let conjunto: str = "${clase} ${id}"
+    contiene_ci(conjunto, "comment") || contiene_ci(conjunto, "coment") || contiene_ci(conjunto, "advert") || contiene_ci(conjunto, "publicidad") || contiene_ci(conjunto, "promo") || contiene_ci(conjunto, "banner") || contiene_ci(conjunto, "sponsor") || contiene_ci(conjunto, "sidebar") || contiene_ci(conjunto, "related") || contiene_ci(conjunto, "recomend") || contiene_ci(conjunto, "infobox") || contiene_ci(conjunto, "navbox") || contiene_ci(conjunto, "hatnote") || contiene_ci(conjunto, "noprint") || contiene_ci(conjunto, "editsection") || contiene_ci(conjunto, "sitesub") || contiene_ci(conjunto, "catlinks")
+}
+
+priv fn oculto(attrs: [Atributo]) -> bool {
+    if atributo_presente(attrs, "hidden") { return true }
+    if (atributo(attrs, "aria-hidden") ?? "") == "true" { return true }
+    let estilo = std.text.lower(atributo(attrs, "style") ?? "")
+    (contiene_ci(estilo, "display:none") || contiene_ci(estilo, "display: none") || contiene_ci(estilo, "visibility:hidden") || contiene_ci(estilo, "visibility: hidden"))
+}
+
+priv fn penalizado(attrs: [Atributo], name: str) -> bool {
+    es_penalizado_etiqueta(name) || penalizado_por_atributos(attrs)
+}
+
+priv fn es_bloque(name: str) -> bool {
+    name == "p" || name == "div" || name == "section" || name == "article" || name == "main" || name == "blockquote" || name == "pre" || name == "figure" || name == "figcaption" || name == "li" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "td" || name == "th"
+}
+
+priv fn nivel(name: str) -> u64 {
+    if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' { (name.byte(1) - '0').to_u64() } else { 0 }
+}
+
+priv fn es_http(url: str) -> bool {
+    url.len() >= 7 && std.text.eq_ignore_ascii_case(url[0..7], "http://") || url.len() >= 8 && std.text.eq_ignore_ascii_case(url[0..8], "https://")
+}
+
+priv fn origen(base: str) -> str {
+    let esquema: u64 = if base.len() >= 8 && std.text.eq_ignore_ascii_case(base[0..8], "https://") { 8 } else if base.len() >= 7 && std.text.eq_ignore_ascii_case(base[0..7], "http://") { 7 } else { return "" }
+    let i: u64 = esquema
+    while i < base.len() && base.byte(i) != '/' && base.byte(i) != '?' && base.byte(i) != '#' { i += 1 }
+    if i == esquema { return "" }
+    base[0..i].clone()
+}
+
+priv fn resolver_url(base: str, ref: str) -> str {
+    let r = ref.trim()
+    if r.is_empty() { return "" }
+    if es_http(r) { return r.clone() }
+    if r.len() >= 2 && r.byte(0) == '/' && r.byte(1) == '/' {
+        let esquema: str = if base.len() >= 8 && std.text.eq_ignore_ascii_case(base[0..8], "https://") { "https:" } else { "http:" }
+        return "${esquema}${r}"
+    }
+    if r.byte(0) == '/' { return "${origen(base)}${r}" }
+    if r.byte(0) == '#' || r.byte(0) == '?' { return "" }
+    let i: u64 = 0
+    let fin: u64 = 0
+    while i < base.len() && base.byte(i) != '?' && base.byte(i) != '#' { i += 1 }
+    fin = i
+    let j: u64 = 0
+    while j < fin && base.byte(j) != '/' { j += 1 }
+    let ultima: u64 = 0
+    let hay = false
+    let k: u64 = 0
+    while k < fin {
+        if base.byte(k) == '/' { ultima = k; hay = true }
+        k += 1
+    }
+    if !hay { return "" }
+    let dir = base[0..ultima].clone()
+    if ultima == 0 { return "${dir}/${r}" }
+    "${dir}/${r}"
+}
+
+priv fn fecha_ms(s: str) -> i64 {
+    let crudo = s.trim()
+    if crudo.is_empty() { return 0 }
+    let normalizada: str = if crudo.len() > 10 && crudo.byte(10) == ' ' { "${crudo[0..10]}T${crudo[11..]}" } else { crudo.clone() }
+    if normalizada.len() == 10 {
+        let fecha = try std.time.parse_date(normalizada)
+        if fecha is .Ok(d) { return std.time.days_from_civil(d) * 86_400_000 }
+        return 0
+    }
+    let instante = try std.time.parse_rfc3339(normalizada)
+    if instante is .Ok(t) { return t.ns / 1_000_000 }
+    0
+}
+
+priv struct Metadatos {
+    titulo: str,
+    titulo_etiqueta: str,
+    titulo_h1: str,
+    autor: str,
+    publicado: str,
+    idioma: str,
+    og_tipo: str,
+}
+
+priv fn es_meta_prop(attrs: [Atributo], prop: str) -> bool {
+    (atributo(attrs, "property") ?? "") == prop || (atributo(attrs, "name") ?? "") == prop
+}
+
+priv fn leer_metadatos(bytes: [u8]) -> Metadatos {
+    let meta = Metadatos { titulo: "", titulo_etiqueta: "", titulo_h1: "", autor: "", publicado: "", idioma: "", og_tipo: "" }
+    let i: u64 = 0
+    let capt_h1 = false
+    let buf_h1 = std.bytes.Bytes.new()
+    let capt_titulo = false
+    let buf_titulo = std.bytes.Bytes.new()
+    while i < bytes.len() {
+        if abre_etiqueta(bytes, i, bytes.len()) {
+            if i + 3 < bytes.len() && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
+                let j: u64 = i + 4
+                while j + 2 < bytes.len() && !(bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>') { j += 1 }
+                i = if j + 2 < bytes.len() { j + 3 } else { bytes.len() }
+                continue
+            }
+            let tag = parse_etiqueta(bytes, i, bytes.len())
+            i = tras_crudo(bytes, tag, bytes.len())
+            if tag.closing {
+                if tag.name == "h1" && capt_h1 { meta.titulo_h1 = compactar(decodificar_texto(buf_h1.clone().into_str_lossy())); capt_h1 = false }
+                if tag.name == "title" && capt_titulo { meta.titulo_etiqueta = compactar(decodificar_texto(buf_titulo.clone().into_str_lossy())); capt_titulo = false }
+                continue
+            }
+            if tag.name == "html" && meta.idioma.is_empty() { if atributo(tag.attrs, "lang") is .Some(v) && !v.is_empty() { meta.idioma = v.clone() } }
+            if tag.name == "meta" {
+                let contenido = atributo(tag.attrs, "content") ?? ""
+                if es_meta_prop(tag.attrs, "og:title") && meta.titulo.is_empty() && !contenido.is_empty() { meta.titulo = compactar(decodificar_texto(contenido)) }
+                if es_meta_prop(tag.attrs, "og:type") && meta.og_tipo.is_empty() && !contenido.is_empty() { meta.og_tipo = contenido.clone() }
+                if es_meta_prop(tag.attrs, "article:published_time") && meta.publicado.is_empty() && !contenido.is_empty() { meta.publicado = contenido.clone() }
+                if (es_meta_prop(tag.attrs, "article:author") || es_meta_prop(tag.attrs, "author") || es_meta_prop(tag.attrs, "byline")) && meta.autor.is_empty() && !contenido.is_empty() { meta.autor = contenido.clone() }
+                if (es_meta_prop(tag.attrs, "og:locale") || es_meta_prop(tag.attrs, "language")) && meta.idioma.is_empty() && !contenido.is_empty() {
+                    let corte: u64 = 0
+                    let hay = false
+                    let k: u64 = 0
+                    while k < contenido.len() && contenido.byte(k) != '_' { k += 1 }
+                    if k < contenido.len() { corte = k; hay = true }
+                    meta.idioma = if hay { contenido[0..corte].clone() } else { contenido.clone() }
+                }
+            }
+            if tag.name == "time" && meta.publicado.is_empty() { if atributo(tag.attrs, "datetime") is .Some(v) && !v.is_empty() { meta.publicado = v.clone() } }
+            if tag.name == "h1" && !capt_h1 { capt_h1 = true; buf_h1.clear() }
+            if tag.name == "title" && !capt_titulo { capt_titulo = true; buf_titulo.clear() }
+            continue
+        }
+        let desde = i
+        // Un «<» suelto es texto: hay que pasarlo para no quedarse en él.
+        i += 1
+        while i < bytes.len() && bytes[i] != '<' { i += 1 }
+        if capt_h1 || capt_titulo {
+            let txt = decodificar_texto(a_str(bytes[desde..i]))
+            if capt_h1 { buf_h1.push_str(txt) }
+            if capt_titulo { buf_titulo.push_str(txt) }
+        }
+    }
+    meta
+}
+
+priv fn elegir_rango(bytes: [u8]) -> (u64, u64) {
+    let nodos: Vec<Nodo> = []
+    let pila: Vec<MarcoCandidato> = []
+    let pen_count: u64 = 0
+    let skip_count: u64 = 0
+    let oculto_count: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if abre_etiqueta(bytes, i, bytes.len()) {
+            if i + 3 < bytes.len() && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
+                let j: u64 = i + 4
+                while j + 2 < bytes.len() && !(bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>') { j += 1 }
+                i = if j + 2 < bytes.len() { j + 3 } else { bytes.len() }
+                continue
+            }
+            let inicio = i
+            let tag = parse_etiqueta(bytes, i, bytes.len())
+            i = tras_crudo(bytes, tag, bytes.len())
+            if tag.closing {
+                let .Some(k) = abierta(pila.len(), { k => pila[k].tag == tag.name }) else { continue }
+                while pila.len() > k {
+                    let marco = pila.pop() ?? MarcoCandidato { tag: "", node: std.u64.MAX, own: 0, child_sum: 0, pen: false, skip: false, oculto: false }
+                    if marco.pen { pen_count -= 1 }
+                    if marco.skip { skip_count -= 1 }
+                    if marco.oculto { oculto_count -= 1 }
+                    if pila.len() > 0 { pila[pila.len() - 1].child_sum += marco.own + marco.child_sum }
+                    if marco.node != std.u64.MAX {
+                        nodos[marco.node].total = marco.own + marco.child_sum
+                        nodos[marco.node].end = tag.next
+                    }
+                }
+                continue
+            }
+            if es_void(tag.name) { continue }
+            let pen = penalizado(tag.attrs, tag.name)
+            let oc = oculto(tag.attrs)
+            let sk = es_skip(tag.name)
+            if pen { pen_count += 1 }
+            if sk { skip_count += 1 }
+            if oc { oculto_count += 1 }
+            let es_candidato = tag.name == "article" || tag.name == "main" || tag.name == "div" || tag.name == "section" || tag.name == "body"
+            let idx: u64 = std.u64.MAX
+            if es_candidato {
+                idx = nodos.len()
+                nodos.push(Nodo { tag: tag.name.clone(), start: inicio, end: bytes.len(), total: 0, pen_ancestors: pen_count - if pen { 1 } else { 0 }, penalizado: pen, oculto: oc })
+            }
+            pila.push(MarcoCandidato { tag: tag.name.clone(), node: idx, own: 0, child_sum: 0, pen, skip: sk, oculto: oc })
+            continue
+        }
+        let desde = i
+        // Un «<» suelto es texto: hay que pasarlo para no quedarse en él.
+        i += 1
+        while i < bytes.len() && bytes[i] != '<' { i += 1 }
+        if skip_count == 0 && oculto_count == 0 && !pila.is_empty() {
+            pila[pila.len() - 1].own += (i - desde)
+        }
+    }
+    while !pila.is_empty() {
+        let marco = pila.pop() ?? MarcoCandidato { tag: "", node: std.u64.MAX, own: 0, child_sum: 0, pen: false, skip: false, oculto: false }
+        if pila.len() > 0 {
+            pila[pila.len() - 1].child_sum += marco.own + marco.child_sum
+        }
+        if marco.node != std.u64.MAX {
+            nodos[marco.node].total = marco.own + marco.child_sum
+            nodos[marco.node].end = bytes.len()
+        }
+    }
+    let mejor: u64 = std.u64.MAX
+    let mejor_puntaje: i64 = -1
+    for idx in 0..nodos.len() {
+        let nodo = nodos[idx]
+        if (nodo.tag == "article" || nodo.tag == "main") && !nodo.penalizado && !nodo.oculto && nodo.total >= TEXTO_SUFICIENTE {
+            let puntaje: i64 = nodo.total.to_i64() - (nodo.pen_ancestors + if nodo.penalizado { 1 } else { 0 }).to_i64() * 500
+            if puntaje > mejor_puntaje { mejor = idx; mejor_puntaje = puntaje }
+        }
+    }
+    // Hay sitios que publican el texto dentro de algo que parece un comentario: si allí está casi todo lo que se lee, es el artículo.
+    let grande: u64 = std.u64.MAX
+    for idx in 0..nodos.len() {
+        let n = nodos[idx]
+        if n.penalizado && !n.oculto && (n.tag == "article" || n.tag == "main") && n.total > 1500 && (grande == std.u64.MAX || n.total > nodos[grande].total) { grande = idx }
+    }
+    if grande != std.u64.MAX && nodos[grande].total.to_i64() > std.num.max<i64>(mejor_puntaje, 100) * 5 { let n = nodos[grande]; return (n.start, n.end) }
+    if mejor != std.u64.MAX { let n = nodos[mejor]; return (n.start, n.end) }
+    for idx in 0..nodos.len() {
+        let nodo = nodos[idx]
+        if !nodo.penalizado && !nodo.oculto && nodo.total >= TEXTO_MINIMO {
+            let puntaje: i64 = nodo.total.to_i64() - nodo.pen_ancestors.to_i64() * 500
+            if puntaje > mejor_puntaje { mejor = idx; mejor_puntaje = puntaje }
+        }
+    }
+    if mejor != std.u64.MAX { let n = nodos[mejor]; return (n.start, n.end) }
+    (0, bytes.len())
+}
+
+/// Hay blogs que publican prosa dentro de `pre`. Se nota en que casi todo el texto va en líneas larguísimas.
+priv fn prosa(s: str) -> bool {
+    let largas: u64 = 0
+    for l in s.split("\n") { if l.len() > 180 { largas += l.len() } }
+    largas * 2 >= s.len()
+}
+
+/// Esa prosa, por trozos separados por líneas vacías; lo que son varias líneas cortas seguidas sí es código.
+priv fn repartir_prosa(mut bloques: Vec<Block>, s: str) {
+    for trozo in s.split("\n\n") {
+        let x = trozo.trim()
+        if x.is_empty() { continue }
+        if bloques.len() >= MAX_BLOQUES { return }
+        if x.starts_with("# ") || x.starts_with("## ") { bloques.push(Block.Heading { level: 2, text: x.replace("#", "").trim().clone() }) }
+        else if x.contains("\n") && !prosa(x) { bloques.push(Block.Code(recortar_pre(trozo))) }
+        else { bloques.push(Block.Paragraph(compactar(x))) }
+    }
+}
+
+priv fn texto_de(b: Block) -> str {
+    match b { .Heading { text, .. } => text.clone(), .Paragraph(t) => t.clone(), .Item { text, .. } => text.clone(), .Quote(t) => t.clone(), .Code(t) => t.clone(), .Image { alt, .. } => alt.clone() }
+}
+
+priv fn vaciar(mut bloques: Vec<Block>, mut buffer: std.bytes.Bytes, kind: u64, level: u64, ordered: u64) {
+    if buffer.is_empty() { return }
+    let txt = if kind == 5 { recortar_pre(buffer.into_str_lossy()) } else { compactar(decodificar_texto(buffer.into_str_lossy())) }
+    buffer = std.bytes.Bytes.new()
+    if txt.is_empty() { return }
+    if bloques.len() >= MAX_BLOQUES { return }
+    if kind == 5 && prosa(txt) { repartir_prosa(mut bloques, txt); return }
+    // Un pie repetido o el mismo titular dos veces seguidas no añade nada.
+    if !bloques.is_empty() && texto_de(bloques[bloques.len() - 1]) == txt { return }
+    match kind {
+        1 => bloques.push(Block.Heading { level, text: txt }),
+        2 => bloques.push(Block.Paragraph(txt)),
+        3 => bloques.push(Block.Item { text: txt, ordered }),
+        4 => bloques.push(Block.Quote(txt)),
+        5 => bloques.push(Block.Code(txt)),
+        _ => (),
+    }
+}
+
+priv fn imagen_desde(url: str, tag: Etiqueta) -> Option<Block> {
+    let src = atributo(tag.attrs, "src") ?? ""
+    if src.is_empty() { return .None }
+    let resuelta = resolver_url(url, src)
+    if !es_http(resuelta) { return .None }
+    let ancho = std.num.parse_u64(atributo(tag.attrs, "width") ?? "") ?? 0
+    let alto = std.num.parse_u64(atributo(tag.attrs, "height") ?? "") ?? 0
+    if ancho != 0 && ancho < 100 { return .None }
+    if alto != 0 && alto < 100 { return .None }
+    .Some(Block.Image { url: resuelta, alt: atributo(tag.attrs, "alt") ?? "" })
+}
+
+priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
+    let bloques: Vec<Block> = []
+    let buffer = std.bytes.Bytes.new()
+    let pila: Vec<Marco> = []
+    let listas: Vec<(bool, u64)> = []
+    let cur_kind: u64 = 0
+    let cur_level: u64 = 0
+    let cur_ordered: u64 = 0
+    let skip_count: u64 = 0
+    // Dos enlaces seguidos sin nada entre medias son dos palabras, aunque la página las separe solo con estilos.
+    let recien_cerrado: str = ""
+    let i: u64 = lo
+    while i < hi && bloques.len() < MAX_BLOQUES {
+        if abre_etiqueta(bytes, i, hi) {
+            if i + 3 < hi && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
+                let j: u64 = i + 4
+                while j + 2 < hi && !(bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>') { j += 1 }
+                i = if j + 2 < hi { j + 3 } else { hi }
+                continue
+            }
+            if bytes[i + 1] == '!' || bytes[i + 1] == '?' {
+                let j: u64 = i + 2
+                while j < hi && bytes[j] != '>' { j += 1 }
+                i = if j < hi { j + 1 } else { hi }
+                continue
+            }
+            let tag = parse_etiqueta(bytes, i, hi)
+            i = tras_crudo(bytes, tag, hi)
+            if !tag.closing && !recien_cerrado.is_empty() && (tag.name == "a" || tag.name == "span" || tag.name == "time" || tag.name == "button") && cur_kind != 0 && cur_kind != 5 && skip_count == 0 && (recien_cerrado != "span" || tag.name != "span") { buffer.push_byte(' ') }
+            recien_cerrado = if tag.closing { tag.name.clone() } else { "" }
+            if tag.closing {
+                let .Some(k) = abierta(pila.len(), { k => pila[k].tag == tag.name }) else { continue }
+                while pila.len() > k {
+                    let marco = pila.pop() ?? Marco { tag: "", kind: 0, level: 0, ordered: 0, skip: false }
+                    if marco.skip { skip_count -= 1 }
+                    if marco.kind != 0 {
+                        vaciar(mut bloques, mut buffer, if cur_kind != 0 { cur_kind } else { marco.kind }, marco.level, marco.ordered)
+                        cur_kind = 0
+                    }
+                    if (marco.tag == "ul" || marco.tag == "ol") && !marco.skip && skip_count == 0 && !listas.is_empty() { listas.pop() ?? (false, 0) }
+                }
+                continue
+            }
+            if tag.name == "img" {
+                if skip_count == 0 && cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                if skip_count == 0 {
+                    if imagen_desde(url, tag) is .Some(b) { if bloques.len() < MAX_BLOQUES { bloques.push(b) } }
+                }
+                continue
+            }
+            if tag.name == "br" {
+                if skip_count == 0 && cur_kind == 5 { buffer.push_byte('\n') } else if skip_count == 0 && cur_kind != 0 { buffer.push_byte(' ') }
+                continue
+            }
+            if tag.name == "hr" {
+                if skip_count == 0 && cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                continue
+            }
+            if es_void(tag.name) { continue }
+            let pen = penalizado(tag.attrs, tag.name)
+            let oc = oculto(tag.attrs)
+            let sk = es_skip(tag.name) || ((pen || oc) && !pila.is_empty())
+            let kind: u64 = 0
+            let level: u64 = 0
+            let ordered: u64 = 0
+            if !sk && skip_count == 0 {
+                if tag.name == "ul" { listas.push((false, 0)) }
+                if tag.name == "ol" { listas.push((true, 0)) }
+                if tag.name == "li" {
+                    if !listas.is_empty() {
+                        let top = listas[listas.len() - 1]
+                        if top.0 { ordered = top.1 + 1; listas[listas.len() - 1] = (true, ordered) }
+                    }
+                    kind = 3
+                } else if tag.name == "blockquote" { kind = 4 }
+                else if tag.name == "pre" { kind = 5 }
+                else if nivel(tag.name) != 0 { kind = 1; level = nivel(tag.name) }
+                else if es_bloque(tag.name) { kind = 2 }
+            }
+            // Un párrafo o un elemento sin cerrar acaba donde empieza el siguiente.
+            if !pila.is_empty() && pila[pila.len() - 1].tag == tag.name && (tag.name == "p" || tag.name == "li") && !pila[pila.len() - 1].skip { let _ = pila.pop() ?? Marco { tag: "", kind: 0, level: 0, ordered: 0, skip: false } }
+            pila.push(Marco { tag: tag.name.clone(), kind, level, ordered, skip: sk })
+            if sk {
+                if cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                skip_count += 1
+                continue
+            }
+            if skip_count > 0 { continue }
+            if kind != 0 {
+                if cur_kind == 4 && kind == 2 { continue }
+                if cur_kind != 0 && !(cur_kind == 4 && kind == 2) { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered) }
+                cur_kind = kind
+                cur_level = level
+                cur_ordered = ordered
+            }
+            continue
+        }
+        recien_cerrado = ""
+        let desde = i
+        // Un «<» suelto es texto: hay que pasarlo para no quedarse en él.
+        i += 1
+        while i < hi && bytes[i] != '<' { i += 1 }
+        if skip_count == 0 && i > desde {
+            let txt = decodificar_texto(a_str(bytes[desde..i]))
+            if cur_kind == 0 && !compactar(txt).is_empty() { cur_kind = 2 }
+            if cur_kind != 0 { buffer.push_str(txt) }
+        }
+    }
+    if cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered) }
+    bloques
+}
+
+pub fn extract(url: str, source: str) -> Article {
+    let bytes = std.bytes.of_str(source)
+    let meta = leer_metadatos(bytes)
+    let titulo: str = if !meta.titulo.is_empty() { meta.titulo.clone() } else if !meta.titulo_h1.is_empty() { meta.titulo_h1.clone() } else { meta.titulo_etiqueta.clone() }
+    let (lo, hi) = elegir_rango(bytes)
+    let bloques = emitir(url, bytes, lo, hi)
+    let palabras: u64 = 0
+    for bloque in bloques {
+        let txt: str = match bloque {
+            Block.Heading { text, .. } => text,
+            Block.Paragraph(t) => t,
+            Block.Item { text, .. } => text,
+            Block.Quote(t) => t,
+            Block.Code(t) => t,
+            Block.Image { alt, .. } => alt,
+        }
+        palabras += contar_palabras(txt)
+    }
+    Article { title: titulo, byline: meta.autor, published_ms: fecha_ms(meta.publicado), language: meta.idioma, blocks: bloques, words: palabras }
+}
+
+priv fn tipo_por_url(url: str) -> str {
+    let bajo = std.text.lower(url)
+    if contiene_ci(bajo, "youtube.com") || contiene_ci(bajo, "youtu.be") || contiene_ci(bajo, "vimeo.com") || contiene_ci(bajo, "dailymotion.com") { return "video" }
+    if contiene_ci(bajo, "spotify.com") || contiene_ci(bajo, "soundcloud.com") || contiene_ci(bajo, "podcasts.apple.com") { return "audio" }
+    let corte: u64 = 0
+    let hay = false
+    let i: u64 = 0
+    while i < bajo.len() && bajo.byte(i) != '?' && bajo.byte(i) != '#' { i += 1 }
+    corte = i
+    hay = true
+    let ruta = bajo[0..corte]
+    if ruta.ends_with(".pdf") { return "document" }
+    if ruta.ends_with(".epub") { return "book" }
+    if ruta.ends_with(".mp3") || ruta.ends_with(".wav") || ruta.ends_with(".ogg") || ruta.ends_with(".m4a") { return "audio" }
+    if ruta.ends_with(".mp4") || ruta.ends_with(".webm") || ruta.ends_with(".mov") { return "video" }
+    if ruta.ends_with(".jpg") || ruta.ends_with(".jpeg") || ruta.ends_with(".png") || ruta.ends_with(".gif") || ruta.ends_with(".webp") || ruta.ends_with(".svg") { return "image" }
+    if hay { return "" }
+    ""
+}
+
+priv fn og_tipo_de(source: str) -> str {
+    leer_metadatos(std.bytes.of_str(source)).og_tipo
+}
+
+pub fn kind_of(url: str, content_type: str, source: str) -> str {
+    let og = std.text.lower(og_tipo_de(source))
+    if !og.is_empty() {
+        if contiene_ci(og, "video") { return "video" }
+        if contiene_ci(og, "audio") { return "audio" }
+        if contiene_ci(og, "book") { return "book" }
+        if contiene_ci(og, "image") { return "image" }
+        if contiene_ci(og, "article") || contiene_ci(og, "blog") { return "article" }
+        if contiene_ci(og, "document") { return "document" }
+        if contiene_ci(og, "website") { return "link" }
+    }
+    let ct: str = ""
+    let i: u64 = 0
+    while i < content_type.len() && content_type.byte(i) != ';' { i += 1 }
+    ct = std.text.lower(content_type[0..i].trim())
+    if ct.starts_with("image/") { return "image" }
+    if ct.starts_with("video/") { return "video" }
+    if ct.starts_with("audio/") { return "audio" }
+    if ct == "application/pdf" || ct == "application/msword" || ct == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" { return "document" }
+    if ct == "application/epub+zip" || ct == "application/x-epub+zip" { return "book" }
+    let por_url = tipo_por_url(url)
+    if !por_url.is_empty() { return por_url }
+    if contiene_ci(source, "<article") || contiene_ci(source, "<main") || contiene_ci(source, "<h1") { return "article" }
+    if !source.is_empty() && contiene_ci(source, "<html") { return "article" }
+    "link"
+}
+
+pub fn plain_text(a: Article) -> str {
+    let out = std.bytes.Bytes.new()
+    let primero = true
+    for bloque in a.blocks {
+        let txt: str = match bloque {
+            Block.Heading { text, .. } => text,
+            Block.Paragraph(t) => t,
+            Block.Item { text, .. } => text,
+            Block.Quote(t) => t,
+            Block.Code(t) => t,
+            Block.Image { alt, url, .. } => if !alt.is_empty() { alt } else { url },
+        }
+        if !txt.is_empty() {
+            if !primero { out.push_byte('\n') }
+            out.push_str(txt)
+            primero = false
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,250 @@
+/// X cambia a menudo el envoltorio de sus respuestas, pero no la forma de un tuit. Por eso no se sigue una ruta fija: se recorre todo el
+/// documento y se recoge cada `tweet_results`, esté donde esté.
+namespace x
+
+pub struct Tuit {
+    pub id: str
+    pub usuario: str = ""
+    pub nombre: str = ""
+    /// Entero, sin recortar, con los enlaces ya desplegados y sin los que solo apuntan a sus imágenes.
+    pub texto: str = ""
+    /// Enlaces a otros sitios, en orden y sin repetir.
+    pub enlaces: Vec<str> = []
+    pub imagen: str = ""
+    pub video: bool = false
+    pub creado_ms: i64 = 0
+    /// El tuit que cita, ya contado en una línea.
+    pub cita: str = ""
+    /// Si es un artículo largo de X, su título.
+    pub articulo: str = ""
+}
+
+pub struct Carpeta { pub id: str, pub nombre: str }
+
+pub struct Pagina {
+    pub tuits: Vec<Tuit> = []
+    pub carpetas: Vec<Carpeta> = []
+}
+
+/// Más hondo que esto no llega ninguna respuesta real.
+priv const HONDO: u64 = 48
+priv const MAX_TUITS: u64 = 2000
+
+pub fn Tuit.url(t: Tuit) -> str { "https://x.com/${if t.usuario.is_empty() { "i" } else { t.usuario }}/status/${t.id}" }
+
+pub fn leer(json: str) -> Pagina {
+    let p = Pagina {}
+    recorrer(std.json.Cursor.new(std.bytes.of_str(json)), "", 0, mut p)
+    p
+}
+
+priv fn recorrer(c: std.json.Cursor, clave: str, hondo: u64, mut p: Pagina) {
+    if hondo > HONDO || p.tuits.len() >= MAX_TUITS { return }
+    let it = c
+    match c.kind() catch { _ => return } {
+        .Object => while (std.json.Cursor.next_field(mut it) ?? .None) is .Some(f) {
+            let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+            if k == "tweet_results" {
+                if (f.value.get_field("result") ?? .None) is .Some(r) { if tuit(r, true) is .Some(t) { if !p.tuits.any({ o => o.id == t.id }) { p.tuits.push(t.clone()) } } }
+            } else if k == "bookmark_collections_slice" { carpetas(f.value, mut p) }
+            else { recorrer(f.value, k, hondo + 1, mut p) }
+        }
+        .Array => while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) { recorrer(e, clave, hondo + 1, mut p) }
+        _ => {}
+    }
+}
+
+priv fn carpetas(c: std.json.Cursor, mut p: Pagina) {
+    let it = (c.get_field("items") ?? .None) ?? return
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) {
+        let id = dato(e, ["id"])
+        let nombre = dato(e, ["name"]).trim().clone()
+        if solo_cifras(id) && !nombre.is_empty() { p.carpetas.push(Carpeta { id, nombre }) }
+    }
+}
+
+priv fn dentro(c: std.json.Cursor, camino: [str]) -> Option<std.json.Cursor> {
+    if camino.is_empty() { return .Some(c) }
+    let x = (c.get_field(camino[0]) ?? .None) ?? return .None
+    dentro(x, camino[1..camino.len()])
+}
+
+/// El primero de dos sitios que exista.
+priv fn alguno(c: std.json.Cursor, a: [str], b: [str]) -> Option<std.json.Cursor> { if dentro(c, a) is .Some(x) { .Some(x) } else { dentro(c, b) } }
+
+priv fn dato(c: std.json.Cursor, camino: [str]) -> str {
+    let x = dentro(c, camino) ?? return ""
+    x.as_str() ?? ""
+}
+
+pub fn solo_cifras(s: str) -> bool {
+    if s.is_empty() || s.len() > 25 { return false }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Un nombre de usuario de X, que acaba dentro de una dirección: letras, cifras y guion bajo.
+priv fn usuario_valido(s: str) -> bool {
+    if s.is_empty() || s.len() > 20 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_') { return false } }
+    true
+}
+
+priv fn tuit(r: std.json.Cursor, con_cita: bool) -> Option<Tuit> {
+    // Los tuits con avisos o respuestas limitadas vienen un nivel más adentro.
+    if dentro(r, ["tweet"]) is .Some(w) { return tuit(w, con_cita) }
+    let id = dato(r, ["rest_id"])
+    if !solo_cifras(id) { return .None }
+    // Desde finales de 2026 el texto, la fecha, los enlaces y las imágenes cuelgan del propio tuit; antes, de `legacy`. Valen los dos.
+    let detalles = dentro(r, ["details"])
+    let viejo = alguno(r, ["legacy"], ["details"]) ?? return .None
+    let t = Tuit { id }
+    let quien = dentro(r, ["core", "user_results", "result"]) ?? r
+    // El nombre ha cambiado de sitio: hoy está en `core`, antes en `legacy`.
+    for donde in ["core", "legacy"] {
+        if t.usuario.is_empty() { t.usuario = dato(quien, [donde.clone(), "screen_name"]) }
+        if t.nombre.is_empty() { t.nombre = dato(quien, [donde.clone(), "name"]) }
+    }
+    if !usuario_valido(t.usuario) { t.usuario = "" }
+    t.creado_ms = fecha(dato(viejo, ["created_at"])) ?? 0
+    if detalles is .Some(d) { if t.creado_ms == 0 { t.creado_ms = entero(d, "created_at_ms") } }
+    let largo = dentro(r, ["note_tweet", "note_tweet_results", "result"])
+    let texto = if largo is .Some(n) { dato(n, ["text"]) } else { "" }
+    if texto.is_empty() { if detalles is .Some(d) { texto = dato(d, ["full_text"]) } }
+    if texto.is_empty() { texto = dato(viejo, ["full_text"]) }
+    let cortos: Vec<(str, str)> = []
+    if largo is .Some(n) { desplegar(dentro(n, ["entity_set", "urls"]), mut cortos) }
+    desplegar(dentro(r, ["url_entities"]), mut cortos)
+    desplegar(dentro(viejo, ["entities", "urls"]), mut cortos)
+    medios(dentro(r, ["media_entities2"]), mut t, mut cortos)
+    medios(alguno(viejo, ["extended_entities", "media"], ["entities", "media"]), mut t, mut cortos)
+    for (corto, entero) in cortos {
+        texto = texto.replace(corto, entero)
+        if !entero.is_empty() && es_de_fuera(entero) && !t.enlaces.contains(entero) { t.enlaces.push(entero.clone()) }
+    }
+    t.texto = sin_entidades(sin_cortos(texto)).trim().clone()
+    if t.imagen.is_empty() { t.imagen = imagen_tarjeta(dentro(r, ["card", "legacy", "binding_values"])) }
+    if dentro(r, ["article", "article_results", "result"]) is .Some(a) {
+        t.articulo = dato(a, ["title"])
+        if t.imagen.is_empty() { t.imagen = imagen_buena(dato(a, ["cover_media", "media_info", "original_img_url"])) }
+        if t.imagen.is_empty() { t.imagen = imagen_buena(dato(a, ["cover_media_results", "result", "media_info", "original_img_url"])) }
+        let resumen = dato(a, ["preview_text"])
+        if !resumen.is_empty() { t.texto = resumen }
+    }
+    if con_cita {
+        if alguno(r, ["quoted_tweet_results", "result"], ["quoted_status_result", "result"]) is .Some(q) {
+            if tuit(q, false) is .Some(c) {
+                t.cita = "@${c.usuario}: ${c.texto}"
+                // Un tuit que solo comenta otro suele querer decir «mira este enlace».
+                for e in c.enlaces { if !t.enlaces.contains(e) { t.enlaces.push(e.clone()) } }
+                if t.imagen.is_empty() { t.imagen = c.imagen.clone() }
+            }
+        }
+    }
+    .Some(t)
+}
+
+priv fn desplegar(urls: Option<std.json.Cursor>, mut out: Vec<(str, str)>) {
+    let it = urls ?? return
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(u) {
+        let corto = dato(u, ["url"])
+        let entero = dato(u, ["expanded_url"])
+        if !corto.is_empty() && (entero.starts_with("https://") || entero.starts_with("http://")) { out.push((corto, entero)) }
+    }
+}
+
+/// Un número que X manda unas veces como número y otras como texto.
+priv fn entero(c: std.json.Cursor, clave: str) -> i64 { (c.i64_or(clave, 0)) ?? (std.num.parse_i64(dato(c, [clave.clone()])) ?? 0) }
+
+/// Los enlaces cortos que no se han podido desplegar son los de sus propias imágenes: no dicen nada.
+priv fn sin_cortos(texto: str) -> str {
+    if !texto.contains("https://t.co/") { return texto.clone() }
+    let lineas: Vec<str> = []
+    for l in texto.split("\n") {
+        let ps: Vec<str> = [p.clone() for p in l.split(" ") if !p.starts_with("https://t.co/")]
+        lineas.push(std.text.join(ps, " "))
+    }
+    std.text.join(lineas, "\n")
+}
+
+/// La imagen de la tarjeta de un enlace: la mayor que traiga.
+priv fn imagen_tarjeta(valores: Option<std.json.Cursor>) -> str {
+    let it = valores ?? return ""
+    let mejor = ""
+    let ancho: i64 = 0
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(v) {
+        let i = dentro(v, ["value", "image_value"]) ?? continue
+        let u = imagen_buena(dato(i, ["url"]))
+        let w = entero(i, "width")
+        if !u.is_empty() && w > ancho && w <= 1600 { mejor = u; ancho = w }
+    }
+    mejor
+}
+
+priv fn medios(lista: Option<std.json.Cursor>, mut t: Tuit, mut cortos: Vec<(str, str)>) {
+    let it = lista ?? return
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(m) {
+        // El enlace corto de una imagen no lleva a ningún sitio que no sea el propio tuit.
+        let corto = dato(m, ["url"])
+        if !corto.is_empty() { cortos.push((corto, "")) }
+        if t.imagen.is_empty() { t.imagen = imagen_buena(dato(m, ["media_url_https"])) }
+        if dato(m, ["type"]) == "video" || dato(m, ["type"]) == "animated_gif" { t.video = true }
+    }
+}
+
+/// Solo imágenes del servidor de X, y en tamaño grande.
+priv fn imagen_buena(u: str) -> str {
+    if !u.starts_with("https://pbs.twimg.com/") { return "" }
+    if u.contains("?") || !u.starts_with("https://pbs.twimg.com/media/") { u.clone() } else { "$u?name=large" }
+}
+
+/// Si un enlace sale de X.
+pub fn es_de_fuera(url: str) -> bool {
+    let resto = if url.starts_with("https://") { url[8..url.len()] } else if url.starts_with("http://") { url[7..url.len()] } else { return false }
+    let fin = resto.len()
+    for i in 0..resto.len() { let b = resto.byte(i); if b == '/' || b == '?' || b == '#' || b == ':' { fin = i; break } }
+    let sitio = std.text.lower(resto[0..fin])
+    !sitio.is_empty() && !["x.com", "twitter.com", "t.co", "twimg.com"].any({ h => sitio == h || sitio.ends_with(".$h") })
+}
+
+priv fn sin_entidades(s: str) -> str { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&") }
+
+/// «Wed Oct 10 20:19:24 +0000 2018»
+priv fn fecha(s: str) -> Option<i64> {
+    let ps: Vec<str> = [p.clone() for p in s.split(" ") if !p.is_empty()]
+    if ps.len() != 6 { return .None }
+    let mes: i64 = 0
+    let meses = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12u64 { if meses[i] == ps[1] { mes = i.to_i64() + 1 } }
+    let dia = std.num.parse_i64(ps[2]) catch { _ => return .None }
+    let ano = std.num.parse_i64(ps[5]) catch { _ => return .None }
+    let hms: Vec<i64> = [std.num.parse_i64(p) ?? 99 for p in ps[3].split(":")]
+    if mes == 0 || hms.len() != 3 || dia < 1 || dia > 31 || hms[0] > 23 || hms[1] > 59 || hms[2] > 60 { return .None }
+    // Días desde 1970 en el calendario gregoriano, con el año empezando en marzo.
+    let a = if mes <= 2 { ano - 1 } else { ano }
+    let m = if mes > 2 { mes - 3 } else { mes + 9 }
+    let dias = 365 * a + a / 4 - a / 100 + a / 400 + (153 * m + 2) / 5 + dia - 719_469
+    .Some((((dias * 24 + hms[0]) * 60 + hms[1]) * 60 + hms[2]) * 1000)
+}
+
+/// Las rutas de los campos de los tuits de una respuesta, sin ningún valor: para entender un cambio de forma sin ver lo que dice.
+pub fn esqueleto(json: str) -> str {
+    let ks: Vec<str> = []
+    claves(std.json.Cursor.new(std.bytes.of_str(json)), "", 0, mut ks)
+    std.text.join(ks, " ")
+}
+
+priv fn claves(c: std.json.Cursor, ruta: str, hondo: u64, mut ks: Vec<str>) {
+    if hondo > HONDO || ks.len() > 900 { return }
+    let it = c
+    match c.kind() catch { _ => return } {
+        .Object => while (std.json.Cursor.next_field(mut it) ?? .None) is .Some(f) {
+            let k = (std.text.from_utf8_slice(f.key_raw) ?? "").clone()
+            let r = if k == "tweet_results" { "T" } else if ruta.is_empty() { "" } else { "$ruta.$k" }
+            if !r.is_empty() && !ks.contains(r) { ks.push(r.clone()) }
+            claves(f.value, r, hondo + 1, mut ks)
+        }
+        .Array => while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) { claves(e, ruta, hondo + 1, mut ks) }
+        _ => {}
+    }
+}

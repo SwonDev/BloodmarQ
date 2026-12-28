@@ -1,0 +1,154 @@
+namespace library
+
+@derive(sql.Row)
+pub struct Bookmark {
+    pub id: i64,
+    pub url: str,
+    pub title: str,
+    pub description: str,
+    pub site: str,
+    pub cover: str,
+    pub collection: i64,
+    pub favorite: bool,
+    pub read: bool,
+    pub source: str,
+    pub note: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub deleted_ms: i64,
+    pub kind: str,
+    pub file: str,
+    pub position: i64,
+    pub reminder_ms: i64,
+    pub health: str,
+    pub archive: str,
+    /// Cuándo se publicó lo que hay al otro lado; 0 si no se sabe.
+    pub published_ms: i64 = 0,
+}
+
+@derive(sql.Row)
+pub struct Collection {
+    pub id: i64,
+    pub name: str,
+    pub parent: i64,
+    pub position: i64,
+    pub icon: str,
+    pub view: str,
+    pub sort: str,
+    pub hide: str,
+    pub expanded: bool,
+    pub count: i64,
+}
+
+@derive(sql.Row)
+pub struct TagCount {
+    pub name: str,
+    pub count: i64,
+}
+
+@derive(sql.Row)
+pub struct Highlight {
+    pub id: i64,
+    pub bookmark: i64,
+    pub text: str,
+    pub note: str,
+    pub color: str,
+    pub created_ms: i64,
+}
+
+pub struct NewBookmark {
+    pub url: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub cover: str = "",
+    pub body: str = "",
+    pub collection: i64 = 0,
+    pub source: str = "manual",
+    pub tags: Vec<str> = [],
+}
+
+pub enum Scope { All, Inbox, Favorites, Unread, Trash, Collection(i64), Tag(str), Untagged, Duplicates, Broken, Files, WithNote, WithReminder, WithHighlights, Kind(str) }
+
+@derive(Copy, Eq)
+pub enum Sort { Newest, Oldest, TitleAsc, TitleDesc, DomainAsc, DomainDesc, Manual, Relevance, PublishedNewest, PublishedOldest }
+
+pub struct Facets {
+    pub kinds: Vec<TagCount> = [],
+    pub tags: Vec<TagCount> = [],
+    pub months: Vec<TagCount> = [],
+    pub untagged: i64 = 0,
+    pub favorites: i64 = 0,
+    pub notes: i64 = 0,
+    pub highlights: i64 = 0,
+    pub reminders: i64 = 0,
+    pub broken: i64 = 0,
+    pub duplicates: i64 = 0,
+    pub files: i64 = 0,
+}
+
+@derive(sql.Row)
+priv struct ColInfo { pub cid: i64, pub name: str, pub type: str, pub notnull: i64, pub pk: i64 }
+
+priv const VERSION: i64 = 2
+priv const BOOKMARKS_V1: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', site TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', collection INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, deleted_ms INTEGER NOT NULL DEFAULT 0)"
+priv const BOOKMARKS_V2: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', site TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', collection INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, deleted_ms INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'link', file TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, reminder_ms INTEGER NOT NULL DEFAULT 0, health TEXT NOT NULL DEFAULT '', archive TEXT NOT NULL DEFAULT '', reminded INTEGER NOT NULL DEFAULT 0)"
+priv const HEREDADAS: str = "id, url, title, description, site, cover, body, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms"
+
+/// Crea la biblioteca o la pone al día. Todo ocurre en una transacción: un corte a mitad la deja como estaba.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    prepare_enrichment()?
+    if sql"PRAGMA user_version".scalar<i64>()? >= VERSION { columna_publicado()?; return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for orden in [
+            "CREATE TABLE IF NOT EXISTS bookmarks $BOOKMARKS_V1"
+            "CREATE TABLE IF NOT EXISTS collections (id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0)"
+            "CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)"
+            "CREATE TABLE IF NOT EXISTS bookmark_tags (bookmark_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (bookmark_id, tag_id))"
+            "CREATE TABLE IF NOT EXISTS highlights (id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0)"
+        ] { let _ = tx.exec(sql.frag(orden))? }
+        // La primera versión no admitía dos enlaces con la misma dirección, y eso no se puede quitar sin rehacer la tabla.
+        let columnas: Vec<str> = [c.name.clone() for c in tx.query_as<ColInfo>(sql"PRAGMA table_info(bookmarks)")?]
+        if !columnas.contains("reminded") {
+            for orden in [
+                "CREATE TABLE bookmarks_v2 $BOOKMARKS_V2"
+                "INSERT INTO bookmarks_v2($HEREDADAS) SELECT $HEREDADAS FROM bookmarks"
+                "DROP TABLE bookmarks"
+                "ALTER TABLE bookmarks_v2 RENAME TO bookmarks"
+            ] { let _ = tx.exec(sql.frag(orden))? }
+        }
+        let de_coleccion: Vec<str> = [c.name.clone() for c in tx.query_as<ColInfo>(sql"PRAGMA table_info(collections)")?]
+        for (nombre, tipo) in [("icon", "TEXT NOT NULL DEFAULT ''"), ("view", "TEXT NOT NULL DEFAULT ''"), ("sort", "TEXT NOT NULL DEFAULT ''"), ("hide", "TEXT NOT NULL DEFAULT ''"), ("expanded", "INTEGER NOT NULL DEFAULT 1")] {
+            if !de_coleccion.contains(nombre) { let _ = tx.exec(sql.frag("ALTER TABLE collections ADD COLUMN $nombre $tipo"))? }
+        }
+        for orden in [
+            "CREATE INDEX IF NOT EXISTS por_url ON bookmarks(url)"
+            "CREATE INDEX IF NOT EXISTS por_coleccion ON bookmarks(collection, deleted_ms)"
+            "CREATE INDEX IF NOT EXISTS por_etiqueta ON bookmark_tags(tag_id)"
+            "CREATE INDEX IF NOT EXISTS por_enlace ON highlights(bookmark)"
+            "DROP TABLE IF EXISTS bookmarks_fts"
+            "CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, tokenize='unicode61 remove_diacritics 2')"
+        ] { let _ = tx.exec(sql.frag(orden))? }
+        for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY id")? { reindexar(mut tx, r.id)? }
+        let _ = tx.exec(sql"PRAGMA user_version = 2")?
+    })?
+    columna_publicado()?
+}
+
+/// Añadirla no toca lo que hay, así que no hace falta otra versión del esquema.
+priv fn columna_publicado() needs { sql.Db } fails { sql.Error } {
+    if sql"PRAGMA table_info(bookmarks)".query_as<ColInfo>()?.any({ c => c.name == "published_ms" }) { return }
+    sql.exec_script("ALTER TABLE bookmarks ADD COLUMN published_ms INTEGER NOT NULL DEFAULT 0;")?
+}
+
+/// Rehace la fila del índice de un enlace a partir de lo que hay guardado.
+priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
+    let etiquetas = std.text.join(etiquetas_en(mut tx, id)?, " ")
+    let subrayados: Vec<str> = []
+    let subrayado_txt: str = ""
+    for h in tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark = $id ORDER BY id")? {
+        subrayados.push("${h.text} ${h.note}".clone())
+    }
+    subrayado_txt = std.text.join(subrayados, " ")
+    let _ = tx.exec(sql"INSERT INTO bookmarks_fts(rowid, title, description, site, note, tags, body, highlights) SELECT id, title, description || coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), ''), site, note, $etiquetas, body, $subrayado_txt FROM bookmarks WHERE id = $id")?
+}

@@ -1,0 +1,122 @@
+/// Una petición GET de un solo salto con `NSURLSession`. El sistema valida el certificado. No envía ni guarda cookies, no usa caché y
+/// no sigue redirecciones: las devuelve en `destino`, para que quien llama valide cada dirección antes de visitarla.
+namespace macos
+
+/// `direccion` es la IP a la que se conectó de verdad: un nombre puede resolver a otra distinta de la que se comprobó antes.
+pub struct Respuesta { pub estado: i64, pub tipo: str, pub destino: str, pub direccion: str, pub cuerpo: Vec<u8> }
+
+pub enum ErrorRed { Direccion, SinRespuesta, DemasiadoGrande }
+
+pub fn ErrorRed.texto(e: ErrorRed) -> str {
+    match e {
+        .Direccion => "la dirección no es válida"
+        .SinRespuesta => "el sitio no responde"
+        .DemasiadoGrande => "la página es demasiado grande"
+    }
+}
+
+/// `OBJC_ASSOCIATION_RETAIN`: atómica, porque la sesión escribe desde su propia cola.
+priv const RETENER: u64 = 0x301
+priv const NAVEGADOR: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+priv fn clave_datos() -> Selector needs { Sys } { Sys.selector(c"bloodmarqDatos") }
+priv fn clave_medidas() -> Selector needs { Sys } { Sys.selector(c"bloodmarqMedidas") }
+priv fn clave_fin() -> Selector needs { Sys } { Sys.selector(c"bloodmarqFin") }
+
+priv fn clase_delegado() -> Clase needs { Sys } {
+    if Sys.clase(c"BloodmarqRed") is .Some(c) { return c }
+    let c = Sys.clase_nueva(Sys.objeto_clase(), c"BloodmarqRed", 0) ?? {
+        // Otro hilo la está registrando a la vez.
+        return Sys.clase(c"BloodmarqRed") ?? Sys.objeto_clase()
+    }
+    let _ = Sys.metodo(c, Sys.selector(c"URLSession:dataTask:didReceiveData:"), Sys.datos_code().raw(), c"v@:@@@")
+    let _ = Sys.metodo(c, Sys.selector(c"URLSession:task:didCompleteWithError:"), Sys.fin_code().raw(), c"v@:@@@")
+    let _ = Sys.metodo(c, Sys.selector(c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"), Sys.salto_code().raw(), c"v@:@@@@@?")
+    let _ = Sys.metodo(c, Sys.selector(c"URLSession:task:didFinishCollectingMetrics:"), Sys.medidas_code().raw(), c"v@:@@@")
+    Sys.registrar(c)
+    c
+}
+
+@export("bloodmarq_red_datos") pub fn red_datos(yo: Obj, _s: Selector, _sesion: Obj, _tarea: Obj, trozo: Obj) needs { Sys } {
+    if Sys.asociado(yo, clave_datos()) is .Some(d) { Sys.datos_sumar(d, trozo) }
+}
+
+/// Llega siempre antes que el final de la tarea.
+@export("bloodmarq_red_medidas") pub fn red_medidas(yo: Obj, _s: Selector, _sesion: Obj, _tarea: Obj, medidas: Obj) needs { Sys } {
+    Sys.asociar(yo, clave_medidas(), .Some(medidas), RETENER)
+}
+
+@export("bloodmarq_red_fin") pub fn red_fin(yo: Obj, _s: Selector, _sesion: Obj, tarea: Obj, error: Option<Obj>) needs { Sys } {
+    // Con error se guarda el propio error; sin él, la tarea sirve de marca.
+    Sys.asociar(yo, clave_fin(), .Some(error ?? tarea), RETENER)
+}
+
+priv extern service Bloque { @indirect fn llamar(codigo: u64, bloque: u64, peticion: u64); }
+
+/// Responder con una petición nula hace que la tarea termine con la propia redirección como respuesta.
+@export("bloodmarq_red_salto") pub fn red_salto(_yo: Obj, _s: Selector, _sesion: Obj, _tarea: Obj, _respuesta: Obj, _peticion: Obj, bloque: u64) {
+    provide { std.Unsafe } {
+        provide { Bloque } {
+            // En la ABI de bloques, el puntero a la función ocupa el tercer campo de ocho bytes.
+            let codigo = std.ffi.Ptr.from_raw<u64>(bloque + 16).read()
+            Bloque.llamar(codigo, bloque, 0)
+        }
+    }
+}
+
+pub fn obtener(url: str, max_bytes: u64, plazo_ms: u64) -> Respuesta needs { Sys, std.sys.Clock } fails { ErrorRed } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let u = Sys.url(Sys.url_clase(), texto(url) ?? fail .Direccion) ?? fail .Direccion
+    let config = Sys.config_efimera(Sys.config_clase())
+    Sys.config_envia_cookies(config, false)
+    Sys.config_acepta_cookies(config, 1)
+    Sys.config_cache(config, .None)
+    let segundos = plazo_ms.to_f64() / 1000.0
+    Sys.config_plazo(config, segundos)
+    Sys.config_silencio(config, segundos)
+    let delegado = Sys.autorelease(Sys.nuevo(clase_delegado()))
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.asociar(delegado, clave_datos(), .Some(datos), RETENER)
+    let sesion = Sys.sesion(Sys.sesion_clase(), config, delegado, .None)
+    // La sesión retiene al delegado hasta que se invalida.
+    defer Sys.sesion_cerrar(sesion)
+    let peticion = Sys.peticion(Sys.peticion_clase(), u)
+    for (nombre, valor) in [("User-Agent", NAVEGADOR), ("Accept-Language", "es-ES,es;q=0.9,en;q=0.7"), ("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")] {
+        Sys.peticion_cabecera(peticion, texto(valor) ?? fail .Direccion, texto(nombre) ?? fail .Direccion)
+    }
+    let tarea = Sys.sesion_tarea(sesion, peticion)
+    Sys.tarea_empezar(tarea)
+    let esperado: u64 = 0
+    let fin: Option<Obj> = .None
+    while fin is .None {
+        if esperado > plazo_ms + 1000 { Sys.tarea_cancelar(tarea); fail .SinRespuesta }
+        std.sys.Clock.sleep(std.time.millis(10))
+        esperado += 10
+        fin = Sys.asociado(delegado, clave_fin())
+        if Sys.datos_largo(datos) > max_bytes { Sys.tarea_cancelar(tarea); fail .DemasiadoGrande }
+    }
+    let respuesta = Sys.tarea_respuesta(tarea) ?? fail .SinRespuesta
+    let largo = Sys.datos_largo(datos)
+    let cuerpo = Vec.filled<u8>(largo, 0)
+    if largo > 0 { let _ = Sys.copiar(mut cuerpo.items.slice_mut(0, largo), Sys.datos_bytes(datos), largo) }
+    Respuesta {
+        estado: Sys.respuesta_estado(respuesta)
+        tipo: cabecera(respuesta, "Content-Type")
+        destino: cabecera(respuesta, "Location")
+        direccion: conectada_a(delegado)
+        cuerpo: move cuerpo
+    }
+}
+
+priv fn conectada_a(delegado: Obj) -> str needs { Sys } {
+    let medidas = Sys.asociado(delegado, clave_medidas()) ?? return ""
+    let tramos = Sys.medidas_tramos(medidas) ?? return ""
+    let ultimo = Sys.ultimo(tramos) ?? return ""
+    a_str(Sys.tramo_direccion(ultimo))
+}
+
+priv fn cabecera(r: Obj, nombre: str) -> str needs { Sys } {
+    let n = texto(nombre) ?? return ""
+    a_str(Sys.respuesta_cabecera(r, n))
+}

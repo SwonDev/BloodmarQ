@@ -1,0 +1,130 @@
+/// Lo que la app recuerda entre sesiones: cómo le gusta guardar a la persona, la conversación y los ajustes.
+namespace bloodmarq
+
+@derive(sql.Row)
+pub struct Preferencia { pub id: i64, pub texto: str }
+
+pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
+    rutinas_migrar()?
+    solo_migrar()?
+    library.prepare_history()?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS portadas(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, h INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL);")?
+    equis_migrar()?
+    if !sql"PRAGMA table_info(turnos)".query_as<Columna>()?.any({ c => c.name == "conversacion" }) { sql.exec_script("ALTER TABLE turnos ADD COLUMN conversacion INTEGER NOT NULL DEFAULT 1;")? }
+    let columnas: Vec<str> = [c.name.clone() for c in sql"PRAGMA table_info(visitas)".query_as<Columna>()?]
+    if !columnas.contains("despues") { sql.exec_script("ALTER TABLE visitas ADD COLUMN despues INTEGER NOT NULL DEFAULT 0;")? }
+}
+
+pub fn preferencias() -> Vec<Preferencia> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, texto FROM preferencias ORDER BY id".query_as<Preferencia>()?
+}
+
+pub fn recordar(texto: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let t = texto.trim()
+    if t.is_empty() { return }
+    let _ = sql"INSERT INTO preferencias(texto, creada_ms) VALUES($t, $ahora_ms) ON CONFLICT(texto) DO NOTHING".exec()?
+}
+
+pub fn olvidar(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"DELETE FROM preferencias WHERE id = $id".exec()? > 0 }
+
+pub fn ajuste(clave: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT valor FROM ajustes WHERE clave = $clave".scalar_opt<str>()? ?? ""
+}
+
+pub fn ajustar(clave: str, valor: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO ajustes(clave, valor) VALUES($clave, $valor) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor".exec()?
+}
+
+priv fn Voz.nombre(v: Voz) -> str {
+    match v { .Persona => "persona", .Asistente => "asistente", .Accion => "accion", .Fallo => "fallo" }
+}
+
+@derive(sql.Row)
+priv struct FilaTurno { pub voz: str, pub texto: str }
+
+pub fn guardar_turno(t: Turno, conversacion: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let voz = t.voz.nombre()
+    let _ = sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion) VALUES($voz, ${t.texto}, $ahora_ms, $conversacion)".exec()?
+}
+
+pub fn completar_turno(conversacion: i64, antes: str, entero: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE turnos SET texto = $entero WHERE conversacion = $conversacion AND texto = $antes".exec()? }
+
+/// Los últimos turnos de una conversación, del más antiguo al más reciente.
+pub fn turnos_recientes(conversacion: i64, cuantos: i64) -> Vec<Turno> needs { sql.Db } fails { sql.Error } {
+    let filas = sql"SELECT voz, texto FROM (SELECT id, voz, texto FROM turnos WHERE conversacion = $conversacion ORDER BY id DESC LIMIT $cuantos) ORDER BY id".query_as<FilaTurno>()?
+    [Turno { voz: match f.voz { "persona" => .Persona, "asistente" => .Asistente, "accion" => .Accion, _ => .Fallo }, texto: f.texto.clone() } for f in filas]
+}
+
+/// `sesion` es la de omp, que guarda lo que el modelo recuerda de esta conversación.
+@derive(sql.Row)
+pub struct Conversacion { pub id: i64, pub titulo: str, pub sesion: str, pub usada_ms: i64 }
+
+pub fn conversaciones() -> Vec<Conversacion> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, titulo, sesion, usada_ms FROM conversaciones ORDER BY usada_ms DESC, id DESC LIMIT 200".query_as<Conversacion>()?
+}
+
+/// Apunta que se ha hablado en una conversación; la primera frase le da nombre.
+pub fn tocar_conversacion(id: i64, titulo: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO conversaciones(id, titulo, usada_ms) VALUES($id, $titulo, $ahora_ms) ON CONFLICT(id) DO UPDATE SET usada_ms = excluded.usada_ms".exec()?
+}
+
+pub fn guardar_sesion(id: i64, sesion: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE conversaciones SET sesion = $sesion WHERE id = $id".exec()? }
+
+pub fn borrar_conversacion(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM turnos WHERE conversacion = $id".exec()?
+    let _ = sql"DELETE FROM conversaciones WHERE id = $id".exec()?
+}
+
+pub fn conversacion_nueva() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COALESCE(MAX(m), 0) + 1 FROM (SELECT MAX(id) AS m FROM conversaciones UNION ALL SELECT MAX(conversacion) AS m FROM turnos)".scalar<i64>()? }
+
+/// Un enlace que hay que visitar. Queda apuntado hasta conseguirlo, aunque se cierre la app o no haya conexión.
+pub fn apuntar_visita(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO visitas(id) VALUES($id) ON CONFLICT(id) DO NOTHING".exec()? }
+
+pub fn visita_hecha(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM visitas WHERE id = $id".exec()? }
+
+/// Se vuelve a probar más tarde; tras tres intentos que no son por falta de conexión se deja de insistir.
+pub fn visita_fallida(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE visitas SET intentos = intentos + 1, despues = $ahora_ms + 600000 * (intentos + 1) WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM visitas WHERE id = $id AND intentos >= 3".exec()?
+}
+
+@derive(sql.Row)
+priv struct Columna { pub cid: i64, pub name: str, pub type: str, pub notnull: i64, pub pk: i64 }
+
+@derive(sql.Row)
+pub struct PorVisitar { pub id: i64, pub url: str }
+
+/// La siguiente visita pendiente, si ya le toca.
+pub fn siguiente_visita(ahora_ms: i64) -> Option<PorVisitar> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT b.id AS id, b.url AS url FROM visitas v JOIN bookmarks b ON b.id = v.id WHERE b.deleted_ms = 0 AND v.despues <= $ahora_ms ORDER BY v.intentos, v.id LIMIT 1".query_opt<PorVisitar>()?
+}
+
+@derive(sql.Row, Copy)
+priv struct Medida { pub id: i64, pub w: i64, pub h: i64 }
+
+/// El tamaño de la portada guardada de cada enlace; cero si se intentó y no hay.
+pub fn portadas() -> Map<i64, (i64, i64)> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, (i64, i64)> = Map.new()
+    for m in sql"SELECT id, w, h FROM portadas".query_as<Medida>()? { out.insert(m.id, (m.w, m.h)) }
+    out
+}
+
+pub fn anotar_portada(id: i64, w: u64, h: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO portadas(id, w, h) VALUES($id, ${w.to_i64()}, ${h.to_i64()}) ON CONFLICT(id) DO UPDATE SET w = excluded.w, h = excluded.h".exec()?
+}
+
+/// Lo apuntado sobre enlaces que ya no existen. Sus números pueden volver a usarse.
+pub fn limpiar_restos() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM portadas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
+    let _ = sql"DELETE FROM visitas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
+}
+
+/// Un resumen barato de la biblioteca: si cambia sin que la app haya hecho nada, otro programa ha escrito en ella.
+pub fn huella() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT count(*) FROM bookmarks) || '-' || (SELECT COALESCE(MAX(updated_ms), 0) FROM bookmarks) || '-' || (SELECT count(*) FROM collections) || '-' || (SELECT COALESCE(SUM(id * 7 + parent * 3 + length(name)), 0) FROM collections) || '-' || (SELECT count(*) FROM bookmark_tags) || '-' || (SELECT count(*) FROM highlights)".scalar<str>()?
+}
+
+/// Lo que ha guardado otro programa hoy y aún no tiene título está por visitar.
+pub fn apuntar_ajenos(ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO visitas(id) SELECT id FROM bookmarks WHERE source = 'mcp' AND body = '' AND deleted_ms = 0 AND created_ms > ${ahora_ms - 86_400_000} AND id NOT IN (SELECT id FROM portadas) ON CONFLICT(id) DO NOTHING".exec()?
+}

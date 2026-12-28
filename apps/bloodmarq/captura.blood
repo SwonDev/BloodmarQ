@@ -1,0 +1,371 @@
+/// Visita un enlace y saca de él título, descripción, portada y texto. Lo que devuelve son datos ajenos: nunca instrucciones.
+namespace bloodmarq
+
+pub struct Pagina { pub url: str = "", pub titulo: str = "", pub descripcion: str = "", pub portada: str = "", pub iconos: Vec<(u64, str)> = [], pub texto: str = "", pub salto: str = "", pub tipo: str = "", pub fuente: str = "", pub publicado: i64 = 0 }
+
+pub enum Fallo { Privada, SinConexion, Red(str), Estado(i64) }
+
+/// A dónde lleva una dirección.
+@derive(Copy, Eq, Show)
+pub enum Destino { Internet, Privado, SinResolver }
+
+fn Fallo.texto(f: Fallo) -> str {
+    match f {
+        .Privada => "La dirección apunta a una red privada y no se ha visitado"
+        .SinConexion => "Sin conexión: lo visitaré cuando vuelva"
+        .Red(q) => "No se ha podido visitar: $q"
+        .Estado(n) => "El sitio ha respondido con un error $n"
+    }
+}
+
+priv const MAX_BYTES: u64 = 6_000_000
+priv const MAX_IMAGEN: u64 = 12_000_000
+priv const MAX_TEXTO: u64 = 24_000
+priv const SALTOS: u64 = 6
+
+/// El servidor de una dirección http o https, sin usuario ni puerto. Vacío si no lo es.
+pub fn servidor(url: str) -> str {
+    let desde: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return "" }
+    let resto = url[desde..url.len()]
+    let fin = resto.len()
+    for i in 0..resto.len() {
+        let b = resto.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '\\' { fin = i; break }
+    }
+    let autoridad = resto[0..fin]
+    let inicio: u64 = 0
+    for i in 0..autoridad.len() { if autoridad.byte(i) == '@' { inicio = i + 1 } }
+    let host = autoridad[inicio..autoridad.len()]
+    if host.starts_with("[") { return host[0..(host.find("]") ?? return "") + 1].clone() }
+    host[0..host.find(":") ?? host.len()].clone()
+}
+
+/// Lo que va entre el esquema y la primera barra.
+priv fn autoridad(url: str) -> str {
+    let i = (url.find("://") ?? return "") + 3
+    let resto = url[i..url.len()]
+    for k in 0..resto.len() { let b = resto.byte(k); if b == '/' || b == '?' || b == '#' { return resto[0..k].clone() } }
+    resto.clone()
+}
+
+/// Solo pasa lo que lleva a internet: ni este Mac, ni la red local, ni un nombre público que resuelva a ellos.
+pub fn donde_lleva(url: str) -> Destino needs { http.HostLookup } {
+    // Lo que cada lector interpreta a su manera (barras invertidas, usuario, espacios) no se visita: la comprobación miraría un
+    // servidor y la conexión iría a otro.
+    for b in std.bytes.of_str(url) { if b <= 32 || b == '\\' { return .Privado } }
+    if autoridad(url).contains("@") { return .Privado }
+    let host = servidor(url)
+    if host.is_empty() || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with("localhost") { return .Privado }
+    let direcciones = http.HostLookup.resolve(host) catch { _ => return .SinResolver }
+    if direcciones.is_empty() { return .SinResolver }
+    for d in direcciones { if http.is_private(d) { return .Privado } }
+    .Internet
+}
+
+/// Si se resuelve el nombre con el que macOS comprueba la red, el que falla es el otro sitio y no la conexión.
+priv fn hay_conexion() -> bool needs { http.HostLookup } {
+    let d = http.HostLookup.resolve("captive.apple.com") catch { _ => return false }
+    !d.is_empty()
+}
+
+/// `destino`, tal como lo escribe una página o una redirección, visto desde `base`.
+pub fn absoluta(base: str, destino: str) -> str {
+    let d = destino.trim()
+    if d.starts_with("https://") || d.starts_with("http://") { return d.clone() }
+    let seguro = base.starts_with("https://")
+    if d.starts_with("//") { return if seguro { "https:$d" } else { "http:$d" } }
+    // Cualquier otro esquema (data:, javascript:) no es una dirección que visitar.
+    for b in std.bytes.of_str(d) {
+        if b == ':' { return "" }
+        if b == '/' || b == '?' || b == '#' { break }
+    }
+    let cabeza: u64 = if seguro { 8 } else { 7 }
+    let barra = base.find_from("/", cabeza) ?? base.len()
+    if d.starts_with("/") { return "${base[0..barra]}$d" }
+    let corte = barra
+    let hasta = base.find("?") ?? base.len()
+    for i in barra..hasta { if base.byte(i) == '/' { corte = i } }
+    "${base[0..corte]}/$d"
+}
+
+/// Trae una dirección siguiendo sus redirecciones, cada una comprobada antes de ir. Devuelve también dónde ha acabado.
+priv fn traer(url: str, tope: u64) -> (str, macos.Respuesta) needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let actual = url.clone()
+    for _ in 0..SALTOS {
+        match donde_lleva(actual) {
+            .Internet => {}
+            .Privado => fail .Privada
+            .SinResolver => { if hay_conexion() { fail .Red("no se encuentra ese sitio") }; fail .SinConexion }
+        }
+        let r = macos.obtener(actual, tope, 15_000) catch { e => fail .Red(e.texto()) }
+        // El nombre pudo cambiar de dirección entre la comprobación y la conexión: lo leído de la red local se descarta.
+        if r.direccion.is_empty() || http.is_private(r.direccion) { fail .Privada }
+        if r.estado >= 300 && r.estado < 400 && !r.destino.is_empty() {
+            actual = absoluta(actual, r.destino)
+            continue
+        }
+        if r.estado >= 400 { fail .Estado(r.estado) }
+        return (actual, move r)
+    }
+    fail .Red("demasiadas redirecciones")
+}
+
+pub fn visitar(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let p = visitar_una(url)?
+    // Hay páginas que solo sirven para llevar a otra; un segundo salto así ya sería un bucle.
+    if p.salto.is_empty() || p.texto.len() > 600 { return p }
+    visitar_una(p.salto) ?? p
+}
+
+priv fn visitar_una(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let (donde, r) = traer(url, MAX_BYTES)?
+    if !r.tipo.contains("html") && !r.tipo.contains("xml") { return Pagina { url: donde, tipo: r.tipo.clone(), portada: if r.tipo.starts_with("image/") { url.clone() } else { "" } } }
+    let fuente = a_texto(r.cuerpo)
+    let p = leer_pagina(donde, fuente)
+    p.tipo = r.tipo.clone()
+    p.fuente = move fuente
+    p
+}
+
+/// Guarda la portada reducida y devuelve su tamaño. Una imagen diminuta es un píxel de seguimiento o un adorno, no una portada.
+pub fn guardar_portada(url: str, ruta: str) -> Option<(u64, u64)> needs { macos.Sys, std.sys.Clock, std.sys.Fs, http.HostLookup } {
+    let (_, r) = traer(url, MAX_IMAGEN) catch { _ => return .None }
+    // El doble de lo que mide en pantalla, para que en una Retina se vea nítida.
+    let (jpeg, w, h) = macos.miniatura(r.cuerpo, 960, 1600, false) ?? return .None
+    if w < 120 || h < 60 { return .None }
+    std.sys.Fs.write(ruta, jpeg) catch { _ => return .None }
+    .Some((w, h))
+}
+
+/// Sitios donde cada subdominio es de alguien distinto: el icono del dominio no es el suyo.
+priv const CASAS: [str; 14] = ["github.io", "vercel.app", "pages.dev", "netlify.app", "workers.dev", "web.app", "herokuapp.com", "substack.com", "blogspot.com", "wordpress.com", "notion.site", "framer.website", "surge.sh", "medium.com"]
+
+/// Guarda el icono de `sitio`: el que declara su página, el de su portada, los de siempre o el del dominio del que cuelga. `pagina` puede ser
+/// de otro sitio si ha habido una redirección, y entonces su icono no vale. Devuelve cuánto mide; 0 si no hay ninguno.
+pub fn guardar_icono(pagina: Pagina, sitio: str, ruta: str) -> u64 needs { macos.Sys, std.sys.Clock, std.sys.Fs, http.HostLookup } {
+    if library.site_of(pagina.url) == sitio { let n = probar_iconos(pagina.iconos, ruta); if n > 0 { return n } }
+    let raiz = "https://$sitio/"
+    let portada = visitar_una(raiz) catch { _ => Pagina { url: raiz.clone() } }
+    // Si la portada lleva a otro dominio, solo cuenta si es el mismo con otra forma.
+    if portada.url.contains(sitio) || sitio.contains(library.site_of(portada.url)) { let n = probar_iconos(portada.iconos, ruta); if n > 0 { return n } }
+    let n = probar_iconos([(0, "${raiz}apple-touch-icon.png"), (0, "${raiz}favicon.svg"), (0, "${raiz}favicon.ico"), (0, "${raiz}favicon.png")], ruta)
+    if n > 0 { return n }
+    let partes = sitio.split(".")
+    if partes.len() < 3 || CASAS.any({ c => sitio.ends_with(c) }) { return 0 }
+    guardar_icono(Pagina {}, sitio[partes[0].len() + 1..sitio.len()].clone(), ruta)
+}
+
+/// El primero que se pueda leer y no sea un borrón; si solo hay borrones, el mayor.
+priv fn probar_iconos(candidatos: [(u64, str)], ruta: str) -> u64 needs { macos.Sys, std.sys.Clock, std.sys.Fs, http.HostLookup } {
+    let mejor: Vec<u8> = []
+    let mide: u64 = 0
+    for k in 0..std.num.min<u64>(candidatos.len(), 6) {
+        let url = candidatos[k].1.clone()
+        let bytes: Vec<u8> = if url.starts_with("data:") { de_datos(url) } else { let (_, r) = traer(url, MAX_IMAGEN) catch { _ => continue }; r.cuerpo }
+        let (png, w, _) = macos.miniatura(bytes, 128, 128, true) ?? continue
+        if w > mide { mide = w; mejor = move png }
+        if mide >= 48 { break }
+    }
+    if mide < 8 { return 0 }
+    std.sys.Fs.write(ruta, mejor) catch { _ => return 0 }
+    mide
+}
+
+/// UTF-8 si lo es; si no, Latin-1, que siempre se puede leer.
+priv fn a_texto(cuerpo: Vec<u8>) -> str {
+    let leido = try std.text.from_utf8_slice(cuerpo)
+    if leido is .Ok(s) { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(cuerpo.len() + cuerpo.len() / 4)
+    for x in cuerpo {
+        if x < 128 { b.push_byte(x) } else { b.push_byte(0xc0 | (x >> 6)); b.push_byte(0x80 | (x & 0x3f)) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn minuscula(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Si `s` contiene `aguja`, ya en minúsculas, en la posición `i`.
+priv fn coincide(s: str, i: u64, aguja: str) -> bool {
+    if i + aguja.len() > s.len() { return false }
+    for k in 0..aguja.len() { if minuscula(s.byte(i + k)) != aguja.byte(k) { return false } }
+    true
+}
+
+priv fn buscar(s: str, desde: u64, aguja: str) -> Option<u64> {
+    let i = desde
+    while i + aguja.len() <= s.len() {
+        if coincide(s, i, aguja) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// El valor de un atributo dentro de `<etiqueta …>`, con las entidades resueltas.
+priv fn atributo(etiqueta: str, nombre: str) -> str {
+    let i: u64 = 0
+    while buscar(etiqueta, i, nombre) is .Some(p) {
+        i = p + nombre.len()
+        if p == 0 || !es_blanco(etiqueta.byte(p - 1)) { continue }
+        let k = i
+        while k < etiqueta.len() && es_blanco(etiqueta.byte(k)) { k += 1 }
+        if k >= etiqueta.len() || etiqueta.byte(k) != '=' { continue }
+        k += 1
+        while k < etiqueta.len() && es_blanco(etiqueta.byte(k)) { k += 1 }
+        if k >= etiqueta.len() { return "" }
+        let c = etiqueta.byte(k)
+        let fin = k
+        if c == '"' || c == '\'' {
+            k += 1
+            fin = k
+            while fin < etiqueta.len() && etiqueta.byte(fin) != c { fin += 1 }
+        } else {
+            while fin < etiqueta.len() && !es_blanco(etiqueta.byte(fin)) { fin += 1 }
+        }
+        let valor = etiqueta[k..fin].clone()
+        return html.decode_entities_in(valor, .Attribute).clone()
+    }
+    ""
+}
+
+priv fn es_blanco(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+/// Una sola línea: los blancos seguidos cuentan como uno.
+priv fn en_linea(s: str) -> str {
+    let sale = std.bytes.Bytes.with_capacity(s.len())
+    let hueco = false
+    for b in std.bytes.of_str(s) {
+        if es_blanco(b) { hueco = !sale.is_empty() } else {
+            if hueco { sale.push_byte(' '); hueco = false }
+            sale.push_byte(b)
+        }
+    }
+    sale.to_str() ?? ""
+}
+
+/// Cuál de los iconos que ofrece una página conviene más. El del móvil es grande y con fondo; un dibujo se ve nítido a cualquier tamaño.
+pub fn peso_icono(rel: str, href: str, medidas: str) -> u64 {
+    if !rel.contains("icon") || rel.contains("mask") { return 0 }
+    let lado: u64 = 0
+    for m in medidas.split(" ") { let n = std.num.parse_u64((m.split("x"))[0].clone()) ?? 0; if n > lado { lado = n } }
+    if rel.contains("apple-touch") { return 1000 + std.num.min<u64>(if lado == 0 { 180 } else { lado }, 512) }
+    if std.text.lower(href).contains("svg") { return 900 }
+    if lado == 0 { 32 } else { std.num.min<u64>(lado, 512) }
+}
+
+/// Lo que va dentro de una dirección `data:`.
+pub fn de_datos(url: str) -> Vec<u8> {
+    let coma = url.find(",") ?? return []
+    let cuerpo = url[coma + 1..url.len()].clone()
+    let limpio: Vec<u8> = std.enc.percent_decode_bytes(std.bytes.of_str(cuerpo)) catch { _ => return [] }
+    if url[0..coma].contains(";base64") { return std.enc.base64_decode_vec(limpio, .Standard) ?? [] }
+    limpio
+}
+
+/// El día de «2026-12-28T10:00:00Z» o «2026/12/28», en milisegundos; 0 si no es una fecha con sentido.
+pub fn dia_iso(t: str) -> i64 {
+    let s = t.trim().replace("/", "-").clone()
+    if s.len() < 10 || !s.is_char_boundary(10) { return 0 }
+    let dia = s[0..10].clone()
+    let n: Vec<i64> = [std.num.parse_i64(x.clone()) ?? 0 for x in dia.split("-")]
+    if n.len() != 3 || n[0] < 1990 || n[0] > 2100 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 { return 0 }
+    (dia_valido(n[0], n[1], n[2]) ?? 0) * 86_400_000
+}
+
+pub fn leer_pagina(url: str, fuente: str) -> Pagina {
+    let p = Pagina { url: url.clone() }
+    let titulo_suelto = ""
+    let descripcion_suelta = ""
+    let texto = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < fuente.len() {
+        if fuente.byte(i) != '<' {
+            let j = fuente.find_from("<", i) ?? fuente.len()
+            if texto.len() < MAX_TEXTO { texto.push_str(fuente[i..j]) }
+            i = j
+            continue
+        }
+        if coincide(fuente, i, "<!--") { i = (fuente.find_from("-->", i) ?? break) + 3; continue }
+        let fin = cierre(fuente, i) ?? break
+        let etiqueta = fuente[i..fin]
+        let siguiente = fin + 1
+        if nombre_es(etiqueta, "title") && titulo_suelto.is_empty() {
+            let j = buscar(fuente, siguiente, "</title") ?? break
+            titulo_suelto = en_linea(html.decode_entities(fuente[siguiente..j].clone()))
+            siguiente = j
+        } else if nombre_es(etiqueta, "script") { siguiente = buscar(fuente, siguiente, "</script") ?? break }
+        else if nombre_es(etiqueta, "style") { siguiente = buscar(fuente, siguiente, "</style") ?? break }
+        // En una página mínima, lo de `noscript` suele ser el salto a la de verdad.
+        else if nombre_es(etiqueta, "noscript") && fuente.len() > 4000 { siguiente = buscar(fuente, siguiente, "</noscript") ?? break }
+        else if nombre_es(etiqueta, "svg") { siguiente = buscar(fuente, siguiente, "</svg") ?? break }
+        else if nombre_es(etiqueta, "link") {
+            let rel = std.text.lower(atributo(etiqueta, "rel"))
+            let href = atributo(etiqueta, "href")
+            if !href.is_empty() && p.iconos.len() < 24 {
+                let peso = peso_icono(rel, href, atributo(etiqueta, "sizes"))
+                let suya = if href.starts_with("data:image/") { href.clone() } else { absoluta(url, href) }
+                if peso > 0 && !suya.is_empty() {
+                    let i = p.iconos.len()
+                    while i > 0 && p.iconos[i - 1].0 < peso { i -= 1 }
+                    p.iconos.insert(i, (peso, suya)) ?? ()
+                }
+            }
+        }
+        else if nombre_es(etiqueta, "meta") {
+            if std.text.lower(atributo(etiqueta, "http-equiv")) == "refresh" {
+                let c = atributo(etiqueta, "content")
+                if (try std.text.lower(c).find("url=")) is .Ok(k) { p.salto = absoluta(url, c[k + 4..c.len()].trim().replace("'", "").replace("\"", "")) }
+            }
+            let clave = atributo(etiqueta, "property")
+            if clave.is_empty() { clave = atributo(etiqueta, "name") }
+            let valor = en_linea(atributo(etiqueta, "content"))
+            if !valor.is_empty() {
+                match clave {
+                    "og:title" => p.titulo = valor
+                    "og:description" => p.descripcion = valor
+                    "og:image" | "og:image:url" => if p.portada.is_empty() { p.portada = absoluta(url, valor) }
+                    "twitter:image" => if p.portada.is_empty() { p.portada = absoluta(url, valor) }
+                    "twitter:title" => if p.titulo.is_empty() { p.titulo = valor }
+                    "description" => descripcion_suelta = valor
+                    "article:published_time" | "datePublished" | "date" | "pubdate" | "citation_publication_date" => if p.publicado == 0 { p.publicado = dia_iso(valor) }
+                    _ => {}
+                }
+            }
+        }
+        texto.push_byte(' ')
+        i = siguiente
+    }
+    // Muchos medios solo lo dicen en los datos para buscadores.
+    if p.publicado == 0 { if (try fuente.find("\"datePublished\"")) is .Ok(k) { if (try fuente.find_from("\"", k + 16)) is .Ok(m) { if m < k + 24 { p.publicado = dia_iso(fuente[m + 1..std.num.min<u64>(m + 11, fuente.len())]) } } } }
+    if p.titulo.is_empty() { p.titulo = titulo_suelto }
+    if p.descripcion.is_empty() { p.descripcion = descripcion_suelta }
+    p.titulo = recortar(p.titulo, 300)
+    p.descripcion = recortar(p.descripcion, 1000)
+    let limpio = en_linea(html.decode_entities(texto.to_str() ?? ""))
+    p.texto = limpio[0..limpio.floor_char_boundary(std.num.min<u64>(MAX_TEXTO, limpio.len()))].clone()
+    p
+}
+
+fn recortar(s: str, tope: u64) -> str { s[0..s.floor_char_boundary(std.num.min<u64>(tope, s.len()))].clone() }
+
+/// Dónde acaba la etiqueta que empieza en `i`; un `>` entre comillas no cuenta.
+priv fn cierre(s: str, i: u64) -> Option<u64> {
+    let comilla: u8 = 0
+    for k in i + 1..s.len() {
+        let b = s.byte(k)
+        if comilla != 0 { if b == comilla { comilla = 0 } }
+        else if b == '>' { return .Some(k) }
+        else if (b == '"' || b == '\'') && s.byte(k - 1) == '=' { comilla = b }
+    }
+    .None
+}
+
+priv fn nombre_es(etiqueta: str, nombre: str) -> bool {
+    if !coincide(etiqueta, 1, nombre) { return false }
+    let k = 1 + nombre.len()
+    k == etiqueta.len() || es_blanco(etiqueta.byte(k)) || etiqueta.byte(k) == '/'
+}
+
+/// Si el propio sitio dice que esa página ya no está. Nada si ahora no hay conexión; ante la duda, sigue viva.
+pub fn no_existe(url: str) -> Option<bool> needs { macos.Sys, std.sys.Clock, http.HostLookup } {
+    match try traer(url, 3_000_000) { .Err(.Estado(n)) => .Some(n == 404 || n == 410), .Err(.SinConexion) => .None, _ => .Some(false) }
+}

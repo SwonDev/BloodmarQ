@@ -1,0 +1,280 @@
+/// Alta, cambios y consultas de enlaces. Toda escritura que afecta a lo que se busca rehace su fila del índice en la misma transacción.
+namespace library
+
+@derive(sql.Row)
+priv struct Nombre { pub name: str }
+
+@derive(sql.Row, Copy)
+priv struct Id { pub id: i64 }
+
+@derive(sql.Row)
+priv struct UrlRow { pub url: str }
+
+priv const COLUMNAS: str = "id, url, title, description, site, cover, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms, kind, file, position, reminder_ms, health, archive, published_ms"
+
+/// Sin «#» delante, recortadas, en minúsculas y sin repetir.
+pub fn normalize_tags(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags {
+        let n = minusculas(nombre_limpio(t.replace("#", " ")))
+        if !n.is_empty() && !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn poner_etiquetas(mut tx: sql.Tx, id: i64, tags: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bookmark_tags WHERE bookmark_id = $id")?
+    for name in tags {
+        let _ = tx.exec(sql"INSERT INTO tags(name) VALUES($name) ON CONFLICT(name) DO NOTHING")?
+        let _ = tx.exec(sql"INSERT INTO bookmark_tags(bookmark_id, tag_id) SELECT $id, id FROM tags WHERE name = $name")?
+    }
+}
+
+priv fn etiquetas_en(mut tx: sql.Tx, id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.name.clone() for r in tx.query_as<Nombre>(sql"SELECT t.name FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id = $id ORDER BY t.name")?]
+}
+
+/// Guarda un enlace. Si ya estaba, completa lo que tenía vacío, suma las etiquetas y lo saca de la papelera.
+pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    let url = canonical_url(b.url) catch { _ => fail sql.Error.Usage }
+    let tags = normalize_tags(b.tags)
+    let otra = con_otra_barra(url)
+    sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
+        let previo = tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE url IN ($url, $otra) ORDER BY id LIMIT 1")?
+        let id = match previo {
+            .Some(p) => {
+                let _ = tx.exec(sql"UPDATE bookmarks SET title = CASE WHEN title = '' THEN ${b.title} ELSE title END, description = CASE WHEN description = '' THEN ${b.description} ELSE description END, cover = CASE WHEN cover = '' THEN ${b.cover} ELSE cover END, body = CASE WHEN body = '' THEN ${b.body} ELSE body END, collection = CASE WHEN collection = 0 THEN ${b.collection} ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
+                p.id
+            }
+            .None => {
+                let sitio = site_of(url)
+                tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
+            }
+        }
+        let todas = etiquetas_en(mut tx, id)?
+        for t in tags { if !todas.contains(t) { todas.push(t.clone()) } }
+        poner_etiquetas(mut tx, id, todas)?
+        reindexar(mut tx, id)?
+        (id, previo is .None)
+    })?
+}
+
+/// Como `add`, pero siempre crea una fila nueva, aunque la dirección ya exista.
+pub fn add_copy(b: NewBookmark, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let url = canonical_url(b.url) catch { _ => fail sql.Error.Usage }
+    let tags = normalize_tags(b.tags)
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let sitio = site_of(url)
+        let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
+        poner_etiquetas(mut tx, id, tags)?
+        reindexar(mut tx, id)?
+        id
+    })?
+}
+
+pub fn get(id: i64) -> Option<Bookmark> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $id".query_opt<Bookmark>()?
+}
+
+/// Todos los identificadores, también los de la papelera.
+pub fn ids() -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks".query_as<Id>()?] }
+
+pub fn edit(id: i64, url: str, title: str, description: str, cover: str, now_ms: i64) needs { sql.Db } fails { sql.Error, UrlError } {
+    let can = canonical_url(url)?
+    let site_of_val = site_of(can)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET url = $can, title = $title, description = $description, cover = $cover, site = $site_of_val, updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+pub fn set_kind(id: i64, kind: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET kind = $kind WHERE id = $id".exec()? }
+pub fn set_health(id: i64, health: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET health = $health WHERE id = $id".exec()? }
+pub fn set_archive(id: i64, state: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET archive = $state WHERE id = $id".exec()? }
+
+/// Avisa en `at_ms`; 0 lo quita. Cambiar la hora vuelve a avisar.
+pub fn set_reminder(id: i64, at_ms: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET reminder_ms = $at_ms, reminded = 0, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+/// La primera fecha que se sepa es la que vale: la de la publicación que lo contó o la de la propia página.
+pub fn set_published(id: i64, ms: i64) needs { sql.Db } fails { sql.Error } { if ms > 0 { let _ = sql"UPDATE bookmarks SET published_ms = $ms WHERE id = $id AND published_ms = 0".exec()? } }
+
+pub fn due_reminders(now_ms: i64) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE deleted_ms = 0 AND reminder_ms <> 0 AND reminder_ms <= $now_ms AND reminded = 0 ORDER BY reminder_ms, id".query_as<Bookmark>()?
+}
+
+pub fn mark_reminded(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET reminded = 1 WHERE id = $id".exec()? }
+
+/// Orden manual: coloca `id` delante de `before`; con 0, al final. Lo que aún no se ha ordenado tiene posición 0 y va delante.
+pub fn reorder(id: i64, before: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let orden: Vec<i64> = []
+        for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY position, created_ms DESC, id DESC")? {
+            if r.id == before { orden.push(id) }
+            if r.id != id { orden.push(r.id) }
+        }
+        if !orden.contains(id) { orden.push(id) }
+        for i in 0..orden.len() { let _ = tx.exec(sql"UPDATE bookmarks SET position = ${i.to_i64() + 1} WHERE id = ${orden[i]}")? }
+    })?
+}
+
+priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bookmark_tags WHERE bookmark_id = $id")?
+    let _ = tx.exec(sql"DELETE FROM highlights WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM enrichments WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM enrich_tries WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
+    let _ = tx.exec(sql"DELETE FROM bookmarks WHERE id = $id")?
+}
+
+/// Borra para siempre, solo lo que ya está en la papelera.
+pub fn erase(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms <> 0")? is .Some(_) { borrar_en(mut tx, id)? }
+    })?
+}
+
+/// Vacía la papelera y devuelve cuántos enlaces ha borrado.
+pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let ids = tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms <> 0")?
+        for r in ids { borrar_en(mut tx, r.id)? }
+        ids.len().to_i64()
+    })?
+}
+
+priv fn donde(scope: Scope) -> sql.Query {
+    match scope {
+        .All => sql"deleted_ms = 0"
+        .Inbox => sql"deleted_ms = 0 AND collection = 0"
+        .Favorites => sql"deleted_ms = 0 AND favorite = 1"
+        .Unread => sql"deleted_ms = 0 AND read = 0"
+        .Trash => sql"deleted_ms <> 0"
+        .Collection(c) => sql"deleted_ms = 0 AND collection = $c"
+        .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n)"
+        .Untagged => sql"deleted_ms = 0 AND id NOT IN (SELECT bookmark_id FROM bookmark_tags)"
+        .Broken => sql"deleted_ms = 0 AND health = 'rota'"
+        .Files => sql"deleted_ms = 0 AND file <> ''"
+        .WithNote => sql"deleted_ms = 0 AND note <> ''"
+        .WithReminder => sql"deleted_ms = 0 AND reminder_ms <> 0"
+        .WithHighlights => sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM highlights)"
+        .Kind(k) => sql"deleted_ms = 0 AND kind = $k"
+        // Las copias se calculan aparte, porque comparan direcciones simplificadas.
+        .Duplicates => sql"deleted_ms = 0"
+    }
+}
+
+@derive(sql.Row)
+priv struct Direccion { pub id: i64, pub url: str }
+
+/// Solo las copias: nunca la más antigua de cada grupo.
+priv fn ids_copias() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    let vistas: Set<str> = Set.new()
+    for d in sql"SELECT id, url FROM bookmarks WHERE deleted_ms = 0 ORDER BY created_ms, id".query_as<Direccion>()? {
+        let k = duplicate_key(d.url)
+        if vistas.contains(k) { out.push(d.id) } else { vistas.insert(k) }
+    }
+    out
+}
+
+/// Una lista de identificadores nuestros para `IN (…)`; vacía, no casa con nada.
+priv fn lista_ids(ids: [i64]) -> sql.Query { sql.frag(if ids.is_empty() { "-1" } else { std.text.join(["$i" for i in ids], ",") }) }
+
+pub fn count(scope: Scope) -> i64 needs { sql.Db } fails { sql.Error } {
+    if scope is .Duplicates { return ids_copias()?.len().to_i64() }
+    sql"SELECT count(*) FROM bookmarks WHERE ${donde(scope)}".scalar<i64>()?
+}
+
+/// Sin consulta, lo más reciente primero; con ella, lo más relevante.
+pub fn list(scope: Scope, query: str, limit: u64, offset: u64) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    list_sorted(scope, query, .Relevance, false, limit, offset)?
+}
+
+pub fn set_details(id: i64, title: str, description: str, cover: str, body: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET title = $title, description = $description, cover = $cover, body = $body, updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+pub fn set_note(id: i64, note: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET note = $note, updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+pub fn set_favorite(id: i64, on: bool, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET favorite = $on, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+pub fn set_read(id: i64, on: bool, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET read = $on, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+pub fn move_to(id: i64, collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+pub fn trash(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+pub fn restore(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET deleted_ms = 0, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+pub fn tags_of(id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.name.clone() for r in sql"SELECT t.name FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id = $id ORDER BY t.name".query_as<Nombre>()?]
+}
+
+pub fn set_tags(id: i64, tags: [str], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let limpias = normalize_tags(tags)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        poner_etiquetas(mut tx, id, limpias)?
+        let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+/// Las etiquetas en uso; las que solo quedan en la papelera no cuentan.
+pub fn all_tags() -> Vec<TagCount> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.name AS name, count(*) AS count FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id JOIN bookmarks b ON b.id = bt.bookmark_id WHERE b.deleted_ms = 0 GROUP BY t.name ORDER BY t.name".query_as<TagCount>()?
+}
+
+pub fn move_many(ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+}
+
+/// Suma y quita etiquetas en la misma transacción que las lee: no pisa lo que otro cambio acabe de poner.
+pub fn tag_many(ids: [i64], add: [str], remove: [str], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let suma = normalize_tags(add)
+    let quita = normalize_tags(remove)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for id in ids {
+            let quedan: Vec<str> = [t.clone() for t in etiquetas_en(mut tx, id)? if !quita.contains(t)]
+            for t in suma { if !quedan.contains(t) { quedan.push(t.clone()) } }
+            poner_etiquetas(mut tx, id, quedan)?
+            let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
+            reindexar(mut tx, id)?
+        }
+    })?
+}
+
+pub fn favorite_many(ids: [i64], on: bool, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET favorite = $on, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+}
+
+pub fn read_many(ids: [i64], on: bool, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET read = $on, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+}
+
+pub fn trash_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+}
+
+pub fn restore_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET deleted_ms = 0, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+}

@@ -1,0 +1,276 @@
+namespace backup
+
+/// Copia diaria de la biblioteca: `path` definitivo, `day` en hora local y `made_ms` tal como entró.
+/// `bookmarks` y `bytes` se miden al copiar; en `list` se releen del archivo.
+@derive(Eq, Show)
+pub struct Copy {
+    pub path: str,
+    pub day: str,
+    pub made_ms: i64,
+    pub bytes: u64,
+    pub bookmarks: i64,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Io(str),
+    Damaged(str),
+    NoSpace,
+}
+
+@derive(sql.Row)
+priv struct Tabla {
+    pub name: str,
+}
+
+/// Sin permiso de escritura no hay copia posible; lo demás es un fallo de E/S.
+priv fn io_a(e: std.sys.IoError, path: str) -> Error {
+    if e.kind is .Denied { .NoSpace } else { .Io(path.clone()) }
+}
+
+/// Un fallo de consulta sobre un archivo que se abre es daño; de apertura, E/S.
+priv fn sql_a(e: sql.Error, path: str) -> Error {
+    match e {
+        .Connection | .Busy | .Timeout | .NotFound | .Usage => .Io(path.clone()),
+        _ => .Damaged(path.clone()),
+    }
+}
+
+priv fn existe(path: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.exists(path)? }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn quitar_quiet(path: str) needs { std.sys.Fs } {
+    match (try { std.sys.Fs.remove(path)? }) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Solo los temporales de esta carpeta: los nombres definitivos no se tocan.
+priv fn limpiar_temporales(dir: str) needs { std.sys.Fs } {
+    let entradas = match (try { std.sys.Fs.list(dir)? }) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for e in entradas {
+        if e.kind is .File && e.name.ends_with(".tmp") { quitar_quiet(std.path.join(dir, e.name)) }
+    }
+}
+
+priv fn leer(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(path)? } catch { e => fail io_a(e, path) }
+}
+
+priv fn escribir(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_a(e, path) }
+}
+
+priv fn sincronizar_a(path: str) needs { std.sys.Fs } fails { Error } {
+    try { sincronizar(path)? } catch { e => fail io_a(e, path) }
+}
+
+priv fn sincronizar(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Pliega el WAL de la copia en su archivo principal; si falla, la copia no sirve.
+priv fn volcar(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match (try { provide { sql.sqlite.Open(path, .{}) } { sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)? } }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn conteo_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    match (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT count(*) FROM bookmarks".scalar<i64>()? } }) {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+/// El día de `now_ms` en hora local; si el reloj no da zona, UTC.
+priv fn dia_de(now_ms: i64) -> str needs { std.sys.Clock } {
+    let instante = std.time.Timestamp { ns: now_ms * 1_000_000i64 }
+    let fecha = try { std.time.local(instante)? } catch { std.sys.IoError => std.time.utc(instante) }
+    std.time.format_date(fecha.date)
+}
+
+priv fn ruta_fuente(carpeta: str) -> str { std.path.join(carpeta, "biblioteca.sqlite") }
+priv fn ruta_copias(carpeta: str) -> str { std.path.join(carpeta, "copias") }
+
+/// Nombre diario válido: `AAAA-MM-DD.sqlite` con mes y día reales.
+priv fn nombre_diario_valido(nombre: str) -> Option<str> {
+    if nombre.len() != 17 || !nombre.ends_with(".sqlite") { return .None }
+    if nombre.byte(4) != '-' || nombre.byte(7) != '-' { return .None }
+    for i in 0..4 { if nombre.byte(i) < '0' || nombre.byte(i) > '9' { return .None } }
+    let mes = std.num.parse_u64(nombre[5..7]) ?? 0
+    let dia = std.num.parse_u64(nombre[8..10]) ?? 0
+    if mes < 1 || mes > 12 || dia < 1 || dia > 31 { return .None }
+    .Some(nombre[0..10].clone())
+}
+
+/// Copia coherente: una transacción de lectura fija el WAL (un volcado no puede mover
+/// marcos mientras dura), se copian `main`, `-wal` y `-shm`, se sincronizan, se vuelca
+/// la copia y se verifica; solo entonces se renombra a `final`. Si algo falla, `final`
+/// queda como estaba y el temporal se borra.
+priv fn copiar_coherente(fuente: str, temp: str, final: str) -> (i64, u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    quitar_quiet(temp)
+    quitar_quiet("$temp-wal")
+    quitar_quiet("$temp-shm")
+    let conteo: i64 = try { provide { sql.sqlite.Open(fuente, .{}) } {
+            sql.tx(|mut tx: sql.Tx| -> i64 {
+                let n: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM bookmarks")?
+                escribir(temp, leer(fuente)?)?
+                sincronizar_a(temp)?
+                for sufijo in ["-wal", "-shm"] {
+                    if existe("$fuente$sufijo") {
+                        escribir("$temp$sufijo", leer("$fuente$sufijo")?)?
+                        sincronizar_a("$temp$sufijo")?
+                    }
+                }
+                n
+            })?
+        }
+    } catch {
+        Error.Io(s) => fail .Io(s),
+        Error.Damaged(s) => fail .Damaged(s),
+        Error.NoSpace => fail .NoSpace,
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.NotFound | sql.Error.Usage => fail .Io(fuente.clone()),
+        _ => fail .Damaged(fuente.clone()),
+    }
+    if !volcar(temp) {
+        quitar_quiet(temp)
+        quitar_quiet("$temp-wal")
+        quitar_quiet("$temp-shm")
+        fail .Damaged(temp.clone())
+    }
+    if !verify(temp) {
+        quitar_quiet(temp)
+        quitar_quiet("$temp-wal")
+        quitar_quiet("$temp-shm")
+        fail .Damaged(temp.clone())
+    }
+    try { std.sys.Fs.rename(temp, final)? } catch { e => fail io_a(e, final) }
+    quitar_quiet("$temp-wal")
+    quitar_quiet("$temp-shm")
+    let padre = std.path.parent_view(final) ?? ""
+    match (try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(padre))? }) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let bytes: u64 = try { std.sys.Fs.stat(final)?.len } catch { e => fail io_a(e, final) }
+    (conteo, bytes)
+}
+
+priv fn verificar_interno(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        let ok: str = sql"PRAGMA integrity_check".scalar<str>()?
+        if ok != "ok" { return false }
+        let tablas = sql"SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('bookmarks', 'collections', 'tags', 'bookmark_tags', 'highlights')".query_as<Tabla>()?
+        tablas.len() == 5
+    }
+}
+
+/// Se abre, pasa `integrity_check` y tiene las cinco tablas de la biblioteca.
+pub fn verify(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !existe(path) { return false }
+    match (try { verificar_interno(path)? }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+/// Falta la de hoy si no hay un archivo diario bueno para ese día.
+pub fn due(carpeta: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ruta = std.path.join(ruta_copias(carpeta), "${dia_de(now_ms)}.sqlite")
+    if !existe(ruta) { return true }
+    !verify(ruta)
+}
+
+/// Copia de hoy, reemplazando la anterior solo si la nueva pasa `verify`.
+pub fn make(carpeta: str, now_ms: i64) -> Copy needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let copias = ruta_copias(carpeta)
+    try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
+    limpiar_temporales(copias)
+    let fuente = ruta_fuente(carpeta)
+    if !existe(fuente) { fail .Io(fuente) }
+    let dia = dia_de(now_ms)
+    let (conteo, bytes) = copiar_coherente(fuente, std.path.join(copias, "$dia.tmp"), std.path.join(copias, "$dia.sqlite"))?
+    Copy { path: std.path.join(copias, "$dia.sqlite"), day: dia, made_ms: now_ms, bytes, bookmarks: conteo }
+}
+
+/// Solo copias diarias nuestras, la más nueva primero; ajenos y temporales se ignoran.
+pub fn list(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } {
+    let copias = ruta_copias(carpeta)
+    let entradas = match (try { std.sys.Fs.list(copias)? }) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let out: Vec<Copy> = []
+    for e in entradas {
+        if e.kind is .File {
+            let .Some(dia) = nombre_diario_valido(e.name) else { continue }
+            let ruta = std.path.join(copias, e.name)
+            let (made_ms, bytes) = match (try { std.sys.Fs.stat(ruta)? }) {
+                .Ok(s) => (s.modified.ns / 1_000_000, s.len),
+                .Err(_) => (0i64, 0u64),
+            }
+            out.push(Copy { path: ruta, day: dia, made_ms, bytes, bookmarks: conteo_de(ruta) })
+        }
+    }
+    out.sort_by { a, b => {
+        let por_dia = std.text.cmp(b.day, a.day)
+        if por_dia is .Equal {
+            if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal }
+        } else { por_dia }
+    } }
+    out
+}
+
+/// Borra diarias sobrantes, conservando `keep` buenas (al menos una) y nunca
+/// los `antes-de-restaurar` ni archivos ajenos. Devuelve cuántas borró.
+pub fn rotate(carpeta: str, keep: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let limite = if keep == 0 { 1 } else { keep }
+    let guardadas: u64 = 0
+    let borradas: u64 = 0
+    for c in list(carpeta) {
+        if verify(c.path) && guardadas < limite {
+            guardadas += 1
+            continue
+        }
+        match (try { std.sys.Fs.remove(c.path)? }) {
+            .Ok(_) => borradas += 1,
+            .Err(_) => (),
+        }
+    }
+    borradas
+}
+
+/// Verifica la copia primero: si falla no se toca nada. Luego guarda la actual
+/// como `antes-de-restaurar-<ms>.sqlite`, quita su WAL y renombra la etapa
+/// verificada sobre la biblioteca; un corte deja la antigua o la nueva, ambas buenas.
+pub fn restore(carpeta: str, copy: Copy, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let ruta_copia = copy.path.clone()
+    if !verify(ruta_copia) { fail .Damaged(ruta_copia) }
+    let copias = ruta_copias(carpeta)
+    try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
+    limpiar_temporales(copias)
+    limpiar_temporales(carpeta)
+    let fuente = ruta_fuente(carpeta)
+    if existe(fuente) {
+        let antes = std.path.join(copias, "antes-de-restaurar-$now_ms.sqlite")
+        let _ = copiar_coherente(fuente, std.path.join(copias, "antes-de-restaurar-$now_ms.tmp"), antes)?
+    }
+    quitar_quiet("$fuente-wal")
+    quitar_quiet("$fuente-shm")
+    let _ = copiar_coherente(copy.path, std.path.join(carpeta, ".restaurar-$now_ms.tmp"), fuente)?
+    quitar_quiet("$fuente-wal")
+    quitar_quiet("$fuente-shm")
+    if !verify(fuente) { fail .Damaged(fuente) }
+}

@@ -1,0 +1,264 @@
+namespace exchange
+
+@derive(Eq, Show)
+pub struct Item {
+    pub url: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub note: str = "",
+    pub folder: Vec<str> = [],
+    pub tags: Vec<str> = [],
+    pub created_ms: i64 = 0,
+    pub favorite: bool = false,
+    pub cover: str = "",
+    pub highlights: Vec<Mark> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mark {
+    pub text: str,
+    pub note: str = "",
+    pub color: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Summary {
+    pub items: Vec<Item>,
+    pub folders: u64,
+    pub tags: u64,
+    pub highlights: u64,
+    pub repeated: u64,
+    pub skipped: u64,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Unknown,
+    Malformed(str),
+    TooLarge,
+}
+
+priv fn resumen_vacio() -> Summary {
+    Summary { items: [], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }
+}
+
+priv fn es_http(url: str) -> bool {
+    let s = url.trim()
+    let cabeza: u64 = if s.len() >= 7 && std.text.eq_ignore_ascii_case(s[0..7], "http://") {
+        7
+    } else if s.len() >= 8 && std.text.eq_ignore_ascii_case(s[0..8], "https://") {
+        8
+    } else {
+        return false
+    }
+    if s.len() <= cabeza { return false }
+    let primero = s.byte(cabeza)
+    if primero == '/' || primero == '?' || primero == '#' { return false }
+    for b in std.bytes.of_str(s[cabeza..]) {
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn texto_utf8(data: [u8]) -> str fails { Error } {
+    let inicio: u64 = csv.bom_len(data)
+    for b in data[inicio..] { if b == 0 { fail Error.Malformed("El archivo contiene bytes binarios") } }
+    let leido = try std.text.from_utf8_slice(data[inicio..])
+    if leido is .Ok(s) { return s.clone() }
+    fail Error.Malformed("El texto no es UTF-8 válido")
+}
+
+priv fn parse_fecha(crudo: str) -> i64 {
+    let s = crudo.trim()
+    if s.is_empty() { return 0 }
+    let numeric = s.byte(0) == '-' || (s.byte(0) >= '0' && s.byte(0) <= '9')
+    if numeric {
+        let desde: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+        let digitos = desde < s.len()
+        for i in desde..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { return parse_fecha_iso(s) }
+        }
+        if digitos {
+            let segundos = std.num.parse_i64(s) ?? 0
+            return a_milisegundos(segundos)
+        }
+    }
+    parse_fecha_iso(s)
+}
+
+/// Hay exportaciones con la fecha en segundos, milisegundos y microsegundos: se distinguen por su tamaño.
+priv fn a_milisegundos(n: i64) -> i64 {
+    if n >= 100_000_000_000_000 || n <= -100_000_000_000_000 { n / 1000 } else if n >= 100_000_000_000 || n <= -100_000_000_000 { n } else { n * 1000 }
+}
+
+priv fn parse_fecha_iso(s: str) -> i64 {
+    let normalizada: str = if s.len() == 16 && (s.byte(8) == 'T' || s.byte(8) == 't') && (s.byte(15) == 'Z' || s.byte(15) == 'z') {
+        "${s[0..4]}-${s[4..6]}-${s[6..8]}T${s[9..11]}:${s[11..13]}:${s[13..15]}Z"
+    } else if s.len() > 10 && s.byte(10) == ' ' {
+        "${s[0..10]}T${s[11..]}"
+    } else {
+        s.clone()
+    }
+    if normalizada.len() == 10 {
+        let fecha = try std.time.parse_date(normalizada)
+        if fecha is .Ok(d) { return std.time.days_from_civil(d) * 86_400_000 }
+        return 0
+    }
+    let instante = try std.time.parse_rfc3339(normalizada)
+    if instante is .Ok(t) { return t.ns / 1_000_000 }
+    0
+}
+
+priv fn fecha_iso(created_ms: i64) -> str {
+    if created_ms == 0 { return "" }
+    let dias = std.i64.div_floor(created_ms, 86_400_000)
+    let resto = created_ms - dias * 86_400_000
+    let hora = resto / 3_600_000
+    let minuto = (resto / 60_000) % 60
+    let segundo = (resto / 1000) % 60
+    let milisegundo = resto % 1000
+    let out: str = std.time.format_date(std.time.civil_from_days(dias))
+    out.push("T")
+    if hora < 10 { out.push("0") }
+    std.text.push_u64(mut out, hora.to_u64())
+    out.push(":")
+    if minuto < 10 { out.push("0") }
+    std.text.push_u64(mut out, minuto.to_u64())
+    out.push(":")
+    if segundo < 10 { out.push("0") }
+    std.text.push_u64(mut out, segundo.to_u64())
+    out.push(".")
+    if milisegundo < 100 { out.push("0") }
+    if milisegundo < 10 { out.push("0") }
+    std.text.push_u64(mut out, milisegundo.to_u64())
+    out.push("Z")
+    out
+}
+
+priv fn carpeta_texto(carpeta: [str]) -> str {
+    let out: str = ""
+    for i in 0..carpeta.len() {
+        if i > 0 { out.push("/") }
+        out.push(carpeta[i])
+    }
+    out
+}
+
+priv fn carpeta_desde(crudo: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = crudo.trim()
+    if s.is_empty() { return out }
+    for parte in s.split("/") {
+        if !parte.trim().is_empty() && out.len() < 12 { out.push(parte.trim().clone()) }
+    }
+    out
+}
+
+priv fn etiquetas_texto(etiquetas: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..etiquetas.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"')
+        for b in std.bytes.of_str(etiquetas[i]) {
+            if b == '"' { out.push_byte('"') }
+            out.push_byte(b)
+        }
+        out.push_byte('"')
+    }
+    out.into_str_lossy()
+}
+
+priv fn etiquetas_desde(crudo: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = crudo.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ',' || s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i >= s.len() { break }
+        if s.byte(i) == '"' {
+            i += 1
+            let token = std.bytes.Bytes.new()
+            while i < s.len() {
+                let b = s.byte(i)
+                if b == '"' {
+                    if i + 1 < s.len() && s.byte(i + 1) == '"' {
+                        token.push_byte('"')
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    token.push_byte(b)
+                    i += 1
+                }
+            }
+            let valor = token.into_str_lossy()
+            if !valor.is_empty() { out.push(valor) }
+        } else {
+            let inicio = i
+            while i < s.len() && s.byte(i) != ',' { i += 1 }
+            let valor = s[inicio..i].trim()
+            if !valor.is_empty() { out.push(valor.clone()) }
+        }
+        while i < s.len() && s.byte(i) != ',' { i += 1 }
+        if i < s.len() { i += 1 }
+    }
+    out
+}
+
+priv fn agregar_item(mut resumen: Summary, item: Item) {
+    if es_http(item.url) {
+        let normalizado = item.clone()
+        normalizado.url = item.url.trim().clone()
+        resumen.items.push(normalizado)
+    } else { resumen.skipped += 1 }
+}
+
+priv fn contar_unicos(mut valores: Vec<str>) -> u64 {
+    valores.sort_by(|a, b| -> Ordering { std.text.cmp(a, b) })
+    let total: u64 = 0
+    for i in 0..valores.len() {
+        if i == 0 || valores[i] != valores[i - 1] { total += 1 }
+    }
+    total
+}
+
+priv fn terminar_summary(mut resumen: Summary) {
+    let originales = std.mem.take(mut resumen.items)
+    let claves: Vec<(str, u64)> = []
+    for i in 0..originales.len() { claves.push((originales[i].url.clone(), i)) }
+    claves.sort_by(|a, b| -> Ordering {
+        let orden = std.text.cmp(a.0, b.0)
+        if orden is .Equal {
+            if a.1 < b.1 { .Less } else { .Greater }
+        } else { orden }
+    })
+    let conservar: Vec<bool> = Vec.filled(originales.len(), false)
+    let anterior: str = ""
+    let hay_anterior = false
+    for clave in claves {
+        if hay_anterior && clave.0 == anterior { resumen.repeated += 1 } else {
+            conservar[clave.1] = true
+            anterior = clave.0.clone()
+            hay_anterior = true
+        }
+    }
+    let items: Vec<Item> = []
+    for i in 0..originales.len() { if conservar[i] { items.push(originales[i].clone()) } }
+    resumen.items = items
+    let carpetas: Vec<str> = []
+    let etiquetas: Vec<str> = []
+    resumen.highlights = 0
+    for item in resumen.items {
+        let carpeta = carpeta_texto(item.folder)
+        if !carpeta.is_empty() { carpetas.push(carpeta) }
+        for etiqueta in item.tags {
+            etiquetas.push(std.text.lower(etiqueta))
+        }
+        resumen.highlights += item.highlights.len()
+    }
+    resumen.folders = contar_unicos(mut carpetas)
+    resumen.tags = contar_unicos(mut etiquetas)
+}

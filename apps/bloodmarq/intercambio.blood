@@ -1,0 +1,100 @@
+/// Traer enlaces de otras aplicaciones y llevárselos. Leer y escribir ocurre en el taller, para no parar la ventana.
+namespace bloodmarq
+
+/// Lo mismo que admite Raindrop.
+priv const MAX_IMPORTAR: u64 = 300_000_000
+
+/// Qué panel del sistema hay que abrir.
+pub enum Pide { Importar, Exportar(str), ExportarCitas(str) }
+
+pub fn leer_importacion(ruta: str) -> Resultado needs { std.sys.Fs } {
+    let tamano = std.sys.Fs.stat(ruta) catch { _ => return .Nota("No se ha podido leer ese archivo") }
+    if tamano.len > MAX_IMPORTAR { return .Nota("El archivo pasa de 300 MB. Divídelo y vuelve a intentarlo") }
+    let datos = std.sys.Fs.read(ruta) catch { _ => return .Nota("No se ha podido leer ese archivo") }
+    let r = exchange.parse(ruta, datos) catch { e => return .Nota(match e {
+        .TooLarge => "El archivo es demasiado grande"
+        .Unknown => "No reconozco el formato de ese archivo"
+        .Malformed(_) => "El archivo está incompleto o dañado"
+    }) }
+    if r.items.is_empty() { return .Nota("No hay ningún enlace en ese archivo") }
+    .Importable(r)
+}
+
+/// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada.
+pub fn importar(r: exchange.Summary, ahora_ms: i64) -> (u64, u64) needs { sql.Db } {
+    let nuevos: u64 = 0
+    let estaban: u64 = 0
+    let carpetas: Map<str, i64> = Map.new()
+    for x in r.items {
+        let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
+        try {
+            let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
+            let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", tags: x.tags.clone() }, cuando)?
+            if nuevo { nuevos += 1 } else { estaban += 1 }
+            let previo = library.get(id)? ?? continue
+            if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
+            if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
+            if !x.highlights.is_empty() && library.highlights_of(id)?.is_empty() {
+                for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
+            }
+            // Su portada y su icono llegarán en los ratos libres.
+            if nuevo { apuntar_visita(id)? }
+        } catch { _ => {} }
+    }
+    (nuevos, estaban)
+}
+
+priv fn asegurar_carpeta(partes: [str], mut hechas: Map<str, i64>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clave = std.text.join([x.clone() for x in partes], "/")
+    if clave.is_empty() || (partes.len() == 1 && (es_bandeja(clave) || std.text.lower(clave) == "unsorted")) { return 0 }
+    if hechas.lookup(clave) is .Some(id) { return id }
+    let id: i64 = 0
+    for p in partes { id = library.ensure_collection(p, id)? }
+    hechas.insert(clave, id)
+    id
+}
+
+/// Escribe en `ruta` lo que se ve ahora, en el formato de su extensión.
+pub fn exportar(ruta: str, alcance: library.Scope, consulta: str) -> Resultado needs { sql.Db, std.sys.Fs } {
+    try {
+        let cs = library.collections()?
+        let salen: Vec<exchange.Item> = []
+        for b in library.list_sorted(alcance, consulta, .Newest, true, 1_000_000, 0)? {
+            salen.push(exchange.Item {
+                url: b.url.clone(), title: b.title.clone(), description: b.description.clone(), note: b.note.clone()
+                folder: camino(cs, b.collection), tags: library.tags_of(b.id)?, created_ms: b.created_ms, favorite: b.favorite, cover: b.cover.clone()
+                highlights: [exchange.Mark { text: h.text.clone(), note: h.note.clone(), color: h.color.clone() } for h in library.highlights_of(b.id)?]
+            })
+        }
+        let texto = if ruta.ends_with(".csv") { exchange.to_csv(salen) } else if ruta.ends_with(".txt") { exchange.to_txt(salen) } else { exchange.to_html(salen) }
+        let datos: Vec<u8> = [x for x in std.bytes.of_str(texto)]
+        std.sys.Fs.write(ruta, datos)?
+        return .Nota(if salen.len() == 1 { "1 enlace exportado" } else { "${salen.len()} enlaces exportados" })
+    } catch { _ => .Nota("No se ha podido escribir el archivo") }
+}
+
+/// Los nombres desde la raíz hasta la colección.
+pub fn camino(cs: [library.Collection], id: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let actual = id
+    while actual != 0 && out.len() < 12 {
+        let padre: i64 = 0
+        for c in cs { if c.id == actual { out.push(c.name.clone()); padre = c.parent } }
+        actual = padre
+    }
+    out.reverse()
+    out
+}
+
+/// Los subrayados de los enlaces que se ven, con el enlace del que salen.
+pub fn exportar_citas(ruta: str, alcance: library.Scope, consulta: str) -> Resultado needs { sql.Db, std.sys.Fs } {
+    try {
+        let cs: Vec<Cita> = []
+        for b in library.list_sorted(alcance, consulta, .Newest, true, 1_000_000, 0)? {
+            for h in library.highlights_of(b.id)? { cs.push(Cita { titulo: titulo_de(b), url: b.url.clone(), texto: h.text.clone(), nota: h.note.clone(), color: h.color.clone() }) }
+        }
+        let datos: Vec<u8> = [x for x in std.bytes.of_str(if ruta.ends_with(".csv") { citas_csv(cs) } else { citas_txt(cs) })]
+        std.sys.Fs.write(ruta, datos)?
+        return .Nota(if cs.len() == 1 { "1 subrayado exportado" } else { "${cs.len()} subrayados exportados" })
+    } catch { _ => .Nota("No se ha podido escribir el archivo") }
+}

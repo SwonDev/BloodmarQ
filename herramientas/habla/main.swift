@@ -74,7 +74,8 @@ func idiomas(_ dicho: String, _ pista: String) async -> [Locale] {
 
 @available(macOS 26, *)
 func transcribir(_ archivo: URL, desde: Double, tope: Double, dicho: String, pista: String) async throws {
-    let medio = AVURLAsset(url: archivo)
+    // Viene de internet: no puede hacer referencia a otros archivos de este Mac.
+    let medio = AVURLAsset(url: archivo, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
     guard let canal = try? await medio.loadTracks(withMediaType: .audio).first else { acabar("formato") }
     if (try? await medio.load(.hasProtectedContent)) == true { acabar("protegido") }
     let dura = try await medio.load(.duration).seconds

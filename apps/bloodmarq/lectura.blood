@@ -22,15 +22,27 @@ pub fn guardar_lectura(dir: str, id: i64, p: Pagina) -> (str, str) needs { std.s
 }
 
 /// Trae al estado el artículo que se ha pedido leer. Se llama desde el bucle principal, que es quien puede leer el disco.
-pub fn abrir_lectura(mut s: Estado, dir: str) needs { std.sys.Fs } {
+pub fn abrir_lectura(mut s: Estado, dir: str) needs { std.sys.Fs, sql.Db } {
     if s.leyendo == s.lectura_de { return }
     s.lectura_de = s.leyendo
     let pagina: Option<reader.Article> = .None
+    let minutos: Vec<i64> = []
     if s.leyendo != 0 { if (try std.json.decode<reader.Article>(std.sys.Fs.read_text(archivo_lectura(dir, s.leyendo)) ?? "")) is .Ok(a) { pagina = .Some(a.clone()) } }
-    // Lo que vino de X se lee empezando por quien lo contó.
-    if s.publicacion is .Some(p) { if p.marcador == s.leyendo && s.fila(s.leyendo) is .Some(b) { pagina = .Some(articulo_de_x(p, titulo_de(b), pagina)) } }
-    if pagina == s.lectura { return }
+    if s.fila(s.leyendo) is .Some(b) {
+        let de_x: Option<Publicacion> = if s.publicacion is .Some(p) { if p.marcador == b.id { .Some(p.clone()) } else { .None } } else { .None }
+        let frases = library.transcript_of(b.id) ?? []
+        // Lo que vino de X se lee empezando por quien lo contó, salvo si se ha pedido lo que se dice. De un vídeo o un pódcast, lo que se lee es
+        // lo que se dice: su página solo tiene botones.
+        if !frases.is_empty() && (s.oyendo || (de_x is .None && (b.kind == "video" || b.kind == "audio"))) {
+            minutos = [f.start_ms for f in frases]
+            let palabras: u64 = 0
+            for f in frases { palabras += f.text.split(" ").len() }
+            pagina = .Some(reader.Article { title: b.title.clone(), byline: "", published_ms: 0, language: "", blocks: [reader.Block.Paragraph(f.text.clone()) for f in frases], words: palabras })
+        } else if de_x is .Some(p) { pagina = .Some(articulo_de_x(p, titulo_de(b), pagina)) }
+    }
+    if pagina == s.lectura && minutos == s.minutos { return }
     s.lectura = pagina
+    s.minutos = minutos
     s.renglones_rev = 0
     s.renglones = []
 }
@@ -123,10 +135,13 @@ priv fn partir_renglones(ventana: u64, texto: str, pt: f32, serif: bool, ancho: 
     out
 }
 
+/// Lo que ocupa el minuto a la izquierda de cada párrafo de lo que se dice.
+priv const MARGEN_MINUTO: f32 = 78.0
+
 priv fn Estado.ancho_lectura(s: Estado) -> f32 { let (sitio, _) = s.area(); std.num.min<f32>(ANCHO_LECTURA, sitio - 56.0) }
 
 /// Todo lo que cambia el reparto en renglones.
-priv fn Estado.rev_lectura(s: Estado) -> u64 { s.leyendo.to_u64() * 4096 + (s.letra * 2.0).to_u64() * 4 + (if s.serif { 1 } else { 0 }) + s.ancho_lectura().to_u64() * 1_000_000_007 }
+priv fn Estado.rev_lectura(s: Estado) -> u64 { s.leyendo.to_u64() * 4096 + (s.letra * 2.0).to_u64() * 4 + (if s.serif { 1 } else { 0 }) + (if s.minutos.is_empty() { 0 } else { 2 }) + s.ancho_lectura().to_u64() * 1_000_000_007 }
 
 /// Reparte el artículo abierto en renglones si ha cambiado algo. Se llama desde el bucle principal.
 pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
@@ -141,7 +156,7 @@ pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
     let out: Vec<Vec<Linea>> = []
     for i in 0..std.num.min<u64>(a.blocks.len(), MAX_BLOQUES_VISTOS) {
         out.push(match a.blocks[i] {
-            .Paragraph(x) => partir_renglones(ventana, x, s.letra, s.serif, ancho, hueco, mut normal)
+            .Paragraph(x) => partir_renglones(ventana, x, s.letra, s.serif, if s.minutos.is_empty() { ancho } else { ancho - MARGEN_MINUTO }, hueco, mut normal)
             .Item { text, .. } => partir_renglones(ventana, text, s.letra, s.serif, ancho - s.letra * 1.5 - 10.0, hueco, mut normal)
             .Quote(x) => partir_renglones(ventana, x, s.letra, s.serif, ancho - s.letra * 2.8, hueco, mut normal)
             _ => []
@@ -220,7 +235,12 @@ priv fn articulo(s: Estado, t: Tema, p: Pulso, a: reader.Article, b: library.Boo
                     v.col("b$i", ui.Box { pad: ui.Insets { left: 0.0, top: s.letra * 0.7, right: 0.0, bottom: 0.0 } }) { mut v => v.text_box("texto", text, .Fill, .Hug, v.style(t.texto(s.letra * (if level <= 2 { 1.35 } else { 1.15 }), cara(s, true), t.tinta))) }
                     v.describe_heading()
                 }
-                .Paragraph(_) => v.col("b$i", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) }
+                .Paragraph(_) => if s.minutos.is_empty() { v.col("b$i", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) } } else {
+                    v.row("b$i", ui.Box { gap: 14.0 }) { mut v =>
+                        v.row("cuando", ui.Box { w: .Fixed { pt: MARGEN_MINUTO - 14.0 }, h: .Fixed { pt: std.f32.round(s.letra * AIRE) }, align: .Center, justify: .End }) { mut v => if s.minutos[i] >= 0 { ver_minuto(mut v, t, b, s.minutos[i]) } }
+                        v.col("texto", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) }
+                    }
+                }
                 .Item { ordered, .. } => v.row("b$i", ui.Box { gap: 10.0 }) { mut v =>
                     v.row("marca", ui.Box { w: .Fixed { pt: s.letra * 1.5 }, h: .Fixed { pt: std.f32.round(s.letra * AIRE) }, align: .Center, justify: .End }) { mut v => v.text("texto", if ordered == 0 { "•" } else { "$ordered." }, v.style(t_lectura(s, t.acento_texto))) }
                     v.col("texto", ui.Box {}) { mut v => parrafo(s, mut v, t, i, t.tinta) }
@@ -284,5 +304,37 @@ priv fn sin_lectura(t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>)
         v.text("titulo", di(t, "Aquí no hay un texto que leer"), v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
         v.text("detalle", di(t, "Puede ser una portada, un vídeo o una página que aún no he visitado."), v.style(t.texto(13.5, 0u8, t.media)))
         boton(mut v, t, p, "otra", .Restaurar, di(t, "Volver a visitarla"), .Revisitar(b.id))
+    }
+}
+
+/// El minuto en que se dice algo. Pulsarlo abre el vídeo o el pódcast ahí.
+fn ver_minuto(mut v: ui.View<Msg>, t: Tema, b: library.Bookmark, ms: i64) {
+    v.row("minuto", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { bg: .Some(t.sangre_fina.with_alpha(if t.claro { 0.16 } else { 0.18 })), hover_bg: .Some(t.sangre_fina.with_alpha(0.34)), radius: 7.0, squircle: true }) }) { mut v => v.text("texto", minuto(ms), v.style(t.texto(12.0, ui.FACE_SEMIBOLD, t.acento_texto))) }
+    v.on_click(.AbrirEn(b.id, ms))
+    al_oido(mut v, di(t, "Abrir en el minuto ${minuto(ms)}"))
+}
+
+/// Cómo va la transcripción, en la ficha: solo si hay algo que decir.
+fn ver_habla(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    let .Some(h) = s.habla else { return }
+    if h.id != b.id || (h.estado == "nada" && h.motivo.is_empty()) { return }
+    v.col("habla", ui.Box { gap: 6.0 }) { mut v =>
+        if s.dichos.lookup(b.id) is .Some(l) {
+            v.row("frase", ui.Box { gap: 9.0 }) { mut v =>
+                if l.start_ms >= 0 { ver_minuto(mut v, t, b, l.start_ms) }
+                v.text_box("dice", "«${trozo_dicho(l.text, s.consulta, 220)}»", .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.tinta)))
+            }
+        }
+        if h.estado == "hecha" {
+            v.row("leer", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 11.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(t.elevada), hover_bg: .Some(t.velo(0.12)), radius: 10.0, squircle: true }) }) { mut v =>
+                icono(mut v, p, "icono", .Auriculares, 20.0)
+                v.text("texto", di(t, "Leer lo que se dice"), v.style(t.texto(13.0, ui.FACE_MEDIUM, t.tinta)))
+            }
+            v.on_click(.LeerDicho(b.id))
+            al_oido(mut v, di(t, "Leer lo que se dice"))
+        } else {
+            let dice = if h.estado == "nada" { di(t, h.motivo) } else if h.hecho_ms > 0 && h.dura_ms > 0 { di(t, "Escuchándolo: ${std.num.min<i64>(99, h.hecho_ms * 100 / h.dura_ms)} %") } else { di(t, "Lo escucharé para que puedas buscar lo que se dice.") }
+            v.text_box("estado", dice, .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.suave)))
+        }
     }
 }

@@ -1,0 +1,77 @@
+/// Lo que se dice en un vídeo o un pódcast, frase a frase y con el minuto en que se dice. Se busca como el resto del texto del enlace; para saber
+/// en qué frase está lo buscado hay un índice aparte.
+namespace library
+
+/// `start_ms` es cuándo empieza, o -1 si quien la escribió no apuntó los tiempos.
+@derive(sql.Row, Eq, Show)
+pub struct Line { pub start_ms: i64, pub text: str }
+
+pub fn prepare_transcripts() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS transcripts(bookmark INTEGER PRIMARY KEY, media TEXT NOT NULL, lang TEXT NOT NULL); CREATE TABLE IF NOT EXISTS transcript_lines(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, start_ms INTEGER NOT NULL, text TEXT NOT NULL); CREATE INDEX IF NOT EXISTS por_dicho ON transcript_lines(bookmark, id); CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');")?
+}
+
+/// Empieza de cero la de un enlace. `media` es la dirección del propio audio o vídeo, si se sabe.
+pub fn begin_transcript(id: i64, media: str, lang: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        borrar_dicho(mut tx, id)?
+        let _ = tx.exec(sql"INSERT INTO transcripts(bookmark, media, lang) SELECT id, $media, $lang FROM bookmarks WHERE id = $id")?
+    })?
+}
+
+/// Suma frases a una empezada. No se encuentran desde la lista hasta `finish_transcript`: rehacer el índice del enlace a cada frase sería caro.
+pub fn add_lines(id: i64, lines: [Line]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.query_opt<Id>(sql"SELECT bookmark AS id FROM transcripts WHERE bookmark = $id")? is .None { return }
+        for l in lines {
+            let n = tx.returning_one<Id>(sql"INSERT INTO transcript_lines(bookmark, start_ms, text) VALUES($id, ${l.start_ms}, ${l.text}) RETURNING id")?.id
+            let _ = tx.exec(sql"INSERT INTO transcript_fts(rowid, text) VALUES($n, ${separar(l.text)})")?
+        }
+    })?
+}
+
+pub fn finish_transcript(id: i64) needs { sql.Db } fails { sql.Error } { sql.tx_write(|mut tx: sql.Tx| -> () { reindexar(mut tx, id)? })? }
+
+pub fn transcript_of(id: i64) -> Vec<Line> needs { sql.Db } fails { sql.Error } { sql"SELECT start_ms, text FROM transcript_lines WHERE bookmark = $id ORDER BY id".query_as<Line>()? }
+
+pub fn transcript_media(id: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT media FROM transcripts WHERE bookmark = $id".scalar_opt<str>()? ?? "" }
+
+priv fn borrar_dicho(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM transcript_fts WHERE rowid IN (SELECT id FROM transcript_lines WHERE bookmark = $id)")?
+    let _ = tx.exec(sql"DELETE FROM transcript_lines WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM transcripts WHERE bookmark = $id")?
+}
+
+@derive(sql.Row, Copy)
+priv struct Tramo_dicho { pub bookmark: i64, pub desde: i64, pub hasta: i64 }
+
+/// La frase que reúne más palabras de la consulta en cada enlace donde se dice alguna; si empatan, la primera. Con muchas horas transcritas
+/// tarda lo suyo: no es para el hilo de la ventana.
+pub fn spoken(query: str) -> Map<i64, Line> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Line> = Map.new()
+    // Una o dos letras no dicen de qué se habla.
+    let palabras: Vec<str> = [t.clone() for t in parse_query(query).palabras if !es_corto(t)]
+    if palabras.is_empty() { return out }
+    // Una pasada al índice por palabra, y aquí se reparte: preguntarlo enlace a enlace lo recorrería entero cada vez.
+    let tramos = sql"SELECT bookmark, min(id) AS desde, max(id) AS hasta FROM transcript_lines GROUP BY bookmark ORDER BY desde".query_as<Tramo_dicho>()?
+    if tramos.is_empty() { return out }
+    let veces: Map<i64, u64> = Map.new()
+    for p in palabras {
+        let formas: Vec<str> = variantes(p)
+        formas.push(p.clone())
+        let suyas: Set<i64> = Set.new()
+        for x in formas { for f in sql"SELECT rowid AS id FROM transcript_fts WHERE transcript_fts MATCH $x".query_as<Id>()? { if formas.len() == 1 || suyas.insert(f.id) { veces.insert(f.id, (veces.lookup(f.id) ?? 0) + 1) } } }
+    }
+    let mejores: Vec<(i64, u64)> = [(0, 0) for _ in tramos]
+    for (f, n) in veces.entries() {
+        // El último tramo que empieza antes. Las frases de un enlace se guardan seguidas porque solo escribe un hilo.
+        let (a, b): (u64, u64) = (0, tramos.len())
+        while a < b { let m = (a + b) / 2; if tramos[m].desde <= f { a = m + 1 } else { b = m } }
+        if a == 0 || f > tramos[a - 1].hasta { continue }
+        if n > mejores[a - 1].1 || (n == mejores[a - 1].1 && f < mejores[a - 1].0) { mejores[a - 1] = (f, n) }
+    }
+    for i in 0..tramos.len() {
+        if mejores[i].1 == 0 { continue }
+        if sql"SELECT start_ms, text FROM transcript_lines WHERE id = ${mejores[i].0} AND bookmark = ${tramos[i].bookmark}".query_opt<Line>()? is .Some(l) { out.insert(tramos[i].bookmark, l.clone()) }
+    }
+    out
+}

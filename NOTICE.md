@@ -13,6 +13,7 @@ Quien prefiera [omp](https://github.com/can1357/oh-my-pi) (MIT) para mover al as
 
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).
+La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/habla`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) (MIT, © 2026 Navendu Pottekkat).
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
 
 La música del vídeo es *Cyberpunk City*, de Alejandro Magaña ([Mixkit](https://mixkit.co/license/)); los efectos se crearon para él.

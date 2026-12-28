@@ -17,6 +17,9 @@ codesign --sign - --force "$A/Contents/Helpers/bloodmarq-mcp"
 sh empaquetado/arnes.sh
 cp .tools/motor/pi-blood "$A/Contents/Helpers/pi-blood"
 codesign --sign - --force "$A/Contents/Helpers/pi-blood"
+# El que escucha los vídeos y pódcast. Se compila con las herramientas de Xcode; en macOS 15 funciona, pero solo para leer transcripciones.
+swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/habla/main.swift -o "$A/Contents/Helpers/bloodmarq-habla"
+codesign --sign - --force "$A/Contents/Helpers/bloodmarq-habla"
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"

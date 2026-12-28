@@ -25,6 +25,7 @@ pub fn recargar(mut s: Estado) needs { sql.Db } {
         s.resumen = library.facets(.All, "")?
         s.ordenando = importados_por_ordenar()?
         s.huella = huella()?
+        s.guardado = library.usage()?
         s.error = .None
     } catch { _ => { s.error = .Some(NO_SE_LEE.clone()); return } }
     relistar(mut s)
@@ -87,7 +88,7 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
         }
         s.firmas = firmas([b.id for b in s.filas])?
         traer_publicacion(mut s)
-        if s.elegido != 0 { s.etiquetas_elegido = library.tags_of(s.elegido)?; s.suelto = library.get_localized(s.elegido, s.idioma)?; s.habla = habla_de(s.elegido)?; s.motivo = motivo_de(s.elegido)? }
+        if s.elegido != 0 { s.etiquetas_elegido = library.tags_of(s.elegido)?; s.suelto = library.get_localized(s.elegido, s.idioma)?; s.habla = habla_de(s.elegido)?; s.motivo = motivo_de(s.elegido)?; traer_guardado(mut s, s.elegido) }
     } catch { _ => s.error = .Some(NO_SE_LEE.clone()) }
 }
 
@@ -198,6 +199,32 @@ pub fn en_pantalla(s: Estado) -> str {
     std.text.join(l, "\n")
 }
 
+/// Lo que hay en el disco de lo que se tiene abierto: sus copias, sus capítulos y lo que pesa.
+priv fn traer_guardado(mut s: Estado, id: i64) needs { sql.Db } {
+    s.copias_web = library.copies_of(id) ?? []
+    s.sin_copia = copia_pendiente(id) ?? .None
+    s.capitulos = library.chapters_of(id) ?? []
+    let f = library.stored_file(id) ?? .None
+    s.pesa = if f is .Some(x) { x.bytes } else { 0 }
+    // Al volver a un libro se sigue por donde se iba.
+    let va = if f is .Some(x) { x.chapter.to_u64() } else { 0 }
+    let queda = if va < s.capitulos.len() { va } else { 0 }
+    if queda != s.capitulo { s.capitulo = queda; s.lectura_de = 0 }
+    if s.copia != 0 && !s.copias_web.any({ c => c.id == s.copia }) { s.copia = 0 }
+}
+
+/// Dónde están los archivos de unos enlaces; los que no lo son no cuentan.
+priv fn rutas_de(s: Estado, ids: [i64]) -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    for i in ids { if (library.get(i) ?? .None) is .Some(b) { if !b.file.is_empty() { out.push(ruta_archivo(s.datos, b.file)) } } }
+    out
+}
+
+priv fn guardar_rutas(mut s: Estado, move rutas: Vec<str>, a: library.Scope, origen: str, trabajos: std.sync.Channel<Trabajo>) {
+    let en = Donde { coleccion: if a is .Collection(c) { c } else { 0 }, etiqueta: if a is .Tag(e) { e.clone() } else { "" }, favorito: a is .Favorites, origen: origen.clone() }
+    por_partes(mut s, trabajos, "Guardar archivos", .GuardarArchivos { rutas: move rutas, en })
+}
+
 /// Suelta lo arrastrado donde esté el puntero. Fuera de un sitio que lo admita no pasa nada.
 priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
     if hueco_lista(s, a) is .Some(h) {
@@ -237,13 +264,16 @@ priv fn guardar_traido(mut s: Estado, cosas: [Cosa], x: f32, y: f32, trabajos: s
     let .Some(a) = destino_traido(s, x, y) else { return }
     let urls: Vec<(str, str)> = []
     let otros: u64 = 0
+    let propios: Vec<str> = []
     let escrito = ""
     for c in cosas {
         match c {
             .Enlace { url, titulo } => urls.push((url.clone(), titulo.clone()))
             .Texto(t) => { let hay = solo_direcciones(t); if hay.is_empty() { hay = enlaces_en(t) }; if hay.is_empty() { escrito = t.clone() }; for u in hay { urls.push((u.clone(), "")) } }
             .Archivo(ruta) => match clase_archivo(ruta) {
-                .Importable => s.por_importar.push((ruta.clone(), if a is .Collection(c) { c } else { 0 }))
+                .Propio => propios.push(ruta.clone())
+                // Un texto que solo lleva direcciones se importa; cualquier otro es algo que leer.
+                .Importable => if !clase_propia(ruta).is_empty() && !es_lista_de_enlaces(leer_corto(ruta)) { propios.push(ruta.clone()) } else { s.por_importar.push((ruta.clone(), if a is .Collection(c) { c } else { 0 })) }
                 .Acceso => {
                     let u = if std.text.lower(ruta).ends_with(".url") { direccion_de_url(leer_corto(ruta)) } else { macos.direccion_de_webloc(ruta) }
                     if es_enlace(u) { urls.push((u, "")) } else { otros += 1 }
@@ -253,11 +283,13 @@ priv fn guardar_traido(mut s: Estado, cosas: [Cosa], x: f32, y: f32, trabajos: s
         }
     }
     if !urls.is_empty() { guardar_varios(mut s, urls, a, trabajos, mut cmds) }
+    let hay = !propios.is_empty()
+    if hay { guardar_rutas(mut s, move propios, a, if x < 0.0 { "servicio" } else { "soltado" }, trabajos) }
     if !s.por_importar.is_empty() { siguiente_archivo(mut s, trabajos, mut cmds) }
-    else if urls.is_empty() {
+    else if urls.is_empty() && !hay {
         // Un texto sin enlaces es algo que contarle al asistente.
         if !escrito.trim().is_empty() { s.barra = recortar(escrito.trim(), MAX_PEGADO); s.leyendo = 0; s.web.viendo = false; s.equis.viendo = false; cmds.focus(id_barra(s.estrecha() && s.lateral == .Agente)) }
-        else if otros > 0 { fallar(mut s, "Ese archivo no se puede guardar aquí. Valen HTML, CSV, JSON, TXT, ENEX, ZIP y accesos directos", mut cmds) }
+        else if otros > 0 { fallar(mut s, "Ese tipo de archivo no se puede guardar. Valen PDF, EPUB, imágenes, audio, vídeo y texto", mut cmds) }
     }
 }
 
@@ -625,6 +657,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if !mismo(a, s.alcance) { s.consulta = "" }
             s.equis.viendo = false
             s.web.viendo = false
+            s.copia = 0
             s.alcance = move a
             s.tope = PAGINA
             s.elegido = 0
@@ -644,7 +677,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .BuscarSentido(q) => if q == s.consulta { let _ = trabajos.try_send(.Semejantes(q)) }
         .Elegir(id) => elegir(mut s, id)
-        .CerrarLateral => if s.arrastre is .Some(_) { s.arrastre = .None } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto != 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
+        .CerrarLateral => if s.arrastre is .Some(_) { s.arrastre = .None } else if s.copia != 0 { s.copia = 0 } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto != 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
         .VerAgente => {
             s.lateral = if s.lateral == .Agente { .Nada } else { .Agente }
             // El modelo se va despertando mientras se escribe.
@@ -669,8 +702,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             avisar(mut s, if hecho { "Configuración copiada. Pégala en los ajustes MCP del otro agente." } else { "No se ha podido copiar" }, mut cmds)
         }
         .VerPasos(i) => s.pasos_abiertos = if s.pasos_abiertos == i + 1 { 0 } else { i + 1 }
-        .VerX => { s.web.viendo = false; s.equis.viendo = true; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
-        .VerWeb => { s.web.viendo = true; s.equis.viendo = false; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
+        .VerX => { s.copia = 0; s.web.viendo = false; s.equis.viendo = true; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
+        .VerWeb => { s.copia = 0; s.web.viendo = true; s.equis.viendo = false; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
         .AbrirAqui(url) => { s.web.completa = 0; s.web.pide = .Ir(direccion_o_busqueda(url)); s.web.url = direccion_o_busqueda(url); s.web.escrito = ""; cmds.send(.VerWeb) }
         .EscribirWeb(x) => s.web.escrito = move x
         .IrWeb => if !s.web.escrito.trim().is_empty() { s.web.completa = 0; s.web.pide = .Ir(direccion_o_busqueda(s.web.escrito)); s.web.escrito = "" }
@@ -705,7 +738,60 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             .None => fallar(mut s, "No hay ningún texto copiado", mut cmds)
         }
         .VistaRapida => if s.leyendo != 0 { s.leyendo = 0 } else if s.elegido != 0 { cmds.send(.Leer(s.elegido)) } else { cmds.send(.Vecino(0, 1)) }
+        .Rapida(ids) => {
+            let rutas = rutas_de(s, ids)
+            if rutas.is_empty() || !macos.vista_rapida(rutas) { fallar(mut s, "Ese archivo no está en su sitio", mut cmds) }
+        }
+        .CopiarArchivos(ids) => {
+            let rutas = rutas_de(s, ids)
+            let hecho = !rutas.is_empty() && macos.copiar_rutas(rutas)
+            s.cambios_portapapeles = macos.cambios_portapapeles()
+            avisar(mut s, if hecho { "Copiado" } else { "No se ha podido copiar" }, mut cmds)
+        }
+        .GuardarRutas(rutas) => { let a: library.Scope = if s.alcance is .Collection(_) | .Favorites | .Tag(_) { s.alcance.clone() } else { .Inbox }; guardar_rutas(mut s, move rutas, a, "archivo", trabajos) }
+        .Capitulo(n) => {
+            let id = if s.leyendo != 0 { s.leyendo } else { s.elegido }
+            if id == 0 || n >= s.capitulos.len() { return }
+            library.set_chapter(id, n.to_i64()) ?? ()
+            s.capitulo = n
+            s.lectura_de = 0
+            s.sub_abierto = 0
+            s.tramo = .None
+            if s.leyendo == 0 { cmds.send(.Leer(id)) }
+        }
+        .HacerCopia(ids) => {
+            for i in ids { encargar_copia(i, true) ?? () }
+            if s.elegido != 0 { traer_guardado(mut s, s.elegido) }
+            let no = if ids.len() == 1 { (copia_pendiente(ids[0]) ?? .None) ?? "" } else { "" }
+            if s.lleno() { fallar(mut s, "No caben más copias: sube el límite en Ajustes › Datos", mut cmds) } else if !s.copiar_paginas { s.copiar_paginas = true; ajustar("copiar_paginas", "") ?? (); avisar(mut s, "Copiaré las páginas que guardes", mut cmds) } else if no.is_empty() { avisar(mut s, if ids.len() == 1 { "Copiando la página" } else { "Copiando ${cifra(ids.len().to_i64())} páginas, de una en una" }, mut cmds) } else { fallar(mut s, no, mut cmds) }
+        }
+        .VerCopia(k) => {
+            if k == 0 { s.copia = 0; return }
+            if !s.copias_web.any({ c => c.id == k }) {
+                // La pide el asistente, de algo que no está abierto.
+                let de = sql"SELECT bookmark FROM page_copies WHERE id = $k".scalar_opt<i64>() ?? .None
+                if de is .Some(i) { elegir(mut s, i) } else { return }
+            }
+            for c in s.copias_web { if c.id == k {
+                if es_pagina(c) { s.leyendo = 0; s.web.viendo = false; s.equis.viendo = false; s.copia = k }
+                // Un PDF o una imagen ya los sabe enseñar macOS.
+                else if !macos.vista_rapida([std.path.join(carpeta_paginas(s.datos), c.file)]) { fallar(mut s, "Ese archivo no está en su sitio", mut cmds) }
+                break
+            } }
+        }
+        .TirarCopia(k) => {
+            let suya = ""
+            for c in s.copias_web { if c.id == k { suya = c.file.clone() } }
+            library.drop_copy(k) catch { _ => { fallar(mut s, "No se ha podido borrar la copia", mut cmds); return } }
+            if !suya.is_empty() { std.sys.Fs.remove(std.path.join(carpeta_paginas(s.datos), suya)) ?? () }
+            s.copia = 0
+            recargar(mut s)
+            avisar(mut s, "Copia borrada", mut cmds)
+        }
+        .Limite(k) => { s.limite = LIMITES[std.num.min<u64>(k, LIMITES.len() - 1)]; ajustar("limite_guardado", "${s.limite}") ?? () }
+        .CopiarPaginas(si) => { s.copiar_paginas = si; ajustar("copiar_paginas", if si { "" } else { "no" }) ?? () }
         .VerAqui(id) => if (library.get(id) ?? .None) is .Some(b) {
+            if !b.file.is_empty() { cmds.send(.Leer(id)); return }
             let motivo = motivo_de(id) ?? ""
             s.web.antes = s.web.url.clone()
             s.web.quieta = ahora()
@@ -722,8 +808,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             s.lectura_de = 0
             if (library.get(id) ?? .None) is .Some(b) { avisar(mut s, "Completado: «${recortar(titulo_de(b), 60)}»", mut cmds); ofrecer(mut s, "Ver la ficha", .VerFicha(id), mut cmds) }
         }
-        .VerFicha(id) => { s.web.viendo = false; s.equis.viendo = false; s.leyendo = 0; elegir(mut s, id) }
-        .CerrarTodo => { s.leyendo = 0; s.sub_abierto = 0; s.elegido = 0; s.equis.viendo = false; s.web.viendo = false; s.ordenes = false; s.menu = false; s.editando_coleccion = false; desmarcar(mut s) }
+        .VerFicha(id) => { s.copia = 0; s.web.viendo = false; s.equis.viendo = false; s.leyendo = 0; elegir(mut s, id) }
+        .CerrarTodo => { s.copia = 0; s.leyendo = 0; s.sub_abierto = 0; s.elegido = 0; s.equis.viendo = false; s.web.viendo = false; s.ordenes = false; s.menu = false; s.editando_coleccion = false; desmarcar(mut s) }
         .IconoDe(id, i) => for c in s.colecciones { if c.id == id { let _ = cambiar(mut s, mut cmds, try library.set_collection_look(id, "$i", c.view, c.sort, c.hide)); break } }
         .PedirX => { s.equis.pide = true; if s.equis.fase != .Limitada { s.equis.hasta = 0 } }
         .MandoX(o) => s.equis.orden = o
@@ -738,6 +824,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             else if s.pendiente is .None && !texto.trim().is_empty() { s.barra = ""; preguntar(mut s, texto, ordenes) }
         }
         .Abrir(id) => if s.fila(id) is .Some(b) {
+            if !b.file.is_empty() { if macos.abrir_ruta(ruta_archivo(s.datos, b.file)) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { fallar(mut s, "Ese archivo no está en su sitio", mut cmds) }; return }
             if macos.abrir(b.url) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
         }
         .Favorito(id) => if s.fila(id) is .Some(b) { if !b.favorite { verter(mut s, id, "favoritos") }; let _ = cambiar(mut s, mut cmds, try library.set_favorite(id, !b.favorite, ahora())) }
@@ -797,16 +884,25 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .AbrirSubrayado(id) => s.sub_abierto = id
         .IrAlSubrayado(quedan) => if quedan > 0 && s.leyendo != 0 {
-            if y_del_subrayado(s) is .Some(y) { s.bajar = y; s.sub_y = CORNISA + 60.0 + s.area().1 / 3.0 } else { cmds.after(std.time.millis(120), .IrAlSubrayado(quedan - 1)) }
+            if y_del_subrayado(s) is .Some(y) { s.bajar = std.num.max<f32>(0.0, y); s.sub_y = CORNISA + 60.0 + s.area().1 / 3.0 + std.num.min<f32>(0.0, y) } else { cmds.after(std.time.millis(120), .IrAlSubrayado(quedan - 1)) }
         }
-        .LeerSubrayado(b, id) => { dejar_de_oir(mut s); s.suelto = library.get_localized(b, s.idioma) ?? .None; s.leyendo = b; s.tramo = .None; s.lateral = .Nada; traer_publicacion(mut s); traer_subrayados(mut s, b); s.sub_abierto = id; cmds.after(std.time.millis(120), .IrAlSubrayado(8)) }
+        .LeerSubrayado(b, id) => { dejar_de_oir(mut s); s.suelto = library.get_localized(b, s.idioma) ?? .None; s.copia = 0; s.leyendo = b; traer_guardado(mut s, b); if s.capitulos.len() > 1 { for h in library.highlights_of(b) ?? [] { if h.id == id { s.capitulo = capitulo_con(b, h.text); s.lectura_de = 0 } } }; s.tramo = .None; s.lateral = .Nada; traer_publicacion(mut s); traer_subrayados(mut s, b); s.sub_abierto = id; cmds.after(std.time.millis(120), .IrAlSubrayado(8)) }
         .PintarSubrayado(id, color) => { s.color_sub = color.clone(); for h in s.subrayados { if h.id == id { let _ = library.edit_highlight(id, h.note, color) catch { _ => fallar(mut s, "No se ha podido cambiar el color", mut cmds) }; break } }; traer_subrayados(mut s, s.leyendo) }
         .NotaSubrayado(id, nota) => for i in 0..s.subrayados.len() { if s.subrayados[i].id == id { s.subrayados[i].note = nota.clone(); let color = s.subrayados[i].color.clone(); library.edit_highlight(id, nota, color) catch { _ => fallar(mut s, "No se ha podido guardar la anotación", mut cmds) } } }
         .QuitarSubrayado(id) => quitar_subrayado(mut s, id, mut cmds)
         .RodarNav(dy) => s.nav_rodada = std.f32.clamp(s.nav_rodada + dy, 0.0, fondo_nav(s))
-        .Arrastrar(id, x, y) => s.arrastre = .Some(Arrastre { ids: if s.marcados.contains(id) { s.marcados.clone() } else { [id] }, coleccion: 0, x, y })
+        .Arrastrar(id, x, y) => {
+            if s.sacando { return }
+            let ids: Vec<i64> = if s.marcados.contains(id) { s.marcados.clone() } else { [id] }
+            // Al salir de la ventana, los archivos se los lleva macOS a donde se suelten.
+            if x < 0.0 || y < 0.0 || x > s.ancho || y > s.alto {
+                let rutas = rutas_de(s, ids)
+                if !rutas.is_empty() && macos.sacar(rutas, x.to_f64(), y.to_f64(), s.alto.to_f64(), s.ensayando) { s.arrastre = .None; s.sacando = true; return }
+            }
+            s.arrastre = .Some(Arrastre { ids, coleccion: 0, x, y })
+        }
         .ArrastrarColeccion(id, x, y) => s.arrastre = .Some(Arrastre { ids: [], coleccion: id, x, y })
-        .NoSoltar => { s.arrastre = .None; s.tramo = .None }
+        .NoSoltar => { s.sacando = false; s.arrastre = .None; s.tramo = .None }
         .Soltar => if std.mem.take(mut s.arrastre) is .Some(a) { soltar_en(mut s, a, mut cmds) }
         .NuevaColeccion(dentro) => {
             s.consulta = ""
@@ -1001,12 +1097,24 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .AbrirAvisos => if !macos.abrir_ajustes_avisos() { fallar(mut s, "No se ha podido abrir Ajustes del Sistema", mut cmds) }
         .LeerDicho(id) => { s.suelto = library.get_localized(id, s.idioma) ?? .None; s.sub_abierto = 0; s.tramo = .None; s.oyendo = true; s.lectura_de = 0; s.leyendo = id; s.lateral = .Nada; traer_publicacion(mut s); traer_subrayados(mut s, id) }
         .AbrirEn(id, ms) => if s.fila(id) is .Some(b) {
+            if !b.file.is_empty() { cmds.send(.Abrir(id)); return }
             if macos.abrir(direccion_en(b.url, library.transcript_media(id) ?? "", ms)) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
         }
-        .Leer(id) => { dejar_de_oir(mut s); if id != 0 { s.suelto = library.get_localized(id, s.idioma) ?? .None }; s.sub_abierto = 0; s.leyendo = id; s.tramo = .None; traer_publicacion(mut s); if id != 0 { s.lateral = .Nada; pedir_hilo(mut s); traer_subrayados(mut s, id) } }
+        .Leer(id) => {
+            dejar_de_oir(mut s)
+            if id != 0 {
+                if (library.get(id) ?? .None) is .Some(b) {
+                    traer_guardado(mut s, id)
+                    // Lo que no es texto se enseña con Vista rápida.
+                    if !b.file.is_empty() && s.capitulos.is_empty() && (library.transcript_of(id) ?? []).is_empty() { cmds.send(.Rapida([id])); return }
+                }
+                s.copia = 0
+            }
+            if id != 0 { s.suelto = library.get_localized(id, s.idioma) ?? .None }; s.sub_abierto = 0; s.leyendo = id; s.tramo = .None; traer_publicacion(mut s); if id != 0 { s.lateral = .Nada; pedir_hilo(mut s); traer_subrayados(mut s, id) } }
         .Letra(d) => { s.letra = std.f32.clamp(s.letra + d.to_f32(), 13.0, 26.0); ajustar("letra", "${s.letra.to_u64()}") ?? () }
         .Serif => { s.serif = !s.serif; ajustar("serif", if s.serif { "si" } else { "no" }) ?? () }
         .Revisitar(id) => if s.fila(id) is .Some(b) {
+            if !b.file.is_empty() { return }
             s.lectura_de = 0
             avisar(mut s, "Visitando ${b.site}", mut cmds)
             encargar(mut s, trabajos, .Visitar { id, url: b.url.clone() })
@@ -1161,6 +1269,7 @@ priv fn lote(mut s: Estado, ids: Vec<i64>, x: Lote, mut cmds: ui.Cmds<Msg>) need
 
 priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
     s.suelto = library.get_localized(id, s.idioma) ?? .None
+    traer_guardado(mut s, id)
     s.elegido = id
     // Si aún no tiene ficha, la suya es la siguiente.
     ajustar("foco", "$id") ?? ()
@@ -1197,6 +1306,7 @@ priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql
     match r {
         .Biblioteca | .Visitado(_) => s.novedades = true
         .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
+        .Guardado(id) => { s.guardado = library.usage() ?? s.guardado; if id == s.elegido { traer_guardado(mut s, id) } }
         .Laminas => { reintentar(mut s); s.lectura_de = 0; s.novedades = true }
         .Portada(id) => {
             // La que se está viendo se queda hasta que llegue la nueva.

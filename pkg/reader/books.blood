@@ -1,0 +1,230 @@
+/// Libros EPUB y textos sueltos, partidos en capítulos que el lector enseña igual que un artículo. Un EPUB es un ZIP con páginas XHTML dentro y un
+/// índice que dice en qué orden van. Como todo lo que viene de fuera, puede estar roto: lo que no se entiende se salta.
+namespace reader
+
+pub struct Book { pub title: str = "", pub author: str = "", pub description: str = "", pub cover: Vec<u8> = [], pub chapters: Vec<Article> = [] }
+
+priv const MAX_CAPITULOS: u64 = 1500
+/// Lo que cabe en un capítulo hecho a base de partir un texto seguido.
+priv const POR_PARTE: u64 = 250
+
+priv struct Pieza { id: str, ruta: str, tipo: str, propiedades: str }
+
+/// Las etiquetas `nombre` de un documento, con sus atributos; el prefijo («opf:item») no cuenta.
+priv fn etiquetas(doc: str, nombre: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (try doc.find_from("<", i)) is .Ok(a) {
+        let fin = doc.find_from(">", a) ?? break
+        i = fin + 1
+        let dentro = doc[a + 1..fin]
+        let corte: u64 = 0
+        while corte < dentro.len() && !es_blanco(dentro.byte(corte)) && dentro.byte(corte) != '/' { corte += 1 }
+        let suyo = dentro[0..corte].clone()
+        if (try suyo.find(":")) is .Ok(k) { suyo = suyo[k + 1..suyo.len()].clone() }
+        if suyo == nombre { out.push(dentro.clone()) }
+    }
+    out
+}
+
+/// El valor de un atributo dentro de una etiqueta.
+priv fn valor(etiqueta: str, nombre: str) -> str {
+    for comilla in ["\"", "'"] {
+        let i: u64 = 0
+        while (try etiqueta.find_from("$nombre=$comilla", i)) is .Ok(k) {
+            i = k + 1
+            if k > 0 && !es_blanco(etiqueta.byte(k - 1)) { continue }
+            let desde = k + nombre.len() + 2
+            let hasta = etiqueta.find_from(comilla, desde) ?? return ""
+            return decodificar_attr(etiqueta[desde..hasta].clone())
+        }
+    }
+    ""
+}
+
+/// Lo que hay entre `<nombre …>` y `</nombre>`, sin etiquetas; vacío si no está.
+priv fn contenido(doc: str, nombre: str) -> str {
+    for (abre, cierra) in [("<$nombre>", "</$nombre>"), ("<$nombre ", "</$nombre>")] {
+        let i = doc.find(abre) ?? continue
+        let desde = (doc.find_from(">", i) ?? continue) + 1
+        let hasta = doc.find_from(cierra, desde) ?? continue
+        return sin_etiquetas(doc[desde..hasta])
+    }
+    ""
+}
+
+/// La descripción de un libro suele ser HTML escrito dentro de XML: se deshace dos veces.
+priv fn sin_etiquetas(s: str) -> str {
+    let t = decodificar_texto(s)
+    let out = std.bytes.Bytes.new()
+    let dentro = false
+    for b in std.bytes.of_str(t) { if b == '<' { dentro = true; out.push_byte(' ') } else if b == '>' && dentro { dentro = false } else if !dentro { out.push_byte(b) } }
+    compactar(decodificar_texto(out.to_str() ?? ""))
+}
+
+/// `ruta` vista desde la carpeta de `desde`, sin «..» ni ancla y con sus %20 deshechos.
+priv fn junto_a(desde: str, ruta: str) -> str {
+    let limpia = ruta[0..ruta.find("#") ?? ruta.len()].clone()
+    let suelta = std.text.from_utf8(std.enc.percent_decode_bytes(std.bytes.of_str(limpia)) catch { _ => return limpia }) catch { _ => return limpia }
+    let partes: Vec<str> = [x.clone() for x in desde.split("/")]
+    let _ = partes.pop() ?? ""
+    for x in suelta.split("/") { if x == ".." { let _ = partes.pop() ?? "" } else if x != "." && !x.is_empty() { partes.push(x.clone()) } }
+    std.text.join(partes, "/")
+}
+
+priv fn a_texto(b: [u8]) -> str {
+    if b.len() > 1 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) { return de_utf16(b) }
+    let desde: u64 = if b.len() > 2 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    if (try std.text.from_utf8_slice(b[desde..b.len()])) is .Ok(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b { if x < 128 { out.push_byte(x) } else { out.push_byte(0xc0 | (x >> 6)); out.push_byte(0x80 | (x & 0x3f)) } }
+    out.to_str() ?? ""
+}
+
+priv fn de_utf16(b: [u8]) -> str {
+    let grande = b[0] == 0xfe
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let alto: u32 = 0
+    let i: u64 = 2
+    while i + 1 < b.len() {
+        let x = if grande { b[i].to_u32() * 256 + b[i + 1].to_u32() } else { b[i + 1].to_u32() * 256 + b[i].to_u32() }
+        i += 2
+        if x >= 0xd800 && x < 0xdc00 { alto = x; continue }
+        let c = if x >= 0xdc00 && x < 0xe000 { if alto == 0 { continue }; 0x10000 + (alto - 0xd800) * 0x400 + (x - 0xdc00) } else { x }
+        alto = 0
+        if c < 0x80 { out.push_byte(c.to_u8()) }
+        else if c < 0x800 { out.push_byte((0xc0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 0x3f)).to_u8()) }
+        else if c < 0x10000 { out.push_byte((0xe0 | (c >> 12)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8()); out.push_byte((0x80 | (c & 0x3f)).to_u8()) }
+        else { out.push_byte((0xf0 | (c >> 18)).to_u8()); out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8()); out.push_byte((0x80 | (c & 0x3f)).to_u8()) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn dentro_de(z: zip.Archive, ruta: str) -> Vec<u8> { z.bytes(ruta, zip.Options.default()) catch { _ => [] } }
+
+pub fn read_epub(datos: [u8]) -> Option<Book> {
+    let z = zip.Archive.from_bytes(datos) catch { _ => return .None }
+    let caja = etiquetas(a_texto(dentro_de(z, "META-INF/container.xml")), "rootfile")
+    if caja.is_empty() { return .None }
+    let indice = valor(caja[0], "full-path")
+    let opf = a_texto(dentro_de(z, indice))
+    if opf.is_empty() { return .None }
+    let piezas: Vec<Pieza> = [Pieza { id: valor(e, "id"), ruta: junto_a(indice, valor(e, "href")), tipo: valor(e, "media-type"), propiedades: valor(e, "properties") } for e in etiquetas(opf, "item")]
+    let libro = Book { title: contenido(opf, "dc:title"), author: contenido(opf, "dc:creator"), description: contenido(opf, "dc:description") }
+    // La portada, como la señala EPUB 3 o como la señalaba EPUB 2.
+    let cubierta = ""
+    for m in etiquetas(opf, "meta") { if valor(m, "name") == "cover" { cubierta = valor(m, "content") } }
+    for x in piezas { if x.tipo.starts_with("image/") && (x.propiedades.contains("cover-image") || (!cubierta.is_empty() && x.id == cubierta)) { libro.cover = dentro_de(z, x.ruta); break } }
+    let nombres = titulos_del_indice(piezas, z)
+    for r in etiquetas(opf, "itemref") {
+        if libro.chapters.len() >= MAX_CAPITULOS { break }
+        let id = valor(r, "idref")
+        for x in piezas {
+            if x.id != id || !x.tipo.contains("html") { continue }
+            let doc = a_texto(dentro_de(z, x.ruta))
+            let bytes = std.bytes.of_str(doc)
+            let desde = if (try doc.find("<body")) is .Ok(k) { k } else { 0 }
+            let a = de_bloques(emitir("", bytes, desde, bytes.len()))
+            // La página de la cubierta y las que están en blanco no son un capítulo.
+            if a.words == 0 { break }
+            a.title = nombres.lookup(x.ruta) ?? titulo_de_bloques(a.blocks)
+            libro.chapters.push(move a)
+            break
+        }
+    }
+    if libro.chapters.is_empty() { .None } else { .Some(move libro) }
+}
+
+/// Cómo se llama cada página en el índice del libro: el de EPUB 3 es una página con enlaces; el de EPUB 2, un NCX.
+priv fn titulos_del_indice(piezas: [Pieza], z: zip.Archive) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for x in piezas {
+        let nuevo = x.propiedades.contains("nav")
+        if !nuevo && x.tipo != "application/x-dtbncx+xml" { continue }
+        let doc = a_texto(dentro_de(z, x.ruta))
+        for trozo in doc.split(if nuevo { "<a " } else { "<navPoint" }) {
+            let (va, texto) = if nuevo { ("href", trozo[(trozo.find(">") ?? continue) + 1..trozo.find("</a>") ?? continue].clone()) } else { ("src", contenido(trozo, "text")) }
+            let destino = if nuevo { valor("a $trozo", va) } else { let cs = etiquetas(trozo, "content"); if cs.is_empty() { continue }; valor(cs[0], va) }
+            let nombre = sin_etiquetas(texto)
+            let ruta = junto_a(x.ruta, destino)
+            // Varias entradas pueden llevar a la misma página: la primera es la del capítulo.
+            if !nombre.is_empty() && !out.contains(ruta) { out.insert(ruta, nombre) }
+        }
+        if out.len() > 0 { return out }
+    }
+    out
+}
+
+priv fn titulo_de_bloques(bloques: [Block]) -> str { for b in bloques { if b is .Heading { text, .. } { return text.clone() } }; "" }
+
+priv fn de_bloques(move bloques: Vec<Block>) -> Article {
+    let palabras: u64 = 0
+    for b in bloques { palabras += contar_palabras(match b { .Heading { text, .. } => text, .Paragraph(x) => x, .Item { text, .. } => text, .Quote(x) => x, .Code(x) => x, .Image { .. } => "" }) }
+    Article { title: "", byline: "", published_ms: 0, language: "", blocks: move bloques, words: palabras }
+}
+
+/// Un texto suelto, en partes que se leen de una vez. Con `md` se entienden los títulos, las listas, las citas y el código de Markdown.
+pub fn read_plain(datos: [u8], md: bool) -> Vec<Article> {
+    let texto = a_texto(datos).replace("\r\n", "\n").replace("\r", "\n")
+    let lineas: Vec<str> = [l.clone() for l in texto.split("\n")]
+    // Un texto partido a mano a lo ancho de la página se vuelve a juntar; en los demás, cada línea es un párrafo.
+    let largas: u64 = 0
+    let llenas: u64 = 0
+    for l in lineas { if !l.trim().is_empty() { llenas += 1; if l.len() >= 55 && l.len() <= 100 { largas += 1 } } }
+    let junta = md || (llenas > 6 && largas * 2 > llenas)
+    let bloques: Vec<Block> = []
+    let parrafo = ""
+    let codigo: Option<str> = .None
+    for l in lineas {
+        let t = l.trim().clone()
+        if codigo is .Some(c) {
+            if t.starts_with("```") { bloques.push(.Code(c.clone())); codigo = .None } else { codigo = .Some(if c.is_empty() { l.clone() } else { "$c\n$l" }) }
+            continue
+        }
+        if md && t.starts_with("```") { cerrar_parrafo(mut parrafo, mut bloques); codigo = .Some(""); continue }
+        if t.is_empty() { cerrar_parrafo(mut parrafo, mut bloques); continue }
+        if md {
+            let n: u64 = 0
+            while n < t.len() && t.byte(n) == '#' { n += 1 }
+            if n > 0 && n < 7 && n < t.len() && t.byte(n) == ' ' { cerrar_parrafo(mut parrafo, mut bloques); bloques.push(.Heading { level: n, text: sin_marcas_md(t[n + 1..t.len()]) }); continue }
+            if t.starts_with("> ") { cerrar_parrafo(mut parrafo, mut bloques); bloques.push(.Quote(sin_marcas_md(t[2..t.len()]))); continue }
+            if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { cerrar_parrafo(mut parrafo, mut bloques); bloques.push(.Item { text: sin_marcas_md(t[2..t.len()]), ordered: 0 }); continue }
+            let k: u64 = 0
+            while k < t.len() && t.byte(k) >= '0' && t.byte(k) <= '9' { k += 1 }
+            if k > 0 && k < 4 && t[k..t.len()].starts_with(". ") { cerrar_parrafo(mut parrafo, mut bloques); bloques.push(.Item { text: sin_marcas_md(t[k + 2..t.len()]), ordered: std.num.parse_u64(t[0..k]) ?? 1 }); continue }
+            t = sin_marcas_md(t)
+        }
+        parrafo = if parrafo.is_empty() { t } else { "$parrafo $t" }
+        if !junta { cerrar_parrafo(mut parrafo, mut bloques) }
+    }
+    if codigo is .Some(c) { bloques.push(.Code(c.clone())) }
+    cerrar_parrafo(mut parrafo, mut bloques)
+    let out: Vec<Article> = []
+    let i: u64 = 0
+    while i < bloques.len() {
+        let hasta = std.num.min<u64>(i + POR_PARTE, bloques.len())
+        // Mejor cortar delante de un título que en mitad de lo que dice.
+        if hasta < bloques.len() { for k in hasta - POR_PARTE / 3..hasta { if bloques[k] is .Heading { level, .. } { if level < 3 { hasta = k; break } } } }
+        let a = de_bloques([bloques[k].clone() for k in i..hasta])
+        a.title = titulo_de_bloques(a.blocks)
+        out.push(move a)
+        i = hasta
+    }
+    out
+}
+
+priv fn cerrar_parrafo(mut p: str, mut bloques: Vec<Block>) { if !p.is_empty() { bloques.push(.Paragraph(std.mem.take(mut p))) } }
+
+/// Sin las marcas de Markdown, y de cada enlace, lo que se lee.
+priv fn sin_marcas_md(s: str) -> str {
+    let t = s.replace("**", "").replace("__", "").replace("`", "")
+    while (try t.find("](")) is .Ok(medio) {
+        let abre = medio
+        while abre > 0 && t.byte(abre) != '[' { abre -= 1 }
+        let cierra = t.find_from(")", medio) ?? break
+        if t.byte(abre) != '[' { break }
+        let desde = if abre > 0 && t.byte(abre - 1) == '!' { abre - 1 } else { abre }
+        t = "${t[0..desde]}${t[abre + 1..medio]}${t[cierra + 1..t.len()]}"
+    }
+    t.trim().clone()
+}

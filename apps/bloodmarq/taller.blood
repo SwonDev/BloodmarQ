@@ -26,6 +26,7 @@ pub enum Trabajo {
     /// La página de una publicación, con su hilo.
     HiloX { tuit: str, cuerpo: str }
     Decir(str)
+    GuardarArchivos { rutas: Vec<str>, en: Donde }
     Exportar { ruta: str, alcance: library.Scope, consulta: str }
     ExportarCitas { ruta: str, alcance: library.Scope, consulta: str }
     Decidir { llamada: agent.ToolCall, permitido: bool }
@@ -69,6 +70,9 @@ priv const SIN_MODELO: str = "Todavía no hay ningún modelo listo en este Mac. 
 
 /// `recuerdo` son los últimos turnos de la conversación que se ve en pantalla, para que el asistente también los tenga.
 pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, http.Client, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Lo que se quedó sin abrir por dentro al cerrar la app, y lo que falte tras volver a una copia de otro día.
+    recuperar_guardado(datos)
+    for b in library.unopened_files() ?? [] { abrir_por_dentro(datos, b.id) }
     let historia: Vec<agent.Message> = [agent.Message { role: .System, content: "" }]
     for t in recuerdo {
         if t.voz == .Persona { historia.push(agent.Message { role: .User, content: t.texto.clone() }) }
@@ -81,7 +85,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
             copia_mirada = ahora()
             if backup.due(datos, ahora()) {
                 match try backup.make(datos, ahora()) {
-                    .Ok(_) => { let _ = backup.rotate(datos, 30) }
+                    .Ok(_) => { let _ = backup.rotate(datos, 30); copiar_guardado(datos, ahora()) }
                     .Err(_) => { let _ = canal.try_send(.Nota("Hoy no se ha podido hacer la copia de seguridad")) }
                 }
             }
@@ -100,7 +104,13 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
                 else { let _ = canal.try_send(.Haz([.Terminado("La importación se ha cortado varias veces en el mismo sitio y la he dejado. Lo que entró sigue aquí", false)])) }
             .Completar { id, url, fuente } => completar_enlace(imagenes, id, url, fuente, canal)
             .MirarCopias => { let _ = canal.try_send(.Haz([.Copias(copias_de(datos))])) }
-            .VolverACopia(c) => { let bien = volver_a_copia(datos, imagenes, c, ahora()); let _ = canal.try_send(.Haz([.CopiaPuesta(bien)])) }
+            .VolverACopia(c) => {
+                // Los archivos de ahora se ponen a salvo con la copia que se hace de cómo estaba todo, y vuelven los de aquel día.
+                copiar_guardado(datos, ahora())
+                let bien = volver_a_copia(datos, imagenes, c, ahora())
+                recuperar_guardado(datos)
+                let _ = canal.try_send(.Haz([.CopiaPuesta(bien)]))
+            }
             .Varios { titulo, dicho, ids, x } => {
                 let n = hacer_lote(titulo, ids, x, canal)
                 let _ = canal.try_send(.Haz([.Terminado(if n == ids.len() { dicho } else { "No se ha podido terminar: $titulo. Hechos: $n" }, n > 0)]))
@@ -141,7 +151,8 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
             }
             .Decir(x) => { let _ = canal.try_send(.Nota(x)); continue }
             .Cruzar(archivos) => { let quedan = cruzar_archivos(archivos); if !quedan.is_empty() { let _ = canal.try_send(.Nota("Sigue igual, porque ha cambiado después: ${std.text.join(quedan, ", ")}")) } }
-            .Limpiar => limpiar_portadas(imagenes)
+            .Limpiar => { limpiar_portadas(imagenes); limpiar_guardado(datos, ahora()) }
+            .GuardarArchivos { rutas, en } => guardar_archivos(datos, rutas, en, canal)
             .Hablar(texto) => {
                 if localizar_modelo() is .Some(cfg) {
                     agent.close_pending(mut historia)
@@ -164,7 +175,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
     }
 }
 
-/// Solo toca los archivos que la app nombra así: `e<número>.jpg`, `a<número>.json` y `x-<número>.jpg`.
+/// Solo toca los archivos que la app nombra así: `e<número>.jpg`, `a<número>.json`, con `-<capítulo>` si es un libro, y `x-<número>.jpg`.
 priv fn limpiar_portadas(dir: str) needs { sql.Db, std.sys.Fs } {
     let quedan: Set<i64> = Set.new()
     for b in library.ids() catch { _ => return } { quedan.insert(b) }
@@ -172,7 +183,8 @@ priv fn limpiar_portadas(dir: str) needs { sql.Db, std.sys.Fs } {
     for x in std.sys.Fs.list(dir) catch { _ => return } {
         if x.name.starts_with("x-") && x.name.ends_with(".jpg") { if !de_x.contains(x.name) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }; continue }
         let fin: u64 = if x.name.starts_with("e") && x.name.ends_with(".jpg") { 4 } else if x.name.starts_with("a") && x.name.ends_with(".json") { 5 } else { continue }
-        let id = std.num.parse_i64(x.name[1..x.name.len() - fin]) catch { _ => continue }
+        let suyo = x.name[1..x.name.len() - fin]
+        let id = std.num.parse_i64(suyo[0..suyo.find("-") ?? suyo.len()]) catch { _ => continue }
         if !quedan.contains(id) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }
     }
 }
@@ -236,6 +248,8 @@ priv fn guardar_visita(imagenes: str, id: i64, url: str, move pagina: Pagina, av
     if (puesta && pagina.portada != previo.cover) || ((puesta || clase == "document") && !(library.has_media_text(id) ?? false)) { apuntar_mirada(id) ?? () }
     if archivo_sitio(imagenes, library.site_of(url)) is .Some(a) { if !(std.sys.Fs.exists(a) ?? false) { let _ = guardar_icono(pagina, library.site_of(url), a) } }
     let _ = canal.try_send(.Laminas)
+    // Lo importado puede ser una biblioteca entera: sus copias se hacen a petición.
+    if previo.source != "importado" { encargar_copia(id, false) ?? () }
     // Lo importado se apuntó al entrar, si no traía carpeta; lo demás espera a que el modelo lo coloque, una sola vez.
     if previo.source != "importado" && previo.collection == 0 && (avisa || !buscada) { apuntar_orden(id) ?? () }
     let _ = canal.try_send(.Visitado(id))

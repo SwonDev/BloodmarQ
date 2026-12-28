@@ -1,0 +1,130 @@
+/// Lo que la app guarda en el disco además de los enlaces: los archivos de la persona y las copias de las páginas. Aquí solo se apunta qué hay,
+/// de quién es y cuánto ocupa; los propios archivos van en su carpeta, al lado de la biblioteca.
+namespace library
+
+pub struct NewFile { pub sha: str, pub name: str, pub title: str, pub kind: str, pub bytes: i64, pub collection: i64 = 0, pub tags: Vec<str> = [], pub source: str = "archivo" }
+
+/// Lo que se sabe de un archivo guardado. `chapter` es por dónde se dejó de leer.
+@derive(sql.Row, Eq, Show)
+pub struct StoredFile { pub bookmark: i64, pub bytes: i64, pub chapter: i64, pub opened: bool }
+
+/// Una copia de una página tal como estaba ese día. `file` es su nombre en la carpeta de copias; `partial`, si le falta algo.
+@derive(sql.Row, Eq, Show)
+pub struct PageCopy { pub id: i64, pub bookmark: i64, pub made_ms: i64, pub file: str, pub bytes: i64, pub partial: bool }
+
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Usage { pub files: i64, pub file_bytes: i64, pub copies: i64, pub copy_bytes: i64 }
+
+/// De una página se guardan la primera copia, que es la que más se parece a lo que se quiso guardar, y las últimas.
+priv const MAX_COPIAS: i64 = 5
+
+priv fn prepare_files() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n));")?
+}
+
+/// La dirección de un archivo guardado es su contenido: el mismo archivo, con otro nombre, tiene la misma.
+priv const DE_ARCHIVO: str = "archivo:"
+
+pub fn is_file_url(url: str) -> bool { url.starts_with(DE_ARCHIVO) }
+
+/// La extensión, en minúsculas y sin el punto; vacía si no tiene.
+pub fn extension(nombre: str) -> str {
+    let i = nombre.len()
+    while i > 0 && nombre.byte(i - 1) != '.' && nombre.byte(i - 1) != '/' { i -= 1 }
+    if i < 2 || nombre.byte(i - 1) != '.' || nombre.len() - i > 8 { return "" }
+    minusculas(nombre[i..nombre.len()])
+}
+
+/// Guarda un archivo que ya está en su carpeta. Si ya se tenía, lo saca de la papelera y le suma lo nuevo, como con un enlace.
+pub fn add_file(f: NewFile, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    let url = "$DE_ARCHIVO${f.sha}.${extension(f.name)}"
+    let tags = normalize_tags(f.tags)
+    sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
+        // Se mira la suma y no la dirección entera: «foto.jpg» y «foto.jpeg» pueden ser la misma.
+        let previo = tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE file <> '' AND clave LIKE ${"$DE_ARCHIVO${f.sha}.%"} ORDER BY deleted_ms <> 0, id LIMIT 1")?
+        let id = match previo {
+            .Some(p) => {
+                let _ = tx.exec(sql"UPDATE bookmarks SET collection = CASE WHEN collection = 0 THEN ${f.collection} ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
+                p.id
+            }
+            .None => tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, site, collection, source, kind, file, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${f.title}, ${site_of(url)}, ${f.collection}, ${f.source}, ${f.kind}, ${"${f.sha}/${f.name}"}, $now_ms, $now_ms) RETURNING id")?.id
+        }
+        let _ = tx.exec(sql"INSERT INTO stored_files(bookmark, bytes) VALUES($id, ${f.bytes}) ON CONFLICT(bookmark) DO NOTHING")?
+        let todas = etiquetas_en(mut tx, id)?
+        for t in tags { if !todas.contains(t) { todas.push(t.clone()) } }
+        poner_etiquetas(mut tx, id, todas)?
+        reindexar(mut tx, id)?
+        (id, previo is .None)
+    })?
+}
+
+/// El que tiene ese mismo contenido, aunque esté en la papelera.
+pub fn file_with(sha: str) -> Option<Bookmark> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE file <> '' AND clave LIKE ${"$DE_ARCHIVO$sha.%"} ORDER BY deleted_ms <> 0, id LIMIT 1".query_opt<Bookmark>()?
+}
+
+pub fn stored_file(id: i64) -> Option<StoredFile> needs { sql.Db } fails { sql.Error } { sql"SELECT bookmark, bytes, chapter, opened FROM stored_files WHERE bookmark = $id".query_opt<StoredFile>()? }
+
+/// Los que todavía no se han abierto por dentro para sacarles título, portada y texto.
+pub fn unopened_files() -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE deleted_ms = 0 AND file <> '' AND id IN (SELECT bookmark FROM stored_files WHERE opened = 0) ORDER BY id".query_as<Bookmark>()?
+}
+
+/// Lo que se ha encontrado dentro. El título y la descripción que ya hubiera mandan; `titles` son los de los capítulos, si se lee por capítulos.
+pub fn file_opened(id: i64, title: str, description: str, body: str, titles: [str], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id")? is .None { return }
+        let _ = tx.exec(sql"UPDATE bookmarks SET title = CASE WHEN $title = '' THEN title ELSE $title END, description = CASE WHEN description = '' THEN $description ELSE description END, body = $body, updated_ms = $now_ms WHERE id = $id")?
+        let _ = tx.exec(sql"UPDATE stored_files SET opened = 1 WHERE bookmark = $id")?
+        let _ = tx.exec(sql"DELETE FROM chapters WHERE bookmark = $id")?
+        for i in 0..titles.len() { let _ = tx.exec(sql"INSERT INTO chapters(bookmark, n, title) VALUES($id, ${i.to_i64()}, ${titles[i]})")? }
+        reindexar(mut tx, id)?
+    })?
+}
+
+pub fn chapters_of(id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { [r.name.clone() for r in sql"SELECT title AS name FROM chapters WHERE bookmark = $id ORDER BY n".query_as<Nombre>()?] }
+
+pub fn set_chapter(id: i64, n: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE stored_files SET chapter = $n WHERE bookmark = $id".exec()? }
+
+/// Las copias de una página, la más nueva primero.
+pub fn copies_of(id: i64) -> Vec<PageCopy> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, bookmark, made_ms, file, bytes, partial FROM page_copies WHERE bookmark = $id ORDER BY made_ms DESC, id DESC".query_as<PageCopy>()?
+}
+
+/// Lo que ponía en la última copia.
+pub fn copy_text(id: i64) -> Option<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let c = sql"SELECT id, made_ms, text FROM page_copies WHERE bookmark = $id ORDER BY made_ms DESC, id DESC LIMIT 1".query_opt<TextoCopia>()? ?? return .None
+    .Some((c.made_ms, c.text.clone()))
+}
+
+@derive(sql.Row)
+priv struct TextoCopia { pub id: i64, pub made_ms: i64, pub text: str }
+
+pub fn add_copy_of(id: i64, made_ms: i64, file: str, bytes: i64, partial: bool, text: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) SELECT id, $made_ms, $file, $bytes, $partial, $text FROM bookmarks WHERE id = $id")?
+        let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id AND id <> (SELECT min(id) FROM page_copies WHERE bookmark = $id) AND id NOT IN (SELECT id FROM page_copies WHERE bookmark = $id ORDER BY id DESC LIMIT ${MAX_COPIAS - 1})")?
+    })?
+}
+
+pub fn drop_copy(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM page_copies WHERE id = $id".exec()? }
+
+/// Cuánto ocupa lo guardado, también lo que está en la papelera: sigue en el disco hasta vaciarla.
+pub fn usage() -> Usage needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT count(*) FROM stored_files) AS files, (SELECT coalesce(sum(bytes), 0) FROM stored_files) AS file_bytes, (SELECT count(*) FROM page_copies) AS copies, (SELECT coalesce(sum(bytes), 0) FROM page_copies) AS copy_bytes".query_one<Usage>()?
+}
+
+/// Los nombres de lo que tiene dueño, para saber qué sobra en cada carpeta: archivos de la persona y copias de páginas.
+pub fn kept_files() -> (Set<str>, Set<str>) needs { sql.Db } fails { sql.Error } {
+    let archivos: Set<str> = Set.new()
+    for r in sql"SELECT file AS name FROM bookmarks WHERE file <> ''".query_as<Nombre>()? { archivos.insert(r.name.clone()) }
+    let copias: Set<str> = Set.new()
+    for r in sql"SELECT file AS name FROM page_copies".query_as<Nombre>()? { copias.insert(r.name.clone()) }
+    (archivos, copias)
+}
+
+priv fn borrar_guardado(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM stored_files WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM chapters WHERE bookmark = $id")?
+}

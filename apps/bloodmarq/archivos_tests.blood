@@ -1,0 +1,110 @@
+namespace bloodmarq
+
+test "de cada archivo se sabe qué es, cómo se llama y cuánto pesa" {
+    assert clase_propia("/x/Libro.EPUB") == "book" && clase_propia("a.heic") == "image" && clase_propia("a.md") == "text" && clase_propia("a.app") == "" && clase_propia("LEEME") == ""
+    assert nombre_seguro("/x/y/.oculto: 1.pdf") == "oculto- 1.pdf" && library.extension(nombre_seguro("/x/${std.text.join(["muy largo" for _ in 0..40u64], " ")}.pdf")) == "pdf"
+    assert titulo_de_nombre("Acta_de_enero.pdf") == "Acta de enero" && titulo_que_sirve("Microsoft Word - acta.doc") == "" && titulo_que_sirve(" Guía de aves ") == "Guía de aves"
+    assert decir_bytes(900) == "1 KB" && decir_bytes(2_340_000) == "2,3 MB" && decir_bytes(4_000_000_000) == "4 GB"
+}
+
+test "una lista de direcciones se importa y un texto se guarda" {
+    assert es_lista_de_enlaces("https://a.es\nhttps://b.es\n") && !es_lista_de_enlaces("Mira esto:\nhttps://a.es\nque está muy bien\ny ya") && !es_lista_de_enlaces("")
+    assert clase_archivo("/x/a.pdf") == .Propio && clase_archivo("/x/a.txt") == .Importable
+    assert entender_recado(Estado {}, ["servicio", "archivo${macos.ENTRE_COSAS}/x/a.pdf"]) is .Some(m) && m is .Traido(cosas, x, _) && cosas.len() == 1 && destino_traido(Estado {}, x, x) is .Some(a) && a is .Inbox
+}
+
+test "un archivo se guarda con copia propia, se reconoce, se recupera de la copia diaria y desaparece al vaciar la papelera" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("bq-archivos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let datos = "$dir/datos"
+        for (n, t) in [("nota.txt", "El zaguán olía a tomillo"), ("igual.txt", "El zaguán olía a tomillo"), ("malo.exe", "MZ"), ("vacio.txt", "")] { std.sys.Fs.write("$dir/$n", [b for b in std.bytes.of_str(t)])? }
+        let (id, nuevo) = guardar_archivo(datos, "$dir/nota.txt", Donde { favorito: true })?
+        let b = library.get(id)?.get()?
+        assert nuevo && b.favorite && b.title == "nota" && b.kind == "document"
+        // La copia es suya: da igual lo que le pase al original.
+        std.sys.Fs.remove("$dir/nota.txt")?
+        assert std.sys.Fs.read_text(ruta_archivo(datos, b.file))? == "El zaguán olía a tomillo"
+        let (otra, otro_nuevo) = guardar_archivo(datos, "$dir/igual.txt", Donde {})?
+        assert otra == id && !otro_nuevo && std.sys.Fs.list("$datos/archivos")?.len() == 1
+        for mal in ["$dir/malo.exe", "$dir/vacio.txt", "$dir/noexiste.pdf"] { let r: Result<(i64, bool), No_guardado> = try guardar_archivo(datos, mal, Donde {}); assert r is .Err(_) }
+        // En la copia diaria va una sola vez, y de ahí vuelve si falta.
+        copiar_guardado(datos, 1000)
+        std.sys.Fs.remove_tree("$datos/archivos")?
+        recuperar_guardado(datos)
+        assert std.sys.Fs.exists(ruta_archivo(datos, b.file))?
+        library.trash(id, 20)?
+        limpiar_guardado(datos, 30)
+        assert std.sys.Fs.exists(ruta_archivo(datos, b.file))?
+        let _ = library.empty_trash()?
+        limpiar_guardado(datos, 30)
+        assert std.sys.Fs.list("$datos/archivos")?.is_empty()
+        // La copia lo guarda mientras alguna de las que quedan pudo conocerlo; sin ninguna, se va.
+        copiar_guardado(datos, 2000)
+        assert !lo_guardado("$datos/copias").is_empty()
+        copiar_guardado(datos, 3000)
+        assert lo_guardado("$datos/copias").is_empty()
+    }
+}
+
+test "el texto de un archivo se lee por partes y no se repite" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (id, _) = library.add_file(library.NewFile { sha: "a1", name: "libro.epub", title: "libro", kind: "book", bytes: 10 }, 10)?
+        library.file_opened(id, "El jardín", "", "Todo empezó en la fuente", ["La fuente", ""], 20)?
+        library.set_media_text(id, [library.MediaPage { page: 1, text: "Todo empezó en la fuente" }, library.MediaPage { page: 2, text: "Un murciélago albino" }])?
+        let (leido, _) = ejecutar(agent.ToolCall { id: "1", name: "leer_enlace", arguments_json: "{\"id\":$id}" }, 20)
+        assert leido.contains("[Parte 2]") && leido.split("Todo empezó").len() == 2
+        assert capitulo_con(id, "murciélago albino") == 1 && nombre_capitulo(library.chapters_of(id)?, 1, .Es) == "Parte 2"
+        let (visto, _) = ejecutar(agent.ToolCall { id: "2", name: "buscar_enlaces", arguments_json: "{\"consulta\":\"albino\",\"ambito\":\"archivos\"}" }, 20)
+        assert visto.contains("En la parte 2: ")
+    }
+}
+
+test "un libro, un texto, un PDF y una foto se abren por dentro" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-abrir")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.write("$dir/a.md", [b for b in std.bytes.of_str("# Apuntes\n\nUn murciélago.")])?
+        let r = abrir_archivo("$dir/a.md", 7, dir)
+        assert r.capitulos == ["Apuntes"] && r.hojas[0].texto.contains("murciélago") && std.sys.Fs.exists(archivo_capitulo(dir, 7, 0))?
+        std.sys.Fs.write("$dir/a.svg", [b for b in std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\"><rect width=\"400\" height=\"300\" fill=\"red\"/></svg>")])?
+        assert abrir_archivo("$dir/a.svg", 8, dir).w > 100 && std.sys.Fs.exists(archivo_portada(dir, 8))?
+        // Uno roto no se abre, y no pasa nada.
+        std.sys.Fs.write("$dir/a.pdf", [1, 2, 3])?
+        assert abrir_archivo("$dir/a.pdf", 9, dir).w == 0
+    }
+}
+
+test "al volver a una copia de otro día vuelven sus archivos, y los de ahora no se pierden" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-volver")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        for n in ["uno", "dos"] { std.sys.Fs.write("$dir/$n.txt", [b for b in std.bytes.of_str("texto $n")])? }
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let (uno, _) = guardar_archivo(dir, "$dir/uno.txt", Donde {})?
+            let vieja = library.get(uno)?.get()?.file.clone()
+            let copia = backup.make(dir, ahora())?
+            copiar_guardado(dir, ahora())
+            library.trash(uno, 20)?
+            let _ = library.empty_trash()?
+            limpiar_guardado(dir, ahora())
+            assert !std.sys.Fs.exists(ruta_archivo(dir, vieja))?
+            let (dos, _) = guardar_archivo(dir, "$dir/dos.txt", Donde {})?
+            let nueva = library.get(dos)?.get()?.file.clone()
+            copiar_guardado(dir, ahora())
+            assert volver_a_copia(dir, dir, copia, ahora())
+            recuperar_guardado(dir)
+            assert library.count(.All)? == 1 && std.sys.Fs.read_text(ruta_archivo(dir, vieja))? == "texto uno"
+            assert std.sys.Fs.exists("$dir/copias/archivos/$nueva")?
+        }
+    }
+}

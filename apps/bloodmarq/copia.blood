@@ -1,0 +1,194 @@
+/// La copia permanente: al guardar una página se conserva entera en el Mac, por si un día cambia o desaparece. La hace un proceso aparte, despacio
+/// y sin la sesión de la persona: lo que solo se ve habiendo entrado en un sitio no se copia.
+namespace bloodmarq
+
+layer DeInternet: Despensa needs { macos.Sys, std.sys.Clock, http.HostLookup } {
+    fn pieza(url: str, tope: u64) -> Option<Recurso> {
+        let (donde, r) = traer(url, tope, 12_000) catch { f => {
+            // Un sitio que pide calma la merece: se espera y se prueba otra vez.
+            if !(f is .Estado(n) && (n == 429 || n == 503)) { return .None }
+            std.sys.Clock.sleep(std.time.millis(2500))
+            traer(url, tope, 12_000) catch { _ => return .None }
+        } }
+        .Some(Recurso { tipo: r.tipo.clone(), url: donde, cuerpo: r.cuerpo })
+    }
+}
+
+/// Lo que se espera a cada página, y lo que se le deja al proceso antes de darlo por colgado.
+priv const PLAZO_COPIA_MS: i64 = 75_000
+priv const PACIENCIA_COPIA_S: u32 = 120
+/// Un PDF o una imagen se guardan tal cual.
+priv const MAX_SUELTO: u64 = 32_000_000
+/// Con menos palabras que estas, lo que ha llegado es un aviso o una página que se dibuja con programas.
+priv const PALABRAS_COPIA: u64 = 25
+/// Lo que se guarda de su texto, para que lo lea el asistente.
+priv const MAX_TEXTO_COPIA: u64 = 120_000
+
+pub fn copia_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS por_copiar(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, motivo TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS sobrantes(nombre TEXT PRIMARY KEY, ms INTEGER NOT NULL);")?
+}
+
+pub fn carpeta_paginas(datos: str) -> str { std.path.join(datos, "paginas") }
+pub fn carpeta_archivos(datos: str) -> str { std.path.join(datos, "archivos") }
+
+priv const DE_ENTRAR: [str; 9] = ["login", "signin", "sign-in", "sign_in", "log-in", "sso", "authorize", "accounts", "iniciar-sesion"]
+
+/// Por qué no se copia una dirección; vacío si se puede. Son los mismos enlaces reservados que ni se retratan ni se visitan solos. Se mira antes de ir: visitar una de un solo uso ya la gastaría.
+pub fn no_copiable(url: str) -> str {
+    let sitio = std.text.lower(servidor(url))
+    if sitio.is_empty() { return "No es una página web" }
+    if es_tuit(url) || sitio == "x.com" || sitio == "twitter.com" { return "Lo de X ya se guarda entero" }
+    if es_reservado(url) || un_solo_uso(url) { return "Es un enlace privado o de un solo uso: no se copia" }
+    ""
+}
+
+/// Si una dirección es la de entrar en un sitio.
+priv fn es_de_entrar(url: str) -> bool {
+    let bajo = std.text.lower(url)
+    let hasta = std.num.min<u64>(bajo.find("?") ?? bajo.len(), bajo.find("#") ?? bajo.len())
+    for tramo in bajo[0..hasta].clone().replace(".", "/").split("/") { if DE_ENTRAR.any({ x => x == tramo }) { return true } }
+    false
+}
+
+// En el proceso aparte
+
+/// `falta` es por qué no se ha podido; `volver`, si tiene sentido probar más tarde.
+@derive(std.Json)
+pub struct Copiada { pub tipo: str = "", pub bytes: i64 = 0, pub partida: bool = false, pub texto: str = "", pub falta: str = "", pub volver: bool = false, pub sin_red: bool = false }
+
+/// Trae la página de `url` y la deja congelada en `destino`, sin la extensión.
+pub fn copiar_pagina(url: str, destino: str) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let (donde, r) = traer(url, MAX_SUELTO, 30_000) catch { f => return match f {
+        .SinConexion => Copiada { sin_red: true }
+        .Estado(n) => Copiada { falta: if n == 401 || n == 403 { "El sitio no deja copiarla" } else { "El sitio ha respondido con un error $n" }, volver: n >= 500 || n == 429 }
+        .Muro => Copiada { falta: "El sitio no deja copiarla" }
+        .Privada => Copiada { falta: "Es de una red privada" }
+        .Red(_) => Copiada { falta: "El sitio no responde", volver: true }
+    } }
+    if es_de_entrar(donde) && !es_de_entrar(url) { return Copiada { falta: "Para verla hay que entrar en el sitio" } }
+    if es_pdf(r.cuerpo) { return dejar_suelto(r.cuerpo, destino, "pdf") }
+    if !r.tipo.contains("html") && !r.tipo.contains("xml") {
+        let ext = match tipo_de_imagen(r.cuerpo) { "image/jpeg" => "jpg", "image/png" => "png", "image/gif" => "gif", "image/webp" => "webp", "image/avif" => "avif", _ => return Copiada { falta: "No es una página, un PDF ni una imagen" } }
+        return dejar_suelto(r.cuerpo, destino, ext)
+    }
+    if r.cuerpo.len() > MAX_BYTES { return Copiada { falta: "La página es demasiado grande" } }
+    let fuente = a_texto(r.cuerpo)
+    let p = leer_pagina(donde, fuente)
+    if es_muro(p, url) { return Copiada { falta: "El sitio no deja copiarla" } }
+    let palabras: u64 = 0
+    for x in p.texto.split(" ") { if !x.is_empty() { palabras += 1 } }
+    if palabras < 150 && contrasena_en(fuente) { return Copiada { falta: "Para verla hay que entrar en el sitio" } }
+    if palabras < PALABRAS_COPIA { return Copiada { falta: "La página se dibuja con programas y sin ellos no enseña nada" } }
+    let m = Maleta { hasta_ms: ahora() + PLAZO_COPIA_MS }
+    let entera = provide { DeInternet } { congelar(donde, fuente, "${dia_de_ms(ahora())}", mut m) }
+    let datos: Vec<u8> = [b for b in std.bytes.of_str(entera)]
+    let n = datos.len().to_i64()
+    std.sys.Fs.write("$destino.html", datos) catch { _ => return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
+    let leido = reader.plain_text(reader.extract(donde, fuente))
+    if leido.len() < 400 { leido = p.texto.clone() }
+    Copiada { tipo: "html", bytes: n, partida: m.faltan > 0, texto: recortar(leido, MAX_TEXTO_COPIA) }
+}
+
+priv fn dejar_suelto(cuerpo: Vec<u8>, destino: str, ext: str) -> Copiada needs { std.sys.Fs } {
+    std.sys.Fs.write("$destino.$ext", cuerpo) catch { _ => return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
+    Copiada { tipo: ext.clone(), bytes: cuerpo.len().to_i64() }
+}
+
+/// Un campo de contraseña y poco más es la puerta de un sitio.
+priv fn contrasena_en(fuente: str) -> bool { buscar(fuente, 0, "type=\"password\"") is .Some(_) || buscar(fuente, 0, "type=password") is .Some(_) || buscar(fuente, 0, "type='password'") is .Some(_) }
+
+priv fn dia_de_ms(ms: i64) -> str { std.time.format_date(std.time.civil_from_days(dia_local(ms))) }
+
+pub fn copiar_y_decir() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, macos.Sys, http.HostLookup } {
+    macos.caducar(PACIENCIA_COPIA_S)
+    let url = std.sys.Env.arg(1) ?? return
+    let destino = std.sys.Env.arg(2) ?? return
+    std.sys.Stdio.write_out("${std.json.encode(copiar_pagina(url, destino))}\n") catch { _ => return }
+}
+
+// En la app
+
+/// Apunta que hay que copiar una página. Con `otra` se hace aunque ya haya una, y se vuelve a probar lo que no se pudo.
+pub fn encargar_copia(id: i64, otra: bool) needs { sql.Db } fails { sql.Error } {
+    let b = library.get(id)? ?? return
+    if !b.file.is_empty() || (!otra && !library.copies_of(id)?.is_empty()) { return }
+    let no = no_copiable(b.url)
+    if otra { let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()? }
+    let _ = sql"INSERT INTO por_copiar(id, motivo) VALUES($id, $no) ON CONFLICT(id) DO NOTHING".exec()?
+}
+
+@derive(sql.Row)
+pub struct PorCopiar { pub id: i64, pub url: str }
+
+/// La siguiente, primero lo último que se guardó. Lo que tiene `motivo` ya no se intenta: se queda apuntado para decirlo en su ficha.
+pub fn por_copiar(ahora_ms: i64) -> Option<PorCopiar> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT c.id AS id, b.url AS url FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.deleted_ms = 0 AND c.motivo = '' AND c.despues <= $ahora_ms ORDER BY c.intentos, c.id DESC LIMIT 1".query_opt<PorCopiar>()?
+}
+
+/// Cómo está la copia de un enlace que no la tiene: nada si no toca, vacío si está en camino y, si no se puede, por qué.
+pub fn copia_pendiente(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT motivo FROM por_copiar WHERE id = $id".scalar_opt<str>()? }
+
+pub fn copia_hecha(id: i64, archivo: str, r: Copiada, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    // Si dice lo mismo que ya se guardó al visitarla, no se guarda dos veces.
+    let ya = sql"SELECT body FROM bookmarks WHERE id = $id".scalar_opt<str>()? ?? ""
+    library.add_copy_of(id, ahora_ms, archivo, r.bytes, r.partida, if ya == r.texto { "" } else { r.texto.clone() })?
+    let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?
+}
+
+/// Se prueba tres veces, cada vez más espaciadas, si tiene sentido; si no, se deja dicho el motivo.
+pub fn copia_fallida(id: i64, r: Copiada, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let intentos = (sql"SELECT intentos FROM por_copiar WHERE id = $id".scalar_opt<i64>()? ?? 0) + 1
+    let motivo = if r.volver && intentos < 3 { "" } else { r.falta.clone() }
+    let _ = sql"UPDATE por_copiar SET intentos = $intentos, despues = ${ahora_ms + 3_600_000 * intentos * intentos}, motivo = $motivo WHERE id = $id".exec()?
+}
+
+/// Lo que puede ocupar lo guardado, en gigas; 0 es sin límite.
+pub const LIMITES: [i64; 5] = [1, 5, 20, 100, 0]
+priv const LIMITE_PRIMERO: i64 = 5
+pub fn limite_guardado() -> i64 needs { sql.Db } { let x = ajuste("limite_guardado") ?? ""; if x.is_empty() { LIMITE_PRIMERO } else { std.num.parse_i64(x) ?? LIMITE_PRIMERO } }
+
+/// Si aún caben `bytes` más en lo que la persona ha dicho que puede ocupar.
+pub fn cabe_guardar(bytes: i64) -> bool needs { sql.Db } {
+    let g = limite_guardado()
+    let u = library.usage() catch { _ => return true }
+    g == 0 || u.file_bytes + u.copy_bytes + bytes <= g * 1_000_000_000
+}
+
+pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let dir = carpeta_paginas(datos)
+    while true {
+        std.sys.Clock.sleep(std.time.seconds(5))
+        if (ajuste("copiar_paginas") ?? "") == "no" { continue }
+        let v = (por_copiar(ahora()) ?? .None) ?? continue
+        // Al llegar al límite no se borra nada de lo guardado: se deja de copiar, y Ajustes lo dice.
+        if !cabe_guardar(0) { std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Clock.sleep(std.time.seconds(60)); continue } }
+        let t = ahora()
+        let nombre = "${v.id}-$t"
+        let dicho = aparte(std.path.join(datos, "imagenes/copista"), ["copiar", v.url.clone(), std.path.join(dir, nombre)], true)
+        // Sin respuesta es que se ha colgado o se ha caído con esta página.
+        let r = std.json.decode<Copiada>(dicho) catch { _ => Copiada { falta: "La página no se deja copiar", volver: true } }
+        if r.sin_red { std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        if r.falta.is_empty() { copia_hecha(v.id, "$nombre.${r.tipo}", r, t) ?? () } else { copia_fallida(v.id, r, ahora()) ?? () }
+        limpiar_copias(dir, v.id)
+        let _ = canal.try_send(.Guardado(v.id))
+    }
+}
+
+/// Quita del disco las copias de un enlace que ya no están apuntadas: las que sobran de más y las que se quedaron a medias.
+priv fn limpiar_copias(dir: str, id: i64) needs { sql.Db, std.sys.Fs } {
+    let quedan: Vec<str> = [c.file.clone() for c in library.copies_of(id) catch { _ => return }]
+    for x in std.sys.Fs.list(dir) catch { _ => return } { if x.name.starts_with("$id-") && !quedan.contains(x.name) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () } }
+}
+
+/// Lanza esta misma app sin ventana para un encargo y devuelve lo que escribe. Con `despacio`, en los núcleos lentos.
+pub fn aparte(enlace: str, args: [str], despacio: bool) -> str needs { std.sys.Process } {
+    let yo = std.sys.Process.self_path() catch { _ => return "" }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", if despacio { APARTE.clone() } else { APARTE.replace("exec /usr/sbin/taskpolicy -b", "exec") }, "sh", yo, enlace.clone()] { std.sys.arg(mut cmd, a) }
+    for x in args { std.sys.arg(mut cmd, x) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let r = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    r.stdout.trim().clone()
+}

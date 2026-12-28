@@ -39,9 +39,15 @@ mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 .tools/blood/bin/blood build bloodmarq.barra.main -o "$B/Contents/MacOS/BloodmarQ Barra"
 sed -e 's#<string>es.bloodmarq.app</string>#<string>es.bloodmarq.barra</string>#' -e 's#<key>CFBundleExecutable</key><string>BloodmarQ</string>#<key>CFBundleExecutable</key><string>BloodmarQ Barra</string>#' -e 's#<key>NSHighResolutionCapable</key>#<key>LSUIElement</key><true/>\
   <key>NSHighResolutionCapable</key>#' empaquetado/Info.plist > "$B/Contents/Info.plist"
+# El menú Servicios es cosa de la app: si no, saldría dos veces.
+plutil -remove NSServices "$B/Contents/Info.plist"
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 codesign --sign - --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
+# Cómo se llama en el menú Servicios, en cada idioma.
+for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
+  mkdir -p "$A/Contents/Resources/${x%%:*}.lproj"; printf '"Guardar en BloodmarQ" = "%s";\n' "${x#*:}" > "$A/Contents/Resources/${x%%:*}.lproj/ServicesMenu.strings"
+done
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.

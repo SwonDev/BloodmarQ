@@ -1,0 +1,536 @@
+/// Convierte una página en un solo archivo HTML que se ve igual sin conexión: con sus estilos, sus imágenes y sus letras dentro, y sin nada que se
+/// ejecute ni que llame a nadie. La política de seguridad que lleva escrita obliga a cualquier navegador a respetarlo, no solo a la app.
+namespace bloodmarq
+
+/// De dónde salen las piezas de la página. En las pruebas, de una lista; de verdad, de internet y con las mismas comprobaciones que una visita.
+pub service Despensa { fn pieza(url: str, tope: u64) -> Option<Recurso>; }
+pub struct Recurso { pub tipo: str, pub url: str, pub cuerpo: Vec<u8> }
+
+/// Lo que se lleva metido en la copia y lo que aún cabe.
+pub struct Maleta { pub ocupa: u64 = 0, pub letras: u64 = 0, pub piezas: u64 = 0, pub faltan: u64 = 0, pub hasta_ms: i64 = 0, pub hechas: Map<str, str> = Map.new(), pub usa: Set<str> = Set.new() }
+
+/// Entera, una página no pasa de aquí: con más, lo que queda se deja fuera y la copia se marca como incompleta.
+priv const MAX_COPIA: u64 = 12_000_000
+/// A partir de aquí las imágenes se guardan más pequeñas, para que quepan todas en vez de unas pocas.
+priv const YA_PESA: u64 = 4_000_000
+priv const MAX_PIEZAS: u64 = 240
+priv const MAX_ESTILO: u64 = 2_500_000
+priv const MAX_LETRA: u64 = 220_000
+/// Entre todas las letras. Las que no caben se sustituyen por las del sistema, que es lo que menos se nota.
+priv const MAX_LETRAS: u64 = 800_000
+/// Una imagen más ancha no se ve mejor en una columna de texto.
+priv const ANCHO_COPIA: u64 = 1280
+priv const PESADA: u64 = 90_000
+/// Un GIF que se mueve se queda como está mientras no pese más; si no, se guarda su primera imagen.
+priv const MAX_GIF: u64 = 1_500_000
+
+const POLITICA: str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'"
+
+/// Lo que se quita con todo lo que lleva dentro.
+priv const FUERA: [str; 9] = ["script", "noscript", "iframe", "object", "applet", "template", "audio", "portal", "frameset"]
+/// Etiquetas sueltas que solo sirven para ejecutar o para llamar fuera.
+priv const SOBRAN: [str; 6] = ["base", "embed", "source", "track", "param", "frame"]
+priv const NO_SE_COPIAN: [str; 16] = ["srcset", "sizes", "loading", "integrity", "nonce", "crossorigin", "ping", "target", "action", "formaction", "srcdoc", "data-src", "data-srcset", "data-original", "data-lazy-src", "manifest"]
+
+pub fn congelar(url: str, fuente: str, fecha: str, mut m: Maleta) -> str needs { Despensa, macos.Sys, std.sys.Clock } {
+    let base = base_de(url, fuente)
+    m.usa = nombres_usados(fuente)
+    let out = std.bytes.Bytes.with_capacity(fuente.len())
+    out.push_str("<!doctype html>\n<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"$POLITICA\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"bloodmarq:url\" content=\"${html.escape_attr(url)}\"><meta name=\"bloodmarq:fecha\" content=\"$fecha\">\n")
+    let i: u64 = 0
+    // En un `picture` la buena está en los `source`, que van antes que la imagen.
+    let de_picture = ""
+    while i < fuente.len() {
+        if fuente.byte(i) != '<' { let j = fuente.find_from("<", i) ?? fuente.len(); out.push_str(fuente[i..j]); i = j; continue }
+        if coincide(fuente, i, "<!--") { i = (fuente.find_from("-->", i) ?? break) + 3; continue }
+        if i + 1 < fuente.len() && (fuente.byte(i + 1) == '!' || fuente.byte(i + 1) == '?') { i = (fuente.find_from(">", i) ?? break) + 1; continue }
+        let cierra = i + 1 < fuente.len() && fuente.byte(i + 1) == '/'
+        let k = if cierra { i + 2 } else { i + 1 }
+        // Un «<» suelto es texto.
+        if k >= fuente.len() || !es_letra(fuente.byte(k)) { out.push_str("&lt;"); i += 1; continue }
+        let fin = cierre(fuente, i) ?? break
+        let n = k
+        while n < fin && !es_blanco(fuente.byte(n)) && fuente.byte(n) != '/' { n += 1 }
+        let nombre = std.text.lower(fuente[k..n])
+        i = fin + 1
+        if cierra { if !FUERA.any({ x => x == nombre }) && !SOBRAN.any({ x => x == nombre }) { out.push_str("</$nombre>") }; continue }
+        let etiqueta = fuente[k - 1..fin]
+        if FUERA.any({ x => x == nombre }) { if fuente.byte(fin - 1) != '/' { i = saltar(fuente, i, nombre) }; continue }
+        match nombre {
+            "meta" => if std.text.lower(atributo(etiqueta, "name")) == "viewport" { out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">") }
+            "style" => {
+                let j = buscar(fuente, i, "</style") ?? fuente.len()
+                meter_estilo(mut out, fuente[i..j].clone(), atributo(etiqueta, "media"), base, mut m)
+                i = j
+            }
+            "link" => {
+                let rel = " ${std.text.lower(atributo(etiqueta, "rel"))} "
+                let hoja = rel.contains(" stylesheet ") && !rel.contains(" alternate ") || rel.contains(" preload ") && atributo(etiqueta, "as") == "style"
+                let va = vista_desde(base, atributo(etiqueta, "href"))
+                if hoja && !va.is_empty() && !m.hechas.contains("hoja $va") {
+                    m.hechas.insert("hoja $va", "")
+                    // «media=print» con un guion que luego la cambia es la forma corriente de cargarla sin esperar.
+                    let media = if atributo(etiqueta, "onload").is_empty() { atributo(etiqueta, "media") } else { "" }
+                    if traer_pieza(va, MAX_ESTILO, mut m) is .Some(x) { meter_estilo(mut out, a_texto(x.cuerpo), media, x.url, mut m) }
+                }
+            }
+            "source" => { let s = mejor_de(atributo(etiqueta, "srcset")); if s.is_empty() { s = mejor_de(atributo(etiqueta, "data-srcset")) }; if de_picture.is_empty() { de_picture = s } }
+            "img" => {
+                // Una de un punto no es una imagen: es de las que cuentan visitas.
+                if ["0", "1", "2"].any({ x => x == atributo(etiqueta, "width") || x == atributo(etiqueta, "height") }) { continue }
+                let va = fuente_de_imagen(etiqueta, de_picture, base)
+                de_picture = ""
+                copiar_etiqueta(mut out, nombre, etiqueta, ["src"], base, mut m)
+                let dentro = imagen_dentro(va, mut m, ancho_dicho(etiqueta))
+                out.push_str(if dentro.is_empty() { ">" } else { " src=\"$dentro\">" })
+            }
+            "input" => if std.text.lower(atributo(etiqueta, "type")) != "hidden" { copiar_etiqueta(mut out, nombre, etiqueta, if std.text.lower(atributo(etiqueta, "type")) == "password" { ["value"] } else { ["src"] }, base, mut m); out.push_str(">") }
+            "video" => { copiar_etiqueta(mut out, nombre, etiqueta, ["src", "autoplay", "controls"], base, mut m); out.push_str(">") }
+            _ => {
+                if SOBRAN.any({ x => x == nombre }) { continue }
+                copiar_etiqueta(mut out, nombre, etiqueta, ["src"], base, mut m)
+                out.push_str(if etiqueta.ends_with("/") { "/>" } else { ">" })
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn es_letra(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// La página puede decir que sus direcciones se miran desde otro sitio.
+priv fn base_de(url: str, fuente: str) -> str {
+    let i = buscar(fuente, 0, "<base") ?? return url.clone()
+    let b = vista_desde(url, atributo(fuente[i..cierre(fuente, i) ?? return url.clone()], "href"))
+    if b.is_empty() { url.clone() } else { b }
+}
+
+/// Una dirección escrita en la página, entera y sin «..»: así la misma imagen se pide una sola vez, se escriba como se escriba.
+pub fn vista_desde(base: str, destino: str) -> str {
+    let u = absoluta(base, destino)
+    let corte = std.num.min<u64>(u.find("?") ?? u.len(), u.find("#") ?? u.len())
+    if !u[0..corte].contains("/.") { return u }
+    let partes: Vec<str> = []
+    // Las tres primeras son el esquema, el hueco y el sitio: de ahí no se sube.
+    for x in u[0..corte].clone().split("/") { if x == ".." { if partes.len() > 3 { let _ = partes.pop() ?? "" } } else if x != "." { partes.push(x.clone()) } }
+    "${std.text.join(partes, "/")}${u[corte..u.len()]}"
+}
+
+/// Dónde acaba lo que se quita, contando los que lleve anidados.
+priv fn saltar(fuente: str, desde: u64, nombre: str) -> u64 {
+    let hondo: u64 = 1
+    let i = desde
+    // Dentro de un guion, «<script» es texto y no otra etiqueta.
+    let anida = nombre != "script"
+    while hondo > 0 {
+        let cierra = buscar(fuente, i, "</$nombre") ?? return fuente.len()
+        if anida { if buscar(fuente[0..cierra], i, "<$nombre") is .Some(a) { hondo += 1; i = a + 1; continue } }
+        hondo -= 1
+        i = (fuente.find_from(">", cierra) ?? return fuente.len()) + 1
+    }
+    i
+}
+
+/// Los atributos de una etiqueta, con el valor tal como estaba escrito.
+pub fn atributos(etiqueta: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < etiqueta.len() && !es_blanco(etiqueta.byte(i)) && !(i > 1 && etiqueta.byte(i) == '/') { i += 1 }
+    while i < etiqueta.len() {
+        while i < etiqueta.len() && (es_blanco(etiqueta.byte(i)) || etiqueta.byte(i) == '/') { i += 1 }
+        let a = i
+        while i < etiqueta.len() && !es_blanco(etiqueta.byte(i)) && etiqueta.byte(i) != '=' && etiqueta.byte(i) != '/' { i += 1 }
+        if i == a { i += 1; continue }
+        let nombre = std.text.lower(etiqueta[a..i])
+        while i < etiqueta.len() && es_blanco(etiqueta.byte(i)) { i += 1 }
+        if i >= etiqueta.len() || etiqueta.byte(i) != '=' { out.push((nombre, "")); continue }
+        i += 1
+        while i < etiqueta.len() && es_blanco(etiqueta.byte(i)) { i += 1 }
+        if i >= etiqueta.len() { break }
+        let c = etiqueta.byte(i)
+        let entre = c == '"' || c == '\''
+        if entre { i += 1 }
+        let v = i
+        while i < etiqueta.len() && (if entre { etiqueta.byte(i) != c } else { !es_blanco(etiqueta.byte(i)) }) { i += 1 }
+        out.push((nombre, etiqueta[v..i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// Un nombre de atributo que se puede volver a escribir sin que signifique otra cosa.
+priv fn nombre_limpio(n: str) -> bool { for b in std.bytes.of_str(n) { if !(es_letra(b) || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' || b == '.' || b == '@') { return false } }; true }
+
+/// Vuelve a escribir una etiqueta, sin cerrarla, con lo que se ve y sin lo que se ejecuta o llama fuera.
+priv fn copiar_etiqueta(mut out: std.bytes.Bytes, nombre: str, etiqueta: str, sin: [str], base: str, mut m: Maleta) needs { Despensa, macos.Sys, std.sys.Clock } {
+    out.push_str("<$nombre")
+    for (n, crudo) in atributos(etiqueta) {
+        if n.starts_with("on") || !nombre_limpio(n) || NO_SE_COPIAN.any({ x => x == n }) || sin.any({ x => x == n }) { continue }
+        let v = html.decode_entities_in(crudo, .Attribute).clone()
+        match n {
+            "href" | "xlink:href" => {
+                if v.starts_with("#") { poner(mut out, n, v); continue }
+                if nombre == "image" || nombre == "feimage" { let d = imagen_dentro(vista_desde(base, v), mut m); if !d.is_empty() { poner(mut out, n, d) }; continue }
+                // Un dibujo que se pide a otro archivo (`use`) no se puede enseñar sin ir a buscarlo.
+                if nombre != "a" && nombre != "area" { continue }
+                let va = if std.text.lower(v.trim()).starts_with("mailto:") { v.trim().clone() } else { vista_desde(base, v) }
+                if !va.is_empty() { poner(mut out, n, va) }
+            }
+            "style" => poner(mut out, n, estilo_dentro(v, base, mut m, 0))
+            "poster" | "background" => { let d = imagen_dentro(vista_desde(base, v), mut m); if !d.is_empty() { poner(mut out, n, d) } }
+            // Un `src` que no sea de una imagen es de algo que se carga.
+            "data" | "codebase" | "classid" | "http-equiv" => {}
+            _ => if !std.text.lower(v.trim()).starts_with("javascript:") { poner(mut out, n, v) }
+        }
+    }
+}
+
+priv fn poner(mut out: std.bytes.Bytes, n: str, v: str) { out.push_str(" $n=\"${html.escape_attr(v)}\"") }
+
+/// De una lista «a.jpg 400w, b.jpg 800w», la más grande que no pase de lo que se ve.
+pub fn mejor_de(lista: str) -> str {
+    let mejor = ""
+    let mide: f64 = 0.0
+    // Las direcciones pueden llevar comas: solo separa la que va seguida de un espacio.
+    for x in lista.replace("\n", " ").replace("\t", " ").split(", ") {
+        let p: Vec<str> = [y.clone() for y in x.trim().split(" ") if !y.is_empty()]
+        if p.is_empty() { continue }
+        let d = if p.len() > 1 { p[1].clone() } else { "1x" }
+        let n = std.num.parse_f64(d[0..d.floor_char_boundary(d.len() - 1)]) ?? 1.0
+        // El doble de densidad equivale a una de ancho desconocido: se da por buena la de 2x.
+        let ancho = if d.ends_with("x") { n * 640.0 } else { n }
+        let cabe = ancho <= ANCHO_COPIA.to_f64()
+        if mejor.is_empty() || (cabe && (ancho > mide || mide > ANCHO_COPIA.to_f64())) || (!cabe && mide > ANCHO_COPIA.to_f64() && ancho < mide) { mejor = p[0].clone(); mide = ancho }
+    }
+    if mejor.ends_with(",") { mejor[0..mejor.len() - 1].clone() } else { mejor }
+}
+
+/// Muchas páginas dejan un hueco en `src` y guardan la dirección de verdad para cuando la imagen vaya a verse.
+priv fn fuente_de_imagen(etiqueta: str, de_picture: str, base: str) -> str {
+    for lista in [atributo(etiqueta, "srcset"), atributo(etiqueta, "data-srcset")] { let x = mejor_de(lista); if !x.is_empty() && !x.starts_with("data:") { return vista_desde(base, x) } }
+    for n in ["data-src", "data-original", "data-lazy-src"] { let x = atributo(etiqueta, n); if !x.is_empty() && !x.starts_with("data:") { return vista_desde(base, x) } }
+    let src = atributo(etiqueta, "src").trim().clone()
+    if !de_picture.is_empty() && !de_picture.starts_with("data:") && (src.is_empty() || src.starts_with("data:")) { return vista_desde(base, de_picture) }
+    if src.starts_with("data:image/") { src } else { vista_desde(base, src) }
+}
+
+priv fn traer_pieza(url: str, tope: u64, mut m: Maleta) -> Option<Recurso> needs { Despensa, std.sys.Clock } {
+    if m.piezas >= MAX_PIEZAS || (m.hasta_ms > 0 && ahora() > m.hasta_ms) { m.faltan += 1; return .None }
+    m.piezas += 1
+    let x = Despensa.pieza(url, tope)
+    if x is .None { m.faltan += 1 }
+    x
+}
+
+/// La imagen metida en la propia página; vacío si no se puede o no cabe.
+priv fn imagen_dentro(url: str, mut m: Maleta, ancho: u64 = ANCHO_COPIA) -> str needs { Despensa, macos.Sys, std.sys.Clock } {
+    if url.is_empty() { return "" }
+    if url.starts_with("data:image/") { if m.ocupa + url.len() > MAX_COPIA { m.faltan += 1; return "" }; m.ocupa += url.len(); return url.clone() }
+    let cabe = if m.ocupa > YA_PESA { std.num.min<u64>(ancho, 800) } else { ancho }
+    let clave = "$cabe $url"
+    if m.hechas.lookup(clave) is .Some(d) { if m.ocupa + d.len() > MAX_COPIA { m.faltan += 1; return "" }; m.ocupa += d.len(); return d.clone() }
+    let d = ""
+    if traer_pieza(url, MAX_IMAGEN, mut m) is .Some(x) {
+        let (tipo, bytes) = aligerar(x.cuerpo, cabe)
+        // Un píxel no es una imagen: es de los que cuentan visitas.
+        if !tipo.is_empty() && bytes.len() > 60 { d = "data:$tipo;base64,${std.enc.base64_str(bytes, .Standard)}" }
+    }
+    if m.ocupa + d.len() > MAX_COPIA { m.faltan += 1; return "" }
+    m.ocupa += d.len()
+    m.hechas.insert(clave, d.clone())
+    d
+}
+
+/// El doble del ancho al que la página dice que la enseña, para que se vea nítida; si no lo dice, el de siempre.
+priv fn ancho_dicho(etiqueta: str) -> u64 {
+    let w = std.num.parse_u64(atributo(etiqueta, "width").replace("px", "")) ?? 0
+    if w == 0 { ANCHO_COPIA } else { std.num.clamp<u64>(w * 2, 64, ANCHO_COPIA) }
+}
+
+/// Todas las clases y los identificadores que lleva la página. Como en la copia nada los puede cambiar, lo que un estilo diga de otros sobra.
+priv fn nombres_usados(fuente: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in ["class", "id"] {
+        let i: u64 = 0
+        while buscar(fuente, i, "$n=") is .Some(k) {
+            i = k + n.len() + 1
+            if i >= fuente.len() { break }
+            let c = fuente.byte(i)
+            let entre = c == '"' || c == '\''
+            let a = if entre { i + 1 } else { i }
+            let b = a
+            while b < fuente.len() && (if entre { fuente.byte(b) != c } else { !es_blanco(fuente.byte(b)) && fuente.byte(b) != '>' }) { b += 1 }
+            for x in html.decode_entities_in(fuente[a..b].clone(), .Attribute).clone().replace("\n", " ").replace("\t", " ").split(" ") { if !x.is_empty() { out.insert(x.clone()) } }
+            i = b
+        }
+    }
+    out
+}
+
+/// Si algún elemento de la página puede cumplir un selector, por las clases y los identificadores que pide. Lo que va entre paréntesis, como en
+/// `:not(.x)`, no se mira: ante la duda, se queda.
+pub fn puede_cumplirse(selector: str, usa: Set<str>) -> bool {
+    let i: u64 = 0
+    let hondo: u64 = 0
+    while i < selector.len() {
+        let b = selector.byte(i)
+        i += 1
+        if b == '(' || b == '[' { hondo += 1; continue }
+        if b == ')' || b == ']' { hondo = hondo.saturating_sub(1); continue }
+        if hondo > 0 || (b != '.' && b != '#') { continue }
+        let nombre = std.bytes.Bytes.new()
+        while i < selector.len() {
+            let c = selector.byte(i)
+            if c == '\\' && i + 1 < selector.len() {
+                // «\31 0» es una letra dicha por su número: demasiado raro para jugársela.
+                if (selector.byte(i + 1) >= '0' && selector.byte(i + 1) <= '9') || (selector.byte(i + 1) >= 'a' && selector.byte(i + 1) <= 'f') { return true }
+                nombre.push_byte(selector.byte(i + 1))
+                i += 2
+                continue
+            }
+            if !(es_letra(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 128) { break }
+            nombre.push_byte(c)
+            i += 1
+        }
+        if !nombre.is_empty() && !usa.contains(nombre.to_str() ?? "") { return false }
+    }
+    true
+}
+
+/// Dónde acaba lo que empieza en `desde`: en su «;», o en la llave que cierra la que abra. Nada de lo que vaya entre comillas cuenta.
+priv fn fin_de_bloque(css: str, desde: u64) -> (u64, u64) {
+    let abre = css.len()
+    let hondo: u64 = 0
+    let comilla: u8 = 0
+    let parentesis: u64 = 0
+    let k = desde
+    while k < css.len() {
+        let b = css.byte(k)
+        if b == '\\' { k += 2; continue }
+        if comilla != 0 { if b == comilla { comilla = 0 } }
+        else if b == '"' || b == '\'' { comilla = b }
+        else if b == '(' { parentesis += 1 } else if b == ')' { parentesis = parentesis.saturating_sub(1) }
+        else if parentesis > 0 { k += 1; continue }
+        else if b == '{' { if hondo == 0 { abre = k }; hondo += 1 }
+        else if b == '}' { if hondo <= 1 { return (abre, k) }; hondo -= 1 }
+        else if b == ';' && hondo == 0 { return (k, k) }
+        k += 1
+    }
+    (abre, css.len())
+}
+
+/// Una hoja sin las reglas que no pueden aplicarse a nada de la página. En muchos sitios son nueve de cada diez.
+pub fn podar(css: str, usa: Set<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(css.len() / 4)
+    let i: u64 = 0
+    while i < css.len() {
+        if es_blanco(css.byte(i)) || css.byte(i) == '}' { i += 1; continue }
+        let (abre, fin) = fin_de_bloque(css, i)
+        // Sin llaves es una orden suelta, como `@import`.
+        if abre == fin || abre >= css.len() { out.push_str(css[i..std.num.min<u64>(fin + 1, css.len())]); i = fin + 1; continue }
+        let cabeza = css[i..abre].trim().clone()
+        let cuerpo = css[abre + 1..fin].clone()
+        i = fin + 1
+        let bajo = std.text.lower(cabeza)
+        if bajo.starts_with("@media") || bajo.starts_with("@supports") || bajo.starts_with("@layer") || bajo.starts_with("@container") {
+            let dentro = podar(cuerpo, usa)
+            // Una capa vacía también dice en qué orden van las demás.
+            if !dentro.is_empty() || bajo.starts_with("@layer") { out.push_str("$cabeza{$dentro}") }
+            continue
+        }
+        if cabeza.starts_with("@") { out.push_str("$cabeza{$cuerpo}"); continue }
+        if puede_alguno(cabeza, usa) { out.push_str("$cabeza{$cuerpo}") }
+    }
+    out.into_str_lossy()
+}
+
+/// Una lista de selectores vale si vale alguno; las comas de dentro de un paréntesis no separan.
+priv fn puede_alguno(lista: str, usa: Set<str>) -> bool {
+    let desde: u64 = 0
+    let hondo: u64 = 0
+    for k in 0..lista.len() {
+        let b = lista.byte(k)
+        if b == '(' || b == '[' { hondo += 1 } else if b == ')' || b == ']' { hondo = hondo.saturating_sub(1) }
+        else if b == ',' && hondo == 0 { if puede_cumplirse(lista[desde..k].clone(), usa) { return true }; desde = k + 1 }
+    }
+    puede_cumplirse(lista[desde..lista.len()].clone(), usa)
+}
+
+/// Un estilo sin sus comentarios: así ni estorban al podarlo ni ocupan.
+priv fn sin_comentarios(css: str) -> str {
+    if !css.contains("/*") { return css.clone() }
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let i: u64 = 0
+    while i < css.len() {
+        let k = css.find_from("/*", i) ?? css.len()
+        out.push_str(css[i..k])
+        if k == css.len() { break }
+        i = (css.find_from("*/", k + 2) ?? css.len() - 2) + 2
+    }
+    out.into_str_lossy()
+}
+
+/// Qué clase de imagen es, por cómo empieza; vacío si no es ninguna que un navegador sepa pintar.
+pub fn tipo_de_imagen(b: [u8]) -> str {
+    if b.len() < 12 { return "" }
+    if b[0] == 0xff && b[1] == 0xd8 { return "image/jpeg" }
+    if b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return "image/png" }
+    if b[0] == 'G' && b[1] == 'I' && b[2] == 'F' { return "image/gif" }
+    if b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' { return "image/webp" }
+    if b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' && b[8] == 'a' && b[9] == 'v' { return "image/avif" }
+    if b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 { return "image/x-icon" }
+    if macos.es_svg(b) { return "image/svg+xml" }
+    ""
+}
+
+/// Muchos PNG llevan canal de transparencia y no lo usan.
+priv fn se_transparenta(bytes: [u8]) -> bool needs { macos.Sys } {
+    let i = macos.leer_imagen(bytes, 96) ?? return true
+    for k in 0..i.w * i.h { if i.rgba[k * 4 + 3] < 250 { return true } }
+    false
+}
+
+/// Una foto enorme se reduce a lo que se ve. Lo que ya es ligero se queda como estaba.
+priv fn aligerar(bytes: [u8], ancho: u64) -> (str, Vec<u8>) needs { macos.Sys } {
+    let tipo = tipo_de_imagen(bytes)
+    let copia: Vec<u8> = [b for b in bytes]
+    // De una que se enseña pequeña, como la cara de quien firma, basta con mucho menos.
+    if bytes.len() < (if ancho < 400 { 15_000 } else if ancho <= 800 { PESADA / 2 } else { PESADA }) || tipo == "image/svg+xml" || (tipo == "image/gif" && bytes.len() < MAX_GIF) || tipo.is_empty() { return (tipo, copia) }
+    // En un PNG, el byte 25 dice si lleva transparencia: sobre blanco se vería mal.
+    let transparente = tipo == "image/png" && (bytes[25] == 4 || bytes[25] == 6) && se_transparenta(bytes)
+    if macos.miniatura(bytes, ancho, 6000, transparente) is .Some((menor, _, _)) { if menor.len() * 10 < bytes.len() * 9 { return (if transparente { "image/png" } else { "image/jpeg" }, menor.clone()) } }
+    (tipo, copia)
+}
+
+priv fn meter_estilo(mut out: std.bytes.Bytes, css: str, media: str, base: str, mut m: Maleta) needs { Despensa, macos.Sys, std.sys.Clock } {
+    let util = podar(sin_comentarios(css), m.usa)
+    if m.ocupa + util.len() > MAX_COPIA { m.faltan += 1; return }
+    let dentro = estilo_dentro(util, base, mut m, 0)
+    if dentro.trim().is_empty() { return }
+    m.ocupa += util.len()
+    out.push_str(if media.is_empty() { "<style>" } else { "<style media=\"${html.escape_attr(media)}\">" })
+    // Dentro de `style` no hay entidades: lo único que podría cerrarla es esto.
+    out.push_str(dentro.replace("</", "<\\/"))
+    out.push_str("</style>")
+}
+
+/// Una hoja de estilos con lo que pide metido dentro.
+pub fn estilo_dentro(css: str, base: str, mut m: Maleta, hondo: u64) -> str needs { Despensa, macos.Sys, std.sys.Clock } {
+    if !css.contains("url(") && !css.contains("URL(") && !css.contains("@import") { return css.clone() }
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let i: u64 = 0
+    while i < css.len() {
+        let b = css.byte(i)
+        if b == '@' && coincide(css, i, "@import") {
+            let fin = fin_de_regla(css, i)
+            let (va, resto) = destino_de_import(css[i + 7..fin])
+            i = std.num.min<u64>(fin + 1, css.len())
+            let url = vista_desde(base, va)
+            if hondo > 2 || url.is_empty() || m.hechas.contains("hoja $url") { continue }
+            m.hechas.insert("hoja $url", "")
+            if traer_pieza(url, MAX_ESTILO, mut m) is .Some(x) {
+                let suyo = estilo_dentro(podar(sin_comentarios(a_texto(x.cuerpo)), m.usa), x.url, mut m, hondo + 1)
+                m.ocupa += suyo.len()
+                if resto.is_empty() { out.push_str(suyo) } else { out.push_str("@media $resto {$suyo}") }
+            }
+            continue
+        }
+        if b == '@' && coincide(css, i, "@font-face") {
+            let fin = css.find_from("}", i) ?? break
+            letra_dentro(mut out, css[i..fin], base, mut m)
+            i = fin + 1
+            continue
+        }
+        if (b == 'u' || b == 'U') && coincide(css, i, "url(") {
+            let (va, fin) = destino_de_url(css, i)
+            i = fin
+            if va.starts_with("#") { out.push_str("url($va)"); continue }
+            let d = imagen_dentro(if va.starts_with("data:") { va } else { vista_desde(base, va) }, mut m)
+            out.push_str(if d.is_empty() { "url(\"data:,\")" } else { "url(\"${d.replace("\"", "%22").replace("\n", "")}\")" })
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn fin_de_regla(css: str, desde: u64) -> u64 {
+    let comilla: u8 = 0
+    let hondo: u64 = 0
+    for k in desde..css.len() {
+        let b = css.byte(k)
+        if comilla != 0 { if b == comilla { comilla = 0 } } else if b == '"' || b == '\'' { comilla = b } else if b == '(' { hondo += 1 } else if b == ')' { hondo = hondo.saturating_sub(1) } else if b == ';' && hondo == 0 { return k }
+    }
+    css.len()
+}
+
+/// Lo que pide un `@import` y para qué pantallas.
+priv fn destino_de_import(regla: str) -> (str, str) {
+    let r = regla.trim().clone()
+    if coincide(r, 0, "url(") { let (va, fin) = destino_de_url(r, 0); return (va, media_de(r[fin..r.len()])) }
+    if r.is_empty() || (r.byte(0) != '"' && r.byte(0) != '\'') { return ("", "") }
+    let fin = r.find_from(r[0..1], 1) ?? return ("", "")
+    (r[1..fin].clone(), media_de(r[fin + 1..r.len()]))
+}
+
+/// `layer(…)` y `supports(…)` no se pueden poner en un `@media`.
+priv fn media_de(resto: str) -> str { let x = resto.trim().clone(); if x.starts_with("layer") || x.starts_with("supports") || x.contains("{") || x.contains("}") { "" } else { x } }
+
+/// La dirección que empieza en `url(` y dónde acaba.
+priv fn destino_de_url(css: str, desde: u64) -> (str, u64) {
+    let i = desde + 4
+    while i < css.len() && es_blanco(css.byte(i)) { i += 1 }
+    if i >= css.len() { return ("", css.len()) }
+    let c = css.byte(i)
+    let (a, b) = if c == '"' || c == '\'' { (i + 1, css.find_from(css[i..i + 1], i + 1) ?? return ("", css.len())) } else { (i, css.find_from(")", i) ?? return ("", css.len())) }
+    (css[a..b].trim().replace("\\", "").clone(), std.num.min<u64>((css.find_from(")", b) ?? css.len() - 1) + 1, css.len()))
+}
+
+/// Una letra, con el primero de sus archivos que sirva. Las de otros alfabetos y las que no caben se quedan fuera.
+priv fn letra_dentro(mut out: std.bytes.Bytes, regla: str, base: str, mut m: Maleta) needs { Despensa, macos.Sys, std.sys.Clock } {
+    let abre = regla.find("{") ?? return
+    let propiedades: Vec<str> = []
+    let src = ""
+    let cuerpo = regla[abre + 1..regla.len()]
+    let i: u64 = 0
+    while i < cuerpo.len() {
+        let fin = fin_de_regla(cuerpo, i)
+        let p = cuerpo[i..fin].trim().clone()
+        i = fin + 1
+        let bajo = std.text.lower(p)
+        if bajo.starts_with("src") { src = p; continue }
+        // Google Fonts parte cada letra por alfabetos: basta con el latino.
+        if bajo.starts_with("unicode-range") && !(bajo.contains("u+0000") || bajo.contains("u+00-") || bajo.contains("u+0-") || bajo.contains("u+20-") || bajo.contains("u+0020")) { return }
+        if !p.is_empty() { propiedades.push(p) }
+    }
+    let va = ""
+    for forma in ["woff2", "woff", "ttf", "otf"] {
+        let k: u64 = 0
+        while buscar(src, k, "url(") is .Some(x) {
+            let (d, fin) = destino_de_url(src, x)
+            k = fin
+            let bajo = std.text.lower(d)
+            if va.is_empty() && (bajo.contains(".$forma") || bajo.starts_with("data:font/$forma") || bajo.starts_with("data:application/font-$forma")) { va = d }
+        }
+    }
+    if va.is_empty() { return }
+    let dentro = va.clone()
+    if !va.starts_with("data:") {
+        if m.letras > MAX_LETRAS { return }
+        let url = vista_desde(base, va)
+        if url.is_empty() { return }
+        if m.hechas.lookup(url) is .Some(ya) { dentro = ya.clone() } else {
+            // Que falte una letra no hace incompleta la copia: el texto se lee igual.
+            let faltaban = m.faltan
+            let x = traer_pieza(url, MAX_LETRA, mut m)
+            m.faltan = faltaban
+            dentro = if x is .Some(y) { "data:font/woff2;base64,${std.enc.base64_str(y.cuerpo, .Standard)}" } else { "" }
+            m.hechas.insert(url, dentro.clone())
+        }
+        if dentro.is_empty() { return }
+        m.letras += dentro.len()
+    }
+    m.ocupa += dentro.len()
+    out.push_str("@font-face{${std.text.join(propiedades, ";")};src:url(\"${dentro.replace("\"", "%22")}\")}")
+}

@@ -262,7 +262,7 @@ priv fn penalizado_por_atributos(attrs: [Atributo]) -> bool {
     let id = atributo(attrs, "id") ?? ""
     if token_penalizado(clase) || token_penalizado(id) { return true }
     let conjunto: str = "${clase} ${id}"
-    contiene_ci(conjunto, "comment") || contiene_ci(conjunto, "coment") || contiene_ci(conjunto, "advert") || contiene_ci(conjunto, "publicidad") || contiene_ci(conjunto, "promo") || contiene_ci(conjunto, "banner") || contiene_ci(conjunto, "sponsor") || contiene_ci(conjunto, "sidebar") || contiene_ci(conjunto, "related") || contiene_ci(conjunto, "recomend") || contiene_ci(conjunto, "infobox") || contiene_ci(conjunto, "navbox") || contiene_ci(conjunto, "hatnote") || contiene_ci(conjunto, "noprint") || contiene_ci(conjunto, "editsection") || contiene_ci(conjunto, "sitesub") || contiene_ci(conjunto, "catlinks")
+    contiene_ci(conjunto, "comment") || contiene_ci(conjunto, "coment") || contiene_ci(conjunto, "advert") || contiene_ci(conjunto, "publicidad") || contiene_ci(conjunto, "promo") || contiene_ci(conjunto, "banner") || contiene_ci(conjunto, "sponsor") || contiene_ci(conjunto, "sidebar") || contiene_ci(conjunto, "related") || contiene_ci(conjunto, "recomend") || contiene_ci(conjunto, "infobox") || contiene_ci(conjunto, "navbox") || contiene_ci(conjunto, "hatnote") || contiene_ci(conjunto, "noprint") || contiene_ci(conjunto, "editsection") || contiene_ci(conjunto, "sitesub") || contiene_ci(conjunto, "catlinks") || contiene_ci(conjunto, "authority-control") || contiene_ci(conjunto, "thumbcaption")
 }
 
 priv fn oculto(attrs: [Atributo]) -> bool {
@@ -494,7 +494,15 @@ priv fn elegir_rango(bytes: [u8]) -> (u64, u64) {
         if n.penalizado && !n.oculto && (n.tag == "article" || n.tag == "main") && n.total > 1500 && (grande == std.u64.MAX || n.total > nodos[grande].total) { grande = idx }
     }
     if grande != std.u64.MAX && nodos[grande].total.to_i64() > std.num.max<i64>(mejor_puntaje, 100) * 5 { let n = nodos[grande]; return (n.start, n.end) }
-    if mejor != std.u64.MAX { let n = nodos[mejor]; return (n.start, n.end) }
+    if mejor != std.u64.MAX {
+        let n = nodos[mejor]
+        // Si dentro de «main» hay un solo «article» y lleva casi todo lo que se lee, lo de alrededor son mandos.
+        if n.tag == "main" {
+            let dentro: Vec<u64> = [k for k in 0..nodos.len() if nodos[k].tag == "article" && !nodos[k].penalizado && !nodos[k].oculto && nodos[k].start > n.start && nodos[k].end <= n.end]
+            if dentro.len() == 1 && nodos[dentro[0]].total * 2 > n.total { return (nodos[dentro[0]].start, nodos[dentro[0]].end) }
+        }
+        return (n.start, n.end)
+    }
     for idx in 0..nodos.len() {
         let nodo = nodos[idx]
         if !nodo.penalizado && !nodo.oculto && nodo.total >= TEXTO_MINIMO {
@@ -560,6 +568,33 @@ priv fn imagen_desde(url: str, tag: Etiqueta) -> Option<Block> {
     .Some(Block.Image { url: resuelta, alt: atributo(tag.attrs, "alt") ?? "" })
 }
 
+/// Dónde acaba un «sup» que solo llama a una nota: un número entre corchetes, o que es un enlace. «x²» y «1.er» se quedan.
+priv fn tras_nota(bytes: [u8], tag: Etiqueta, limite: u64) -> Option<u64> {
+    let i = tag.next
+    let tope = std.num.min<u64>(limite, tag.next + 2000)
+    let enlace = false
+    let dentro = std.bytes.Bytes.new()
+    while i < tope {
+        if bytes[i] == '<' && abre_etiqueta(bytes, i, limite) {
+            let x = parse_etiqueta(bytes, i, limite)
+            i = x.next
+            if x.name == "a" { enlace = true }
+            if x.closing && x.name == "sup" {
+                let t = compactar(decodificar_texto(dentro.into_str_lossy()))
+                if t.is_empty() { return if enlace { .Some(i) } else { .None } }
+                if fin_de_llamada(t, 0) is .Some(f) && f == t.len() { return .Some(i) }
+                let numero = t.len() <= 3
+                for b in std.bytes.of_str(t) { if b < '0' || b > '9' { numero = false } }
+                return if enlace && (numero || t == "*" || t == "†" || t == "‡") { .Some(i) } else { .None }
+            }
+            continue
+        }
+        dentro.push_byte(bytes[i])
+        i += 1
+    }
+    .None
+}
+
 priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
     let bloques: Vec<Block> = []
     let buffer = std.bytes.Bytes.new()
@@ -571,6 +606,8 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
     let skip_count: u64 = 0
     // Dos enlaces seguidos sin nada entre medias son dos palabras, aunque la página las separe solo con estilos.
     let recien_cerrado: str = ""
+    // Se acaba de saltar la llamada a una nota: lo que venga pegado a ella es otra palabra.
+    let con_nota = false
     let i: u64 = lo
     while i < hi && bloques.len() < MAX_BLOQUES {
         if abre_etiqueta(bytes, i, hi) {
@@ -619,9 +656,14 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
                 continue
             }
             if es_void(tag.name) { continue }
+            if tag.name == "sup" && !tag.closing && skip_count == 0 {
+                if tras_nota(bytes, tag, hi) is .Some(fin) { i = fin; con_nota = cur_kind != 0; continue }
+            }
             let pen = penalizado(tag.attrs, tag.name)
             let oc = oculto(tag.attrs)
-            let sk = es_skip(tag.name) || ((pen || oc) && !pila.is_empty())
+            // El pie de una foto que no se enseña es una frase sin dueño; el de una cita o una tabla dice de quién son.
+            let pie = tag.name == "figcaption" && !bloques.is_empty() && bloques[bloques.len() - 1] is .Image { .. }
+            let sk = es_skip(tag.name) || ((pen || oc || pie) && !pila.is_empty())
             let kind: u64 = 0
             let level: u64 = 0
             let ordered: u64 = 0
@@ -665,6 +707,8 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
         if skip_count == 0 && i > desde {
             let txt = decodificar_texto(a_str(bytes[desde..i]))
             if cur_kind == 0 && !compactar(txt).is_empty() { cur_kind = 2 }
+            if con_nota && !txt.is_empty() && std.text.is_alphanumeric(std.text.decode_char(txt, 0).c) { buffer.push_byte(' ') }
+            con_nota = false
             if cur_kind != 0 { buffer.push_str(txt) }
         }
     }
@@ -694,7 +738,7 @@ pub fn extract(url: str, source: str) -> Article {
         }
         palabras += contar_palabras(txt)
     }
-    Article { title: titulo, byline: meta.autor, published_ms: datos.publicado_ms, language: meta.idioma, blocks: bloques, words: palabras }
+    tidy(Article { title: titulo, byline: meta.autor, published_ms: datos.publicado_ms, language: meta.idioma, blocks: bloques, words: palabras }, url, true)
 }
 
 priv fn tipo_por_url(url: str) -> str {
@@ -758,7 +802,8 @@ pub fn plain_text(a: Article) -> str {
             Block.Item { text, .. } => text,
             Block.Quote(t) => t,
             Block.Code(t) => t,
-            Block.Image { alt, url, .. } => if !alt.is_empty() { alt } else { url },
+            // La dirección de una foto sin texto no es algo que se lea ni se busque.
+            Block.Image { alt, .. } => alt,
         }
         if !txt.is_empty() {
             if !primero { out.push_byte('\n') }

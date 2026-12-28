@@ -1,0 +1,118 @@
+/// Lo que en la web tiene sentido y en un texto suelto estorba: las llamadas de las notas, los pies de unas fotos que aquí no están y los rótulos de cada
+/// sitio. Vale también para lo que se guardó antes de saber quitarlo.
+namespace reader
+
+/// Avisos que los lectores de una enciclopedia dejan a quien la escribe.
+priv const AVISOS: [str; 9] = ["cita requerida", "citation needed", "¿cuál?", "¿cuándo?", "¿quién?", "which?", "when?", "who?", "来源请求"]
+
+/// Dónde acaba la llamada a una nota que empieza en `i`: «[3]», «[nota 2]», «[a]»; nada si es otra cosa.
+priv fn fin_de_llamada(t: str, i: u64) -> Option<u64> {
+    if t.byte(i) != '[' { return .None }
+    let j = i + 1
+    while j < t.len() && t.byte(j) != ']' && j - i < 24 { j += 1 }
+    if j >= t.len() || t.byte(j) != ']' { return .None }
+    let dentro = t[i + 1..j].trim()
+    if AVISOS.any({ a => a == std.text.lower(dentro) }) { return .Some(j + 1) }
+    let numero = dentro.clone()
+    for delante in ["nota ", "note ", "n. ", "Nota ", "Note "] { if numero.starts_with(delante) { numero = numero[delante.len()..numero.len()].clone() } }
+    if numero.len() == 1 && numero.byte(0) >= 'a' && numero.byte(0) <= 'z' { return .Some(j + 1) }
+    if numero.is_empty() || numero.len() > 3 { return .None }
+    for b in std.bytes.of_str(numero) { if b < '0' || b > '9' { return .None } }
+    .Some(j + 1)
+}
+
+/// Un texto sin llamadas a notas. Lo que quedaba pegado a ellas se separa: «Desmodus.[3]Se» es «Desmodus. Se».
+pub fn without_notes(t: str) -> str {
+    if !t.contains("[") { return t.clone() }
+    let out = ""
+    let desde: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let fin = if t.byte(i) == '[' { fin_de_llamada(t, i) ?? 0 } else { 0 }
+        if fin == 0 { i += 1; continue }
+        out.push(t[desde..i])
+        i = fin
+        desde = fin
+        // Varias seguidas son una sola.
+        if i >= t.len() || t.byte(i) == '[' { continue }
+        let sigue = std.text.decode_char(t, i).c
+        if (out.is_empty() || out.ends_with(" ")) && t.byte(i) == ' ' { desde = i + 1 } else if !out.is_empty() && !out.ends_with(" ") && (std.text.is_alphanumeric(sigue) || sigue == '(' || sigue == 0xbf || sigue == 0xa1 || sigue == 0xab) { out.push(" ") }
+    }
+    out.push(t[desde..t.len()])
+    out.trim().clone()
+}
+
+/// Una lista de Python o un intervalo también llevan corchetes: son notas si van pegadas a lo que acompañan y hay varias distintas.
+priv fn lleva_notas(bs: [Block]) -> bool {
+    let vistas: Set<str> = Set.new()
+    for b in bs {
+        if b is .Code(_) | .Image { .. } { continue }
+        let t = texto_de(b)
+        if !t.contains("[") { continue }
+        for i in 1..t.len() { if t.byte(i) == '[' && t.byte(i - 1) != ' ' && t.byte(i - 1) != '(' { if fin_de_llamada(t, i) is .Some(f) { vistas.insert(t[i..f].clone()) } } }
+    }
+    vistas.len() >= 3
+}
+
+priv fn con_texto(b: Block, move x: str) -> Block {
+    match b { .Heading { level, .. } => .Heading { level, text: move x }, .Paragraph(_) => .Paragraph(move x), .Item { ordered, .. } => .Item { text: move x, ordered }, .Quote(_) => .Quote(move x), _ => b.clone() }
+}
+
+/// Ni una letra ni una cifra: un hueco, una viñeta suelta.
+priv fn mudo(t: str) -> bool {
+    let i: u64 = 0
+    while i < t.len() { let d = std.text.decode_char(t, i); if std.text.is_alphanumeric(d.c) { return false }; i += d.len }
+    true
+}
+
+/// «Datos: Q300981» u «Obtenido de…»: ahí acaba un artículo de Wikipedia y empieza su fichero.
+priv fn es_fichero(b: Block) -> bool {
+    let t = texto_de(b)
+    if t.starts_with("Obtenido de «") || t.starts_with("Retrieved from \"") { return true }
+    let i = t.find(": Q") ?? return false
+    if i > 24 || i + 3 >= t.len() { return false }
+    for x in std.bytes.of_str(t[i + 3..t.len()]) { if x < '0' || x > '9' { return false } }
+    true
+}
+
+/// El artículo sin restos de la web. Hacerlo dos veces da lo mismo. `fresh` es el recién sacado de su página, al que ya no se le han puesto los pies de foto.
+pub fn tidy(a: Article, url: str, fresh: bool = false) -> Article {
+    let wiki = url.contains(".wikipedia.org/") || url.contains(".wikimedia.org/")
+    let notas = wiki || lleva_notas(a.blocks)
+    let hasta = a.blocks.len()
+    if wiki { for i in 0..a.blocks.len() { if es_fichero(a.blocks[i]) { hasta = i; break } } }
+    let con_pies = wiki && !fresh && hasta < a.blocks.len()
+    let desde: u64 = 0
+    // De un repositorio se lee su presentación, no la lista de sus archivos.
+    if url.contains("://github.com/") { for i in 0..hasta { if texto_de(a.blocks[i]) == "Repository files navigation" {
+        desde = i + 1
+        while desde < hasta && !(a.blocks[desde] is .Heading { .. } | .Image { .. }) && texto_de(a.blocks[desde]).len() < 40 { desde += 1 }
+        break
+    } } }
+    let out: Vec<Block> = []
+    let tras_foto = false
+    let en_notas = false
+    for i in desde..hasta {
+        let b = a.blocks[i]
+        if b is .Image { .. } { out.push(b.clone()); tras_foto = true; continue }
+        let era_pie = tras_foto
+        tras_foto = false
+        if b is .Code(_) { out.push(b.clone()); continue }
+        let crudo = texto_de(b)
+        // Sin sus llamadas, la lista de las notas no la señala nadie. Las que se citan varias veces no llevan flecha: «1 2 Sabater».
+        en_notas = wiki && b is .Item { .. } && (en_notas || crudo.starts_with("↑"))
+        if en_notas { continue }
+        // Lo que seguía a una foto era su pie; un párrafo de verdad es más largo o anuncia una lista.
+        if con_pies && era_pie && b is .Paragraph(_) && crudo.len() < 240 && !crudo.ends_with(":") { continue }
+        let t = if notas { without_notes(crudo) } else { crudo.clone() }
+        if mudo(t) || (wiki && (t.starts_with("(Redirigido desde") || t.starts_with("(Redirected from"))) { continue }
+        // Un título sin nada debajo no lleva a ninguna parte.
+        if b is .Heading { level, .. } { while !out.is_empty() && out[out.len() - 1] is .Heading { level: de, .. } && de >= level { let _ = out.pop() ?? Block.Paragraph("") } }
+        out.push(con_texto(b, t))
+    }
+    while !out.is_empty() && out[out.len() - 1] is .Heading { .. } { let _ = out.pop() ?? Block.Paragraph("") }
+    if out.is_empty() { return a.clone() }
+    let palabras: u64 = 0
+    for b in out { palabras += contar_palabras(texto_de(b)) }
+    Article { blocks: out, words: palabras, ..a.clone() }
+}

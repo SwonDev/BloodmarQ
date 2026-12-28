@@ -1,0 +1,161 @@
+/// Por qué sale cada enlace en una búsqueda: el trozo de lo suyo que dice lo que se busca, cuando no se ve ya en su título.
+namespace library
+
+/// De dónde es: de su resumen, de la nota, de un subrayado, del texto de la página o de lo que la app sabe de él.
+@derive(Copy, Eq, Show)
+pub enum Origin { Summary, Note, Highlight, Body, Known }
+
+/// `word` es lo que coincide, entero; `before` y `after`, lo que lo rodea en una línea. `phrase` es cómo sigue tal cual en el texto, para volver a encontrarlo.
+@derive(Eq)
+pub struct Passage { pub before: str, pub word: str, pub after: str, pub origin: Origin, pub phrase: str = "" }
+
+/// Lo que se enseña antes de la palabra, para que se vea aunque el renglón sea corto.
+priv const DELANTE: u64 = 42
+priv const DETRAS: u64 = 280
+
+@derive(sql.Row)
+priv struct Trozo { pub id: i64, pub texto: str }
+
+/// Las que unen a las demás: solas no son lo que se busca.
+priv const NEXOS: [str; 34] = ["que", "del", "las", "los", "una", "uno", "unos", "unas", "con", "por", "para", "como", "sin", "sobre", "entre", "este", "esta", "son", "sus", "the", "and", "for", "with", "that", "this", "from", "are", "was", "how", "what", "into", "about", "your", "you"]
+
+/// Las palabras de una consulta, cada una con sus otras formas, de la más larga a la más corta, que suele decir menos. Con una o dos letras casi todo
+/// casa: no hay nada que explicar.
+priv fn buscadas(query: str) -> Vec<Vec<str>> {
+    let todas: Vec<Vec<str>> = [formas(t) for t in parse_query(query).palabras if !es_corto(t)]
+    let dicen: Vec<Vec<str>> = [p.clone() for p in todas if !NEXOS.any({ n => n == minusculas(p[0]) })]
+    let out = if dicen.is_empty() { todas } else { dicen }
+    out.sort_by { a, b => if a[0].len() > b[0].len() { .Less } else if a[0].len() < b[0].len() { .Greater } else { .Equal } }
+    out
+}
+
+/// Dónde sale alguna de estas formas: mejor la palabra tal cual que otra más larga que empieza igual. Dentro de una dirección no cuenta: eso no lo ha
+/// escrito nadie para que se lea.
+priv fn primera_de(t: str, formas: [str]) -> Option<(u64, u64)> {
+    let empieza: Option<(u64, u64)> = .None
+    for f in formas {
+        let desde: u64 = 0
+        while desde < t.len() {
+            let (a, b) = hallar_en(t[desde..t.len()], f) ?? break
+            let (i, j) = (desde + a, desde + b)
+            let fin = j
+            while fin < t.len() && t.byte(fin) > 32 { fin += 1 }
+            desde = fin
+            if es_de_direccion(t, i, fin) { continue }
+            if !letra_en(t, j) { return .Some((i, j)) }
+            if empieza is .None { empieza = .Some((i, j)) }
+        }
+    }
+    empieza
+}
+
+/// Si la palabra va dentro de una dirección o de un nombre de archivo larguísimo.
+priv fn es_de_direccion(t: str, i: u64, fin: u64) -> bool {
+    let k = i
+    while k > 0 && t.byte(k - 1) > 32 { k -= 1 }
+    let entera = t[k..fin]
+    entera.contains("://") || entera.contains("%2") || entera.contains("%C") || (entera.len() > 60 && (entera.contains("_") || entera.contains("/")))
+}
+
+/// El trozo de `t` que reúne más de esas palabras, y cuántas.
+priv fn mejor_trozo(t: str, palabras: [Vec<str>], origin: Origin) -> Option<(Passage, u64)> {
+    let mejor: Option<(Passage, u64)> = .None
+    let puntos: u64 = 0
+    for p in palabras {
+        let (i, j) = primera_de(t, p) ?? continue
+        let hasta = t.floor_char_boundary(std.num.min<u64>(t.len(), i + DETRAS))
+        let cerca = t[t.floor_char_boundary(i.saturating_sub(DELANTE))..hasta]
+        let n: u64 = 0
+        for q in palabras { if primera_de(cerca, q) is .Some(_) { n += 1 } }
+        if n > puntos { puntos = n; mejor = .Some((recortado(t, i, j, hasta, origin), n)) }
+        if n == palabras.len() { break }
+    }
+    mejor
+}
+
+priv fn letra_en(t: str, i: u64) -> bool { i < t.len() && std.text.is_alphanumeric(std.text.decode_char(t, i).c) && !suelto(std.text.decode_char(t, i).c) }
+
+priv fn recortado(t: str, i: u64, fin: u64, hasta: u64, origin: Origin) -> Passage {
+    // La palabra entera, aunque solo se haya escrito su principio.
+    let j = fin
+    while letra_en(t, j) { j += std.text.decode_char(t, j).len }
+    let desde = t.floor_char_boundary(i.saturating_sub(DELANTE))
+    // Se empieza donde empieza la frase, si es ahí cerca; si no, en una palabra entera.
+    let frase = desde
+    let k = desde
+    while k < i { if t.byte(k) == '\n' || (t.byte(k) == ' ' && k > 0 && (t.byte(k - 1) == '.' || t.byte(k - 1) == '?' || t.byte(k - 1) == '!')) { frase = k + 1 }; k += 1 }
+    let entera = desde == 0 || frase > desde
+    if entera { desde = frase } else { while desde < i && t.byte(desde) != ' ' { desde += std.text.decode_char(t, desde).len } }
+    let cola = std.num.max<u64>(hasta, j)
+    let renglon = j
+    while renglon < cola && t.byte(renglon) != '\n' { renglon += 1 }
+    Passage {
+        before: "${if entera { "" } else { "…" }}${en_linea(t[desde..i]).trim_start()}"
+        word: t[i..j].clone()
+        after: "${en_linea(t[j..cola]).trim_end()}${if cola < t.len() { "…" } else { "" }}"
+        origin
+        phrase: primeras(t[i..renglon].clone(), 7)
+    }
+}
+
+/// Los saltos de línea y los huecos dobles, en un solo espacio.
+priv fn en_linea(t: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let hueco = false
+    for b in std.bytes.of_str(t) { let es = b == ' ' || b == '\n' || b == '\t' || b == '\r'; if !es { out.push_byte(b) } else if !hueco { out.push_byte(' ') }; hueco = es }
+    out.into_str_lossy()
+}
+
+priv fn primeras(t: str, n: u64) -> str {
+    let ps: Vec<str> = [p.clone() for p in t.split(" ") if !p.is_empty()]
+    std.text.join([ps[k].clone() for k in 0..std.num.min<u64>(n, ps.len())], " ")
+}
+
+/// El trozo de un texto que dice lo que se busca; nada si no lo dice.
+pub fn passage_in(text: str, query: str, origin: Origin = .Body) -> Option<Passage> { if mejor_trozo(text, buscadas(query), origin) is .Some((p, _)) { .Some(p) } else { .None } }
+
+/// De estos enlaces, los que no llevan en el título todo lo que se busca, con el trozo que lo dice. Vienen como se enseñan, ya en el idioma de la persona.
+/// Se mira primero lo que se tiene delante; al texto de la página solo se va por lo que falte, y lo busca SQLite.
+pub fn passages(rows: [Bookmark], query: str) -> Map<i64, Passage> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Passage> = Map.new()
+    let todas = buscadas(query)
+    if todas.is_empty() { return out }
+    let puntos: Map<i64, u64> = Map.new()
+    let faltan: Map<i64, Vec<Vec<str>>> = Map.new()
+    for b in rows {
+        let titulo = if b.title.is_empty() { name_without_title(b.url, b.site, b.source, b.note) } else { b.title.clone() }
+        let suyas: Vec<Vec<str>> = [p.clone() for p in todas if primera_de(titulo, p) is .None]
+        if suyas.is_empty() { continue }
+        for (t, de) in [(b.description.clone(), Origin.Summary), (b.note.clone(), .Note)] { if mejor_trozo(t, suyas, de) is .Some((p, n)) { if n > (puntos.lookup(b.id) ?? 0) { puntos.insert(b.id, n); out.insert(b.id, p) } } }
+        if (puntos.lookup(b.id) ?? 0) < suyas.len() { faltan.insert(b.id, suyas) }
+    }
+    for h in sql"SELECT bookmark AS id, text || ' ' || note AS texto FROM highlights WHERE bookmark IN (${lista_ids([k for (k, _) in faltan.entries()])}) ORDER BY id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, h.id, h.texto, .Highlight) }
+    for p in todas {
+        for forma in enteras_antes(p) {
+            let quedan: Vec<i64> = [k for (k, v) in faltan.entries() if v.contains(p)]
+            if quedan.is_empty() { break }
+            // SQLite encuentra deprisa la palabra escrita igual, primero entera, y trae solo lo que la rodea.
+            for r in sql"SELECT id, substr(body, max(1, instr(lower(body), lower($forma)) - 60), 420) AS texto FROM bookmarks WHERE id IN (${lista_ids(quedan)}) AND instr(lower(body), lower($forma)) > 0".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, r.id, r.texto, .Body) }
+        }
+    }
+    // Lo que no ha salido así lleva otras tildes o está dentro de otra palabra antes que suelta: se mira entero, pero no más de unos cuantos.
+    let sin_nada: Vec<i64> = [b.id for b in rows if faltan.contains(b.id) && !out.contains(b.id)]
+    for id in sin_nada.slice(0, std.num.min<u64>(40, sin_nada.len())) {
+        for r in sql"SELECT id, body AS texto FROM bookmarks WHERE id = $id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, id, r.texto, .Body) }
+        if out.contains(id) { continue }
+        for r in sql"SELECT bookmark AS id, title || '. ' || summary || ' ' || uses AS texto FROM enrichments WHERE bookmark = $id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, id, r.texto, .Known) }
+    }
+    out
+}
+
+priv fn enteras_antes(formas: [str]) -> Vec<str> { let out: Vec<str> = ["$f " for f in formas]; for f in formas { out.push(f.clone()) }; out }
+
+/// Se queda con este trozo si dice más que el que había.
+priv fn sumar(mut out: Map<i64, Passage>, mut puntos: Map<i64, u64>, mut faltan: Map<i64, Vec<Vec<str>>>, id: i64, texto: str, de: Origin) {
+    let suyas = faltan.lookup(id) ?? return
+    let (p, n) = mejor_trozo(texto, suyas, de) ?? return
+    if n <= (puntos.lookup(id) ?? 0) { return }
+    puntos.insert(id, n)
+    out.insert(id, p)
+    if n == suyas.len() { let _ = faltan.remove(id) }
+}

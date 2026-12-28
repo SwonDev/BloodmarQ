@@ -117,6 +117,7 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     varias_colecciones()?
     zona()?
     if version < VERSION { rehacer_indice()? }
+    apuntar_titulos()?
     encoger()
 }
 
@@ -225,7 +226,42 @@ priv fn zona() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TA
 pub fn set_zone(seconds: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO zona(id, segundos) VALUES(1, $seconds) ON CONFLICT(id) DO UPDATE SET segundos = excluded.segundos".exec()? }
 
 @derive(sql.Row)
-priv struct Textos { pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str, pub media: str }
+priv struct Textos { pub url: str, pub source: str, pub own_title: i64, pub file: str, pub titulos: str, pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str, pub media: str }
+
+/// El título con que se le encuentra es el que se ve: el suyo y, si no lo ha escrito nadie, también el que le ha puesto la app en cada idioma; sin
+/// ninguno, el que sale de su dirección.
+priv fn titulo_indexado(t: Textos) -> str {
+    let suyo = if t.title.is_empty() { name_without_title(t.url, t.site, t.source, t.note) } else { t.title.clone() }
+    if t.own_title == 0 && t.file.is_empty() && !t.titulos.is_empty() { "$suyo\n${t.titulos}" } else { suyo }
+}
+
+/// Los enlaces que se indexaron cuando el título que se ve no contaba. Se apuntan una sola vez y los rehace `reindex_some` poco a poco: abrir la app no
+/// espera por ellos. Primero los que no tienen título, que son los que no se encontraban.
+priv fn apuntar_titulos() needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT name FROM sqlite_master WHERE name = 'por_indexar'".query_opt<Nombre>()? is .Some(_) { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Otro proceso puede haberlo hecho mientras se esperaba el turno.
+        if tx.query_opt<Nombre>(sql"SELECT name FROM sqlite_master WHERE name = 'por_indexar'")? is .Some(_) { return }
+        let _ = tx.exec(sql"CREATE TABLE por_indexar(puesto INTEGER PRIMARY KEY, id INTEGER NOT NULL)")?
+        let _ = tx.exec(sql"INSERT INTO por_indexar(id) SELECT id FROM bookmarks WHERE title = '' OR (own_title = 0 AND file = '' AND id IN (SELECT bookmark FROM enrichments WHERE title <> '')) ORDER BY title <> '', id DESC")?
+    })?
+}
+
+@derive(sql.Row, Copy)
+priv struct Pendiente { pub puesto: i64, pub id: i64 }
+
+/// Rehace la fila del índice de unos cuantos de los apuntados. Dice si quedan más.
+pub fn reindex_some(howmany: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT puesto, id FROM por_indexar LIMIT 1".query_opt<Pendiente>()? is .None { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let unos = tx.query_as<Pendiente>(sql"SELECT puesto, id FROM por_indexar ORDER BY puesto LIMIT $howmany")?
+        for p in unos {
+            if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = ${p.id}")? is .Some(_) { reindexar(mut tx, p.id)? }
+            let _ = tx.exec(sql"DELETE FROM por_indexar WHERE puesto = ${p.puesto}")?
+        }
+        unos.len().to_i64() == howmany
+    })?
+}
 
 /// Rehace la fila del índice de un enlace a partir de lo que hay guardado.
 priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
@@ -234,11 +270,11 @@ priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
 }
 
 priv fn indexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
-    let t = tx.query_opt<Textos>(sql"SELECT title, description, site, note, body || coalesce((SELECT char(10) || group_concat(text, ' ') FROM transcript_lines l WHERE l.bookmark = bookmarks.id), '') AS body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas, coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = bookmarks.id), '') AS media FROM bookmarks WHERE id = $id")? ?? return
+    let t = tx.query_opt<Textos>(sql"SELECT url, source, own_title, file, coalesce((SELECT group_concat(e.title, char(10)) FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS titulos, title, description, site, note, body || coalesce((SELECT char(10) || group_concat(text, ' ') FROM transcript_lines l WHERE l.bookmark = bookmarks.id), '') AS body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas, coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = bookmarks.id), '') AS media FROM bookmarks WHERE id = $id")? ?? return
     let subrayados: Vec<str> = []
     for h in tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark = $id ORDER BY id")? {
         subrayados.push("${h.text} ${h.note}".clone())
     }
-    let v: Vec<str> = [separar(x) for x in [t.title.clone(), "${t.description}${t.fichas}", t.site.clone(), t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), "${t.body} ${t.media}", std.text.join(subrayados, " ")]]
+    let v: Vec<str> = [separar(x) for x in [titulo_indexado(t), "${t.description}${t.fichas}", t.site.clone(), t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), "${t.body} ${t.media}", std.text.join(subrayados, " ")]]
     let _ = tx.exec(sql"INSERT INTO bookmarks_fts(rowid, title, description, site, note, tags, body, highlights, starts) VALUES($id, ${v[0]}, ${v[1]}, ${v[2]}, ${v[3]}, ${v[4]}, ${v[5]}, ${v[6]}, ${comienzos(v)})")?
 }

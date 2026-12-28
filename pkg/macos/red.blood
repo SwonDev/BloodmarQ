@@ -22,6 +22,8 @@ priv const NAVEGADOR: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) App
 
 priv fn clave_datos() -> Selector needs { Sys } { Sys.selector(c"bloodmarqDatos") }
 priv fn clave_medidas() -> Selector needs { Sys } { Sys.selector(c"bloodmarqMedidas") }
+priv fn clave_sesion() -> Selector needs { Sys } { Sys.selector(c"bloodmarqSesion") }
+priv fn clave_hora() -> Selector needs { Sys } { Sys.selector(c"bloodmarqHora") }
 priv fn clave_fin() -> Selector needs { Sys } { Sys.selector(c"bloodmarqFin") }
 
 priv fn clase_delegado() -> Clase needs { Sys } {
@@ -65,32 +67,54 @@ priv extern service Bloque { @indirect fn llamar(codigo: u64, bloque: u64, petic
     }
 }
 
+/// Lo que se usa una sesión antes de cambiarla por otra. Más tiempo no conviene: si un sitio deja muda una conexión, todo lo que se le pida después
+/// entra por ella y espera su plazo entero.
+priv const VIDA_SESION: i64 = 2000
+
+/// Prepara una petición. macOS tarda medio minuto largo en soltar cada sesión, con sus conexiones y su propia base de datos, y con una por petición
+/// se juntaban cientos: las que se hacen a la vez comparten una, que cuelga de la clase del delegado. Todo va bajo el mismo cerrojo, porque pedir algo a
+/// una sesión ya despedida cierra la app.
+priv fn tarea_nueva(peticion: Obj, delegado: Obj) -> Obj needs { Sys } {
+    let duena = Obj { raw: clase_delegado().raw }
+    let _ = Sys.entrar(duena)
+    defer { let _ = Sys.salir(duena) }
+    let hora = (Sys.reloj() * 1000.0).to_i64()
+    let actual = Sys.asociado(duena, clave_sesion())
+    let vale = if Sys.asociado(duena, clave_hora()) is .Some(h) { hora - Sys.numero_valor(h) < VIDA_SESION } else { false }
+    let s = if vale && actual is .Some(x) { x } else {
+        if actual is .Some(x) { Sys.sesion_despedir(x) }
+        let config = Sys.config_efimera(Sys.config_clase())
+        Sys.config_envia_cookies(config, false)
+        Sys.config_acepta_cookies(config, 1)
+        Sys.config_cache(config, .None)
+        let nueva = Sys.sesion(Sys.sesion_clase(), config, .None, .None)
+        Sys.asociar(duena, clave_sesion(), .Some(nueva), RETENER)
+        Sys.asociar(duena, clave_hora(), .Some(Sys.numero(Sys.numero_clase(), hora)), RETENER)
+        nueva
+    }
+    let tarea = Sys.sesion_tarea(s, peticion)
+    // La tarea retiene a su delegado hasta que acaba.
+    Sys.tarea_delegado(tarea, delegado)
+    tarea
+}
+
 /// Con `solo_web`, de lo que no es una página se trae qué es y no su contenido. `trozo` pide solo esos bytes («0-99»): es para lo que pesa, y no se
 /// trae por una conexión de pago ni con los datos reducidos.
 pub fn obtener(url: str, max_bytes: u64, plazo_ms: u64, solo_web: bool = false, trozo: str = "") -> Respuesta needs { Sys, std.sys.Clock } fails { ErrorRed } {
     let r = Sys.reserva_abrir()
     defer Reserva.cerrar(move r)
     let u = Sys.url(Sys.url_clase(), texto(url) ?? fail .Direccion) ?? fail .Direccion
-    let config = Sys.config_efimera(Sys.config_clase())
-    Sys.config_envia_cookies(config, false)
-    Sys.config_acepta_cookies(config, 1)
-    Sys.config_cache(config, .None)
-    let segundos = plazo_ms.to_f64() / 1000.0
-    Sys.config_plazo(config, segundos)
-    Sys.config_silencio(config, segundos)
-    if !trozo.is_empty() { Sys.config_de_pago(config, false); Sys.config_reducida(config, false) }
     let delegado = Sys.autorelease(Sys.nuevo(clase_delegado()))
     let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
     Sys.asociar(delegado, clave_datos(), .Some(datos), RETENER)
-    let sesion = Sys.sesion(Sys.sesion_clase(), config, delegado, .None)
-    // La sesión retiene al delegado hasta que se invalida.
-    defer Sys.sesion_cerrar(sesion)
     let peticion = Sys.peticion(Sys.peticion_clase(), u)
+    Sys.peticion_plazo(peticion, plazo_ms.to_f64() / 1000.0)
+    if !trozo.is_empty() { Sys.peticion_de_pago(peticion, false); Sys.peticion_reducida(peticion, false) }
     for (nombre, valor) in [("User-Agent", NAVEGADOR), ("Accept-Language", "es-ES,es;q=0.9,en;q=0.7"), ("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")] {
         Sys.peticion_cabecera(peticion, texto(valor) ?? fail .Direccion, texto(nombre) ?? fail .Direccion)
     }
     if !trozo.is_empty() { Sys.peticion_cabecera(peticion, texto("bytes=$trozo") ?? fail .Direccion, texto("Range") ?? fail .Direccion) }
-    let tarea = Sys.sesion_tarea(sesion, peticion)
+    let tarea = tarea_nueva(peticion, delegado)
     Sys.tarea_empezar(tarea)
     let esperado: u64 = 0
     let fin: Option<Obj> = .None

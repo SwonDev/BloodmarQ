@@ -11,4 +11,4 @@ BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, si
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
 
-La música del vídeo es *Cyberpunk City*, de Alejandro Magaña, y los efectos son grabaciones de [Mixkit](https://mixkit.co/license/).
+La música del vídeo es *Cyberpunk City*, de Alejandro Magaña ([Mixkit](https://mixkit.co/license/)); los efectos se crearon para él.

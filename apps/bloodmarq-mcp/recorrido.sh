@@ -78,14 +78,14 @@ herramientas = lista["result"]["tools"]
 nombres = {herramienta["name"] for herramienta in herramientas}
 esperados = {
     "search_bookmarks", "get_bookmark", "read_bookmark", "create_bookmark", "update_bookmark",
-    "move_bookmarks", "tag_bookmarks", "favorite_bookmarks", "trash_bookmarks",
+    "move_bookmarks", "add_to_collection", "remove_from_collection", "tag_bookmarks", "favorite_bookmarks", "trash_bookmarks",
     "restore_bookmarks", "list_collections", "create_collection", "rename_collection",
     "move_collection", "merge_collections", "delete_collection", "list_tags",
     "rename_tag", "merge_tags", "delete_tag", "list_highlights", "add_highlight",
     "delete_highlight", "library_summary",
 }
 assert nombres == esperados, nombres ^ esperados
-assert len(herramientas) == 24
+assert len(herramientas) == 26
 por_nombre = {herramienta["name"]: herramienta for herramienta in herramientas}
 assert por_nombre["search_bookmarks"]["annotations"]["readOnlyHint"] is True
 assert por_nombre["delete_collection"]["annotations"]["destructiveHint"] is True
@@ -130,5 +130,5 @@ proceso.stdin.close()
 assert proceso.wait(timeout=10) == 0
 errores = proceso.stderr.read()
 assert errores == "", errores
-print(f"recorrido: OK; 24 herramientas; datos={os.environ['BLOODMARQ_DATOS']}")
+print(f"recorrido: OK; 26 herramientas; datos={os.environ['BLOODMARQ_DATOS']}")
 PY

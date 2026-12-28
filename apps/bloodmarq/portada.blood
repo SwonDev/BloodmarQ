@@ -1,0 +1,217 @@
+/// La portada que elige la persona: una de las imágenes de la página, una suya o ninguna. Va en su propio archivo, aparte de la que encuentra la app, así que
+/// ni una visita nueva ni una foto de la página la pisan, y deshacer es volver a decir cuál vale.
+namespace bloodmarq
+
+/// Una imagen entre las que elegir, ya reducida, en la carpeta de paso. `url` es de dónde salió y `borron`, cómo es a grandes rasgos: la misma foto a otro
+/// tamaño no se ofrece dos veces.
+pub struct Opcion_portada { pub archivo: str, pub url: str, pub borron: Vec<u8> = [] }
+
+/// Lo que se está eligiendo: para qué enlace, lo que ha ido llegando y si aún se busca.
+pub struct Eleccion { pub de: i64 = 0, pub hay: Vec<Opcion_portada> = [], pub vistos: Vec<Vec<u8>> = [], pub buscando: bool = false }
+
+/// De dónde sale una portada propia.
+pub enum Origen_portada { Ruta(str), Direccion(str) }
+
+const NINGUNA: str = "no"
+/// Más no ayudan a elegir y tardan en llegar.
+priv const MAX_OPCIONES: u64 = 12
+const EN_FILA: u64 = 3
+priv const ALTO_OPCION_PORTADA: f32 = 66.0
+
+/// `own_cover` es «12-1700000000000-960x540.jpg» o, si salió de una dirección, «12-….jpg|https://…».
+pub fn archivo_elegido(suya: str) -> str { if suya == NINGUNA { "" } else { suya[0..suya.find("|") ?? suya.len()].clone() } }
+pub fn direccion_elegida(suya: str) -> str { let i = suya.find("|") ?? return ""; suya[i + 1..suya.len()].clone() }
+
+/// Lo que mide, dicho en su nombre: así no hay que abrirla para guardarle el sitio. Con «no», cero.
+pub fn medida_elegida(suya: str) -> (i64, i64) {
+    let a = archivo_elegido(suya)
+    let fin = a.find(".") ?? return (0, 0)
+    let partes = a[0..fin].clone().split("-")
+    if partes.len() != 3 { return (0, 0) }
+    let x = partes[2].find("x") ?? return (0, 0)
+    (std.num.parse_i64(partes[2][0..x]) ?? 0, std.num.parse_i64(partes[2][x + 1..partes[2].len()]) ?? 0)
+}
+
+pub fn carpeta_portadas(datos: str) -> str { std.path.join(datos, "portadas") }
+priv fn carpeta_opciones(imagenes: str) -> str { std.path.join(imagenes, "opciones") }
+
+/// El archivo que hay que enseñar de un enlace: el elegido o el que encontró la app.
+fn ruta_portada(datos: str, imagenes: str, b: library.Bookmark) -> str { let a = archivo_elegido(b.own_cover); if a.is_empty() { archivo_portada(imagenes, b.id) } else { std.path.join(carpeta_portadas(datos), a) } }
+
+pub fn clave_opcion(o: Opcion_portada) -> str { "o${o.archivo}" }
+/// La que encontró la app, para poder volver a ella cuando se ha elegido otra.
+pub fn clave_hallada(id: i64) -> str { "e$id" }
+
+/// La portada de un enlace si está en la gráfica y no se ha pedido que no lleve.
+fn Estado.portada(s: Estado, id: i64, grande: bool) -> Option<Lamina> { if s.sin_portada.contains(id) { .None } else { s.lamina(clave_portada(id, grande)) } }
+
+/// Las imágenes que hacen falta mientras se elige.
+fn encargos_de_eleccion(s: Estado, dir: str) -> Vec<Encargo> {
+    if s.eleccion.de == 0 || s.eleccion.de != s.elegido { return [] }
+    let out: Vec<Encargo> = [Encargo { clave: clave_opcion(o), ruta: std.path.join(carpeta_opciones(dir), o.archivo), lado: 288 } for o in s.eleccion.hay]
+    out.push(Encargo { clave: clave_hallada(s.eleccion.de), ruta: archivo_portada(dir, s.eleccion.de), lado: 288 })
+    out
+}
+
+/// Junta las imágenes de la página y las va dejando a la vista según llegan. Cuatro a la vez: casi todo el tiempo es esperar a la red.
+pub fn buscar_portadas(imagenes: str, id: i64, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs, std.tasks.Tasks } {
+    let dir = carpeta_opciones(imagenes)
+    std.sys.Fs.remove_tree(dir) ?? ()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    if (library.get(id) ?? .None) is .Some(b) && b.file.is_empty() && !es_reservado(b.url) {
+        let urls: Vec<str> = []
+        if (leer_publicacion(id) ?? .None) is .Some(p) { for u in p.imagenes() { if !es_cara(u) && !urls.contains(u) { urls.push(u.clone()) } } }
+        let pagina = if es_tuit(b.url) { Pagina { url: b.url.clone(), portada: b.cover.clone() } } else { visitar(b.url) catch { _ => Pagina { url: b.url.clone(), portada: b.cover.clone() } } }
+        for u in candidatas(b.url, pagina) { if !urls.contains(u) { urls.push(u.clone()) } }
+        if !pagina.fuente.is_empty() { for x in reader.extract(pagina.url, pagina.fuente).blocks { if x is .Image { url, .. } { if !urls.contains(url) { urls.push(url.clone()) } } } }
+        let elegida = direccion_elegida(b.own_cover)
+        if !elegida.is_empty() && !urls.contains(elegida) { urls.push(elegida) }
+        urls.truncate(std.num.min<u64>(urls.len(), MAX_OPCIONES * 2))
+        let marca = ahora()
+        // La que ya encontró la app se enseña aparte: solo se apunta cómo es.
+        let _ = canal.try_send(.Haz([.HayOpcion(id, Opcion_portada { archivo: "", url: "", borron: borron_de(std.sys.Fs.read(archivo_portada(imagenes, id)) ?? []) })]))
+        scope {
+            let a = fork { traer_opciones(dir, id, marca, urls, 0, canal) }
+            let c = fork { traer_opciones(dir, id, marca, urls, 1, canal) }
+            let d = fork { traer_opciones(dir, id, marca, urls, 2, canal) }
+            traer_opciones(dir, id, marca, urls, 3, canal)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move c)
+            std.tasks.Task.join_ok(move d)
+        }
+    }
+    let _ = canal.try_send(.Haz([.OpcionesListas(id)]))
+    macos.despertar()
+}
+
+/// La imagen reducida a ocho por ocho, en grises.
+priv fn borron_de(jpeg: [u8]) -> Vec<u8> needs { macos.Sys } {
+    let i = macos.leer_imagen(jpeg, 48) ?? return []
+    let c = difuminar(i.rgba, i.w, i.h)
+    [((c[k * 4].to_u64() * 3 + c[k * 4 + 1].to_u64() * 6 + c[k * 4 + 2].to_u64()) / 10).to_u8() for k in 0..c.len() / 4]
+}
+
+pub fn se_parecen(a: [u8], b: [u8]) -> bool {
+    if a.is_empty() || a.len() != b.len() { return false }
+    let suma: u64 = 0
+    for k in 0..a.len() { suma += if a[k] > b[k] { (a[k] - b[k]).to_u64() } else { (b[k] - a[k]).to_u64() } }
+    suma < a.len() * 5
+}
+
+/// Añade una que ha llegado, si es distinta de las que hay. La que ya está puesta se enseña siempre.
+fn Eleccion.sumar(mut e: Eleccion, o: Opcion_portada, puesta: str) {
+    let repetida = e.vistos.any({ x => se_parecen(x, o.borron) })
+    e.vistos.push(o.borron.clone())
+    if o.archivo.is_empty() || (o.url != puesta && (repetida || e.hay.len() >= MAX_OPCIONES)) { return }
+    e.hay.push(o.clone())
+    e.hay.sort_by { a, b => a.archivo.cmp(b.archivo) }
+}
+
+priv fn traer_opciones(dir: str, id: i64, marca: i64, urls: [str], turno: u64, canal: std.sync.Channel<Resultado>) needs { std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    for k in 0..urls.len() {
+        if k % 4 != turno { continue }
+        let (_, r) = traer(urls[k], MAX_IMAGEN, 8_000) catch { _ => continue }
+        let (jpeg, w, h) = macos.miniatura(r.cuerpo, 960, 1600, false) ?? continue
+        // Los iconos y los adornos de la página no son portada de nadie.
+        if w < 160 || h < 90 { continue }
+        let archivo = "$id-${marca + k.to_i64()}-${w}x$h.jpg"
+        std.sys.Fs.write(std.path.join(dir, archivo), jpeg) catch { _ => continue }
+        let _ = canal.try_send(.Haz([.HayOpcion(id, Opcion_portada { archivo, url: urls[k].clone(), borron: borron_de(jpeg) })]))
+        macos.despertar()
+    }
+}
+
+/// Guarda la que se ha elegido entre las opciones y devuelve cómo se apunta.
+pub fn quedarse_opcion(datos: str, imagenes: str, o: Opcion_portada) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(carpeta_portadas(datos)) catch { _ => return .None }
+    let bytes = std.sys.Fs.read(std.path.join(carpeta_opciones(imagenes), o.archivo)) catch { _ => return .None }
+    std.sys.Fs.write(std.path.join(carpeta_portadas(datos), o.archivo), bytes) catch { _ => return .None }
+    .Some("${o.archivo}|${o.url}")
+}
+
+/// Hace portada de un archivo de la persona o de una imagen que ha soltado desde una web.
+pub fn poner_propia(datos: str, id: i64, de: Origen_portada, canal: std.sync.Channel<Resultado>) needs { std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let bytes: Vec<u8> = match de {
+        .Ruta(r) => if (std.sys.Fs.stat(r) catch { _ => { let _ = canal.try_send(.Nota("No se ha podido leer ese archivo")); return } }).len > 60_000_000 { [] } else { std.sys.Fs.read(r) ?? [] }
+        .Direccion(u) => if (try traer(u, MAX_IMAGEN)) is .Ok((_, r)) { [b for b in r.cuerpo] } else { [] }
+    }
+    let hecha = macos.miniatura(bytes, 960, 1600, false)
+    let .Some((jpeg, w, h)) = hecha else { let _ = canal.try_send(.Haz([.NoEsImagen])); macos.despertar(); return }
+    let archivo = "$id-${ahora()}-${w}x$h.jpg"
+    let bien = try { std.sys.Fs.make_dir_all(carpeta_portadas(datos))?; std.sys.Fs.write(std.path.join(carpeta_portadas(datos), archivo), jpeg)? }
+    let suya = if de is .Direccion(u) { "$archivo|$u" } else { archivo }
+    let _ = canal.try_send(if bien is .Ok(_) { .Haz([.PortadaSuya(id, suya)]) } else { .Nota("No se ha podido guardar la portada") })
+    macos.despertar()
+}
+
+/// Si lo que se trae de otra app está sobre la ficha para ser su portada: sobre la que hay o, mientras se elige, en cualquier punto del panel.
+fn sobre_portada(s: Estado, x: f32, y: f32) -> bool {
+    if s.lateral != .Ficha || s.elegido == 0 || x < 0.0 { return false }
+    let panel = if s.estrecha() { s.ancho - s.nav - 10.0 } else { ANCHO_LATERAL }
+    if x < s.ancho - 10.0 - panel { return false }
+    if s.eleccion.de == s.elegido { return true }
+    let l = s.mejor_lamina(s.elegido) ?? return false
+    let r = portada_en_ficha(s, s.elegido, l)
+    x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+/// Lo que se suelta ahí, si puede ser una imagen.
+fn de_portada(cosas: [Cosa]) -> Option<Origen_portada> {
+    if cosas.len() != 1 { return .None }
+    match cosas[0] {
+        .Archivo(r) => .Some(.Ruta(r.clone()))
+        .Enlace { url, .. } => .Some(.Direccion(url.clone()))
+        .Texto(t) => { let us = solo_direcciones(t); if us.len() == 1 { .Some(.Direccion(us[0].clone())) } else { .None } }
+    }
+}
+
+/// Las opciones, bajo la portada. Llegan de una en una y cada una se pone de portada al pulsarla.
+fn ver_eleccion(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, util: f32, mut v: ui.View<Msg>) {
+    if s.eleccion.de != b.id { return }
+    let suelta = if s.traen is .Some(r) { sobre_portada(s, r.x, r.y) } else { false }
+    v.col("eleccion", ui.Box { w: .Fixed { pt: util }, gap: 8.0, style: v.style(ui.Style { fade_enter: true, enter_dy: 6.0 }) }) { mut v =>
+        v.row("epigrafe", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+            v.text_box("texto", di(t, if suelta { "Suéltala y será la portada" } else if s.eleccion.buscando { "Buscando imágenes en la página…" } else { "Elige la portada o suelta aquí una imagen" }), .Fill, .Fixed { pt: 16.0 }, v.style(t.texto(12.0, ui.FACE_SEMIBOLD, if suelta { t.acento_texto } else { t.suave })))
+            v.describe_live_polite()
+        }
+        let w = ((util - 8.0 * (EN_FILA - 1).to_f32()) / EN_FILA.to_f32()).floor()
+        let hallada = (s.halladas.lookup(b.id) ?? (0, 0)).0 > 0
+        let suya = archivo_elegido(b.own_cover)
+        let propia = !suya.is_empty() && direccion_elegida(b.own_cover).is_empty()
+        // Primero lo que siempre está, para que nada se mueva al ir llegando las de la página.
+        let n = 1 + (if propia { 1 } else { 0 }) + s.eleccion.hay.len() + 2
+        for f in 0..(n + EN_FILA - 1) / EN_FILA {
+            v.row_ix(f, ui.Box { gap: 8.0 }) { mut v =>
+                for k in f * EN_FILA..std.num.min<u64>(n, (f + 1) * EN_FILA) {
+                    let i = k
+                    if i == 0 { ver_opcion_portada(s, mut v, t, p, "hallada", w, if hallada { s.lamina(clave_hallada(b.id)) } else { .None }, .Varita, di(t, "Automática"), b.own_cover.is_empty(), .PortadaSuya(b.id, "")); continue }
+                    i -= 1
+                    if i == 0 { ver_opcion_portada(s, mut v, t, p, "ninguna", w, .None, .Cerrar, di(t, "Ninguna"), b.own_cover == NINGUNA, .PortadaSuya(b.id, NINGUNA.clone())); continue }
+                    if i == 1 { ver_opcion_portada(s, mut v, t, p, "archivo", w, .None, .Archivo, di(t, "Un archivo…"), false, .Pedir(.Portada)); continue }
+                    i -= 2
+                    if propia { if i == 0 { ver_opcion_portada(s, mut v, t, p, "propia", w, s.portada(b.id, true), .Foto, di(t, "La tuya"), true, .Nada); continue }; i -= 1 }
+                    let o = s.eleccion.hay[i]
+                    ver_opcion_portada(s, mut v, t, p, o.archivo, w, s.lamina(clave_opcion(o)), .Foto, di(t, "Imagen ${i + 1} de la página"), !suya.is_empty() && direccion_elegida(b.own_cover) == o.url, .PonerOpcion(i))
+                }
+            }
+        }
+    }
+}
+
+/// Una opción: su imagen o, si no la tiene, lo que es.
+priv fn ver_opcion_portada(s: Estado, mut v: ui.View<Msg>, t: Tema, p: Pulso, clave: str, w: f32, l: Option<Lamina>, i: Icono, nombre: str, puesta: bool, move msg: Msg) {
+    v.stack(clave, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ALTO_OPCION_PORTADA }, style: v.style(t.foco(ui.Style { radius: 10.0, squircle: true, clip_children: true, bg: .Some(t.elevada), hover_bg: .Some(t.velo(0.12)), border_w: if puesta { 2.5 } else { 1.0 }, border: .Some(if puesta { t.sangre_fina } else { t.velo(0.12) }), hover_border: .Some(if puesta { t.sangre_fina } else { t.velo(0.3) }) })) }) { mut v =>
+        let vivo = v.spring("vivo", if encima(mut v) { 1.0 } else { 0.0 }, motion.POP)
+        if l is .Some(x) { imagen(s, mut v, t, "imagen", x, w, ALTO_OPCION_PORTADA, 9.0) }
+        else {
+            v.col("dice", ui.Box { h: .Fixed { pt: ALTO_OPCION_PORTADA }, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
+                icono(mut v, p, "icono", i, 21.0 + 2.0 * vivo, ui.clamp01(vivo) * 0.7, 1.0)
+                v.text("nombre", nombre, v.style(t.texto(11.5, ui.FACE_MEDIUM, t.media)))
+            }
+        }
+        if puesta { v.row("marca", ui.Box { justify: .End, pad: ui.Insets.all(5.0) }) { mut v => v.row("disco", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(0x140a0b).with_alpha(0.78)), radius: 10.0 }) }) { mut v => icono(mut v, p, "visto", .Visto, 13.0, 0.0, 1.0, true) } } }
+    }
+    v.on_click(move msg)
+    nombrar_elegido(mut v, t.idioma, nombre, puesta)
+    con_rotulo(mut v, s, nombre)
+}

@@ -7,7 +7,7 @@ priv struct Nombre { pub name: str }
 @derive(sql.Row, Copy)
 priv struct Id { pub id: i64 }
 
-priv const COLUMNAS: str = "id, url, title, description, site, cover, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms, kind, file, position, reminder_ms, health, archive, published_ms, own_title"
+priv const COLUMNAS: str = "id, url, title, description, site, cover, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms, kind, file, position, reminder_ms, health, archive, published_ms, own_title, own_cover"
 
 /// Sin «#» delante, recortadas, en minúsculas y sin repetir.
 pub fn normalize_tags(tags: [str]) -> Vec<str> {
@@ -101,6 +101,9 @@ pub fn edit(id: i64, url: str, title: str, description: str, cover: str, now_ms:
     })?
 }
 
+/// La portada que ha elegido la persona, como se explica en `Bookmark.own_cover`; vacío vuelve a la que encuentre la app.
+pub fn set_own_cover(id: i64, cover: str, now_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET own_cover = $cover, updated_ms = $now_ms WHERE id = $id".exec()? }
+
 /// De quién es el título, cuando se ha podido comparar con el de la página.
 pub fn set_own_title(id: i64, own: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET own_title = $own WHERE id = $id".exec()? }
 
@@ -125,33 +128,52 @@ pub fn mark_reminded(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql
 /// Orden manual: coloca `id` delante de `before`; con 0, al final. Lo que aún no se ha ordenado tiene posición 0 y va delante.
 pub fn reorder(id: i64, before: i64) needs { sql.Db } fails { sql.Error } { reorder_many([id], before)? }
 
-/// Coloca varios seguidos, en el orden en que vienen, delante de `before`.
-pub fn reorder_many(ids: [i64], before: i64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () { recolocar(mut tx, ids, before)? })?
+/// Coloca varios seguidos, en el orden en que vienen, delante de `before`. Un enlace que está en varias colecciones tiene un puesto en cada una: `scope` es la
+/// lista en que se colocan, con las que contiene.
+pub fn reorder_many(ids: [i64], before: i64, scope: Scope = .All) needs { sql.Db } fails { sql.Error } {
+    let dentro: Vec<i64> = if scope is .Collection(c) { let l = descendientes(c)?; l.push(c); l } else { [] }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let otras: Map<i64, Plaza> = Map.new()
+        // El que tiene aquí su colección principal usa ese puesto; el que está de más, el suyo de esta lista.
+        for p in tx.query_as<Plaza>(sql"SELECT o.bookmark AS id, o.collection AS en, min(o.position) AS position FROM bookmark_collections o JOIN bookmarks b ON b.id = o.bookmark WHERE o.collection IN (${lista_ids(dentro)}) AND b.collection NOT IN (${lista_ids(dentro)}) GROUP BY o.bookmark")? { otras.insert(p.id, p) }
+        let suyas: Vec<(i64, i64)> = [(i, if otras.lookup(i) is .Some(p) { p.en } else { 0 }) for i in ids]
+        recolocar(mut tx, suyas, (before, if otras.lookup(before) is .Some(p) { p.en } else { 0 }))?
+    })?
 }
 
+/// Un puesto del orden manual: el de un enlace o, con `en`, el que tiene en otra de sus colecciones.
 @derive(sql.Row, Copy)
-priv struct Puesto { pub id: i64, pub position: i64 }
+priv struct Plaza { pub id: i64, pub en: i64, pub position: i64 }
 
-priv fn recolocar(mut tx: sql.Tx, ids: [i64], before: i64) needs { sql.Db } fails { sql.Error } {
+/// Todos los puestos, en orden.
+priv fn plazas(mut tx: sql.Tx) -> Vec<Plaza> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<Plaza>(sql"SELECT id, en, position FROM (SELECT id, 0 AS en, position, created_ms FROM bookmarks UNION ALL SELECT o.bookmark AS id, o.collection AS en, o.position AS position, b.created_ms AS created_ms FROM bookmark_collections o JOIN bookmarks b ON b.id = o.bookmark) ORDER BY position, created_ms DESC, id DESC, en")?
+}
+
+priv fn recolocar(mut tx: sql.Tx, ids: [(i64, i64)], before: (i64, i64)) needs { sql.Db } fails { sql.Error } {
     // Delante de uno de los que se mueven es no moverse.
     if ids.any({ i => i == before }) { return }
-    let estaban = tx.query_as<Puesto>(sql"SELECT id, position FROM bookmarks ORDER BY position, created_ms DESC, id DESC")?
-    let mueve: Set<i64> = Set.new()
-    for i in ids { if estaban.any({ p => p.id == i }) { mueve.insert(i) } }
-    let orden: Vec<i64> = []
+    let estaban = plazas(mut tx)?
+    let hay: Set<(i64, i64)> = Set.new()
+    for p in estaban { hay.insert((p.id, p.en)) }
+    let mueve: Set<(i64, i64)> = Set.new()
+    for i in ids { if hay.contains(i) { mueve.insert(i) } }
+    let orden: Vec<(i64, i64)> = []
     let puestos = false
     for p in estaban {
-        if p.id == before { for i in ids { if mueve.contains(i) { orden.push(i) } }; puestos = true }
-        if !mueve.contains(p.id) { orden.push(p.id) }
+        let esta = (p.id, p.en)
+        if esta == before { for i in ids { if mueve.contains(i) { orden.push(i) } }; puestos = true }
+        if !mueve.contains(esta) { orden.push(esta) }
     }
     if !puestos { for i in ids { if mueve.contains(i) { orden.push(i) } } }
-    let tenia: Map<i64, i64> = Map.new()
-    for p in estaban { tenia.insert(p.id, p.position) }
+    let tenia: Map<(i64, i64), i64> = Map.new()
+    for p in estaban { tenia.insert((p.id, p.en), p.position) }
     // Casi siempre cambian unos pocos: el resto no se escribe.
     for i in 0..orden.len() {
         let puesto = i.to_i64() + 1
-        if (tenia.lookup(orden[i]) ?? 0) != puesto { let _ = tx.exec(sql"UPDATE bookmarks SET position = $puesto WHERE id = ${orden[i]}")? }
+        if (tenia.lookup(orden[i]) ?? 0) == puesto { continue }
+        let (id, en) = orden[i]
+        let _ = if en == 0 { tx.exec(sql"UPDATE bookmarks SET position = $puesto WHERE id = $id")? } else { tx.exec(sql"UPDATE bookmark_collections SET position = $puesto WHERE bookmark = $id AND collection = $en")? }
     }
 }
 
@@ -208,7 +230,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .Favorites => sql"deleted_ms = 0 AND favorite = 1"
         .Unread => sql"deleted_ms = 0 AND read = 0"
         .Trash => sql"deleted_ms > 0"
-        .Collection(c) => sql"deleted_ms = 0 AND collection = $c"
+        .Collection(c) => sql"deleted_ms = 0 AND ${en_alguna([c])}"
         .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n)"
         .Untagged => sql"deleted_ms = 0 AND id NOT IN (SELECT bookmark_id FROM bookmark_tags)"
         .Broken => sql"deleted_ms = 0 AND health = 'rota'"
@@ -282,9 +304,7 @@ pub fn set_read(id: i64, on: bool, now_ms: i64) needs { sql.Db } fails { sql.Err
     let _ = sql"UPDATE bookmarks SET read = $on, updated_ms = $now_ms WHERE id = $id".exec()?
 }
 
-pub fn move_to(id: i64, collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id = $id".exec()?
-}
+pub fn move_to(id: i64, collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } { move_many([id], collection, now_ms)? }
 
 pub fn trash(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE id = $id".exec()?
@@ -307,13 +327,39 @@ pub fn set_tags(id: i64, tags: [str], now_ms: i64) needs { sql.Db } fails { sql.
     })?
 }
 
+@derive(sql.Row)
+priv struct Etiquetado { pub id: i64, pub name: str }
+
+/// Las etiquetas de cada uno de estos enlaces; los que no tienen no salen.
+pub fn tags_by_id(ids: [i64]) -> Map<i64, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Vec<str>> = Map.new()
+    for r in sql"SELECT bt.bookmark_id AS id, t.name AS name FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id IN (${lista_ids(ids)}) ORDER BY bt.bookmark_id, t.name".query_as<Etiquetado>()? {
+        let suyas: Vec<str> = out.lookup(r.id) ?? []
+        suyas.push(r.name.clone())
+        out.insert(r.id, suyas)
+    }
+    out
+}
+
 /// Las etiquetas en uso; las que solo quedan en la papelera no cuentan.
 pub fn all_tags() -> Vec<TagCount> needs { sql.Db } fails { sql.Error } {
     sql"SELECT t.name AS name, count(*) AS count FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id JOIN bookmarks b ON b.id = bt.bookmark_id WHERE b.deleted_ms = 0 GROUP BY t.name ORDER BY t.name".query_as<TagCount>()?
 }
 
-pub fn move_many(ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+/// Mueve a una colección, o con 0 a la bandeja. Quien los mira dentro de una, `from`, los saca de ella y de las que contiene, y los deja en las demás en que
+/// estén; sin decir de dónde, y al ir a la bandeja, dejan todas las suyas.
+pub fn move_many(ids: [i64], collection: i64, now_ms: i64, from: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    let de: Vec<i64> = if from == 0 || collection == 0 { [] } else { descendientes(from)? }
+    if from != 0 && collection != 0 { de.push(from) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if de.is_empty() {
+            let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE bookmark IN (${lista_ids(ids)})")?
+            let _ = tx.exec(sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})")?
+        } else {
+            sacar_en(mut tx, ids, de, now_ms)?
+            anadir_en(mut tx, ids, collection, now_ms)?
+        }
+    })?
 }
 
 /// Suma y quita etiquetas en la misma transacción que las lee: no pisa lo que otro cambio acabe de poner.

@@ -1,0 +1,184 @@
+/// Un enlace en varias colecciones, sin duplicarse.
+namespace library
+
+priv fn uno(n: i64, c: i64 = 0) -> i64 needs { sql.Db } fails { sql.Error } { add(NewBookmark { url: "https://v.example/$n", title: "V$n", collection: c }, 100 + n)?.0 }
+priv fn cuenta(c: i64) -> i64 needs { sql.Db } fails { sql.Error } { for x in collections()? { if x.id == c { return x.count } }; -1 }
+
+test "añadir no saca de donde está; mover, sí, y quitar de una lo deja en las demás" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b, c) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?, ensure_collection("C", 0)?)
+        let x = uno(1, a)?
+        add_to_collection([x, x], b, 200)?
+        add_to_collection([x], b, 200)?
+        assert collections_of(x)? == [a, b] && count(.All)? == 1
+        assert cuenta(a)? == 1 && cuenta(b)? == 1 && list(.Collection(b), "", 9, 0)?.len() == 1
+        // Mirándolo en B, mover lo saca solo de B.
+        move_many([x], c, 300, b)?
+        assert collections_of(x)? == [a, c] && cuenta(b)? == 0
+        // Moverlo a donde ya está no lo repite.
+        move_many([x], c, 300, a)?
+        assert collections_of(x)? == [c] && cuenta(c)? == 1
+        add_to_collection([x], a, 300)?
+        remove_from_collection([x], c, 400)?
+        assert collections_of(x)? == [a] && count(.Inbox)? == 0
+        remove_from_collection([x], a, 400)?
+        assert collections_of(x)?.is_empty() && count(.Inbox)? == 1 && count(.All)? == 1
+        // De la Bandeja, añadir es ponerlo en su sitio.
+        add_to_collection([x], b, 500)?
+        assert collections_of(x)? == [b] && count(.Inbox)? == 0
+        // Sin decir de dónde, mover lo deja solo en la nueva; a la Bandeja, en ninguna.
+        add_to_collection([x], c, 500)?
+        move_to(x, a, 600)?
+        assert collections_of(x)? == [a]
+        add_to_collection([x], c, 600)?
+        move_many([x], 0, 700, c)?
+        assert collections_of(x)?.is_empty() && count(.Inbox)? == 1
+    }
+}
+
+test "los filtros, la búsqueda y las colecciones que contienen a otras lo cuentan una vez" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let cocina = ensure_collection("Cocina", 0)?
+        let pan = ensure_collection("Pan", cocina)?
+        let viajes = ensure_collection("Viajes", 0)?
+        let x = uno(1, cocina)?
+        let y = uno(2, viajes)?
+        add_to_collection([x], pan, 200)?
+        add_to_collection([y], pan, 200)?
+        assert count_matching(.Collection(cocina), "", true)? == 2 && list_sorted(.Collection(cocina), "", .Newest, true, 9, 0)?.len() == 2
+        assert [b.id for b in list(.All, "colección:pan", 9, 0)?] == [y, x]
+        assert [b.id for b in list(.All, "-colección:pan", 9, 0)?].is_empty() && [b.id for b in list(.All, "colección:viajes", 9, 0)?] == [y]
+        assert ids_in_collection(cocina)?.len() == 2 && ids_directly_in(cocina)? == [x]
+        assert also_in()?.lookup(x) is .Some(l) && l == [pan]
+        assert collections_in([x, y])?.lookup(pan) is .Some(n) && n == 2
+        // En la papelera no cuenta, y al volver sigue en las dos.
+        trash(y, 300)?
+        assert cuenta(pan)? == 1 && also_in()?.lookup(y) is .None
+        restore(y, 300)?
+        assert collections_of(y)? == [viajes, pan]
+    }
+}
+
+test "quitar, tirar y fusionar colecciones respetan las otras en que está" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b, c) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?, ensure_collection("C", 0)?)
+        let (x, y) = (uno(1, a)?, uno(2, a)?)
+        add_to_collection([x], b, 200)?
+        delete_collection(a)?
+        assert collections_of(x)? == [b] && collections_of(y)?.is_empty()
+        move_to(y, b, 200)?
+        add_to_collection([x], c, 200)?
+        // Con B se va el que solo estaba en ella.
+        trash_collection(b, 300)?
+        assert count(.Trash)? == 1 && collections_of(x)? == [c] && get(y)? is .Some(t) && t.deleted_ms == 300 && t.collection == 0
+        let d = ensure_collection("D", 0)?
+        add_to_collection([x], d, 300)?
+        let z = uno(3, d)?
+        merge_collections([d], c, 400)?
+        assert collections_of(x)? == [c] && collections_of(z)? == [c] && cuenta(c)? == 2
+        // El que se borra para siempre no deja su sitio a quien herede su número.
+        let e = ensure_collection("E", 0)?
+        add_to_collection([z], e, 400)?
+        trash(z, 500)?
+        erase(z)?
+        assert sql"SELECT count(*) FROM bookmark_collections".scalar<i64>()? == 0
+    }
+}
+
+test "deshacer y rehacer devuelven todas sus colecciones" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b, c) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?, ensure_collection("C", 0)?)
+        let x = uno(1, a)?
+        let hacer = [0i64, 1, 2, 3, 4]
+        let tras: Vec<Vec<i64>> = [collections_of(x)?]
+        for k in hacer {
+            let f = photo([x])?
+            match k { 0 => add_to_collection([x], b, 200)?, 1 => add_to_collection([x], c, 200)?, 2 => remove_from_collection([x], a, 200)?, 3 => delete_collection(b)?, _ => move_to(x, 0, 200)? }
+            assert record("paso $k", f, 0, "", 200)?
+            tras.push(collections_of(x)?)
+        }
+        assert tras[3] == [b, c] && tras[4] == [c] && tras[5].is_empty()
+        for k in 0..5u64 { assert undo(300)? is .Some(d) && d.skipped == 0; assert collections_of(x)? == tras[4 - k] }
+        for k in 0..5u64 { assert redo(400)? is .Some(d) && d.skipped == 0; assert collections_of(x)? == tras[k + 1] }
+    }
+}
+
+test "lo apuntado por la versión anterior se sigue deshaciendo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = ensure_collection("A", 0)?
+        let x = uno(1, a)?
+        let _ = sql"INSERT INTO history(title, at_ms, changes) VALUES('Mover', 1, ${"[{\"c\":\"b|$x|collection\",\"a\":\"0\",\"d\":\"$a\"}]"})".exec()?
+        assert undo(300)? is .Some(d) && d.done == 1 && d.skipped == 0
+        assert collections_of(x)?.is_empty()
+    }
+}
+
+test "rehacer una importación devuelve también sus carpetas" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let f = photo([])?
+        let (a, b) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?)
+        let x = uno(1, a)?
+        add_to_collection([x], b, 100)?
+        assert record_many("Importar", f, [x], 0, 200, true)?
+        let _ = undo(300)?
+        assert count(.All)? == 0 && collections()?.is_empty()
+        let _ = redo(400)?
+        assert collections_of(x)? == [a, b] && count(.Inbox)? == 0
+    }
+}
+
+test "en cada colección tiene su puesto: colocarlo en una no lo mueve en la otra, y se deshace" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?)
+        let (a1, a2, a3) = (uno(1, a)?, uno(2, a)?, uno(3, a)?)
+        let (b1, b2) = (uno(4, b)?, uno(5, b)?)
+        add_to_collection([a1], b, 200)?
+        reorder_many([a3, a2, a1], 0, .Collection(a))?
+        reorder_many([b1, b2, a1], 0, .Collection(b))?
+        assert [x.id for x in list_sorted(.Collection(a), "", .Manual, true, 9, 0)?] == [a3, a2, a1]
+        assert [x.id for x in list_sorted(.Collection(b), "", .Manual, true, 9, 0)?] == [b1, b2, a1]
+        let f = photo_order([a1])?
+        reorder_many([a1], b2, .Collection(b))?
+        assert record("Colocar", f, 0, "", 300)?
+        assert [x.id for x in list_sorted(.Collection(b), "", .Manual, true, 9, 0)?] == [b1, a1, b2]
+        assert [x.id for x in list_sorted(.Collection(a), "", .Manual, true, 9, 0)?] == [a3, a2, a1]
+        assert undo(400)? is .Some(d) && d.skipped == 0 && d.done > 0
+        assert [x.id for x in list_sorted(.Collection(b), "", .Manual, true, 9, 0)?] == [b1, b2, a1]
+        // Si sale de A, en B sigue donde estaba.
+        remove_from_collection([a1], a, 500)?
+        assert [x.id for x in list_sorted(.Collection(b), "", .Manual, true, 9, 0)?] == [b1, b2, a1]
+    }
+}
+
+test "una biblioteca de antes se pone al día sin perder nada, y la versión anterior puede seguir escribiendo en ella" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b) = (ensure_collection("A", 0)?, ensure_collection("B", 0)?)
+        let (x, y) = (uno(1, a)?, uno(2)?)
+        // Como la dejaba la versión anterior.
+        sql.exec_script("DROP TRIGGER otra_coleccion; DROP TRIGGER sin_enlace; DROP TRIGGER sin_coleccion; DROP TABLE bookmark_collections; ALTER TABLE bookmarks DROP COLUMN own_cover;")?
+        migrate()?
+        migrate()?
+        assert collections_of(x)? == [a] && collections_of(y)?.is_empty() && count(.All)? == 2 && get(x)? is .Some(v) && v.own_cover.is_empty()
+        add_to_collection([x], b, 200)?
+        // Con los disparadores puestos, una versión futura aún puede añadir columnas.
+        sql.exec_script("ALTER TABLE bookmarks ADD COLUMN futura TEXT NOT NULL DEFAULT '';")?
+        // Las órdenes de la versión anterior, que no conoce la tabla.
+        let _ = sql"UPDATE bookmarks SET collection = $b WHERE id = $x".exec()?
+        assert collections_of(x)? == [b] && cuenta(b)? == 1
+        add_to_collection([x], a, 200)?
+        let _ = sql"UPDATE bookmarks SET collection = 0 WHERE collection = $b".exec()?
+        migrate()?
+        assert collections_of(x)? == [a]
+        add_to_collection([x], b, 200)?
+        let _ = sql"DELETE FROM collections WHERE id = $b".exec()?
+        assert collections_of(x)? == [a]
+    }
+}

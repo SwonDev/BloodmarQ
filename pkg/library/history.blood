@@ -3,7 +3,8 @@
 namespace library
 
 /// Cada dato, por su sitio: «b|12|note» es la nota del enlace 12; «c|3|fila», la colección 3 entera; «h|7|fila», un subrayado;
-/// «o|12|antes», qué enlace va detrás del 12 en el orden manual; «p|3|abierta», si la colección 3 está desplegada; «f|/ruta», un archivo del
+/// «b|12|in», sus colecciones con su puesto en cada una, primero la principal; «o|12|antes», qué enlace va detrás del 12 en el orden manual, y
+/// «o|12|antes|7», lo mismo en la colección 7 si está de más en ella; «p|3|abierta», si la colección 3 está desplegada; «f|/ruta», un archivo del
 /// disco, con dónde está su copia: quien deshace los cruza, porque aquí solo se toca la base de datos.
 pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false, nuevos: Vec<i64> = [], sin_rastro: bool = false }
 
@@ -54,12 +55,12 @@ pub fn photo_folds() -> Photo needs { sql.Db } fails { sql.Error } {
 
 /// El siguiente de cada uno en el orden manual; 0 si es el último.
 priv fn foto_orden(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
-    let previo: i64 = 0
-    for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY position, created_ms DESC, id DESC")? {
-        if previo != 0 { f.cells.insert("o|$previo|antes", "${r.id}") }
-        previo = if f.ids.contains(r.id) { r.id } else { 0 }
+    let previo = ""
+    for r in plazas(mut tx)? {
+        if !previo.is_empty() { f.cells.insert(previo.clone(), if r.en == 0 { "${r.id}" } else { "${r.id}:${r.en}" }) }
+        previo = if !f.ids.contains(r.id) { "" } else if r.en == 0 { "o|${r.id}|antes" } else { "o|${r.id}|antes|${r.en}" }
     }
-    if previo != 0 { f.cells.insert("o|$previo|antes", "0") }
+    if !previo.is_empty() { f.cells.insert(previo, "0") }
 }
 
 priv fn foto_pliegues(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
@@ -70,6 +71,8 @@ priv fn foto_pliegues(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql
 priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
     let m: Map<str, str> = Map.new()
     let l = lista_ids(ids)
+    let otras: Map<i64, str> = Map.new()
+    for o in tx.query_as<Estancia>(sql"SELECT bookmark, collection, position FROM bookmark_collections WHERE bookmark IN ($l) ORDER BY collection")? { otras.insert(o.bookmark, "${otras.lookup(o.bookmark) ?? ""},${o.collection}:${o.position}") }
     for b in tx.query_as<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id IN (${lista_ids(ids)})")? {
         let k = "b|${b.id}|"
         m.insert("${k}url", b.url.clone())
@@ -78,7 +81,8 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
         m.insert("${k}description", b.description.clone())
         m.insert("${k}cover", b.cover.clone())
         m.insert("${k}note", b.note.clone())
-        m.insert("${k}collection", "${b.collection}")
+        m.insert("${k}own_cover", b.own_cover.clone())
+        m.insert("${k}in", "${b.collection}:${b.position}${otras.lookup(b.id) ?? ""}")
         m.insert("${k}favorite", if b.favorite { "1" } else { "0" })
         m.insert("${k}read", if b.read { "1" } else { "0" })
         m.insert("${k}deleted_ms", "${b.deleted_ms}")
@@ -102,7 +106,7 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
         let movido = before.orden && ahora_.cells.entries().any({ x => x.0.starts_with("o|") && (before.cells.lookup(x.0) ?? "") != x.1 })
         for (k, v) in ahora_.cells.entries() {
             match before.cells.lookup(k) {
-                .Some(x) => if x != v || (movido && k.starts_with("o|")) { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
+                .Some(x) => if (if k.ends_with("|in") { sin_puestos(x) != sin_puestos(v) } else { x != v }) || (movido && k.starts_with("o|")) { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
                 // Un enlace nuevo no se borra al deshacer: va a la papelera, de donde se puede sacar.
                 .None => if !k.starts_with("b|") { cambios.push(Cambio { c: k.clone(), a: "", d: v.clone() }) } else if k.ends_with("|deleted_ms") { cambios.push(Cambio { c: k.clone(), a: "$now_ms", d: v.clone() }) }
             }
@@ -220,7 +224,9 @@ pub fn undo_step(p: Pending, back: bool, now_ms: i64, mut r: Undone) needs { sql
         aplicar(mut tx, cambios, back, now_ms, mut r)?
         if r.done == antes { let _ = tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")? } else { let _ = tx.exec(sql"UPDATE history SET undone = $back WHERE id = ${x.id}")? }
         // Una colección que no se haya podido devolver no deja enlaces en ninguna parte.
-        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection <> 0 AND collection NOT IN (SELECT id FROM collections)")?
+        let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE collection NOT IN (SELECT id FROM collections) AND bookmark NOT IN (SELECT id FROM bookmarks WHERE deleted_ms < 0)")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection <> 0 AND deleted_ms >= 0 AND collection NOT IN (SELECT id FROM collections)")?
+        ascender(mut tx)?
     })?
 }
 
@@ -253,16 +259,20 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
     let hay = foto_en(mut tx, ids)?
     if cambios.any({ x => x.c.starts_with("o|") }) { foto_orden(mut tx, mut hay)?; volver_orden(mut tx, cambios, hay, atras, mut r)? }
     if cambios.any({ x => x.c.starts_with("p|") }) { foto_pliegues(mut tx, mut hay)? }
-    for x in cambios {
-        if x.c.starts_with("o|") { continue }
+    // Primero los enlaces: al borrar una colección hay que saber ya cuáles se han quitado con ella.
+    let en_orden: Vec<Cambio> = [Cambio { c: x.c.clone(), a: x.a.clone(), d: x.d.clone() } for x in cambios if x.c.starts_with("b|")]
+    for x in cambios { if !x.c.starts_with("b|") && !x.c.starts_with("o|") { en_orden.push(Cambio { c: x.c.clone(), a: x.a.clone(), d: x.d.clone() }) } }
+    for x in en_orden {
         if x.c.starts_with("f|") { r.files.push((x.c[2..x.c.len()].clone(), x.a.clone())); r.done += 1; continue }
         let (debe, pone) = if atras { (x.d.clone(), x.a.clone()) } else { (x.a.clone(), x.d.clone()) }
         let id = numero(x.c)
         let tiene = hay.cells.lookup(x.c)
+        // Así se apuntaba cuando un enlace solo podía estar en una colección.
+        if x.c.ends_with("|collection") { if hay.cells.lookup("b|$id|in") is .Some(l) { tiene = .Some(l[0..l.find(":") ?? 0].clone()) } }
         if x.c.starts_with("b|") {
             let .Some(t) = tiene else { r.skipped += 1; continue }
             // La hora a la que se tiró no importa: importa si está o no en la papelera.
-            let igual = if x.c.ends_with("|deleted_ms") { (t == "0") == (debe == "0") } else { t == debe }
+            let igual = if x.c.ends_with("|deleted_ms") { (t == "0") == (debe == "0") } else if x.c.ends_with("|in") { sin_puestos(t) == sin_puestos(debe) } else { t == debe }
             if !igual { r.skipped += 1; continue }
             poner_celda(mut tx, id, x.c, pone, now_ms)?
             for campo in ["url", "title", "description", "note", "tags"] { if x.c.ends_with("|$campo") { textos.insert(id) } }
@@ -294,12 +304,13 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
 /// Devuelve cada enlace a delante del que tenía detrás. Se empieza por el último, para que los que iban seguidos vuelvan a ir seguidos;
 /// si alguno se ha movido después, no se toca ninguno.
 priv fn volver_orden(mut tx: sql.Tx, cambios: [Cambio], hay: Photo, atras: bool, mut r: Undone) needs { sql.Db } fails { sql.Error } {
-    let suyos: Vec<(i64, i64)> = []
+    let suyos: Vec<((i64, i64), (i64, i64))> = []
     for x in cambios {
         if !x.c.starts_with("o|") { continue }
         let (debe, pone) = if atras { (x.d.clone(), x.a.clone()) } else { (x.a.clone(), x.d.clone()) }
         if (hay.cells.lookup(x.c) ?? "") != debe { r.skipped += 1; return }
-        suyos.push((numero(x.c), std.num.parse_i64(pone) ?? 0))
+        let p = x.c.split("|")
+        suyos.push(((numero(x.c), if p.len() > 3 { std.num.parse_i64(p[3]) ?? 0 } else { 0 }), una_plaza(pone)))
     }
     // El que va delante de otro de la tanda tiene que esperar a que ese esté en su sitio.
     while !suyos.is_empty() {
@@ -311,6 +322,15 @@ priv fn volver_orden(mut tx: sql.Tx, cambios: [Cambio], hay: Photo, atras: bool,
         suyos = [suyos[i] for i in 0..suyos.len() if i != k]
     }
 }
+
+/// «12» o «12:7», el enlace 12 en su puesto de la colección 7.
+priv fn una_plaza(t: str) -> (i64, i64) {
+    let i = t.find(":") ?? return (std.num.parse_i64(t) ?? 0, 0)
+    (std.num.parse_i64(t[0..i]) ?? 0, std.num.parse_i64(t[i + 1..t.len()]) ?? 0)
+}
+
+/// Las colecciones de «3:10,7:0» sin sus puestos: colocar otros enlaces los cambia, y no es haberlo movido.
+priv fn sin_puestos(t: str) -> str { std.text.join([x[0..x.find(":") ?? x.len()].clone() for x in t.split(",")], ",") }
 
 /// La vista y el orden de una colección cambian al mirarla: no impiden deshacer lo demás.
 priv fn sin_aspecto(fila: str) -> str {
@@ -329,8 +349,16 @@ priv fn poner_celda(mut tx: sql.Tx, id: i64, clave: str, v: str, now_ms: i64) ne
         poner_etiquetas(mut tx, id, [t.clone() for t in v.split("\n") if !t.is_empty()])?
         return
     }
+    if clave.ends_with("|in") {
+        let todas: Vec<(i64, i64)> = [una_plaza(x) for x in v.split(",")]
+        let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE bookmark = $id")?
+        let (primera, puesto) = todas[0]
+        let _ = tx.exec(sql"UPDATE bookmarks SET collection = $primera, position = $puesto, updated_ms = $now_ms WHERE id = $id")?
+        for (c, p) in todas[1..todas.len()] { let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_collections(bookmark, collection, position) VALUES($id, $c, $p)")? }
+        return
+    }
     if clave.ends_with("|url") { let _ = tx.exec(sql"UPDATE bookmarks SET url = $v, clave = ${duplicate_key(v)}, site = ${site_of(v)}, updated_ms = $now_ms WHERE id = $id")?; return }
-    for campo in ["title", "description", "cover", "note"] {
+    for campo in ["title", "description", "cover", "own_cover", "note"] {
         if clave.ends_with("|$campo") { let _ = tx.exec(sql"UPDATE bookmarks SET ${sql.frag(campo)} = $v, updated_ms = $now_ms WHERE id = $id")?; return }
     }
     let n = std.num.parse_i64(v.clone()) ?? 0

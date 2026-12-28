@@ -5,7 +5,7 @@ priv struct IdRow { pub id: i64 }
 
 /// Las colecciones en su orden, con cuántos enlaces tiene cada una sin contar los de sus hijas.
 pub fn collections() -> Vec<Collection> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded, (SELECT count(*) FROM bookmarks b WHERE b.collection = collections.id AND b.deleted_ms = 0) AS count FROM collections ORDER BY position, id".query_as<Collection>()?
+    sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded, (SELECT count(*) FROM bookmarks b WHERE b.collection = collections.id AND b.deleted_ms = 0) + (SELECT count(*) FROM bookmark_collections o JOIN bookmarks b ON b.id = o.bookmark WHERE o.collection = collections.id AND b.deleted_ms = 0) AS count FROM collections ORDER BY position, id".query_as<Collection>()?
 }
 
 pub fn ensure_collection(name: str, parent: i64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -31,11 +31,12 @@ pub fn rename_collection(id: i64, name: str) needs { sql.Db } fails { sql.Error 
     let _ = sql"UPDATE collections SET name = $clean WHERE id = $id".exec()?
 }
 
-/// Quita solo la colección: sus enlaces vuelven a la bandeja y sus hijas suben un nivel.
+/// Quita solo la colección: sus enlaces siguen en las demás en que estén y, si no hay otra, vuelven a la bandeja. Sus hijas suben un nivel.
 pub fn delete_collection(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection = $id")?
         quitar_en(mut tx, id)?
+        ascender(mut tx)?
     })?
 }
 
@@ -111,6 +112,9 @@ pub fn merge_collections(ids: [i64], into: i64, now_ms: i64) needs { sql.Db } fa
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for id in ids {
             if id == into { continue }
+            // Los que ya estaban también en la otra no se repiten.
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_collections(bookmark, collection, position) SELECT o.bookmark, $into, o.position FROM bookmark_collections o JOIN bookmarks b ON b.id = o.bookmark WHERE o.collection = $id AND b.collection <> $into")?
+            let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE collection = $id")?
             let _ = tx.exec(sql"UPDATE bookmarks SET collection = $into, updated_ms = $now_ms WHERE collection = $id")?
             quitar_en(mut tx, id)?
         }
@@ -132,23 +136,93 @@ pub fn set_all_expanded(on: bool) needs { sql.Db } fails { sql.Error } { let _ =
 pub fn ids_in_collection(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let todas = descendientes(id)?
     todas.push(id)
-    [r.id for r in sql"SELECT id FROM bookmarks WHERE collection IN (${lista_ids(todas)})".query_as<Id>()?]
+    [r.id for r in sql"SELECT id FROM bookmarks WHERE ${en_alguna(todas)}".query_as<Id>()?]
+}
+
+/// Los que están en alguna de estas colecciones.
+priv fn en_alguna(cs: [i64]) -> sql.Query { sql"(collection IN (${lista_ids(cs)}) OR id IN (SELECT bookmark FROM bookmark_collections WHERE collection IN (${lista_ids(cs)})))" }
+
+@derive(sql.Row, Copy)
+priv struct Estancia { pub bookmark: i64, pub collection: i64, pub position: i64 }
+
+/// En qué colecciones está un enlace, primero la principal; ninguna, si está en la bandeja.
+pub fn collections_of(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [r.id for r in sql"SELECT collection AS id FROM bookmarks WHERE id = $id AND collection <> 0 UNION ALL SELECT collection AS id FROM bookmark_collections WHERE bookmark = $id".query_as<Id>()?]
+}
+
+/// Las demás colecciones de los enlaces que están en varias, sin la principal. Los de la papelera no cuentan.
+pub fn also_in() -> Map<i64, Vec<i64>> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Vec<i64>> = Map.new()
+    for r in sql"SELECT o.bookmark AS bookmark, o.collection AS collection, 0 AS position FROM bookmark_collections o JOIN bookmarks b ON b.id = o.bookmark WHERE b.deleted_ms = 0 ORDER BY o.bookmark, o.collection".query_as<Estancia>()? {
+        let suyas: Vec<i64> = out.lookup(r.bookmark) ?? []
+        suyas.push(r.collection)
+        out.insert(r.bookmark, suyas)
+    }
+    out
+}
+
+/// Cuántos de estos enlaces hay en cada colección: `name` es su número.
+pub fn collections_in(ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, i64> = Map.new()
+    for r in sql"SELECT collection AS bookmark, count(*) AS collection, 0 AS position FROM (SELECT collection FROM bookmarks WHERE id IN (${lista_ids(ids)}) UNION ALL SELECT collection FROM bookmark_collections WHERE bookmark IN (${lista_ids(ids)})) GROUP BY collection".query_as<Estancia>()? { out.insert(r.bookmark, r.collection) }
+    out
+}
+
+/// Los pone además en esta colección, sin sacarlos de donde estén.
+pub fn add_to_collection(ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if collection == 0 { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () { anadir_en(mut tx, ids, collection, now_ms)? })?
+}
+
+priv fn anadir_en(mut tx: sql.Tx, ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_collections(bookmark, collection) SELECT id, $collection FROM bookmarks WHERE id IN (${lista_ids(ids)}) AND collection NOT IN (0, $collection)")?
+    let _ = tx.exec(sql"UPDATE bookmarks SET collection = CASE WHEN collection = 0 THEN $collection ELSE collection END, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})")?
+}
+
+/// Los saca de esta colección y los deja en las demás; el que no esté en otra vuelve a la bandeja. Con `nested`, también de las que contiene.
+pub fn remove_from_collection(ids: [i64], collection: i64, now_ms: i64, nested: bool = false) needs { sql.Db } fails { sql.Error } {
+    let fuera: Vec<i64> = if nested { descendientes(collection)? } else { [] }
+    fuera.push(collection)
+    sql.tx_write(|mut tx: sql.Tx| -> () { sacar_en(mut tx, ids, fuera, now_ms)? })?
+}
+
+priv fn sacar_en(mut tx: sql.Tx, ids: [i64], de: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE bookmark IN (${lista_ids(ids)}) AND collection IN (${lista_ids(de)})")?
+    let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)}) AND collection IN (${lista_ids(de)})")?
+    ascender(mut tx)?
+}
+
+/// Al que se ha quedado sin su primera colección pero está en otras, una de ellas pasa a serlo.
+priv fn ascender(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE bookmarks SET position = (SELECT o.position FROM bookmark_collections o WHERE o.bookmark = bookmarks.id ORDER BY o.collection LIMIT 1), collection = (SELECT min(o.collection) FROM bookmark_collections o WHERE o.bookmark = bookmarks.id) WHERE collection = 0 AND id IN (SELECT bookmark FROM bookmark_collections)")?
+}
+
+/// Tira los que solo están en esta colección o en las que contiene; los que además están en otra se quedan en ella.
+pub fn trash_from(ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let todas = descendientes(collection)?
+    todas.push(collection)
+    sql.tx_write(|mut tx: sql.Tx| -> () { tirar_de(mut tx, sql"id IN (${lista_ids(ids)})", todas, now_ms)? })?
+}
+
+priv fn tirar_de(mut tx: sql.Tx, cuales: sql.Query, todas: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let suyos: Vec<i64> = [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE $cuales AND ${en_alguna(todas)}")?]
+    sacar_en(mut tx, suyos, todas, now_ms)?
+    let _ = tx.exec(sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE deleted_ms = 0 AND collection = 0 AND id IN (${lista_ids(suyos)})")?
 }
 
 /// Solo los suyos, sin los de sus hijas.
-pub fn ids_directly_in(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks WHERE collection = $id".query_as<Id>()?] }
+pub fn ids_directly_in(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks WHERE ${en_alguna([id])}".query_as<Id>()?] }
 
 pub fn ids_with_tag(name: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     [r.id for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $name".query_as<Id>()?]
 }
 
-/// Borra la colección y sus hijas; sus enlaces van a la papelera y, si se restauran, vuelven a la bandeja.
+/// Borra la colección y sus hijas; sus enlaces van a la papelera y, si se restauran, vuelven a la bandeja. El que esté además en otra se queda en ella.
 pub fn trash_collection(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let todas = descendientes(id)?
     todas.push(id)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE deleted_ms = 0 AND collection IN (${lista_ids(todas)})")?
-        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection IN (${lista_ids(todas)})")?
+        tirar_de(mut tx, sql"1 = 1", todas, now_ms)?
         let _ = tx.exec(sql"DELETE FROM collections WHERE id IN (${lista_ids(todas)})")?
     })?
 }

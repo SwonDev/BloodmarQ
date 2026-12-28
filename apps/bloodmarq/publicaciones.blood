@@ -1,0 +1,323 @@
+/// Las publicaciones de X, enteras y en este Mac: lo que dicen, sus fotos, el hilo que siguen y lo que hay al otro lado de sus enlaces. Con
+/// ello no hace falta volver a X ni para leerlas ni para encontrarlas.
+namespace bloodmarq
+
+/// Lo que se enseña de la publicación con la que se guardó un enlace.
+@derive(Eq)
+pub struct Publicacion { pub marcador: i64, pub post: x.Tuit, pub hilo: Vec<x.Tuit> = [], pub enlaces: Vec<(str, str)> = [], pub mirada: bool = false }
+
+/// Lo justo para una fila o una tarjeta. `dura_ms` es -1 en un vídeo sin duración conocida.
+@derive(sql.Row, Eq)
+pub struct Firma { pub marcador: i64, pub usuario: str, pub nombre: str, pub foto: str, pub medios: i64, pub dura_ms: i64 }
+
+pub fn publicaciones_migrar() needs { sql.Db } fails { sql.Error } {
+    // `mirado`: 0, no parece un hilo; 1, hay que ir a leerlo; 2, ya se ha leído. `falta`: quedan fotos o enlaces por traer.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_posts(tuit TEXT PRIMARY KEY, usuario TEXT NOT NULL, nombre TEXT NOT NULL, foto TEXT NOT NULL, medios INTEGER NOT NULL, dura_ms INTEGER NOT NULL, mirado INTEGER NOT NULL, veces INTEGER NOT NULL DEFAULT 0, luego INTEGER NOT NULL DEFAULT 0, falta INTEGER NOT NULL DEFAULT 1, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0, datos TEXT NOT NULL, hilo TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS x_enlaces(url TEXT PRIMARY KEY, titulo TEXT NOT NULL, texto TEXT NOT NULL); CREATE INDEX IF NOT EXISTS x_por_marcador ON x_vistos(marcador); CREATE INDEX IF NOT EXISTS x_faltan ON x_posts(falta) WHERE falta = 1; CREATE INDEX IF NOT EXISTS x_hilos ON x_posts(mirado) WHERE mirado = 1;")?
+}
+
+/// La apunta entera. Falso si ya estaba.
+pub fn guardar_publicacion(t: x.Tuit) -> bool needs { sql.Db } fails { sql.Error } {
+    let dura: i64 = 0
+    for m in t.medios { if m.video && dura == 0 { dura = if m.dura_ms > 0 { m.dura_ms } else { -1 } } }
+    sql"INSERT INTO x_posts(tuit, usuario, nombre, foto, medios, dura_ms, mirado, datos) VALUES(${t.id}, ${t.usuario}, ${t.nombre}, ${t.foto}, ${t.medios.len().to_i64()}, $dura, ${if t.parece_hilo() { 1i64 } else { 0 }}, ${std.json.encode(t)}) ON CONFLICT(tuit) DO NOTHING".exec()? > 0
+}
+
+/// Si la nota es la que apuntó la app al traer la publicación, sin que la persona haya escrito en ella.
+pub fn Estado.es_nota_de_x(s: Estado, b: library.Bookmark) -> bool {
+    if s.publicacion is .Some(p) { p.marcador == b.id && b.note.starts_with("@${p.post.usuario}: ") && b.note.ends_with(p.post.url()) } else { false }
+}
+
+pub fn publicacion_guardada(tuit: str) -> bool needs { sql.Db } { (sql"SELECT 1 FROM x_posts WHERE tuit = $tuit".scalar_opt<i64>() ?? .None) is .Some(_) }
+
+@derive(sql.Row)
+priv struct FilaPost { pub tuit: str, pub marcador: i64, pub datos: str, pub hilo: str, pub mirado: i64, pub intentos: i64 }
+
+priv const DE_POST: str = "p.tuit AS tuit, v.marcador AS marcador, p.datos AS datos, p.hilo AS hilo, p.mirado AS mirado, p.intentos AS intentos"
+
+priv fn FilaPost.leer(f: FilaPost) -> Option<Publicacion> {
+    let post = std.json.decode<x.Tuit>(f.datos) catch { _ => return .None }
+    let hilo: Vec<x.Tuit> = if f.hilo.is_empty() { [] } else { std.json.decode<Vec<x.Tuit>>(f.hilo) catch { _ => [] } }
+    .Some(Publicacion { marcador: f.marcador, post, hilo, mirada: f.mirado == 2 })
+}
+
+/// Todas las que llevaron a guardar un enlace, la última primero.
+priv fn publicaciones_de(marcador: i64) -> Vec<Publicacion> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Publicacion> = []
+    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $marcador ORDER BY length(p.tuit) DESC, p.tuit DESC LIMIT 12".query_as<FilaPost>()? { if f.leer() is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+pub fn leer_publicacion(marcador: i64) -> Option<Publicacion> needs { sql.Db } fails { sql.Error } {
+    let todas = publicaciones_de(marcador)?
+    if todas.is_empty() { return .None }
+    let p = todas[0].clone()
+    for u in p.lleva_a() { p.enlaces.push((u.clone(), sql"SELECT titulo FROM x_enlaces WHERE url = $u".scalar_opt<str>()? ?? "")) }
+    .Some(p)
+}
+
+pub fn firmas(ids: [i64]) -> Map<i64, Firma> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Firma> = Map.new()
+    if ids.is_empty() { return out }
+    let lista = std.text.join(["$i" for i in ids], ",")
+    for f in sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.nombre AS nombre, p.foto AS foto, p.medios AS medios, p.dura_ms AS dura_ms FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador IN (${sql.frag(lista)}) ORDER BY length(p.tuit), p.tuit".query_as<Firma>()? { out.insert(f.marcador, f.clone()) }
+    out
+}
+
+/// El hilo entero o, si no lo hay, la publicación sola.
+pub fn Publicacion.seguido(p: Publicacion) -> Vec<x.Tuit> { if p.hilo.is_empty() { [p.post.clone()] } else { p.hilo.clone() } }
+
+/// Los enlaces que salen de X, sin repetir.
+pub fn Publicacion.lleva_a(p: Publicacion) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p.seguido() { for e in t.enlaces { if !out.contains(e) && out.len() < 12 { out.push(e.clone()) } } }
+    out
+}
+
+/// Si las dos direcciones son la misma, aunque una lleve barra final o rastreadores.
+pub fn misma_direccion(a: str, b: str) -> bool { a == b || library.duplicate_key(a) == library.duplicate_key(b) }
+
+/// Todas sus imágenes, en el orden en que se ven: la cara de quien firma, y las fotos.
+pub fn Publicacion.imagenes(p: Publicacion) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p.seguido() {
+        for u in [t.clone()] { reunir_imagenes(u, mut out) }
+        for c in t.citado { reunir_imagenes(c, mut out) }
+    }
+    out
+}
+
+priv fn reunir_imagenes(t: x.Tuit, mut out: Vec<str>) {
+    if !t.foto.is_empty() && !out.contains(t.foto) { out.push(t.foto.clone()) }
+    for m in t.medios { if !out.contains(m.url) { out.push(m.url.clone()) } }
+}
+
+pub fn es_cara(url: str) -> bool { url.starts_with("https://pbs.twimg.com/profile_images/") }
+
+/// El nombre de una imagen de X en el disco sale de su dirección: dos publicaciones con la misma cara comparten archivo.
+pub fn numero_medio(url: str) -> u64 { rev_de([url.clone()], url.len()) }
+pub fn archivo_medio(dir: str, url: str) -> str { std.path.join(dir, "x-${numero_medio(url)}.jpg") }
+
+// Lo que se busca y se resume
+
+/// Una publicación en texto corrido: quién, qué dice, qué se ve en sus fotos y a quién cita.
+pub fn texto_de_tuit(t: x.Tuit) -> str {
+    let ls: Vec<str> = ["${if t.nombre.is_empty() { "" } else { "${t.nombre} " }}(@${t.usuario}): ${if t.articulo.is_empty() { "" } else { "${t.articulo}\n" }}${if t.cuerpo.is_empty() { t.texto.clone() } else { t.cuerpo.clone() }}"]
+    for m in t.medios { if !m.dice.is_empty() { ls.push("[${if m.video { "Vídeo" } else { "Foto" }}: ${m.dice}]") } }
+    for c in t.citado { ls.push("Cita a ${texto_de_tuit(c)}") }
+    std.text.join(ls, "\n")
+}
+
+/// Todo lo que se sabe por X de un enlace, por partes: cada publicación del hilo y cada página que enlaza. `propia` es su dirección: lo suyo ya se
+/// guarda como página.
+priv fn partes_de_x(marcador: i64, propia: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let paginas: Vec<str> = []
+    for p in publicaciones_de(marcador)? {
+        for t in p.seguido() { let x = texto_de_tuit(t); if !out.contains(x) { out.push(x) } }
+        for u in p.lleva_a() { if !misma_direccion(u, propia) && !paginas.contains(u) { paginas.push(u.clone()) } }
+    }
+    for u in paginas { if sql"SELECT titulo || char(10) || texto FROM x_enlaces WHERE url = $u".scalar_opt<str>()? is .Some(x) { if !x.trim().is_empty() { out.push(x.trim().clone()) } } }
+    out
+}
+
+/// Un poco de cada parte sin pasar de `tope`: lo que a una le sobra lo aprovechan las siguientes.
+pub fn muestra_de(partes: [str], tope: u64) -> str {
+    let out: Vec<str> = []
+    let gastado: u64 = 0
+    for i in 0..partes.len() {
+        if gastado >= tope { break }
+        let x = recortar(partes[i], (tope - gastado) / (partes.len() - i))
+        gastado += x.len() + 1
+        if !x.is_empty() { out.push(x) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Lo de X resumido a `tope` letras, para el modelo; vacío si el enlace no vino de X.
+pub fn muestra_de_x(marcador: i64, tope: u64) -> str needs { sql.Db } { muestra_de(partes_de_x(marcador, "") ?? [], tope) }
+
+/// Separa, en lo guardado de un enlace, lo que dice su página de lo que se dijo de ella en X.
+priv const EN_X: str = "\n\n[En X]\n"
+priv const MAX_CUERPO: u64 = 60_000
+
+/// El texto con el que se busca un enlace: el de su página y, detrás, el de X.
+pub fn cuerpo_con_x(marcador: i64, url: str, pagina: str) -> str needs { sql.Db } fails { sql.Error } {
+    let suyo = if (try pagina.find(EN_X)) is .Ok(i) { pagina[0..i].clone() } else { pagina.clone() }
+    let partes = partes_de_x(marcador, url)?
+    if partes.is_empty() { return suyo }
+    let de_x = recortar(std.text.join(partes, "\n\n"), MAX_CUERPO)
+    if es_tuit(url) { de_x } else { "$suyo$EN_X$de_x" }
+}
+
+/// Vuelve a componerlo tras llegar algo. Si ha cambiado, el resumen y el significado se rehacen.
+priv fn recomponer(marcador: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let b = library.get(marcador)? ?? return false
+    let antes = sql"SELECT body FROM bookmarks WHERE id = $marcador".scalar_opt<str>()? ?? ""
+    let ahora_dice = cuerpo_con_x(marcador, b.url, antes)?
+    if ahora_dice == antes { return false }
+    library.set_body(marcador, ahora_dice, ahora())?
+    // Si solo ha cambiado cómo se escribe lo mismo, la ficha que hay sirve: rehacerlas todas tendría al modelo horas ocupado.
+    if ahora_dice.len() > antes.len() + 280 {
+        let _ = sql"UPDATE enrichments SET had_body = 0 WHERE bookmark = $marcador".exec()?
+        let _ = sql"DELETE FROM vectores WHERE id = $marcador".exec()?
+    }
+    true
+}
+
+// Hilos
+
+/// Guarda el hilo de las publicaciones que ya se tenían; las de otros que vengan en la misma página se olvidan. `foco` es la que se ha ido a mirar.
+/// Devuelve si hay algo nuevo.
+pub fn guardar_hilo(ts: [x.Tuit], foco: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let cambia = false
+    for t in ts {
+        let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE p.tuit = ${t.id}".query_opt<FilaPost>()? ?? continue
+        // Un hilo largo llega en varias veces: lo nuevo se suma a lo que había.
+        let juntos: Vec<x.Tuit> = if f.leer() is .Some(p) { p.hilo.clone() } else { [] }
+        for n in ts { if !juntos.any({ o => o.id == n.id }) { juntos.push(n.clone()) } }
+        let hilo = x.encadenar(juntos, t.id)
+        let json = if hilo.is_empty() { f.hilo.clone() } else { std.json.encode(hilo) }
+        if json != f.hilo {
+            let _ = sql"UPDATE x_posts SET hilo = $json, falta = 1, intentos = 0, despues = 0 WHERE tuit = ${t.id}".exec()?
+            if recomponer(f.marcador)? { cambia = true }
+        }
+        if t.id == foco || !hilo.is_empty() { let _ = sql"UPDATE x_posts SET mirado = 2 WHERE tuit = ${t.id}".exec()? }
+    }
+    cambia
+}
+
+/// El siguiente hilo que hay que ir a leer, y su dirección.
+pub fn siguiente_hilo(ahora_ms: i64) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let f = sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.tuit AS nombre, '' AS foto, 0 AS medios, 0 AS dura_ms FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.mirado = 1 AND p.luego <= $ahora_ms AND b.deleted_ms = 0 ORDER BY p.veces, b.created_ms DESC LIMIT 1".query_opt<Firma>()? ?? return .None
+    .Some((f.nombre.clone(), x.Tuit { id: f.nombre.clone(), usuario: f.usuario.clone() }.url()))
+}
+
+/// Se ha ido a leer y no ha llegado: se prueba más tarde y, a la tercera, se deja como está.
+pub fn hilo_sin_leer(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE x_posts SET veces = veces + 1, luego = $ahora_ms + 21600000 * (veces + 1), mirado = CASE WHEN veces >= 2 THEN 2 ELSE 1 END WHERE tuit = $tuit AND mirado <> 2".exec()?
+}
+
+// Lo que se trae detrás
+
+/// Averigua adónde llevan los enlaces cortos que X no ha explicado. Solo se pregunta por publicaciones que aún no se tienen.
+pub fn aclarar_cortos(mut ts: Vec<x.Tuit>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
+    let quedan: u64 = 24
+    for i in 0..ts.len() {
+        let faltan = ts[i].cortos.clone()
+        for c in ts[i].citado { for u in c.cortos { faltan.push(u.clone()) } }
+        let sabidos: Vec<(str, str)> = []
+        if !faltan.is_empty() && !publicacion_guardada(ts[i].id) { for u in faltan { if quedan > 0 { quedan -= 1; sabidos.push((u.clone(), donde_acaba(u))) } } }
+        x.Tuit.resolver(mut ts[i], sabidos)
+    }
+}
+
+/// Coge la siguiente publicación a la que le falta algo, empezando por la que se está mirando. Cuenta el intento antes de empezar: si la app cae con
+/// ella en la mano, no lo repite sin fin.
+priv fn tomar_incompleta(ahora_ms: i64) -> Option<FilaPost> needs { sql.Db } fails { sql.Error } {
+    let foco = std.num.parse_i64(ajuste("foco")?) ?? 0
+    let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 1 AND p.despues <= $ahora_ms AND b.deleted_ms = 0 ORDER BY v.marcador = $foco DESC, p.intentos, b.created_ms DESC LIMIT 1".query_opt<FilaPost>()? ?? return .None
+    let _ = sql"UPDATE x_posts SET intentos = intentos + 1, despues = ${ahora_ms + 600_000 * (f.intentos + 1)}, falta = CASE WHEN intentos >= 3 THEN 0 ELSE 1 END WHERE tuit = ${f.tuit}".exec()?
+    .Some(f)
+}
+
+/// Trae las fotos y visita los enlaces de cada publicación, de una en una y sin prisa.
+pub fn completar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    while true {
+        let .Some(f) = tomar_incompleta(ahora()) ?? .None else { std.sys.Clock.sleep(std.time.seconds(4)); continue }
+        if f.leer() is .Some(p) {
+            let b = (library.get(f.marcador) ?? .None) ?? continue
+            let entera = true
+            let nuevas = false
+            for u in p.imagenes() {
+                // La portada suele traerla la visita; si no pudo, se trae aquí.
+                let ruta = if u == b.cover { archivo_portada(imagenes, b.id) } else { archivo_medio(imagenes, u) }
+                if std.sys.Fs.exists(ruta) ?? false { continue }
+                if guardar_portada(u, ruta) is .Some((w, h)) { nuevas = true; if u == b.cover { anotar_portada(b.id, w, h) ?? () } } else { entera = false }
+            }
+            for u in p.lleva_a() { if !misma_direccion(u, b.url) && !visitar_enlace(u) { entera = false } }
+            if entera { let _ = sql"UPDATE x_posts SET falta = 0 WHERE tuit = ${f.tuit}".exec() ?? 0 }
+            else if donde_lleva("https://captive.apple.com") != .Internet {
+                // Sin conexión no ha sido un intento.
+                let _ = sql"UPDATE x_posts SET falta = 1, intentos = ${f.intentos}, despues = 0 WHERE tuit = ${f.tuit}".exec() ?? 0
+                std.sys.Clock.sleep(std.time.seconds(60))
+            }
+            if recomponer(f.marcador) ?? false { nuevas = true; let _ = canal.try_send(.Biblioteca) }
+            if nuevas { let _ = canal.try_send(.Laminas) }
+        }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+/// Guarda lo que hay al otro lado de un enlace. Falso si merece la pena volver a intentarlo.
+priv fn visitar_enlace(url: str) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
+    if (sql"SELECT 1 FROM x_enlaces WHERE url = $url".scalar_opt<i64>() ?? .None) is .Some(_) { return true }
+    let p = visitar(url) catch { f => {
+        // Lo que no existe o no se puede visitar no va a cambiar por insistir.
+        if f is .Privada | .Estado(_) { apuntar_enlace(url, "", ""); return true }
+        return false
+    } }
+    let limpio = if p.fuente.is_empty() { "" } else { reader.plain_text(reader.extract(p.url, p.fuente)) }
+    apuntar_enlace(url, p.titulo, recortar(if limpio.len() < 200 { "${p.descripcion}\n${p.texto}" } else { limpio }, 6000))
+    true
+}
+
+priv fn apuntar_enlace(url: str, titulo: str, texto: str) needs { sql.Db } { let _ = sql"INSERT INTO x_enlaces(url, titulo, texto) VALUES($url, $titulo, $texto) ON CONFLICT(url) DO NOTHING".exec() ?? 0 }
+
+/// Las imágenes de X que siguen haciendo falta. De paso olvida lo visitado para publicaciones que ya no están.
+pub fn medios_en_uso() -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new()
+    let enlaces: Set<str> = Set.new()
+    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit".query_as<FilaPost>()? {
+        if f.leer() is .Some(p) { for u in p.imagenes() { out.insert("x-${numero_medio(u)}.jpg") }; for u in p.lleva_a() { enlaces.insert(u.clone()) } }
+    }
+    for u in sql"SELECT url FROM x_enlaces".query_as<Un_enlace>()? { if !enlaces.contains(u.url) { let _ = sql"DELETE FROM x_enlaces WHERE url = ${u.url}".exec()? } }
+    out
+}
+
+@derive(sql.Row)
+priv struct Un_enlace { pub url: str }
+
+// Para leerla
+
+/// Un texto con las direcciones en corto: el enlace entero se abre debajo, y aquí solo estorba.
+pub fn texto_visible(texto: str) -> str {
+    let ls: Vec<str> = []
+    for l in texto.split("\n") {
+        let ps: Vec<str> = []
+        for q in l.split(" ") {
+            let desde: u64 = if q.starts_with("https://") { 8 } else if q.starts_with("http://") { 7 } else { 0 }
+            if desde == 0 { ps.push(q.clone()); continue }
+            let y = q[desde..q.len()].clone()
+            if y.starts_with("www.") { y = y[4..y.len()].clone() }
+            if y.ends_with("/") { y = y[0..y.len() - 1].clone() }
+            ps.push(if y.len() <= 38 { y } else { "${recortar(y, 36)}…" })
+        }
+        ls.push(std.text.join(ps, " "))
+    }
+    std.text.join(ls, "\n")
+}
+
+/// La publicación, su hilo y la página que enlaza, seguidos como un solo artículo. Así se lee, se subraya y se cambia de letra igual que los demás.
+pub fn articulo_de_x(p: Publicacion, titulo: str, pagina: Option<reader.Article>) -> reader.Article {
+    let a = reader.Article { title: titulo.clone(), byline: "", published_ms: p.post.creado_ms, language: "", blocks: [], words: 0 }
+    for t in p.seguido() {
+        if !t.cuerpo.is_empty() { for l in t.cuerpo.split("\n") { a.blocks.push(bloque_de_linea(l)) } }
+        else { for l in texto_visible(t.texto).split("\n") { if !l.trim().is_empty() { a.blocks.push(.Paragraph(l.trim().clone())) } } }
+        for m in t.medios { a.blocks.push(.Image { url: m.url.clone(), alt: m.dice.clone() }) }
+        for c in t.citado {
+            a.blocks.push(.Quote("${if c.nombre.is_empty() { "@${c.usuario}" } else { c.nombre.clone() }}: ${texto_visible(c.texto).replace("\n", " ")}"))
+            for m in c.medios { a.blocks.push(.Image { url: m.url.clone(), alt: m.dice.clone() }) }
+        }
+    }
+    if pagina is .Some(q) {
+        a.blocks.push(.Heading { level: 1, text: q.title.clone() })
+        for b in q.blocks { a.blocks.push(b.clone()) }
+    }
+    for b in a.blocks { a.words += palabras_de(texto_bloque(b)).len() }
+    a
+}
+
+priv fn bloque_de_linea(l: str) -> reader.Block {
+    let (clase, x) = clase_linea(l)
+    match clase { .Titulo => .Heading { level: 2, text: x }, .Subtitulo => .Heading { level: 3, text: x }, .Punto => .Item { text: x, ordered: 0 }, .Cita => .Quote(x), _ => .Paragraph(x) }
+}

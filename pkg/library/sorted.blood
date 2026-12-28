@@ -48,6 +48,11 @@ pub fn count_matching(scope: Scope, query: str, nested: bool) -> i64 needs { sql
 
 /// Una página de enlaces. Con texto y sin otro orden, primero lo más relevante. `nested` incluye las colecciones hijas.
 pub fn list_sorted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u64, offset: u64) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    list_counted(scope, query, sort, nested, limit, offset)?.0
+}
+
+/// Como `list_sorted`, y cuántos hay en total si al ordenar ya se ha sabido.
+pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u64, offset: u64) -> (Vec<Bookmark>, Option<i64>) needs { sql.Db } fails { sql.Error } {
     let q = parse_query(query)
     let cual = seleccion(scope, q, nested)?
     let (n, desde) = (limit.to_i64(), offset.to_i64())
@@ -64,7 +69,7 @@ pub fn list_sorted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u6
             .PublishedOldest => "CASE WHEN published_ms = 0 THEN created_ms ELSE published_ms END, id"
             _ => "created_ms DESC, id DESC"
         }
-        return sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE $cual ORDER BY ${sql.frag(orden)} LIMIT $n OFFSET $desde".query_as<Bookmark>()?
+        return (sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE $cual ORDER BY ${sql.frag(orden)} LIMIT $n OFFSET $desde".query_as<Bookmark>()?, .None)
     }
     // SQLite no sabe ordenar con tildes ni unir la relevancia: se ordenan aquí los identificadores y se lee solo la página.
     let ids: Vec<i64> = []
@@ -74,22 +79,33 @@ pub fn list_sorted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u6
         if sort == .TitleDesc { claves.reverse() }
         ids = [c.id for c in claves]
     } else {
+        let cortas = q.palabras.all({ t => es_corto(t) })
+        let otras: Vec<str> = []
+        for t in q.palabras { for x in variantes(t) { otras.push(x.clone()) } }
+        // Lo que cumple y puede no salir en las preguntas con relevancia va al final, primero lo más reciente.
+        let sobran = q.or_mode || cortas || !otras.is_empty()
+        let cumplen = if sobran { sql"SELECT id FROM bookmarks WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? }
         let valen: Set<i64> = Set.new()
-        for r in sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? { valen.insert(r.id) }
-        let textos: Vec<str> = if q.or_mode { q.palabras.clone() } else { [q.texto.clone()] }
+        for r in cumplen { valen.insert(r.id) }
+        // Con una o dos letras casi todo casa y la relevancia no dice nada: primero quien tiene esa palabra tal cual.
+        let tal_cual: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } for t in q.palabras]
+        let textos: Vec<str> = if q.or_mode { tal_cual }
+            else if cortas { [std.text.join(tal_cual, " ")] }
+            else { [std.text.join([atajo(t) for t in q.palabras], " ")] }
+        if q.palabras.len() == 1 { for x in otras { textos.push(x.clone()) } }
         for texto in textos {
+            if valen.is_empty() { break }
             for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()? { if valen.remove(r.id) { ids.push(r.id) } }
         }
-        // Con «match:OR» pueden quedar enlaces que cumplen otra condición y no tienen relevancia.
-        for r in sql"SELECT id FROM bookmarks WHERE id IN (${lista_ids([x for x in valen.items_view()])}) ORDER BY created_ms DESC, id DESC".query_as<Id>()? { ids.push(r.id) }
+        if sobran { for r in cumplen { if valen.remove(r.id) { ids.push(r.id) } } }
     }
+    let total: Option<i64> = .Some(ids.len().to_i64())
     let hasta = std.num.min<u64>(ids.len(), offset + limit)
-    if offset >= hasta { return [] }
-    let pagina: Vec<i64> = [ids[i] for i in offset..hasta]
-    let leidos = sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id IN (${lista_ids(pagina)})".query_as<Bookmark>()?
     let out: Vec<Bookmark> = []
-    for id in pagina { for b in leidos { if b.id == id { out.push(b.clone()); break } } }
-    out
+    if offset >= hasta { return (out, total) }
+    // Uno a uno por su clave: con una lista de identificadores SQLite recorrería la tabla entera.
+    for i in offset..hasta { if get(ids[i])? is .Some(b) { out.push(b.clone()) } }
+    (out, total)
 }
 
 /// Fecha civil (año, mes) de una marca de tiempo, para los meses de `facets`.

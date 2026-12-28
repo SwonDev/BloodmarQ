@@ -1,0 +1,94 @@
+namespace library
+
+priv fn guardar(titulo: str, ms: i64) -> i64 needs { sql.Db } fails { sql.Error } { add(NewBookmark { url: "https://a.example/$ms", title: titulo.clone() }, ms)?.0 }
+
+test "un índice de la versión anterior se rehace sin copia de los textos, conserva todo y no se repite" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = guardar("Canción antigua", 1)?
+        let b = guardar("Otra cosa", 2)?
+        set_note(b, "pendiente de mamá", 3)?
+        set_tags(a, ["música"], 4)?
+        let _ = add_highlight(a, "un ornitorrinco", "", "", 5)?
+        set_enrichment(b, "es", Enrichment { title: "Ficha", summary: "Resumen con murciélago", uses: "" }, 6)?
+        // Como lo dejaba la versión 2.
+        sql.exec_script("DROP TABLE bookmarks_fts; CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, tokenize='unicode61 remove_diacritics 2'); INSERT INTO bookmarks_fts(rowid, title) VALUES(1, 'Canción antigua'); PRAGMA user_version = 2;")?
+        for _ in 0..2u64 {
+            migrate()?
+            assert sql"PRAGMA user_version".scalar<i64>()? == 3
+            assert sql"SELECT count(*) FROM sqlite_schema WHERE name = 'bookmarks_fts_content'".scalar<i64>()? == 0
+            assert count(.All)? == 2
+            for (consulta, id) in [("cancion", a), ("#musica", a), ("ornitorrinco", a), ("note:mama", b), ("murcielago", b)] {
+                let r = list(.All, consulta, 10, 0)?
+                std.test.assert_msg(r.len() == 1 && r[0].id == id, consulta)
+            }
+        }
+        // Rehacer una fila quita lo que decía antes, aunque el índice no guarde los textos.
+        set_note(b, "resuelto", 7)?
+        assert list(.All, "mama", 10, 0)?.is_empty()
+        let _ = trash(a, 8)?
+        erase(a)?
+        assert list(.Trash, "cancion", 10, 0)?.is_empty()
+    }
+}
+
+test "el plural encuentra el singular y al revés, pero excluir es literal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ms: i64 = 0
+        for t in ["Canción", "Canciones", "Una luz", "Las luces", "Clase", "Clases", "Library", "Libraries", "Análisis"] { ms += 1; let _ = guardar(t, ms)? }
+        for (consulta, n) in [("cancion", 2u64), ("canciones", 2), ("CANCIONES", 2), ("luces", 2), ("luz", 2), ("clases", 2), ("clase", 2), ("library", 2), ("libraries", 2), ("title:canciones", 2), ("análisis", 1), ("una luces", 1), ("\"canciones\"", 1), ("match:OR canciones luces", 4)] {
+            std.test.assert_msg(list(.All, consulta, 20, 0)?.len() == n, consulta)
+            std.test.assert_msg(count_matching(.All, consulta, false)? == n.to_i64(), consulta)
+        }
+        assert list(.All, "canciones", 10, 0)?[0].title == "Canciones"
+        assert list(.All, "canción -canciones", 10, 0)?.len() == 1
+    }
+}
+
+test "el chino se encuentra por cualquier trozo y los emoticonos no se pegan a las palabras" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.example/1", title: "开源GPT模型的介绍", tags: ["人工智能"] }, 1)?
+        let b = guardar("🧵hilo sobre 型模", 2)?
+        for (consulta, id) in [("模型", a), ("介绍", a), ("gpt模型", a), ("gpt", a), ("#智能", a), ("title:开源", a), ("\"模型的\"", a), ("hilo", b), ("hi", b), ("型模", b)] {
+            let r = list(.All, consulta, 10, 0)?
+            std.test.assert_msg(r.len() == 1 && r[0].id == id, consulta)
+        }
+        assert list(.All, "模介", 10, 0)?.is_empty()
+    }
+}
+
+test "una o dos letras encuentran lo mismo que su prefijo, y primero la palabra tal cual" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = guardar("Aprender C", 1)?
+        let _ = guardar("Coche y casa", 2)?
+        let _ = guardar("Éxito, Ñu, 3D e\u{301}pico", 3)?
+        let _ = guardar("я-ca х2 v0.1", 4)?
+        for p in ["c", "co", "ca", "e", "ex", "ep", "n", "nu", "3", "3d", "v", "v0", "0", "x", "zz"] {
+            let recorrido = sql"SELECT count(*) FROM bookmarks_fts WHERE bookmarks_fts MATCH ${"\"$p\"*"}".scalar<i64>()?
+            std.test.assert_msg(count_matching(.All, p, false)? == recorrido, p)
+        }
+        let r = list(.All, "c", 10, 0)?
+        assert r.len() == 3 && r[0].id == c && r[1].created_ms == 4
+        assert list(.All, "c co", 10, 0)?.len() == 1
+        assert list(.All, "title:c", 10, 0)?.len() == 3
+        assert list(.All, "c -co", 10, 0)?.len() == 2
+    }
+}
+
+test "el total que se da al ordenar por relevancia es el de contar, y las páginas no se pisan" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for i in 0..30i64 { let _ = guardar(if i % 3 == 0 { "Canciones $i" } else { "Una canción $i" }, i + 1)? }
+        for consulta in ["c", "ca", "cancion", "canciones", "una canciones", "match:OR canciones una", "cancion -canciones"] {
+            let (_, total) = list_counted(.All, consulta, .Relevance, true, 7, 0)?
+            let n = count_matching(.All, consulta, true)?
+            std.test.assert_msg(total is .Some(x) && x == n, consulta)
+            let vistos: Set<i64> = Set.new()
+            for p in 0..6u64 { for b in list(.All, consulta, 7, p * 7)? { std.test.assert_msg(!vistos.contains(b.id), consulta); vistos.insert(b.id) } }
+            std.test.assert_msg(vistos.len().to_i64() == n, consulta)
+        }
+    }
+}

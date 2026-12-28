@@ -89,7 +89,9 @@ pub struct Facets {
 @derive(sql.Row)
 priv struct ColInfo { pub cid: i64, pub name: str, pub type: str, pub notnull: i64, pub pk: i64 }
 
-priv const VERSION: i64 = 2
+priv const VERSION: i64 = 3
+/// No guarda copia de los textos: ya están en `bookmarks`, y de aquí solo se leen identificadores.
+priv const INDICE: str = "CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, starts, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2')"
 priv const BOOKMARKS_V1: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', site TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', collection INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, deleted_ms INTEGER NOT NULL DEFAULT 0)"
 priv const BOOKMARKS_V2: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', site TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', collection INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, deleted_ms INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'link', file TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, reminder_ms INTEGER NOT NULL DEFAULT 0, health TEXT NOT NULL DEFAULT '', archive TEXT NOT NULL DEFAULT '', reminded INTEGER NOT NULL DEFAULT 0)"
 priv const HEREDADAS: str = "id, url, title, description, site, cover, body, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms"
@@ -97,7 +99,27 @@ priv const HEREDADAS: str = "id, url, title, description, site, cover, body, col
 /// Crea la biblioteca o la pone al día. Todo ocurre en una transacción: un corte a mitad la deja como estaba.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     prepare_enrichment()?
-    if sql"PRAGMA user_version".scalar<i64>()? >= VERSION { columna_publicado()?; return }
+    let version = sql"PRAGMA user_version".scalar<i64>()?
+    if version < 2 { tablas()? }
+    columna_publicado()?
+    if version < VERSION { rehacer_indice()? }
+    encoger()
+}
+
+/// Devuelve al disco lo que sobra en el archivo cuando es más de una cuarta parte, como tras rehacer el índice. Sin esperas: si otro
+/// proceso la tiene abierta se deja para la próxima vez, porque insistir los bloquearía a los dos.
+priv fn encoger() needs { sql.Db } {
+    try {
+        let libres = sql"PRAGMA freelist_count".scalar<i64>()?
+        if libres < 256 || libres * 4 < sql"PRAGMA page_count".scalar<i64>()? { return }
+        let espera = sql"PRAGMA busy_timeout".scalar<i64>()?
+        sql.exec_script("PRAGMA busy_timeout = 0;")?
+        sql.exec_script("VACUUM;") catch { _ => () }
+        sql.exec_script("PRAGMA busy_timeout = $espera;")?
+    } catch { _ => () }
+}
+
+priv fn tablas() needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for orden in [
             "CREATE TABLE IF NOT EXISTS bookmarks $BOOKMARKS_V1"
@@ -125,13 +147,20 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
             "CREATE INDEX IF NOT EXISTS por_coleccion ON bookmarks(collection, deleted_ms)"
             "CREATE INDEX IF NOT EXISTS por_etiqueta ON bookmark_tags(tag_id)"
             "CREATE INDEX IF NOT EXISTS por_enlace ON highlights(bookmark)"
-            "DROP TABLE IF EXISTS bookmarks_fts"
-            "CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, tokenize='unicode61 remove_diacritics 2')"
         ] { let _ = tx.exec(sql.frag(orden))? }
-        for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY id")? { reindexar(mut tx, r.id)? }
-        let _ = tx.exec(sql"PRAGMA user_version = 2")?
     })?
-    columna_publicado()?
+}
+
+/// Rehace el índice de búsqueda entero a partir de lo guardado. La versión se apunta en la misma transacción: si se corta, se repite.
+priv fn rehacer_indice() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Otro proceso puede haberlo hecho mientras se esperaba el turno de escribir.
+        if tx.scalar<i64>(sql"PRAGMA user_version")? >= VERSION { return }
+        let _ = tx.exec(sql"DROP TABLE IF EXISTS bookmarks_fts")?
+        let _ = tx.exec(sql.frag(INDICE))?
+        for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY id")? { indexar(mut tx, r.id)? }
+        let _ = tx.exec(sql"PRAGMA user_version = 3")?
+    })?
 }
 
 /// Añadirla no toca lo que hay, así que no hace falta otra versión del esquema.
@@ -140,15 +169,21 @@ priv fn columna_publicado() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("ALTER TABLE bookmarks ADD COLUMN published_ms INTEGER NOT NULL DEFAULT 0;")?
 }
 
+@derive(sql.Row)
+priv struct Textos { pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str }
+
 /// Rehace la fila del índice de un enlace a partir de lo que hay guardado.
 priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
-    let etiquetas = std.text.join(etiquetas_en(mut tx, id)?, " ")
+    indexar(mut tx, id)?
+}
+
+priv fn indexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let t = tx.query_opt<Textos>(sql"SELECT title, description, site, note, body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas FROM bookmarks WHERE id = $id")? ?? return
     let subrayados: Vec<str> = []
-    let subrayado_txt: str = ""
     for h in tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark = $id ORDER BY id")? {
         subrayados.push("${h.text} ${h.note}".clone())
     }
-    subrayado_txt = std.text.join(subrayados, " ")
-    let _ = tx.exec(sql"INSERT INTO bookmarks_fts(rowid, title, description, site, note, tags, body, highlights) SELECT id, title, description || coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), ''), site, note, $etiquetas, body, $subrayado_txt FROM bookmarks WHERE id = $id")?
+    let v: Vec<str> = [separar(x) for x in [t.title.clone(), "${t.description}${t.fichas}", t.site.clone(), t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), t.body.clone(), std.text.join(subrayados, " ")]]
+    let _ = tx.exec(sql"INSERT INTO bookmarks_fts(rowid, title, description, site, note, tags, body, highlights, starts) VALUES($id, ${v[0]}, ${v[1]}, ${v[2]}, ${v[3]}, ${v[4]}, ${v[5]}, ${v[6]}, ${comienzos(v)})")?
 }

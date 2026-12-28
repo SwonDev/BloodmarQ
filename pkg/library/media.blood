@@ -1,0 +1,148 @@
+/// Lo que pone dentro de las imágenes y los PDF. Se guarda por páginas y aparte del texto de la web, y se busca con lo demás.
+namespace library
+
+/// `page` es la página de un PDF, desde 1; 0, una imagen.
+@derive(sql.Row)
+pub struct MediaPage { pub page: i64, pub text: str }
+
+@derive(sql.Row)
+priv struct FilaMedia { pub bookmark: i64, pub page: i64, pub text: str }
+
+priv fn prepare_media() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS media_text(bookmark INTEGER NOT NULL, page INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(bookmark, page));")?
+}
+
+/// Sustituye lo que se había leído de un enlace. Sin páginas también queda apuntado que ya se ha mirado.
+pub fn set_media_text(id: i64, pages: [MediaPage]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id")? is .None { return }
+        let habia = tx.exec(sql"DELETE FROM media_text WHERE bookmark = $id AND text <> ''")? > 0
+        let _ = tx.exec(sql"DELETE FROM media_text WHERE bookmark = $id")?
+        for p in pages { let _ = tx.exec(sql"INSERT INTO media_text(bookmark, page, text) VALUES($id, ${p.page}, ${p.text})")? }
+        if pages.is_empty() { let _ = tx.exec(sql"INSERT INTO media_text(bookmark, page, text) VALUES($id, 0, '')")? }
+        // La mayoría de las fotos no dicen nada: su fila del índice se queda como está.
+        if habia || !pages.is_empty() { reindexar(mut tx, id)? }
+    })?
+}
+
+pub fn has_media_text(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM media_text WHERE bookmark = $id".scalar<i64>()? > 0 }
+
+pub fn media_text(id: i64) -> Vec<MediaPage> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT page, text FROM media_text WHERE bookmark = $id AND text <> '' ORDER BY page".query_as<MediaPage>()?
+}
+
+/// De estos enlaces, los que salen en la búsqueda por algo que pone dentro de su imagen o su PDF y no se ve en su ficha: en qué página está
+/// y el trozo que lo dice. Vienen como se enseñan, ya en el idioma de la persona.
+pub fn media_matches(rows: [Bookmark], query: str) -> Map<i64, MediaPage> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, MediaPage> = Map.new()
+    for t in parse_query(query).palabras {
+        // Con una o dos letras casi todo casa: no hay nada que explicar.
+        if es_corto(t) { continue }
+        let todas = formas(t)
+        let ids: Vec<i64> = [b.id for b in rows if !out.contains(b.id) && !todas.any({ f => a_la_vista(b, f) })]
+        if ids.is_empty() { continue }
+        for forma in todas {
+            // SQLite descarta deprisa casi todas las páginas y las que quedan se miran bien aquí. Primero, escrito igual; si no, con otras tildes.
+            for patron in ["%$forma%", parecido_a(forma)] {
+                let faltan: Vec<i64> = [i for i in ids if !out.contains(i)]
+                if faltan.is_empty() { break }
+                for f in sql"SELECT bookmark, page, text FROM media_text WHERE bookmark IN (${lista_ids(faltan)}) AND text LIKE $patron ORDER BY bookmark, page".query_as<FilaMedia>()? {
+                    if out.contains(f.bookmark) { continue }
+                    if hallar(f.text, forma) is .Some(i) { out.insert(f.bookmark, MediaPage { page: f.page, text: trozo_en(f.text, i) }) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn a_la_vista(b: Bookmark, palabra: str) -> bool { hallar(b.title, palabra) is .Some(_) || hallar(b.description, palabra) is .Some(_) || hallar(b.note, palabra) is .Some(_) || hallar(b.site, palabra) is .Some(_) }
+
+/// La palabra o la frase de un término de FTS5, y su singular o plural, tal como se leen.
+priv fn formas(termino: str) -> Vec<str> {
+    let todas: Vec<str> = [termino.clone()]
+    for v in variantes(termino) { todas.push(v.clone()) }
+    let out: Vec<str> = []
+    for t in todas {
+        let fin = if t.ends_with("*") { t.len() - 2 } else { t.len() - 1 }
+        let limpia = t[1..fin].clone().replace("\"\"", "\"")
+        out.push(juntar(limpia))
+    }
+    out
+}
+
+/// Deshace `separar`: «模 型» vuelve a ser «模型».
+priv fn juntar(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let previa = false
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let sigue: u32 = if i + d.len < s.len() { std.text.decode_char(s, i + d.len).c } else { 0 }
+        if !(d.c == 32 && (previa || suelto(sigue))) { out.push(s[i..i + d.len]) }
+        previa = suelto(d.c)
+        i += d.len
+    }
+    out
+}
+
+/// Un patrón de LIKE que deja pasar la palabra con tildes o sin ellas, y poco más.
+priv fn parecido_a(palabra: str) -> str {
+    let out = "%"
+    let i: u64 = 0
+    while i < palabra.len() {
+        let d = std.text.decode_char(palabra, i)
+        let tal_cual = suelto(d.c) || (d.c < 128 && std.text.is_ascii_alnum(palabra.byte(i)) && !"aeiouncy".contains(minusculas(palabra[i..i + d.len])))
+        out.push(if tal_cual { palabra[i..i + d.len].clone() } else { "_" })
+        i += d.len
+    }
+    "$out%"
+}
+
+/// Las letras de À a ß y de à a ÿ, sin su tilde. Un punto, las que no tienen.
+priv const PLANAS: str = "aaaaaa.ceeeeiiii.nooooo.ouuuuy.y"
+
+/// Sin tilde y en minúscula, como la compara el índice.
+priv fn plana(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    if c >= 0xC0 && c <= 0xFF { let p = PLANAS.byte(((c - 0xC0) % 32).to_u64()); if p != '.' && c != 0xDF { return p.to_u32() } }
+    c
+}
+
+/// Dónde está `palabra` en `t`, al comienzo de una palabra: es como busca el índice.
+priv fn hallar(t: str, palabra: str) -> Option<u64> {
+    let busca: Vec<u32> = []
+    let k: u64 = 0
+    while k < palabra.len() { let d = std.text.decode_char(palabra, k); busca.push(plana(d.c)); k += d.len }
+    if busca.is_empty() { return .None }
+    let i: u64 = 0
+    let dentro = false
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        if !dentro && plana(d.c) == busca[0] {
+            let j = i + d.len
+            let n: u64 = 1
+            while n < busca.len() && j < t.len() {
+                let x = std.text.decode_char(t, j)
+                // Una frase puede seguir en el renglón de abajo.
+                if plana(x.c) != busca[n] && !(x.c == 10 && busca[n] == 32) { break }
+                j += x.len
+                n += 1
+            }
+            if n == busca.len() { return .Some(i) }
+        }
+        dentro = std.text.is_alphanumeric(d.c) && !suelto(d.c)
+        i += d.len
+    }
+    .None
+}
+
+/// Lo que rodea a lo encontrado, en una línea y con ello cerca del principio, para que se vea aunque se recorte.
+priv fn trozo_en(t: str, i: u64) -> str {
+    let desde = t.floor_char_boundary(i.saturating_sub(14))
+    // Se empieza en una palabra entera; si no la hay cerca, en lo encontrado.
+    if desde > 0 { while desde < i && t.byte(desde) != ' ' && t.byte(desde) != '\n' { desde += 1 } }
+    let hasta = t.floor_char_boundary(std.num.min<u64>(t.len(), i + 200))
+    let dice = t[desde..hasta].clone().replace("\n", " ").trim().clone()
+    "${if desde > 0 { "…" } else { "" }}$dice${if hasta < t.len() { "…" } else { "" }}"
+}

@@ -1,0 +1,107 @@
+/// Lee lo que pone dentro de las imágenes y los PDF guardados, para que se encuentren por lo que dicen. Va de uno en uno, sin prisa y en un
+/// proceso aparte, que trae el PDF y lo lee: reconocer letras ocupa cientos de megas, y al acabar los devuelve todos.
+namespace bloodmarq
+
+priv const MAX_PDF: u64 = 32_000_000
+/// Cuántas imágenes lee cada proceso: arrancarlo cuesta lo que leer tres.
+priv const POR_VEZ: i64 = 12
+/// Lo que se espera a cada proceso. De normal son segundos, pero con cada versión de la app Vision tarda uno o dos minutos en prepararse.
+priv const PACIENCIA_S: u32 = 300
+/// Con prioridad de fondo, que macOS lleva a los núcleos lentos. Se arranca por un enlace a la app y no por ella misma: PDFKit la da de alta en
+/// el sistema y saldría otro BloodmarQ en el Dock.
+priv const APARTE: str = r#"ln -sfh "$1" "$2" || exit 1; shift; exec /usr/sbin/taskpolicy -b "$@""#
+
+@derive(std.Json)
+priv struct Mirado { bien: bool, sin_red: bool, hojas: Vec<macos.Hoja> }
+
+@derive(sql.Row)
+pub struct SinMirar { pub id: i64, pub url: str, pub pdf: bool }
+
+/// Deja apuntado que hay que leer un enlace. Sale de la lista al conseguirlo, aunque se cierre la app a medias.
+pub fn apuntar_mirada(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO por_mirar(id) VALUES($id) ON CONFLICT(id) DO UPDATE SET intentos = 0, despues = 0".exec()? }
+
+pub fn mirada_hecha(id: i64, hojas: [macos.Hoja]) needs { sql.Db } fails { sql.Error } {
+    library.set_media_text(id, [library.MediaPage { page: h.n, text: h.texto.clone() } for h in hojas])?
+    let _ = sql"DELETE FROM por_mirar WHERE id = $id".exec()?
+}
+
+/// Se vuelve a probar más tarde y, a la tercera, se deja.
+pub fn mirada_fallida(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE por_mirar SET intentos = intentos + 1, despues = $ahora_ms + 600000 * (intentos + 1) WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM por_mirar WHERE id = $id AND intentos >= 3".exec()?
+}
+
+/// Los siguientes, primero lo último que se guardó: un PDF solo o varias imágenes.
+pub fn por_mirar(ahora_ms: i64) -> Vec<SinMirar> needs { sql.Db } fails { sql.Error } {
+    let l = sql"SELECT b.id AS id, b.url AS url, coalesce(p.w, 0) = 0 AS pdf FROM por_mirar m JOIN bookmarks b ON b.id = m.id LEFT JOIN portadas p ON p.id = m.id WHERE b.deleted_ms = 0 AND m.despues <= $ahora_ms ORDER BY m.intentos, m.id DESC LIMIT $POR_VEZ".query_as<SinMirar>()?
+    if l.is_empty() { return l }
+    if l[0].pdf { [l[0].clone()] } else { [x.clone() for x in l if !x.pdf] }
+}
+
+pub fn mirar_siempre(imagenes: str) needs { sql.Db, std.sys.Clock, std.sys.Process } {
+    // Lo que se guardó antes de que la app supiera leerlo, una sola vez.
+    if (ajuste("miradas") ?? "").is_empty() {
+        let _ = sql"INSERT INTO por_mirar(id) SELECT id FROM portadas WHERE w > 0 UNION SELECT id FROM bookmarks WHERE kind = 'document' ON CONFLICT(id) DO NOTHING".exec() ?? 0
+        ajustar("miradas", "si") ?? ()
+    }
+    while true {
+        std.sys.Clock.sleep(std.time.seconds(4))
+        let toca = por_mirar(ahora()) ?? []
+        if toca.is_empty() { continue }
+        let leidos = leer_aparte(std.path.join(imagenes, "lector"), [if x.pdf { x.url.clone() } else { archivo_portada(imagenes, x.id) } for x in toca])
+        for k in 0..leidos.len() {
+            if leidos[k].sin_red { std.sys.Clock.sleep(std.time.seconds(60)) } else if leidos[k].bien { mirada_hecha(toca[k].id, leidos[k].hojas) ?? () } else { mirada_fallida(toca[k].id, ahora()) ?? () }
+        }
+        // Si se ha parado a medias es por el siguiente. Los demás no tienen la culpa y saldrán otra vez.
+        if leidos.len() < toca.len() { mirada_fallida(toca[leidos.len()].id, ahora()) ?? () }
+    }
+}
+
+pub fn es_pdf(b: [u8]) -> bool { b.len() > 4 && b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F' }
+
+/// Esta misma app, arrancada solo para leer estos archivos o direcciones. Devuelve, en orden, los que le haya dado tiempo.
+priv fn leer_aparte(enlace: str, cuales: [str]) -> Vec<Mirado> needs { std.sys.Process } {
+    let yo = std.sys.Process.self_path() catch { _ => return [] }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", APARTE, "sh", yo, enlace.clone(), "mirar"] { std.sys.arg(mut cmd, a) }
+    for x in cuales { std.sys.arg(mut cmd, x) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let r = std.sys.Process.run_status(cmd) catch { _ => return [] }
+    let out: Vec<Mirado> = []
+    for l in r.stdout.split("\n") { out.push(std.json.decode<Mirado>(l) catch { _ => break }) }
+    out
+}
+
+/// Lo que hace ese proceso: una línea de JSON por cada uno. Si ya no hay nadie escuchando, lo deja.
+pub fn mirar_y_decir() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, macos.Sys, http.HostLookup } {
+    macos.caducar(PACIENCIA_S)
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(x) {
+        std.sys.Stdio.write_out("${std.json.encode(mirar(x))}\n") catch { _ => return }
+        i += 1
+    }
+}
+
+priv fn mirar(x: str) -> Mirado needs { std.sys.Fs, std.sys.Clock, macos.Sys, http.HostLookup } {
+    let de_la_red = es_enlace(x)
+    let bytes: Vec<u8> = if de_la_red { let (_, r) = traer(x, MAX_PDF, 60_000) catch { f => return Mirado { bien: false, sin_red: f is .SinConexion, hojas: [] } }; r.cuerpo } else { std.sys.Fs.read(x) ?? [] }
+    let hojas: Option<Vec<macos.Hoja>> = if es_pdf(bytes) { macos.texto_de_pdf(bytes) }
+        // También llaman documento a lo de Word, que de momento no se lee.
+        else if de_la_red { .Some([]) }
+        else if macos.texto_de_imagen(bytes) is .Some(t) { .Some(if t.is_empty() { [] } else { [macos.Hoja { n: 0, texto: t.clone() }] }) } else { .None }
+    Mirado { bien: hojas is .Some(_), sin_red: false, hojas: hojas ?? [] }
+}
+
+/// Por qué sale un enlace en la búsqueda, si es por algo que pone en su imagen o en su PDF.
+pub fn por_que(m: Option<library.MediaPage>, l: Idioma) -> str {
+    let x = m ?? return ""
+    "${decir_en(l, if x.page == 0 { "En la imagen" } else { "En el PDF, página ${x.page}" })}: ${x.text}"
+}
+
+/// Todo el texto que hay de un enlace: el de la página y el de su imagen o su PDF, con cada cosa en su sitio.
+pub fn texto_entero(id: i64, cuerpo: str) -> str needs { sql.Db } fails { sql.Error } {
+    let partes: Vec<str> = if cuerpo.trim().is_empty() { [] } else { [cuerpo.clone()] }
+    for p in library.media_text(id)? { partes.push("${if p.page == 0 { "[Texto de la imagen]" } else { "[Página ${p.page}]" }}\n${p.text}") }
+    std.text.join(partes, "\n\n")
+}

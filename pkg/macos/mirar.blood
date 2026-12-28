@@ -1,0 +1,128 @@
+/// Lee lo que pone en una imagen o en un PDF, sin salir del Mac: PDFKit da el texto que el PDF ya trae y Vision, el que solo está dibujado.
+/// Vision ocupa cientos de megas y no los devuelve, así que esto se llama desde un proceso aparte que acaba enseguida. Por eso tampoco se
+/// enlazan sus marcos: se cargan al ir a usarlos.
+namespace macos
+
+@derive(std.Json)
+pub struct Hoja { pub n: i64, pub texto: str }
+
+/// Con más páginas o más texto se lee lo primero. Reconocer una página dibujada cuesta cien veces más que copiar una con texto.
+priv const MAX_HOJAS: u64 = 200
+priv const MAX_DIBUJADAS: u64 = 40
+priv const MAX_LETRAS: u64 = 300_000
+/// El lado mayor de lo que se le da a Vision.
+priv const LADO: u64 = 3200
+
+priv fn cargar(marco: std.ffi.CStr) -> bool needs { Sys } { Sys.abrir_marco(marco, 1) != 0 }
+
+/// Acaba con este proceso si a los `segundos` sigue vivo. Vision se queda colgado alguna vez, esperando a la gráfica neuronal para siempre.
+pub fn caducar(segundos: u32) needs { Sys } { let _ = Sys.alarma(segundos) }
+
+/// Lo que pone en una imagen, línea a línea. Nada si no es una imagen o Vision no funciona; vacío si no pone nada.
+pub fn texto_de_imagen(bytes: [u8]) -> Option<str> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let cg = reducir(bytes, LADO) ?? return .None
+    defer Sys.cf_soltar(cg)
+    reconocer(cg)
+}
+
+/// Las páginas con texto de un PDF. Nada si no se puede abrir.
+pub fn texto_de_pdf(bytes: [u8]) -> Option<Vec<Hoja>> needs { Sys } {
+    if !cargar(c"/System/Library/Frameworks/PDFKit.framework/PDFKit") { return .None }
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(datos, bytes, bytes.len())
+    let pdf = Sys.autorelease(Sys.pdf_init(Sys.alloc(Sys.clase(c"PDFDocument") ?? return .None), datos) ?? return .None)
+    let hojas: Vec<Hoja> = []
+    let dibujadas: u64 = 0
+    let letras: u64 = 0
+    for i in 0..std.num.min<u64>(Sys.pdf_cuantas(pdf), MAX_HOJAS) {
+        if letras >= MAX_LETRAS { break }
+        let suya = Sys.reserva_abrir()
+        defer Reserva.cerrar(move suya)
+        let .Some(hoja) = Sys.pdf_hoja(pdf, i) else { continue }
+        let t = compuesto(Sys.texto_de(hoja))
+        if !legible(t) && dibujadas < MAX_DIBUJADAS {
+            dibujadas += 1
+            // Un tamaño mayor que la página no la amplía sin más: la vuelve a dibujar, y una letra pequeña se lee.
+            if Sys.dibujo_tiff(Sys.pdf_dibujar(hoja, Punto { x: 2200.0, y: 2200.0 }, 1)) is .Some(tiff) {
+                if reducir_datos(tiff, LADO, 1) is .Some(cg) { defer Sys.cf_soltar(cg); if reconocer(cg) is .Some(x) { if x.len() > t.len() || !legible(t) { t = x } } }
+            }
+        }
+        t = t[0..t.floor_char_boundary(std.num.min<u64>(t.len(), MAX_LETRAS - letras))].trim().clone()
+        letras += t.len()
+        if !t.is_empty() { hojas.push(Hoja { n: i.to_i64() + 1, texto: t }) }
+    }
+    .Some(hojas)
+}
+
+/// Si el texto que trae una página sirve: algo más que un número suelto y no la sopa de signos que deja una letra mal incrustada.
+pub fn legible(t: str) -> bool {
+    let (buenas, malas): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        i += d.len
+        if d.c == 0xFFFD || (d.c >= 0xE000 && d.c <= 0xF8FF) || (d.c < 32 && d.c != 9 && d.c != 10 && d.c != 13) { malas += 1 } else if std.text.is_alphanumeric(d.c) { buenas += 1 }
+    }
+    buenas >= 20 && malas * 6 < buenas
+}
+
+/// Cada tilde junto a su letra, como lo escribe todo el mundo: un PDF puede traerlas sueltas.
+priv fn compuesto(t: Option<Obj>) -> str needs { Sys } { if t is .Some(x) { a_str(.Some(Sys.texto_compuesto(x))) } else { "" } }
+
+priv fn reconocer(cg: Obj) -> Option<str> needs { Sys } {
+    if !cargar(c"/System/Library/Frameworks/Vision.framework/Vision") { return .None }
+    let grande = ampliar(cg) ?? return .None
+    defer Sys.cf_soltar(grande)
+    let pide = Sys.autorelease(Sys.nuevo(Sys.clase(c"VNRecognizeTextRequest") ?? return .None))
+    Sys.vision_corrige(pide, true)
+    // Decirle los idiomas empeora: con el chino delante pierde las tildes del español.
+    Sys.vision_adivina(pide, true)
+    let mira = Sys.autorelease(Sys.vision_init(Sys.alloc(Sys.clase(c"VNImageRequestHandler") ?? return .None), grande, Sys.autorelease(Sys.nuevo(Sys.mapa_clase()))))
+    if !Sys.vision_mirar(mira, Sys.lista_de(Sys.lista_clase(), pide), 0) { return .None }
+    let vistos = Sys.vision_vistos(pide) ?? return .Some("")
+    let lineas: Vec<str> = []
+    for i in 0..Sys.cuantos(vistos) {
+        let mejores = Sys.vision_mejores(Sys.en(vistos, i), 1)
+        if Sys.cuantos(mejores) > 0 { lineas.push(compuesto(Sys.texto_de(Sys.en(mejores, 0)))) }
+    }
+    .Some(sin_disfraz(std.text.join(lineas, "\n")))
+}
+
+/// Al doble de tamaño, sobre blanco: las portadas se guardan reducidas y, tal cual, Vision se salta las líneas pequeñas. Lo que ya es
+/// grande se queda como está.
+priv fn ampliar(cg: Obj) -> Option<Obj> needs { Sys } {
+    let (w0, h0) = (Sys.imagen_ancho(cg).to_f64(), Sys.imagen_alto(cg).to_f64())
+    if w0 < 1.0 || h0 < 1.0 { return .None }
+    let mayor = std.num.max<f64>(w0, h0)
+    let escala = if mayor > 2000.0 { 1.0 } else { std.num.min<f64>(2.0, LADO.to_f64() / mayor) }
+    let (w, h) = (std.num.max<u64>(1, (w0 * escala).to_u64()), std.num.max<u64>(1, (h0 * escala).to_u64()))
+    let espacio = Sys.espacio_rgb(texto("kCGColorSpaceSRGB") ?? return .None) ?? return .None
+    defer Sys.cf_soltar(espacio)
+    let px = Vec.filled<u8>(w * h * 4, 0)
+    let c = Sys.lienzo(mut px.items.slice_mut(0, w * h * 4), w, h, 8, w * 4, espacio, RGBA) ?? return .None
+    defer Sys.cf_soltar(c)
+    Sys.lienzo_color(c, 1.0, 1.0, 1.0, 1.0)
+    Sys.lienzo_llenar(c, 0.0, 0.0, w.to_f64(), h.to_f64())
+    Sys.lienzo_pintar(c, 0.0, 0.0, w.to_f64(), h.to_f64(), cg)
+    Sys.lienzo_imagen(c)
+}
+
+/// Letras rusas idénticas a las nuestras, y las nuestras.
+priv const DISFRACES: [(str, str); 20] = [("А", "A"), ("В", "B"), ("Е", "E"), ("К", "K"), ("М", "M"), ("Н", "H"), ("О", "O"), ("Р", "P"), ("С", "C"), ("Т", "T"), ("У", "Y"), ("Х", "X"), ("а", "a"), ("е", "e"), ("о", "o"), ("р", "p"), ("с", "c"), ("у", "y"), ("х", "x"), ("і", "i")]
+
+/// Vision lee a veces «HTTP» con letras rusas, y así no se encuentra. Solo se cambian si no hay ninguna otra: entonces sí es ruso.
+pub fn sin_disfraz(t: str) -> str {
+    let limpio = t.clone()
+    for (de, a) in DISFRACES { if limpio.contains(de) { limpio = limpio.replace(de, a) } }
+    let i: u64 = 0
+    while i < limpio.len() {
+        let d = std.text.decode_char(limpio, i)
+        if d.c >= 0x400 && d.c <= 0x4FF { return t.clone() }
+        i += d.len
+    }
+    limpio
+}

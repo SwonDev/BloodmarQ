@@ -57,6 +57,8 @@ pub fn main() -> u8 {
 priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.tasks.Tasks, macos.Sys, ui.WindowHost, Tintorero, sql.Db } {
     let trabajos = std.sync.Channel.unbounded<Trabajo>()
     defer std.sync.Channel.release(move trabajos)
+    let traslados = std.sync.Channel.unbounded<Traslado>()
+    defer std.sync.Channel.release(move traslados)
     let ordenes = std.sync.Channel.unbounded<Orden>()
     defer std.sync.Channel.release(move ordenes)
     let resultados = std.sync.Channel.unbounded<Resultado>()
@@ -88,6 +90,7 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
     s.tema = if s.gustos.solar { if macos.de_noche() { s.gustos.de_noche } else { s.gustos.de_dia } } else { std.num.parse_u64(ajuste("tema") ?? "") ?? 0 }
     s.letra = std.f32.clamp((std.num.parse_u64(ajuste("letra") ?? "") ?? 17).to_f32(), 13.0, 26.0)
     s.serif = (ajuste("serif") ?? "") != "no"
+    s.por_uso = (ajuste("etiquetas_por_uso") ?? "") == "si"
     s.vista_comun = Vista.de(ajuste("vista") ?? "")
     s.campos_comun = ajuste("campos") ?? ""
     s.nav = std.f32.clamp((std.num.parse_u64(ajuste("nav") ?? "") ?? ANCHO_NAV.to_u64()).to_f32(), NAV_MIN, NAV_MAX)
@@ -183,6 +186,9 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
         defer std.tasks.Task.join_ok(move mira)
         let mide = fork { vigilar_sitio(datos, trabajos, resultados) }
         defer std.tasks.Task.join_ok(move mide)
+        let traslada = fork { trasladar_siempre(datos, traslados, resultados) }
+        defer std.tasks.Task.join_ok(move traslada)
+        defer std.sync.Channel.close(traslados)
         let copista = fork { copiar_siempre(datos, resultados) }
         defer std.tasks.Task.join_ok(move copista)
         // El asistente va aparte: visitar páginas nunca le hace esperar, ni él a ellas.
@@ -259,8 +265,9 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
                 if paso.starts_with("equis ") { let ruta = paso[6..paso.len()].clone(); paginas.prueba = (std.sys.Fs.read_text(ruta) ?? "").clone(); s.equis.viendo = true; continue }
                 // Lo mismo sin abrir la sección: solo la página que trabaja sola.
                 if paso.starts_with("obrero ") { paginas.prueba = (std.sys.Fs.read_text(paso[7..paso.len()].clone()) ?? "").clone(); s.equis.conectada = true; s.equis.pide = true; continue }
-                if paso.starts_with("citas ") { if trabajos.try_send(.ExportarCitas { ruta: paso[6..paso.len()].clone(), alcance: s.alcance.clone(), consulta: s.consulta.clone() }) is .Ok(_) { s.trabajos += 1 }; continue }
-                if paso.starts_with("exportar ") { if trabajos.try_send(.Exportar { ruta: paso[9..paso.len()].clone(), alcance: s.alcance.clone(), consulta: s.consulta.clone() }) is .Ok(_) { s.trabajos += 1 }; continue }
+                if paso.starts_with("citas ") { if trabajos.try_send(.ExportarCitas { ruta: paso[6..paso.len()].clone(), que: s.que_exportar() }) is .Ok(_) { s.trabajos += 1 }; continue }
+                if paso.starts_with("exportar ") && paso.ends_with(".zip") { let _ = traslados.try_send(Traslado { ruta: paso[9..paso.len()].clone(), que: s.que_exportar() }); continue }
+                if paso.starts_with("exportar ") { if trabajos.try_send(.Exportar { ruta: paso[9..paso.len()].clone(), que: s.que_exportar() }) is .Ok(_) { s.trabajos += 1 }; continue }
                 for m in move pasos(paso, s) { let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
             }
             if r.window(ui.app.MAIN) is .Some(w) { redimensionar(mut s, w.w, w.h) }
@@ -285,8 +292,10 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
                         if !rutas.is_empty() { let _ = r.send(mut s, ui.app.MAIN, .GuardarRutas(rutas)) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
                     }
                     .Barra => { abrir_barra(); let _ = r.send(mut s, ui.app.MAIN, .MirarAtajo) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
-                    .ExportarCitas(ext) => if macos.elegir_destino("${s.titulo_alcance()} (subrayados).$ext") is .Some(ruta) { if trabajos.try_send(.ExportarCitas { ruta, alcance: s.alcance.clone(), consulta: s.consulta.clone() }) is .Ok(_) { s.trabajos += 1 } }
-                    .Exportar(ext) => if macos.elegir_destino("${s.titulo_alcance()}.$ext") is .Some(ruta) { if trabajos.try_send(.Exportar { ruta, alcance: s.alcance.clone(), consulta: s.consulta.clone() }) is .Ok(_) { s.trabajos += 1 } }
+                    .ExportarCitas(ext) => if macos.elegir_destino("${s.nombre_exportado()} (subrayados).$ext") is .Some(ruta) { if trabajos.try_send(.ExportarCitas { ruta, que: s.que_exportar() }) is .Ok(_) { s.trabajos += 1 } }
+                    .ExportarTodo => if macos.elegir_destino("BloodmarQ ${std.time.format_date(std.time.civil_from_days(dia_local(ahora() + s.desfase * 1000)))}.zip") is .Some(ruta) { let _ = traslados.try_send(Traslado { ruta, que: Que_exportar {} }) }
+                    .Exportar("zip") => if macos.elegir_destino("${s.nombre_exportado()}.zip") is .Some(ruta) { let _ = traslados.try_send(Traslado { ruta, que: s.que_exportar() }) }
+                    .Exportar(ext) => if macos.elegir_destino("${s.nombre_exportado()}.$ext") is .Some(ruta) { if trabajos.try_send(.Exportar { ruta, que: s.que_exportar() }) is .Ok(_) { s.trabajos += 1 } }
                 }
             }
             // Lo que macOS ha dejado dicho: algo que se suelta o el menú que pide VoiceOver.
@@ -462,6 +471,12 @@ priv fn pasos(paso: str, s: Estado) -> Vec<Msg> {
         "panel" => [.Pedir(.Importar)]
         "destinos" => [.VerDestinos]
         "anadir" => [.VerAnadir]
+        "etiquetas" => [.VerEtiquetas]
+        "ver exportar" => [.VerExportar]
+        "abrir marcados" => [.AbrirVarios(s.marcados.clone())]
+        "marcar todo" => [.MarcarTodo]
+        "fallidas" => [.VerFallidas]
+        "por uso" => [.EtiquetasPorUso(true)]
         "campos" => [.VerCampos]
         "portada" => [.ElegirPortada(s.elegido)]
         "sin portada" => [.PortadaSuya(s.elegido, "no")]
@@ -510,6 +525,7 @@ priv fn pasos(paso: str, s: Estado) -> Vec<Msg> {
         "copia" => if s.copias.is_empty() { [] } else { [.PedirCopia(s.copias[s.copias.len() - 1].clone())] }
         "en todos" => [.BuscarEnTodo]
         "tal cual" => [.TalCual]
+        "parar traslado" => [.PararTraslado]
         "poner copia" => [.PonerCopia]
         "copia vacia" => { for c in s.copias { if c.de.bookmarks == 0 { return [.PedirCopia(c.clone())] } }; [] }
         "del aviso" => if s.aviso is .Some(a) && a.hacer is .Some((_, que)) { [que.clone()] } else { [] }

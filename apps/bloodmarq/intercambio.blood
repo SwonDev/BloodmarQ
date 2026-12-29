@@ -5,9 +5,11 @@ namespace bloodmarq
 priv const MAX_IMPORTAR: u64 = 300_000_000
 
 /// Qué panel del sistema hay que abrir.
-pub enum Pide { Importar, Archivos, Portada, Exportar(str), ExportarCitas(str), Barra }
+pub enum Pide { Importar, Archivos, Portada, Exportar(str), ExportarCitas(str), ExportarTodo, Barra }
 
 pub fn leer_importacion(ruta: str) -> Resultado needs { std.sys.Fs } {
+    // Uno de los nuestros puede llevar vídeos dentro: no se lee entero.
+    if mirar_equipaje(ruta) is .Some(e) { return if e.enlaces == 0 { .Nota("No hay ningún enlace en ese archivo") } else { .Equipaje(e) } }
     let tamano = std.sys.Fs.stat(ruta) catch { _ => return .Nota("No se ha podido leer ese archivo") }
     if tamano.len > MAX_IMPORTAR { return .Nota("El archivo pasa de 300 MB. Divídelo y vuelve a intentarlo") }
     let datos = std.sys.Fs.read(ruta) catch { _ => return .Nota("No se ha podido leer ese archivo") }
@@ -123,24 +125,29 @@ priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64
     let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
     try {
         let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
-        let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", tags: x.tags.clone(), own_title: 1 }, cuando)?
-        let previo = library.get(id)? ?? return
-        if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
-        if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
-        if x.read && !previo.read { library.set_read(id, true, cuando)? }
-        if x.reminder_ms > 0 && previo.reminder_ms == 0 { library.set_reminder(id, x.reminder_ms, cuando)? }
-        library.set_published(id, x.published_ms)?
-        if !x.highlights.is_empty() && library.highlights_of(id)?.is_empty() {
-            for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
-        }
+        let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", note: x.note.clone(), tags: x.tags.clone(), own_title: 1 }, cuando)?
+        completar_importado(id, nuevo, x, cuando, [], mut carpetas)?
         // Su portada y su icono llegarán en los ratos libres.
         if nuevo { nuevos.push(id); if !un_solo_uso(x.url) { apuntar_visita(id)? } }
-        // Si ya se tenía, sus colecciones son las de aquí: importar otra vez no deshace lo ordenado.
-        if nuevo { for otra in x.also { library.add_to_collection([id], asegurar_carpeta(otra, mut carpetas)?, cuando)? } }
         // Lo que traía carpeta ya tiene su sitio; lo suelto lo coloca el modelo.
         if nuevo && coleccion == 0 { apuntar_orden(id)? }
         if nuevo { n.nuevos += 1 } else { n.estaban += 1 }
     } catch { _ => n.fuera += 1 }
+}
+
+/// Lo que un enlace importado trae además de su dirección. Lo que ya tuviera no se pisa.
+fn completar_importado(id: i64, nuevo: bool, x: exchange.Item, cuando: i64, dentro: [str], mut carpetas: Map<str, i64>) needs { sql.Db } fails { sql.Error } {
+    let previo = library.get(id)? ?? return
+    if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
+    if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
+    if x.read && !previo.read { library.set_read(id, true, cuando)? }
+    if x.reminder_ms > 0 && previo.reminder_ms == 0 { library.set_reminder(id, x.reminder_ms, cuando)? }
+    library.set_published(id, x.published_ms)?
+    if !x.highlights.is_empty() && library.highlights_of(id)?.is_empty() {
+        for m in x.highlights { let _ = library.add_highlight(id, m.text, m.note, m.color, cuando)? }
+    }
+    // Si ya se tenía, sus colecciones son las de aquí: importar otra vez no deshace lo ordenado.
+    if nuevo { for otra in x.also { library.add_to_collection([id], asegurar_carpeta(en_camino(dentro, otra), mut carpetas)?, cuando)? } }
 }
 
 priv fn asegurar_carpeta(partes: [str], mut hechas: Map<str, i64>) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -154,22 +161,30 @@ priv fn asegurar_carpeta(partes: [str], mut hechas: Map<str, i64>) -> i64 needs 
     id
 }
 
+/// Lo que se ve en un sitio con una búsqueda o, si hay enlaces marcados, solo ellos.
+pub struct Que_exportar { pub alcance: library.Scope = .All, pub consulta: str = "", pub ids: Vec<i64> = [] }
+
+fn Estado.que_exportar(s: Estado) -> Que_exportar { Que_exportar { alcance: s.alcance.clone(), consulta: s.consulta.clone(), ids: en_orden(s, s.marcados) } }
+/// Cómo se llama eso, para el rótulo y para el archivo.
+fn Estado.nombre_exportado(s: Estado) -> str { if s.marcados.is_empty() { s.titulo_alcance() } else { decir_en(Idioma.de(s.idioma), n_enlaces(s.marcados.len())) } }
+
+fn Que_exportar.enlaces(q: Que_exportar) -> Vec<library.Bookmark> needs { sql.Db } fails { sql.Error } {
+    if q.ids.is_empty() { return library.list_sorted(q.alcance, q.consulta, .Newest, true, 1_000_000, 0)? }
+    let out: Vec<library.Bookmark> = []
+    for i in q.ids { if library.get(i)? is .Some(b) { out.push(b.clone()) } }
+    out
+}
+
 /// Escribe en `ruta` lo que se ve ahora, en el formato de su extensión.
-pub fn exportar(ruta: str, alcance: library.Scope, consulta: str) -> Resultado needs { sql.Db, std.sys.Fs } {
+pub fn exportar(ruta: str, que: Que_exportar) -> Resultado needs { sql.Db, std.sys.Fs } {
     try {
         let cs = library.collections()?
-        let otras = library.also_in()?
         let salen: Vec<exchange.Item> = []
         let archivos: u64 = 0
-        for b in library.list_sorted(alcance, consulta, .Newest, true, 1_000_000, 0)? {
+        for b in que.enlaces()? {
             // Estos formatos solo llevan direcciones, y un archivo no la tiene: se saca arrastrándolo.
             if !b.file.is_empty() { archivos += 1; continue }
-            salen.push(exchange.Item {
-                url: b.url.clone(), title: b.title.clone(), description: b.description.clone(), note: b.note.clone()
-                folder: camino(cs, b.collection), also: [camino(cs, c) for c in otras.lookup(b.id) ?? []], tags: library.tags_of(b.id)?, created_ms: b.created_ms, favorite: b.favorite, cover: if b.own_cover.is_empty() { b.cover.clone() } else { direccion_elegida(b.own_cover) }
-                read: b.read, reminder_ms: b.reminder_ms, published_ms: b.published_ms
-                highlights: [exchange.Mark { text: h.text.clone(), note: h.note.clone(), color: h.color.clone() } for h in library.highlights_of(b.id)?]
-            })
+            salen.push(en_item(b, cs)?)
         }
         let texto = if ruta.ends_with(".csv") { exchange.to_csv(salen) } else if ruta.ends_with(".txt") { exchange.to_txt(salen) } else { exchange.to_html(salen) }
         let datos: Vec<u8> = [x for x in std.bytes.of_str(texto)]
@@ -193,10 +208,10 @@ pub fn camino(cs: [library.Collection], id: i64) -> Vec<str> {
 }
 
 /// Los subrayados de los enlaces que se ven, con el enlace del que salen.
-pub fn exportar_citas(ruta: str, alcance: library.Scope, consulta: str) -> Resultado needs { sql.Db, std.sys.Fs } {
+pub fn exportar_citas(ruta: str, que: Que_exportar) -> Resultado needs { sql.Db, std.sys.Fs } {
     try {
         let cs: Vec<Cita> = []
-        for b in library.list_sorted(alcance, consulta, .Newest, true, 1_000_000, 0)? {
+        for b in que.enlaces()? {
             for h in library.highlights_of(b.id)? { cs.push(Cita { titulo: titulo_de(b), url: b.url.clone(), texto: h.text.clone(), nota: h.note.clone(), color: h.color.clone() }) }
         }
         let datos: Vec<u8> = [x for x in std.bytes.of_str(if ruta.ends_with(".csv") { citas_csv(cs) } else { citas_txt(cs) })]

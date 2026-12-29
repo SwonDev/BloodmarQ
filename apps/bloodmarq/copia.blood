@@ -29,6 +29,11 @@ pub fn copia_migrar() needs { sql.Db } fails { sql.Error } {
     if !sql"PRAGMA table_info(por_copiar)".query_as<Columna>()?.any({ c => c.name == "calma" }) { sql.exec_script("ALTER TABLE por_copiar ADD COLUMN calma INTEGER NOT NULL DEFAULT 0;")? }
 }
 
+/// Señala en cada enlace si su copia falló, para poder listarlas. Las de antes no lo llevaban. Lo que nunca se copia no es un fallo.
+pub fn senalar_fallidas() needs { sql.Db } fails { sql.Error } {
+    for r in sql"SELECT c.id AS id, b.url AS url, 0 AS calma FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.archive = '' AND c.intentos > 0 AND c.motivo <> ''".query_as<PorCopiar>()? { if no_copiable(r.url).is_empty() { library.set_archive(r.id, "failed")? } }
+}
+
 pub fn carpeta_paginas(datos: str) -> str { std.path.join(datos, "paginas") }
 pub fn carpeta_archivos(datos: str) -> str { std.path.join(datos, "archivos") }
 
@@ -115,7 +120,7 @@ pub fn encargar_copia(id: i64, otra: bool, calma: bool = false) needs { sql.Db }
     let b = library.get(id)? ?? return
     if !b.file.is_empty() || (!otra && !library.copies_of(id)?.is_empty()) { return }
     let no = no_copiable(b.url)
-    if otra { let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()? }
+    if otra { let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?; library.set_archive(id, "")? }
     let _ = sql"INSERT INTO por_copiar(id, motivo, calma) VALUES($id, $no, $calma) ON CONFLICT(id) DO NOTHING".exec()?
 }
 
@@ -135,6 +140,7 @@ pub fn copia_hecha(id: i64, archivo: str, r: Copiada, ahora_ms: i64) needs { sql
     let ya = sql"SELECT body FROM bookmarks WHERE id = $id".scalar_opt<str>()? ?? ""
     library.add_copy_of(id, ahora_ms, archivo, r.bytes, r.partida, if ya == r.texto { "" } else { r.texto.clone() })?
     let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?
+    library.set_archive(id, "")?
 }
 
 /// Se prueba tres veces, cada vez más espaciadas, si tiene sentido; si no, se deja dicho el motivo.
@@ -142,6 +148,7 @@ pub fn copia_fallida(id: i64, r: Copiada, ahora_ms: i64) needs { sql.Db } fails 
     let intentos = (sql"SELECT intentos FROM por_copiar WHERE id = $id".scalar_opt<i64>()? ?? 0) + 1
     let motivo = if r.volver && intentos < 3 { "" } else { r.falta.clone() }
     let _ = sql"UPDATE por_copiar SET intentos = $intentos, despues = ${ahora_ms + 3_600_000 * intentos * intentos}, motivo = $motivo WHERE id = $id".exec()?
+    senalar_fallidas()?
 }
 
 /// Lo que puede ocupar lo guardado, en gigas; 0 es sin límite.
@@ -158,13 +165,13 @@ pub fn cabe_guardar(bytes: i64) -> bool needs { sql.Db } {
 
 /// Lo que va de copiar lo importado: páginas hechas, las que faltan y lo que suele ocupar cada una.
 @derive(sql.Row, Copy, Eq, Show)
-pub struct MarchaCopias { pub hechas: i64 = 0, pub faltan: i64 = 0, pub cada: i64 = 0 }
+pub struct MarchaCopias { pub hechas: i64 = 0, pub faltan: i64 = 0, pub cada: i64 = 0, pub fallidas: i64 = 0 }
 
 /// Lo que ocupa una página corriente con sus imágenes, mientras no haya bastantes copias propias con que calcularlo.
 priv const PAGINA_MEDIA: i64 = 2_500_000
 
 pub fn marcha_copias() -> MarchaCopias needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0) AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada".query_one<MarchaCopias>()?
+    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0) AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada, (SELECT count(*) FROM bookmarks WHERE archive = 'failed' AND deleted_ms = 0 AND id NOT IN (SELECT bookmark FROM page_copies)) AS fallidas".query_one<MarchaCopias>()?
 }
 
 /// Lo importado deja libre una décima parte del límite, para que lo que se guarde a partir de ahora siga teniendo su copia.
@@ -202,6 +209,7 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sq
         ajustar("copias_importadas", "si") ?? ()
         let _ = canal.try_send(.Biblioteca)
     }
+    senalar_fallidas() ?? ()
     let mirado: i64 = 0
     let calma = false
     let ultima: i64 = 0

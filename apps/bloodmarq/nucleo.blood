@@ -6,6 +6,9 @@ priv const VIDA_AVISO: i64 = 8
 /// Lo que cabe de un texto pegado en la barra.
 priv const MAX_PEGADO: u64 = 12_000
 
+/// Más pestañas de una vez no son lo que nadie quiere sin querer.
+priv const DE_GOLPE: u64 = 12
+
 priv const NO_SE_LEE: str = "Cierra otras copias de BloodmarQ y vuelve a abrirla. Tus enlaces siguen en el disco."
 
 /// Vuelve a leer la biblioteca entera: la lista, las cuentas y los filtros.
@@ -20,6 +23,7 @@ pub fn recargar(mut s: Estado) needs { sql.Db } {
         s.sin_portada = sin
         s.repes = repetidos_en(s.colecciones)?
         s.etiquetas = library.all_tags()?
+        if s.por_uso { s.etiquetas.sort_by { a, b => if a.count != b.count { b.count.cmp(a.count) } else { a.name.cmp(b.name) } } }
         s.resumen = library.tally()?
         s.tipos = library.kinds()?
         s.meses = library.months()?
@@ -158,7 +162,7 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
             for id in s.afines {
                 if s.filas.any({ b => b.id == id }) { continue }
                 let b = library.get_localized(id, s.idioma)? ?? continue
-                let cabe = match s.alcance { .All => true, .Inbox => b.collection == 0, .Collection(c) => library.collections_of(b.id)?.contains(c), .Favorites => b.favorite, .Unread => !b.read, _ => false }
+                let cabe = match s.alcance { .All => true, .Inbox => b.collection == 0, .Collection(c) => library.collections_of(b.id)?.contains(c), .Favorites => b.favorite, .Unread => !b.read, .Kind(k) => b.kind == k, _ => false }
                 if cabe && b.deleted_ms == 0 { s.filas.push(b.clone()); s.por_sentido += 1 }
             }
             if mezcla {
@@ -270,13 +274,13 @@ priv fn encargar(mut s: Estado, trabajos: std.sync.Channel<Trabajo>, move t: Tra
 }
 
 /// Guarda un enlace y encarga su visita. Falso si no se ha guardado; en ese caso ya ha avisado del motivo.
-pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
+pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>, etiquetas: Vec<str> = []) -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
     let url = library.canonical_url(texto.trim()) catch { _ => { if origen == "manual" { fallar(mut s, "Esa dirección no es válida", mut cmds) }; return false } }
     recargar(mut s)
     let coleccion = match s.alcance { .Collection(id) => if origen == "manual" { id } else { 0 }, _ => 0 }
     // Pegarlo dentro de una colección es quererlo en ella, aunque ya estuviera en otra.
-    if coleccion != 0 && (library.id_of(url) ?? .None) is .Some(_) { guardar_varios(mut s, [(url, "")], .Collection(coleccion), trabajos, mut cmds); return true }
-    let (id, nuevo) = library.add(library.NewBookmark { url: url.clone(), title: "", source: origen.clone(), collection: coleccion }, ahora()) catch { _ => {
+    if coleccion != 0 && (library.id_of(url) ?? .None) is .Some(_) { guardar_varios(mut s, [(url, "")], .Collection(coleccion), trabajos, mut cmds, etiquetas); return true }
+    let (id, nuevo) = library.add(library.NewBookmark { url: url.clone(), title: "", source: origen.clone(), collection: coleccion, tags: etiquetas.clone() }, ahora()) catch { _ => {
         fallar(mut s, "No se ha podido guardar el enlace", mut cmds)
         return false
     } }
@@ -285,6 +289,8 @@ pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channe
     let vacio = if (library.get(id) ?? .None) is .Some(b) { b.title.is_empty() } else { false }
     if nuevo { verter(mut s, 0, if coleccion == 0 { "bandeja" } else { "c$coleccion" }) }
     if nuevo { if library.record_added("Guardar ${library.site_of(url)}", id, 0, ahora()) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    // Se coloca en el momento, sin abrir la ficha; si no se dice nada, lo hace el modelo.
+    if nuevo && coleccion == 0 { ofrecer(mut s, "Elegir colección", .DestinoDe(id), mut cmds) }
     if nuevo || vacio { apuntar_visita(id) ?? (); encargar(mut s, trabajos, .Visitar { id, url }) }
     recargar(mut s)
     true
@@ -292,15 +298,15 @@ pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channe
 
 /// Guarda lo pegado o escrito si no es más que una o varias direcciones, sin pasar por el modelo. Falso si es otra cosa.
 priv fn guardar_direcciones(mut s: Estado, texto: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
-    let us = solo_direcciones(texto)
+    let (us, etiquetas) = direcciones_y_etiquetas(texto)
     if us.is_empty() { return false }
-    if us.len() == 1 { return guardar(mut s, us[0], "manual", trabajos, mut cmds) }
+    if us.len() == 1 { return guardar(mut s, us[0], "manual", trabajos, mut cmds, etiquetas) }
     let c: i64 = if s.alcance is .Collection(id) { id } else { 0 }
     if us.len() > PARTE {
         // Cientos van por partes, como los de un archivo.
-        let r = exchange.Summary { items: [exchange.Item { url: u.clone() } for u in us], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }
+        let r = exchange.Summary { items: [exchange.Item { url: u.clone(), tags: etiquetas.clone() } for u in us], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }
         por_partes(mut s, trabajos, IMPORTAR, .Importar(meter_en(r, camino(s.colecciones, c))))
-    } else { guardar_varios(mut s, [(u.clone(), "") for u in us], if c == 0 { .Inbox } else { .Collection(c) }, trabajos, mut cmds) }
+    } else { guardar_varios(mut s, [(u.clone(), "") for u in us], if c == 0 { .Inbox } else { .Collection(c) }, trabajos, mut cmds, etiquetas) }
     true
 }
 
@@ -376,6 +382,7 @@ priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sq
     }
     if en_la_lista(s, a.x, a.y) && a.coleccion == 0 && s.orden != .Manual && s.consulta.is_empty() && !(s.alcance is .Trash) {
         avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds)
+        ofrecer(mut s, "Ponerlo a mano", .Ordenar(.Manual), mut cmds)
         return
     }
     if hueco_coleccion(s, a) is .Some(h) { mover_coleccion(mut s, a.coleccion, h.madre, h.antes, mut cmds); return }
@@ -453,13 +460,14 @@ priv fn siguiente_archivo(mut s: Estado, trabajos: std.sync.Channel<Trabajo>, mu
 }
 
 /// Guarda varios de golpe en un sitio; deshacerlo los quita a todos y deja los que ya estaban como estaban.
-priv fn guardar_varios(mut s: Estado, urls: [(str, str)], a: library.Scope, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+priv fn guardar_varios(mut s: Estado, urls: [(str, str)], a: library.Scope, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>, suyas: Vec<str> = []) needs { sql.Db, std.sys.Clock, macos.Sys } {
     let t = ahora()
     let habia: Vec<i64> = []
     for (u, _) in urls { if (library.id_of(u) ?? .None) is .Some(i) { if !habia.contains(i) { habia.push(i) } } }
     let foto = try library.photo(habia)
     let coleccion: i64 = if a is .Collection(c) { c } else { 0 }
-    let etiquetas: Vec<str> = if a is .Tag(e) { [e.clone()] } else { [] }
+    let etiquetas = suyas.clone()
+    if a is .Tag(e) { etiquetas.push(e.clone()) }
     let nuevos: Vec<i64> = []
     let tocados: Vec<i64> = []
     let sitio = ""
@@ -572,7 +580,7 @@ priv fn cambio_previsto(s: Estado, msg: Msg) -> Option<Cambio_previsto> needs { 
         .MoverANueva(ids, _, _) => Cambio_previsto { titulo: "Mover ${n_enlaces(ids.len())}", ids: ids.clone() }
         .Colocar(ids, _) => Cambio_previsto { titulo: "Colocar ${n_enlaces(ids.len())}", ids: ids.clone(), que: .Orden }
         .Desplazar(_) => Cambio_previsto { titulo: "Colocar 1 enlace", ids: [s.elegido], que: .Orden }
-        .MoverColeccion(_, _, _) => Cambio_previsto { titulo: "Mover una colección", ids: [] }
+        .MoverColeccion(_, _, _) | .DesplazarColeccion(_, _) => Cambio_previsto { titulo: "Mover una colección", ids: [] }
         .RenombrarColeccion(_, _) => Cambio_previsto { titulo: "Cambiar el nombre de una colección", ids: [] }
         .FusionarColeccion(id, _) => Cambio_previsto { titulo: "Fusionar dos colecciones", ids: dentro_de(id) }
         .PlegarTodas(si) => Cambio_previsto { titulo: if si { "Desplegar todas las colecciones" } else { "Plegar todas las colecciones" }, ids: [], que: .Pliegues }
@@ -873,11 +881,12 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             encargar(mut s, trabajos, .LeerImportacion(move ruta))
         }
         .ConfirmarImportar => if std.mem.take(mut s.importacion) is .Some(r) {
+            if std.mem.take(mut s.equipaje) is .Some(e) { por_partes(mut s, trabajos, IMPORTAR, .Desempacar(e.ruta, camino(s.colecciones, s.importar_en))); siguiente_archivo(mut s, trabajos, mut cmds); return }
             por_partes(mut s, trabajos, IMPORTAR, .Importar(meter_en(r, camino(s.colecciones, s.importar_en))))
             siguiente_archivo(mut s, trabajos, mut cmds)
         }
-        .CancelarImportar => { s.importacion = .None; siguiente_archivo(mut s, trabajos, mut cmds) }
-        .Ordenar(o) => { s.pases += 1; let v = s.vista; recordar_aspecto(mut s, v, o); s.ordenes = false; s.desplazado = 0.0; relistar(mut s) }
+        .CancelarImportar => { s.importacion = .None; s.equipaje = .None; siguiente_archivo(mut s, trabajos, mut cmds) }
+        .Ordenar(o) => { if o == .Manual { s.aviso = .None }; s.pases += 1; let v = s.vista; recordar_aspecto(mut s, v, o); s.ordenes = false; s.desplazado = 0.0; relistar(mut s) }
         .Vecino(dx, dy) => {
             let id = vecino(s, dx, dy)
             if id != 0 { elegir(mut s, id) }
@@ -922,7 +931,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .TalCual => { s.tal_cual = s.consulta.clone(); s.desplazado = 0.0; relistar(mut s) }
         .BuscarSentido(q) => if q == s.consulta { let _ = trabajos.try_send(.Semejantes(q)) }
         .Elegir(id) => { s.busca_abierta = false; elegir(mut s, id) }
-        .CerrarLateral => if s.busca_abierta && s.consulta.is_empty() && s.apretada() { s.busca_abierta = false } else if s.eleccion.de != 0 && s.lateral == .Ficha && s.arrastre is .None { s.eleccion = Eleccion {} } else if s.arrastre is .Some(_) { s.arrastre = .None } else if s.copia != 0 { s.copia = 0 } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto > 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
+        .CerrarLateral => if s.busca_abierta && s.consulta.is_empty() && s.apretada() { s.busca_abierta = false } else if s.eleccion.de != 0 && s.lateral == .Ficha && s.arrastre is .None { s.eleccion = Eleccion {} } else if s.arrastre is .Some(_) { s.arrastre = .None } else if s.copia != 0 { s.copia = 0 } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto > 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.equipaje = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
         .VerAgente => {
             s.lateral = if s.lateral == .Agente { .Nada } else { .Agente }
             // El modelo se va despertando mientras se escribe.
@@ -1264,12 +1273,38 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .AvisarDe(id, local) => recordar_enlace(mut s, id, local, mut cmds)
         .Colocar(ids, antes) => colocar_enlaces(mut s, ids, antes, mut cmds)
         .Desplazar(d) => if s.elegido != 0 {
-            if !s.se_ordena_a_mano() { avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds); return }
+            if !s.se_ordena_a_mano() { avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds); ofrecer(mut s, "Ponerlo a mano", .Ordenar(.Manual), mut cmds); return }
             let (antes, despues) = junto_a(s, s.elegido)
             if d < 0 && antes != 0 { colocar_enlaces(mut s, [s.elegido], antes, mut cmds) } else if d > 0 && despues >= 0 { colocar_enlaces(mut s, [s.elegido], despues, mut cmds) }
             mostrar(mut s, s.elegido)
         }
         .MoverColeccion(id, madre, antes) => mover_coleccion(mut s, id, madre, antes, mut cmds)
+        .DesplazarColeccion(id, d) => {
+            let (madre, antes, despues) = hermanas_de(s.colecciones, id)
+            if d < 0 && antes != 0 { mover_coleccion(mut s, id, madre, antes, mut cmds) } else if d > 0 && despues >= 0 { mover_coleccion(mut s, id, madre, despues, mut cmds) }
+        }
+        .EtiquetasPorUso(si) => { s.por_uso = si; ajustar("etiquetas_por_uso", if si { "si" } else { "" }) ?? (); recargar(mut s) }
+        .DestinoDe(id) => {
+            s.aviso = .None
+            s.suelto = library.get_localized(id, s.idioma) ?? .None
+            s.ancla = Ancla { x: s.nav + (s.ancho - s.nav - s.hueco_lateral()) / 2.0 + 150.0, y: s.alto - 78.0, sube: true }
+            elegir_destino(mut s, id, .Mover, mut cmds)
+        }
+        .AbrirVarios(ids) => if ids.len() > DE_GOLPE { avisar(mut s, "Son ${ids.len()} pestañas de golpe", mut cmds); ofrecer(mut s, "Abrirlas todas", .AbrirYa(ids), mut cmds) } else { cmds.send(.AbrirYa(ids)) }
+        .AbrirYa(ids) => {
+            s.aviso = .None
+            let abiertos: Vec<i64> = []
+            for i in ids { if (library.get(i) ?? .None) is .Some(b) { if s.ensayando || (if b.file.is_empty() { macos.abrir(b.url) } else { macos.abrir_ruta(ruta_archivo(s.datos, b.file)) }) { abiertos.push(i) } } }
+            let _ = cambiar(mut s, mut cmds, try library.read_many(abiertos, true, ahora()))
+            if abiertos.len() < ids.len() { fallar(mut s, "No se han podido abrir ${ids.len() - abiertos.len()} de ${ids.len()}", mut cmds) }
+        }
+        .RevisitarVarios(ids) => {
+            for i in ids { apuntar_visita(i) ?? () }
+            avisar(mut s, "Volviendo a visitar ${n_enlaces(ids.len())}", mut cmds)
+            encargar(mut s, trabajos, .Despertar)
+        }
+        .VerExportar => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 150.0, y: s.alto - 78.0, sube: true } }; let m0 = s.marcados[0]; elegir_destino(mut s, m0, .Exportar, mut cmds) }
+        .VerFallidas => { s.ajustes = false; cmds.send(.Ir(.All)); cmds.send(.Buscar("${if s.idioma == "es" { "copia:fallida" } else { "copy:failed" }} ")) }
         .RenombrarColeccion(id, nombre) => { let _ = cambiar(mut s, mut cmds, try library.rename_collection(id, nombre)) }
         .FusionarColeccion(id, en) => if cambiar(mut s, mut cmds, try library.merge_collections([id], en, ahora())) {
             if s.alcance is .Collection(c) { if c == id { s.alcance = .Collection(en); recargar(mut s) } }
@@ -1322,6 +1357,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .EncenderAtajo(si) => { s.grabando = false; poner_atajo_global(mut s, if si { ATAJO_PRIMERO.clone() } else { SIN_ATAJO.clone() }, mut cmds) }
         .MirarAtajo => mirar_atajo(mut s)
         .Avance(x) => s.aviso = .Some(Aviso { id: 0, texto: move x, vuelta: .Nada })
+        .AvanceParable(x) => s.aviso = .Some(Aviso { id: 0, texto: move x, vuelta: .Nada, hacer: .Some(("Cancelar", .PararTraslado)) })
+        .PararTraslado => { pedir_parada(true); s.aviso = .Some(Aviso { id: 0, texto: "Cancelando", vuelta: .Nada }) }
+        .Exportado(x, ruta) => { avisar(mut s, x, mut cmds); ofrecer(mut s, "Verlo en el Finder", .EnFinder(ruta), mut cmds) }
+        .NoExportado(x) => if x.starts_with("Exportación cancelada") { avisar(mut s, x, mut cmds) } else { fallar(mut s, x, mut cmds) }
+        .EnFinder(ruta) => { s.aviso = .None; encargar(mut s, trabajos, .EnFinder(move ruta)) }
         .Terminado(x, vuelve) => { if s.por_partes > 0 { s.por_partes -= 1 }; recargar(mut s); avisar(mut s, x, mut cmds); if vuelve { ofrecer_vuelta(mut s, .Deshacer) } }
         .Vuelto(d, atras) => { if s.por_partes > 0 { s.por_partes -= 1 }; contar_vuelta(mut s, d, atras, trabajos, mut cmds) }
         .Importado(x, vuelve, ordena) => {
@@ -1472,7 +1512,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .PortadaSuya(id, x) => poner_portada_suya(mut s, id, x, mut cmds)
         .PortadaDe(de) => if s.elegido != 0 { let e = s.elegido; encargar(mut s, trabajos, .PonerPropia { id: e, de: de.clone() }) }
         .NoEsImagen => fallar(mut s, "Eso no es una imagen que se pueda poner de portada", mut cmds)
-        .VerEtiquetas => if s.elegido != 0 { let e = s.elegido; elegir_destino(mut s, e, .Etiquetar, mut cmds) }
+        .VerEtiquetas => {
+            let e = if s.marcados.is_empty() { s.elegido } else { s.marcados[0] }
+            if !s.marcados.is_empty() && s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 230.0, y: s.alto - 78.0, sube: true } }
+            if e != 0 { elegir_destino(mut s, e, .Etiquetar, mut cmds) }
+        }
         .Anclar(x, y, sube, ms) => { s.ancla = Ancla { x, y, sube }; for m in move ms { cmds.send(move m) } }
         .AjustesEn(x) => { s.ajustes_en = x; s.grabando = false; if x == .Datos { encargar(mut s, trabajos, .MirarCopias) } }
         .ModeloDesdeAjustes => { s.ajustes = false; if !s.viendo_modelos { cmds.send(.VerModelos) } else { s.lateral = .Agente } }
@@ -1678,6 +1722,7 @@ priv fn pedir_hilo(mut s: Estado) { if s.publicacion is .Some(p) { if !p.mirada 
 priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
     match r {
         .Biblioteca | .Visitado(_) => s.novedades = true
+        .Equipaje(e) => { s.equipaje = .Some(e.clone()); s.importacion = .Some(exchange.Summary { items: [], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }); s.aviso = .None; cmds.focus(id_confirmar()) }
         .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
         .Guardado(id) => { s.guardado = library.usage() ?? s.guardado; s.marcha_copias = marcha_copias() ?? s.marcha_copias; if id == s.elegido { traer_guardado(mut s, id) } }
         .Laminas(claves) => { reintentar(mut s, claves); s.lectura_de = 0; s.novedades = true }

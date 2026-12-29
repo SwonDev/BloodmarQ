@@ -1,0 +1,230 @@
+/// Un ZIP escrito y leído por partes, sin tenerlo nunca entero en la memoria: dentro puede haber vídeos. Lo que se escribe va sin comprimir, porque
+/// las fotos, los PDF y los vídeos ya lo están; se lee también comprimido, como lo deja quien lo vuelve a empaquetar con el Finder.
+namespace bloodmarq
+
+/// Lo que se lee o se escribe de una vez.
+priv const TROZO: u64 = 4_194_304
+/// A partir de aquí las medidas de un ZIP no caben en su sitio y van aparte, en 64 bits.
+priv const GRANDE: u64 = 0xffff_ffff
+/// Lo más que puede decir que mide algo de dentro: dieciséis teras. Un número disparatado desbordaría las cuentas.
+priv const MAX_DENTRO: u64 = 0x1000_0000_0000
+/// El nombre va en UTF-8.
+priv const EN_UTF8: u16 = 0x0800
+/// 1 de enero de 1980: la fecha de cada cosa va en la lista, no en el ZIP.
+priv const SIN_FECHA: u32 = 0x0021_0000
+
+pub enum Mal_zip { Disco, Roto, Parado }
+
+pub struct Cremallera { fd: std.os.Fd, en: u64, indice: std.bytes.Bytes, cuantas: u64 }
+
+/// La que se está escribiendo: su nombre, dónde empieza, y lo que lleva.
+pub struct Hueco_zip { nombre: str, empieza: u64, crc: u32 = 0, mide: u64 = 0, largo: bool }
+
+pub fn Cremallera.nueva(ruta: str) -> Cremallera needs { std.sys.Fs } fails { Mal_zip } { Cremallera { fd: std.sys.Fs.open(ruta, .Truncate) catch { _ => fail .Disco }, en: 0, indice: std.bytes.Bytes.new(), cuantas: 0 } }
+
+priv fn Cremallera.escribir(mut z: Cremallera, b: [u8]) needs { std.sys.Fs } fails { Mal_zip } { let _ = std.sys.Fs.write_at(z.fd, z.en, b) catch { _ => fail .Disco }; z.en += b.len() }
+
+/// Abre un sitio dentro. Lo que mide aún no se sabe: se apunta al cerrarlo. `cabe` es lo más que puede medir.
+pub fn Cremallera.abrir(mut z: Cremallera, nombre: str, cabe: u64) -> Hueco_zip needs { std.sys.Fs } fails { Mal_zip } {
+    let h = Hueco_zip { nombre: nombre.clone(), empieza: z.en, largo: cabe >= GRANDE }
+    let b = cabecera_zip(h)
+    z.escribir(b.view_of())?
+    h
+}
+
+priv fn cabecera_zip(h: Hueco_zip) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x0403_4b50)
+    b.push_u16_le(if h.largo { 45 } else { 20 })
+    b.push_u16_le(EN_UTF8)
+    b.push_u16_le(0)
+    b.push_u32_le(SIN_FECHA)
+    b.push_u32_le(h.crc)
+    let corto = if h.largo { GRANDE.to_u32() } else { h.mide.to_u32() }
+    b.push_u32_le(corto)
+    b.push_u32_le(corto)
+    b.push_u16_le(h.nombre.len().to_u16())
+    b.push_u16_le(if h.largo { 20 } else { 0 })
+    b.push_str(h.nombre)
+    if h.largo { b.push_u16_le(1); b.push_u16_le(16); b.push_u64_le(h.mide); b.push_u64_le(h.mide) }
+    b
+}
+
+pub fn Cremallera.echar(mut z: Cremallera, mut h: Hueco_zip, b: [u8]) needs { std.sys.Fs } fails { Mal_zip } {
+    h.crc = std.hash.crc32_from(h.crc, b)
+    h.mide += b.len()
+    z.escribir(b)?
+}
+
+pub fn Cremallera.cerrar(mut z: Cremallera, h: Hueco_zip) needs { std.sys.Fs } fails { Mal_zip } {
+    let _ = std.sys.Fs.write_at(z.fd, h.empieza, cabecera_zip(h).view_of()) catch { _ => fail .Disco }
+    let lejos = h.empieza >= GRANDE
+    let extra: u16 = (if h.largo { 16 } else { 0 }) + (if lejos { 8 } else { 0 })
+    let b = z.indice
+    b.push_u32_le(0x0201_4b50)
+    // Hecho en un sistema con permisos de Unix.
+    b.push_u16_le(0x032d)
+    b.push_u16_le(if extra > 0 { 45 } else { 20 })
+    b.push_u16_le(EN_UTF8)
+    b.push_u16_le(0)
+    b.push_u32_le(SIN_FECHA)
+    b.push_u32_le(h.crc)
+    let corto = if h.largo { GRANDE.to_u32() } else { h.mide.to_u32() }
+    b.push_u32_le(corto)
+    b.push_u32_le(corto)
+    b.push_u16_le(h.nombre.len().to_u16())
+    b.push_u16_le(if extra > 0 { extra + 4 } else { 0 })
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0x81a4_0000)
+    b.push_u32_le(if lejos { GRANDE.to_u32() } else { h.empieza.to_u32() })
+    b.push_str(h.nombre)
+    if extra > 0 {
+        b.push_u16_le(1)
+        b.push_u16_le(extra)
+        if h.largo { b.push_u64_le(h.mide); b.push_u64_le(h.mide) }
+        if lejos { b.push_u64_le(h.empieza) }
+    }
+    z.indice = b
+    z.cuantas += 1
+}
+
+/// Escribe el índice y lo deja en el disco. Sin él, el archivo no se abre.
+pub fn Cremallera.acabar(move z: Cremallera) needs { std.sys.Fs } fails { Mal_zip } {
+    let (desde, mide, n) = (z.en, z.indice.len(), z.cuantas)
+    let pie = std.bytes.Bytes.new()
+    if n >= 0xffff || desde >= GRANDE || mide >= GRANDE {
+        pie.push_u32_le(0x0606_4b50)
+        pie.push_u64_le(44)
+        pie.push_u16_le(0x032d)
+        pie.push_u16_le(45)
+        pie.push_u32_le(0)
+        pie.push_u32_le(0)
+        for x in [n, n, mide, desde] { pie.push_u64_le(x) }
+        pie.push_u32_le(0x0706_4b50)
+        pie.push_u32_le(0)
+        pie.push_u64_le(desde + mide)
+        pie.push_u32_le(1)
+    }
+    pie.push_u32_le(0x0605_4b50)
+    pie.push_u32_le(0)
+    let cuantas = std.num.min<u64>(n, 0xffff).to_u16()
+    pie.push_u16_le(cuantas)
+    pie.push_u16_le(cuantas)
+    pie.push_u32_le(std.num.min<u64>(mide, GRANDE).to_u32())
+    pie.push_u32_le(std.num.min<u64>(desde, GRANDE).to_u32())
+    pie.push_u16_le(0)
+    let r = try { let _ = std.sys.Fs.write_at(z.fd, desde, z.indice.view_of())?; let _ = std.sys.Fs.write_at(z.fd, desde + mide, pie.view_of())?; std.sys.Fs.sync(z.fd, .Stable)? }
+    std.sys.Fs.close(move z.fd) ?? ()
+    if r is .Err(_) { fail .Disco }
+}
+
+pub fn Cremallera.dejar(move z: Cremallera) needs { std.sys.Fs } { std.sys.Fs.close(move z.fd) ?? () }
+
+// Leer
+
+@derive(Copy, Eq)
+pub struct Entrada { pub modo: u16, pub crc: u32, pub ocupa: u64, pub mide: u64, pub en: u64 }
+
+priv fn n_le(b: [u8], i: u64, k: u64) -> u64 { let x: u64 = 0; for j in 0..k { x = x | (b[i + j].to_u64() << (8 * j)) }; x }
+
+priv fn leer_en(fd: std.os.Fd, en: u64, cuanto: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(cuanto)
+    while b.len() < cuanto { if std.sys.Fs.read_at(fd, en + b.len(), cuanto - b.len(), mut b)? == 0 { break } }
+    b.into_vec()
+}
+
+/// Lo que hay dentro, por su nombre. Nada si no es un ZIP o está cortado.
+pub fn indice_zip(fd: std.os.Fd) -> Option<Map<str, Entrada>> needs { std.sys.Fs } {
+    let total = std.sys.Fs.size(fd) catch { _ => return .None }
+    if total < 22 { return .None }
+    let cola_en = total - std.num.min<u64>(total, 65_600)
+    let cola = leer_en(fd, cola_en, total - cola_en) catch { _ => return .None }
+    if cola.len() < 22 { return .None }
+    let i = cola.len() - 22
+    while n_le(cola, i, 4) != 0x0605_4b50 { if i == 0 { return .None }; i -= 1 }
+    let (n, mide, desde) = (n_le(cola, i + 10, 2), n_le(cola, i + 12, 4), n_le(cola, i + 16, 4))
+    if (n == 0xffff || mide == GRANDE || desde == GRANDE) && i >= 20 && n_le(cola, i - 20, 4) == 0x0706_4b50 {
+        let g = leer_en(fd, n_le(cola, i - 12, 8), 56) catch { _ => return .None }
+        if g.len() < 56 || n_le(g, 0, 4) != 0x0606_4b50 { return .None }
+        n = n_le(g, 32, 8)
+        mide = n_le(g, 40, 8)
+        desde = n_le(g, 48, 8)
+    }
+    // Un índice tan grande no lo ha escrito nadie: el archivo está mal.
+    if mide > 400_000_000 || desde > total || mide > total - desde { return .None }
+    let d = leer_en(fd, desde, mide) catch { _ => return .None }
+    if d.len() < mide { return .None }
+    let out: Map<str, Entrada> = Map.new()
+    let p: u64 = 0
+    for _ in 0..n {
+        if p + 46 > d.len() || n_le(d, p, 4) != 0x0201_4b50 { return .None }
+        let (largo, extra, nota) = (n_le(d, p + 28, 2), n_le(d, p + 30, 2), n_le(d, p + 32, 2))
+        let fin = p + 46 + largo + extra
+        if fin + nota > d.len() { return .None }
+        let e = Entrada { modo: n_le(d, p + 10, 2).to_u16(), crc: n_le(d, p + 16, 4).to_u32(), ocupa: n_le(d, p + 20, 4), mide: n_le(d, p + 24, 4), en: n_le(d, p + 42, 4) }
+        let cifrada = n_le(d, p + 8, 2) & 1 == 1
+        // En 64 bits van, por este orden, solo las medidas que no cabían.
+        let x = p + 46 + largo
+        while x + 4 <= fin {
+            let suyo = n_le(d, x + 2, 2)
+            if n_le(d, x, 2) == 1 && x + 4 + suyo <= fin {
+                let y = x + 4
+                let hasta = y + suyo
+                if e.mide == GRANDE && y + 8 <= hasta { e.mide = n_le(d, y, 8); y += 8 }
+                if e.ocupa == GRANDE && y + 8 <= hasta { e.ocupa = n_le(d, y, 8); y += 8 }
+                if e.en == GRANDE && y + 8 <= hasta { e.en = n_le(d, y, 8) }
+            }
+            x += 4 + suyo
+        }
+        if !cifrada && (e.modo == 0 || e.modo == 8) && e.mide <= MAX_DENTRO && e.en <= total && e.ocupa <= total - e.en { if (try std.text.from_utf8_slice(d[p + 46..p + 46 + largo])) is .Ok(nombre) { out.insert(nombre.clone(), e) } }
+        p = fin + nota
+    }
+    .Some(out)
+}
+
+/// Pasa lo que hay en una entrada, por trozos, a quien lo pida. Falla si está cortada, si mide otra cosa o si no es lo que se guardó.
+pub fn volcar_zip(fd: std.os.Fd, e: Entrada, trozo: |[u8]| -> Result<(), Mal_zip>) needs { std.sys.Fs } fails { Mal_zip } {
+    let local = leer_en(fd, e.en, 30) catch { _ => fail .Roto }
+    if local.len() < 30 || n_le(local, 0, 4) != 0x0403_4b50 { fail .Roto }
+    let en = e.en + 30 + n_le(local, 26, 2) + n_le(local, 28, 2)
+    let (leido, sale, crc): (u64, u64, u32) = (0, 0, 0)
+    // Lo comprimido lleva el mismo relleno que un gzip: se le pone su cabecera y su pie y lo abre el que ya sabe hacerlo por partes.
+    let abre = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: e.mide + 1 })
+    let suelto: Vec<u8> = []
+    if e.modo == 8 { let _ = abre.push_bounded([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff], TROZO, mut suelto) catch { _ => fail .Roto } }
+    while leido < e.ocupa {
+        let b = leer_en(fd, en + leido, std.num.min<u64>(TROZO, e.ocupa - leido)) catch { _ => fail .Disco }
+        if b.is_empty() { fail .Roto }
+        leido += b.len()
+        if e.modo == 0 { crc = std.hash.crc32_from(crc, b); sale += b.len(); trozo(b)?; continue }
+        let _ = abre.push_bounded(b, TROZO, mut suelto) catch { _ => fail .Roto }
+        while !suelto.is_empty() {
+            crc = std.hash.crc32_from(crc, suelto)
+            sale += suelto.len()
+            if sale > e.mide { fail .Roto }
+            trozo(suelto)?
+            suelto.clear()
+            let _ = abre.push_bounded([], TROZO, mut suelto) catch { _ => fail .Roto }
+        }
+    }
+    if e.modo == 8 {
+        let pie = std.bytes.Bytes.new()
+        pie.push_u32_le(e.crc)
+        pie.push_u32_le((e.mide & GRANDE).to_u32())
+        let _ = abre.push_bounded(pie.view_of(), TROZO, mut suelto) catch { _ => fail .Roto }
+        while !suelto.is_empty() { crc = std.hash.crc32_from(crc, suelto); sale += suelto.len(); trozo(suelto)?; suelto.clear(); let _ = abre.push_bounded([], TROZO, mut suelto) catch { _ => fail .Roto } }
+    }
+    if sale != e.mide || crc != e.crc { fail .Roto }
+}
+
+/// La saca a un archivo, que solo aparece con su nombre cuando está entero.
+pub fn sacar_zip(fd: std.os.Fd, e: Entrada, a: str, sigue: |u64| -> bool) needs { std.sys.Fs } fails { Mal_zip } {
+    let paso = "$a.paso"
+    let salida = std.sys.Fs.open(paso, .Truncate) catch { _ => fail .Disco }
+    let r = try volcar_zip(fd, e, |b: [u8]| -> Result<(), Mal_zip> { if (try std.sys.Fs.write_all(salida, b)) is .Err(_) { return .Err(.Disco) }; if sigue(b.len()) { .Ok(()) } else { .Err(.Parado) } })
+    std.sys.Fs.close(move salida) ?? ()
+    if r is .Err(x) { std.sys.Fs.remove(paso) ?? (); fail x }
+    std.sys.Fs.rename(paso, a) catch { _ => { std.sys.Fs.remove(paso) ?? (); fail .Disco } }
+}

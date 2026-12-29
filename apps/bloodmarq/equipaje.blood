@@ -1,0 +1,459 @@
+/// La biblioteca en un ZIP que se vuelve a importar entera: los enlaces con todo lo suyo, los archivos, las copias de las páginas y las portadas
+/// elegidas. Dentro va también una tabla corriente, para quien quiera abrirlo sin BloodmarQ. Todo pasa por partes: ni un vídeo grande ni miles de
+/// enlaces llegan a estar a la vez en la memoria.
+namespace bloodmarq
+
+priv const LISTA: str = "biblioteca.jsonl"
+priv const TABLA: str = "enlaces.csv"
+/// Cuántos enlaces van en cada parte.
+priv const POR_PARTE: u64 = 100
+/// Un enlace con todo su texto no llega a esto ni de lejos: lo que pase no lo ha escrito la app.
+priv const MAX_RENGLON: u64 = 64_000_000
+
+/// El primer renglón de la lista: qué hay dentro.
+@derive(std.Json, Eq, Show)
+pub struct Equipaje { pub version: i64 = 1, pub enlaces: i64 = 0, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub pesa: i64 = 0, pub colecciones: Vec<Caja_coleccion> = [], pub ruta: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct Caja_coleccion { pub camino: Vec<str>, pub icono: str = "", pub vista: str = "", pub orden: str = "", pub esconde: str = "", pub abierta: bool = true }
+
+@derive(std.Json)
+pub struct Copia_llevada { pub ms: i64, pub archivo: str, pub pesa: i64, pub partida: bool = false, pub texto: str = "" }
+@derive(std.Json)
+pub struct Dicho_llevado { pub ms: i64, pub texto: str }
+@derive(std.Json, sql.Row)
+pub struct Post_llevado { pub tuit: str, pub datos: str = "", pub hilo: str = "" }
+
+/// Lo que el modelo ha escrito de un enlace en un idioma: rehacerlo en una biblioteca grande cuesta horas.
+@derive(std.Json)
+pub struct Ficha_llevada { pub lengua: str, pub titulo: str = "", pub resumen: str = "", pub usos: str = "" }
+
+/// Un enlace con todo lo suyo, en un renglón. Lo que va aparte se dice por su nombre dentro del ZIP.
+@derive(std.Json)
+pub struct Bulto {
+    pub e: exchange.Item, pub titulo_de: i64 = 0, pub clase: str = "", pub cuerpo: str = "", pub puesto: i64 = 0, pub puestos: Vec<i64> = []
+    pub archivo: str = "", pub pesa: i64 = 0, pub capitulo: i64 = 0, pub portada: str = "", pub copias: Vec<Copia_llevada> = []
+    pub medio: str = "", pub dicho: Vec<Dicho_llevado> = [], pub posts: Vec<Post_llevado> = [], pub fichas: Vec<Ficha_llevada> = []
+}
+
+// La señal de parar
+
+priv const PARAR: str = "parar_traslado"
+pub fn pedir_parada(si: bool) needs { sql.Db } { ajustar(PARAR, if si { "si" } else { "" }) ?? () }
+priv fn parado() -> bool needs { sql.Db } { (ajuste(PARAR) ?? "") == "si" }
+
+/// Cuánto lleva un traslado, contado por lo que pesa. Solo se dice cuando cambia el tanto por ciento.
+priv struct Marcha_equipaje { titulo: str, total: u64, hecho: u64 = 0, dicho: u64 = 1000 }
+
+priv fn Marcha_equipaje.sumar(mut m: Marcha_equipaje, n: u64, canal: std.sync.Channel<Resultado>) {
+    m.hecho += n
+    let x = std.num.min<u64>(99, m.hecho * 100 / std.num.max<u64>(m.total, 1))
+    if x == m.dicho { return }
+    m.dicho = x
+    let _ = canal.try_send(.Haz([.AvanceParable("${m.titulo} · $x %")]))
+}
+
+// Llevar
+
+pub fn exportar_equipaje(datos: str, ruta: str, que: Que_exportar, canal: std.sync.Channel<Resultado>) -> Msg needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    pedir_parada(false)
+    let paso = "$ruta.parcial"
+    // Si la app se cierra a mitad, al volver a abrirla se quita lo que quedó.
+    ajustar("exportando", paso) ?? ()
+    defer ajustar("exportando", "") ?? ()
+    let r = try hacer_zip(datos, paso, que, canal)
+    if r is .Ok(e) { if (try std.sys.Fs.rename(paso, ruta)) is .Ok(_) { return .Exportado("${n_enlaces(e.enlaces.to_u64())} en el ZIP${con_lo_suyo(e, Idioma.de(idioma_en_uso()))}", ruta.clone()) } }
+    std.sys.Fs.remove(paso) ?? ()
+    .NoExportado(match r { .Err(.Parado) => "Exportación cancelada: no ha quedado nada a medias", _ => if macos.apurado(ruta_madre(ruta)) { "No se ha podido exportar: no queda sitio en ese disco" } else { "No se ha podido escribir el archivo" } })
+}
+
+/// Lo que se quedó a medias al cerrar la app de golpe.
+pub fn quitar_exportacion_a_medias() needs { sql.Db, std.sys.Fs } {
+    let paso = ajuste("exportando") ?? ""
+    if paso.ends_with(".parcial") { std.sys.Fs.remove(paso) ?? () }
+    if !paso.is_empty() { ajustar("exportando", "") ?? () }
+}
+
+fn ruta_madre(ruta: str) -> str { let i = ruta.len(); while i > 0 && ruta.byte(i - 1) != '/' { i -= 1 }; if i < 2 { "/" } else { ruta[0..i - 1].clone() } }
+
+/// «, con 3 archivos, 12 copias de páginas y 1 portada elegida»
+fn con_lo_suyo(e: Equipaje, l: Idioma) -> str {
+    let partes = contar_equipaje(e, l)
+    if partes.is_empty() { "" } else { ", con ${enumerar_en(l, partes)}" }
+}
+
+/// Lo que lleva además de enlaces, cada cosa con su número.
+fn contar_equipaje(e: Equipaje, l: Idioma) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, uno, varios) in [(e.archivos, "archivo", "archivos"), (e.paginas, "copia de página", "copias de páginas"), (e.portadas, "portada elegida", "portadas elegidas")] { if n > 0 { out.push(decir_en(l, if n == 1 { "1 $uno" } else { "${cifra(n)} $varios" })) } }
+    out
+}
+
+/// Lo que se va a meter, sin abrirlo todavía: así se sabe cuánto falta y si cabe.
+priv fn hacer_lista(datos: str, ids: [i64], entera: bool) -> (Equipaje, Vec<str>) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let e = Equipaje { enlaces: ids.len().to_i64() }
+    let salen: Vec<str> = []
+    let usadas: Set<i64> = Set.new()
+    let caben: Set<i64> = Set.new()
+    for i in ids { caben.insert(i) }
+    for (i, c) in library.placed()? { if caben.contains(i) { usadas.insert(c) } }
+    let cs = library.collections()?
+    for (k, _) in arbol(cs, true) {
+        let c = cs[k]
+        if entera || usadas.contains(c.id) || usadas.items_view().any({ u => cuelga_de(cs, u, c.id) }) { e.colecciones.push(Caja_coleccion { camino: camino(cs, c.id), icono: c.icon.clone(), vista: c.view.clone(), orden: c.sort.clone(), esconde: c.hide.clone(), abierta: c.expanded }) }
+    }
+    for (i, clase, nombre) in library.belongings()? {
+        if !caben.contains(i) { continue }
+        let suyo = if clase == "portadas" { archivo_elegido(nombre) } else { nombre.clone() }
+        if suyo.is_empty() { continue }
+        let d = std.sys.Fs.stat("$datos/$clase/$suyo") catch { _ => continue }
+        e.pesa += d.len.to_i64()
+        if clase == "archivos" { e.archivos += 1 } else if clase == "paginas" { e.paginas += 1 } else { e.portadas += 1 }
+        salen.push("$clase/$suyo")
+    }
+    (e, salen)
+}
+
+priv fn hacer_zip(datos: str, a: str, que: Que_exportar, canal: std.sync.Channel<Resultado>) -> Equipaje needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } fails { Mal_zip } {
+    let ids: Vec<i64> = [b.id for b in que.enlaces() catch { _ => fail .Disco }]
+    let (e, salen) = hacer_lista(datos, ids, que.alcance is .All && que.consulta.is_empty() && que.ids.is_empty()) catch { _ => fail .Disco }
+    // Los textos son poca cosa al lado de lo demás; a ojo, para que la barra no se quede parada mientras se escriben.
+    let textos = ids.len() * 6000
+    if (macos.libre(ruta_madre(a)) ?? std.i64.MAX) < e.pesa + textos.to_i64() + macos.HOLGURA { fail .Disco }
+    let m = Marcha_equipaje { titulo: "Exportar en un ZIP", total: e.pesa.to_u64() + textos }
+    let z = Cremallera.nueva(a)?
+    let r = try meter(mut z, datos, ids, salen, e, mut m, canal)
+    if r is .Err(x) { Cremallera.dejar(move z); fail x }
+    Cremallera.acabar(move z)?
+    e
+}
+
+priv fn meter(mut z: Cremallera, datos: str, ids: [i64], salen: [str], e: Equipaje, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs } fails { Mal_zip } {
+    let cs = library.collections() catch { _ => fail .Disco }
+    let h = z.abrir(LISTA, GRANDE)?
+    z.echar(mut h, std.bytes.of_str("${std.json.encode(e)}\n"))?
+    let partes = (ids.len() + POR_PARTE - 1) / POR_PARTE
+    for k in 0..partes {
+        if parado() { fail .Parado }
+        let unos: Vec<i64> = [ids[i] for i in k * POR_PARTE..std.num.min<u64>((k + 1) * POR_PARTE, ids.len())]
+        z.echar(mut h, std.bytes.of_str(leer_parte(unos, cs, false)?))?
+        m.sumar(unos.len() * 4000, canal)
+    }
+    z.cerrar(h)?
+    let tabla = z.abrir(TABLA, GRANDE)?
+    z.echar(mut tabla, std.bytes.of_str(exchange.to_csv([])))?
+    for k in 0..partes {
+        if parado() { fail .Parado }
+        let unos: Vec<i64> = [ids[i] for i in k * POR_PARTE..std.num.min<u64>((k + 1) * POR_PARTE, ids.len())]
+        z.echar(mut tabla, std.bytes.of_str(leer_parte(unos, cs, true)?))?
+        m.sumar(unos.len() * 2000, canal)
+    }
+    z.cerrar(tabla)?
+    let trozo = std.bytes.Bytes.with_capacity(TROZO)
+    for n in salen {
+        let ruta = "$datos/$n"
+        // Lo que ya no está no para lo demás: al importar, su enlace llega sin ello.
+        let fd = std.sys.Fs.open(ruta, .Read) catch { _ => continue }
+        let r = try meter_archivo(mut z, fd, n, mut trozo, mut m, canal)
+        std.sys.Fs.close(move fd) ?? ()
+        if r is .Err(x) { fail x }
+    }
+}
+
+/// Los renglones de unos cuantos enlaces, leídos de una vez: uno a uno habría que esperar el turno de los demás hilos en cada uno. El que se haya
+/// borrado mientras tanto no sale.
+priv fn leer_parte(ids: [i64], cs: [library.Collection], tabla: bool) -> str needs { sql.Db } fails { Mal_zip } {
+    sql.tx(|mut tx: sql.Tx| -> str { provide { sql.InTx(tx.id()) } { escribir_parte(ids, cs, tabla)? } }) catch { _ => fail .Disco }
+}
+
+priv fn escribir_parte(ids: [i64], cs: [library.Collection], tabla: bool) -> str needs { sql.Db } fails { sql.Error } {
+    if !tabla {
+        let out: Vec<str> = []
+        for i in ids { if hacer_bulto(i, cs)? is .Some(b) { out.push("${std.json.encode(b)}\n") } }
+        return std.text.join(out, "")
+    }
+    let unos: Vec<exchange.Item> = []
+    for i in ids { if library.get(i)? is .Some(b) { if b.file.is_empty() { unos.push(en_item(b, cs)?) } } }
+    let texto = exchange.to_csv(unos)
+    // Los títulos de las columnas ya están puestos.
+    texto[(texto.find("\n") ?? 0) + 1..texto.len()].clone()
+}
+
+priv fn meter_archivo(mut z: Cremallera, fd: std.os.Fd, nombre: str, mut trozo: std.bytes.Bytes, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs } fails { Mal_zip } {
+    let h = z.abrir(nombre, std.sys.Fs.size(fd) catch { _ => fail .Disco })?
+    let en: u64 = 0
+    while true {
+        if parado() { fail .Parado }
+        trozo.clear()
+        let n = std.sys.Fs.read_at(fd, en, TROZO, mut trozo) catch { _ => fail .Disco }
+        if n == 0 { break }
+        z.echar(mut h, trozo.view_of())?
+        en += n
+        m.sumar(n, canal)
+    }
+    z.cerrar(h)?
+}
+
+/// Un enlace como lo entienden los demás formatos.
+fn en_item(b: library.Bookmark, cs: [library.Collection]) -> exchange.Item needs { sql.Db } fails { sql.Error } {
+    exchange.Item {
+        url: b.url.clone(), title: b.title.clone(), description: b.description.clone(), note: b.note.clone()
+        folder: camino(cs, b.collection), also: [camino(cs, c) for c in library.collections_of(b.id)? if c != b.collection], tags: library.tags_of(b.id)?, created_ms: b.created_ms, favorite: b.favorite, cover: if b.own_cover.is_empty() { b.cover.clone() } else { direccion_elegida(b.own_cover) }
+        read: b.read, reminder_ms: b.reminder_ms, published_ms: b.published_ms
+        highlights: [exchange.Mark { text: h.text.clone(), note: h.note.clone(), color: h.color.clone() } for h in library.highlights_of(b.id)?]
+    }
+}
+
+priv fn hacer_bulto(id: i64, cs: [library.Collection]) -> Option<Bulto> needs { sql.Db } fails { sql.Error } {
+    let .Some(b) = library.get(id)? else { return .None }
+    let f = library.stored_file(id)?
+    .Some(Bulto {
+        e: exchange.Item { cover: b.cover.clone(), ..en_item(b, cs)? }, titulo_de: b.own_title, clase: b.kind.clone(), cuerpo: library.body_of(id)?, puesto: b.position, puestos: library.places_of(id)?
+        archivo: b.file.clone(), pesa: if f is .Some(x) { x.bytes } else { 0 }, capitulo: if f is .Some(x) { x.chapter } else { 0 }, portada: b.own_cover.clone()
+        copias: [Copia_llevada { ms: c.ms, archivo: c.archivo.clone(), pesa: c.pesa, partida: c.partida != 0, texto: c.texto.clone() } for c in sql"SELECT made_ms AS ms, file AS archivo, bytes AS pesa, partial AS partida, text AS texto FROM page_copies WHERE bookmark = $id ORDER BY id".query_as<Fila_copia>()?]
+        medio: library.transcript_media(id)?, dicho: [Dicho_llevado { ms: l.start_ms, texto: l.text.clone() } for l in library.transcript_of(id)?]
+        posts: sql"SELECT v.tuit AS tuit, coalesce(p.datos, '') AS datos, coalesce(p.hilo, '') AS hilo FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id".query_as<Post_llevado>()?
+        fichas: [Ficha_llevada { lengua: l.clone(), titulo: x.title.clone(), resumen: x.summary.clone(), usos: x.uses.clone() } for l in ["es", "en", "zh"] if library.enrichment_of(id, l)? is .Some(x)]
+    })
+}
+
+@derive(sql.Row)
+priv struct Fila_copia { ms: i64, archivo: str, pesa: i64, partida: i64, texto: str }
+
+// Traer
+
+/// Qué trae un ZIP de los nuestros, mirando solo su índice y su primer renglón. Nada si es de otra aplicación.
+pub fn mirar_equipaje(ruta: str) -> Option<Equipaje> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(ruta, .Read) catch { _ => return .None }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let indice = indice_zip(fd) ?? return .None
+    let (_, lista) = la_lista(indice) ?? return .None
+    let primero: Vec<u8> = []
+    let _ = try volcar_zip(fd, lista, |b: [u8]| -> Result<(), Mal_zip> {
+        for x in b { if x == '\n' { return .Err(.Parado) }; primero.push(x) }
+        if primero.len() > MAX_RENGLON { .Err(.Roto) } else { .Ok(()) }
+    })
+    let e = std.json.decode<Equipaje>(std.text.from_utf8_slice(primero) ?? "") catch { _ => return .None }
+    .Some(Equipaje { ruta: ruta.clone(), ..e })
+}
+
+/// La lista y la carpeta en que está: quien lo vuelve a comprimir suele meterlo todo en una.
+priv fn la_lista(indice: Map<str, Entrada>) -> Option<(str, Entrada)> {
+    for (n, e) in indice.entries() { if (n == LISTA || n.ends_with("/$LISTA")) && !n.starts_with("__MACOSX") { return .Some((n[0..n.len() - LISTA.len()].clone(), e)) } }
+    .None
+}
+
+/// Lo que ha entrado de un ZIP.
+@derive(Copy, Eq, Show)
+pub struct Desempacado { pub n: Importados = Importados {}, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub faltan: i64 = 0, pub parado: bool = false, pub sin_sitio: bool = false }
+
+pub fn importar_equipaje(datos: str, ruta: str, dentro: [str], canal: std.sync.Channel<Resultado>) -> Msg needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    pedir_parada(false)
+    let e = mirar_equipaje(ruta) ?? return .Terminado("El archivo está incompleto o dañado", false)
+    let hace_falta_sitio = e.pesa + e.enlaces * 8000 + macos.HOLGURA
+    if (macos.libre(datos) ?? std.i64.MAX) < hace_falta_sitio { return .Terminado("No cabe: hacen falta ${decir_bytes(hace_falta_sitio)} y quedan ${decir_bytes(macos.libre(datos) ?? 0)}. No se ha cambiado nada", false) }
+    let r = desempacar(datos, e, dentro, canal) catch { _ => { ajustar("a_medias", "") ?? (); return .Terminado("El archivo está incompleto o dañado", false) } }
+    ajustar("a_medias", "") ?? ()
+    let suyo = con_lo_suyo(Equipaje { archivos: r.archivos, paginas: r.paginas, portadas: r.portadas }, Idioma.de(idioma_en_uso()))
+    let dicho = "${contar_importados(r.n)}$suyo"
+    if r.parado { dicho = "Importación parada: $dicho" } else if r.sin_sitio { dicho = "$dicho. No queda sitio en el disco: haz sitio e importa otra vez el archivo, que seguirá sin repetir nada" } else if r.faltan > 0 { dicho = "$dicho. No venían en el ZIP: ${cifra(r.faltan)}" }
+    let vuelve = if (library.pending(true) ?? .None) is .Some(p) { p.batch < 0 && p.title.starts_with(IMPORTAR) } else { false }
+    .Importado(dicho, vuelve, false)
+}
+
+pub fn desempacar(datos: str, e: Equipaje, dentro: [str], canal: std.sync.Channel<Resultado>) -> Desempacado needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } fails { Mal_zip } {
+    let fd = std.sys.Fs.open(e.ruta, .Read) catch { _ => fail .Disco }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let indice = indice_zip(fd) ?? fail .Roto
+    let (raiz, lista) = la_lista(indice) ?? fail .Roto
+    let t = ahora()
+    let titulo = "$IMPORTAR ${n_enlaces(e.enlaces.to_u64())}"
+    let m = Marcha_equipaje { titulo: IMPORTAR.clone(), total: e.pesa.to_u64() + lista.mide }
+    let r = Desempacado {}
+    let carpetas: Map<str, i64> = Map.new()
+    preparar_colecciones(e.colecciones, dentro, titulo, t, mut carpetas) catch { _ => fail .Disco }
+    for d in ["archivos", "paginas", "portadas"] { std.sys.Fs.make_dir_all("$datos/$d") ?? () }
+    // Los renglones se juntan de cien en cien; el último puede quedar partido entre dos trozos.
+    let resto: Vec<u8> = []
+    let parte: Vec<Bulto> = []
+    let primero = true
+    let leido = try volcar_zip(fd, lista, |b: [u8]| -> Result<(), Mal_zip> {
+        let desde: u64 = 0
+        for k in 0..b.len() {
+            if b[k] != '\n' { continue }
+            for x in b[desde..k] { resto.push(x) }
+            desde = k + 1
+            if primero { primero = false } else if (try std.json.decode<Bulto>(std.text.from_utf8_slice(resto) ?? "")) is .Ok(x) { parte.push(x) } else { r.n.fuera += 1 }
+            resto.clear()
+            if parte.len() < POR_PARTE { continue }
+            meter_parte(datos, fd, indice, raiz, dentro, parte, titulo, t, mut carpetas, mut r, mut m, canal)
+            parte.clear()
+            m.sumar(0, canal)
+            if r.parado || r.sin_sitio { return .Err(.Parado) }
+        }
+        for x in b[desde..b.len()] { resto.push(x) }
+        m.sumar(b.len(), canal)
+        if resto.len() > MAX_RENGLON { .Err(.Roto) } else { .Ok(()) }
+    })
+    if !parte.is_empty() && !r.parado && !r.sin_sitio { meter_parte(datos, fd, indice, raiz, dentro, parte, titulo, t, mut carpetas, mut r, mut m, canal) }
+    // Un ZIP cortado a la mitad entra hasta donde se deja leer.
+    if leido is .Err(x) && !(x is .Parado) && r.n.nuevos + r.n.estaban == 0 { fail x }
+    r
+}
+
+/// Las colecciones, por su orden y con su aspecto. A la que ya había no se le cambia nada.
+priv fn preparar_colecciones(cs: [Caja_coleccion], dentro: [str], titulo: str, t: i64, mut carpetas: Map<str, i64>) needs { sql.Db } fails { sql.Error } {
+    let foto = library.photo([])?
+    let estaban: Set<i64> = Set.new()
+    for c in library.collections()? { estaban.insert(c.id) }
+    for c in cs {
+        if c.camino.is_empty() { continue }
+        let id = asegurar_carpeta(en_camino(dentro, c.camino), mut carpetas)?
+        if id != 0 && !estaban.contains(id) { library.set_collection_look(id, c.icono, c.vista, c.orden, c.esconde)?; library.set_expanded(id, c.abierta)?; estaban.insert(id) }
+    }
+    // Va con la misma acción que los enlaces: al deshacerla se van también.
+    let _ = library.record_many(titulo, foto, [], 0 - t, t, true)?
+}
+
+priv fn en_camino(dentro: [str], suyo: [str]) -> Vec<str> { let out: Vec<str> = [x.clone() for x in dentro]; for x in suyo { out.push(x.clone()) }; out }
+
+/// Cien enlaces: primero sus archivos, luego ellos, y al final lo que lleva su número en el nombre.
+priv fn meter_parte(datos: str, fd: std.os.Fd, indice: Map<str, Entrada>, raiz: str, dentro: [str], bultos: [Bulto], titulo: str, t: i64, mut carpetas: Map<str, i64>, mut r: Desempacado, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let sin: Set<str> = Set.new()
+    for b in bultos {
+        if b.archivo.is_empty() { continue }
+        if !nombre_de_archivo(b.archivo) { sin.insert(b.archivo.clone()); continue }
+        let a = "$datos/archivos/${b.archivo}"
+        if std.sys.Fs.exists(a) ?? false { continue }
+        std.sys.Fs.make_dir_all(ruta_madre(a)) ?? ()
+        match sacar_uno(fd, indice, "${raiz}archivos/${b.archivo}", a, mut m, canal) {
+            // El nombre de su carpeta es su suma: si no coincide, no es el que era.
+            .Ok(_) => if (suma_de(a) ?? "") == b.archivo[0..64] { r.archivos += 1 } else { std.sys.Fs.remove(a) ?? (); sin.insert(b.archivo.clone()); r.faltan += 1 }
+            .Err(.Parado) => { r.parado = true; return }
+            .Err(.Disco) => { r.sin_sitio = macos.apurado(datos); if r.sin_sitio { return }; sin.insert(b.archivo.clone()); r.faltan += 1 }
+            .Err(.Roto) => { sin.insert(b.archivo.clone()); r.faltan += 1 }
+        }
+    }
+    let previas = carpetas.clone()
+    let hecha = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(Importados, Vec<(i64, bool)>), sql.Error> { carpetas = previas.clone(); provide { sql.InTx(tx.id()) } { try meter_enlaces(bultos, sin, dentro, titulo, t, mut carpetas) } })
+    let .Ok((n, ids)) = hecha else { carpetas = previas; if macos.apurado(datos) { r.sin_sitio = true } else { r.n.fuera += bultos.len() }; return }
+    r.n = Importados { nuevos: r.n.nuevos + n.nuevos, estaban: r.n.estaban + n.estaban, fuera: r.n.fuera + n.fuera }
+    ajustar("a_medias", "$IMPORTAR|${r.n.nuevos + r.n.estaban}|${std.num.max<u64>(r.n.nuevos + r.n.estaban + 1, std.num.parse_u64(titulo.replace(IMPORTAR, "").trim().split(" ")[0].replace(".", "")) ?? 0)}") ?? ()
+    for k in 0..bultos.len() {
+        let (id, nuevo) = ids[k]
+        if id == 0 { continue }
+        let b = bultos[k]
+        let habia: Set<i64> = Set.new()
+        for c in library.copies_of(id) ?? [] { habia.insert(c.made_ms) }
+        for c in b.copias {
+            if habia.contains(c.ms) { continue }
+            let suyo = nombre_de_copia(id, c.ms, c.archivo) ?? continue
+            match sacar_uno(fd, indice, "${raiz}paginas/${c.archivo}", "$datos/paginas/$suyo", mut m, canal) {
+                .Ok(_) => if !copia_cerrada("$datos/paginas/$suyo") { std.sys.Fs.remove("$datos/paginas/$suyo") ?? (); r.faltan += 1 } else { library.add_copy_of(id, c.ms, suyo, c.pesa, c.partida, c.texto) ?? (); r.paginas += 1 }
+                .Err(.Parado) => { r.parado = true; return }
+                .Err(_) => { if macos.apurado(datos) { r.sin_sitio = true; return }; r.faltan += 1 }
+            }
+        }
+        if b.portada.is_empty() || (!nuevo && con_portada_propia(id)) { continue }
+        if b.portada == NINGUNA { library.set_own_cover(id, NINGUNA, t) ?? (); continue }
+        let viejo = archivo_elegido(b.portada)
+        let suyo = nombre_de_portada(id, viejo) ?? continue
+        match sacar_uno(fd, indice, "${raiz}portadas/$viejo", "$datos/portadas/$suyo", mut m, canal) {
+            .Ok(_) => { let de = direccion_elegida(b.portada); library.set_own_cover(id, if de.is_empty() { suyo } else { "$suyo|$de" }, t) ?? (); r.portadas += 1 }
+            .Err(.Parado) => { r.parado = true; return }
+            .Err(_) => { if macos.apurado(datos) { r.sin_sitio = true; return }; r.faltan += 1 }
+        }
+    }
+    if parado() { r.parado = true }
+}
+
+priv fn con_portada_propia(id: i64) -> bool needs { sql.Db } { if (library.get(id) ?? .None) is .Some(b) { !b.own_cover.is_empty() } else { true } }
+
+priv fn sacar_uno(fd: std.os.Fd, indice: Map<str, Entrada>, nombre: str, a: str, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) -> Result<(), Mal_zip> needs { sql.Db, std.sys.Fs } {
+    let .Some(e) = indice.lookup(nombre) else { return .Err(.Roto) }
+    try sacar_zip(fd, e, a, |n: u64| -> bool { m.sumar(n, canal); !parado() })
+}
+
+// Los nombres vienen de fuera: solo se aceptan con la forma que les da la app, para que nada se escriba fuera de sus carpetas.
+
+/// «<suma>/<nombre>»
+pub fn nombre_de_archivo(x: str) -> bool {
+    if x.len() < 66 || x.byte(64) != '/' { return false }
+    for b in std.bytes.of_str(x[0..64]) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    let n = x[65..x.len()].clone()
+    nombre_seguro(n) == n && !clase_propia(n).is_empty()
+}
+
+pub fn nombre_de_copia(id: i64, ms: i64, viejo: str) -> Option<str> {
+    let e = library.extension(viejo)
+    if ms > 0 && ["html", "pdf", "jpg", "png", "gif", "webp", "avif"].any({ x => x == e }) { .Some("$id-$ms.$e") } else { .None }
+}
+
+/// Si una página guardada empieza como las que hace la app, sin permiso para pedir nada a internet. Una manipulada podría contar a alguien que se abre.
+pub fn copia_cerrada(ruta: str) -> bool needs { std.sys.Fs } {
+    if library.extension(ruta) != "html" { return true }
+    let fd = std.sys.Fs.open(ruta, .Read) catch { _ => return false }
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1024, mut b) ?? 0
+    std.sys.Fs.close(move fd) ?? ()
+    std.text.from_utf8_lossy(b.view_of()).starts_with(CIERRE)
+}
+
+pub fn nombre_de_portada(id: i64, viejo: str) -> Option<str> {
+    let (w, h) = medida_elegida(viejo)
+    let partes = viejo.split("-")
+    if w <= 0 || h <= 0 || partes.len() != 3 || !viejo.ends_with(".jpg") { return .None }
+    let ms = std.num.parse_i64(partes[1]) catch { _ => return .None }
+    .Some("$id-$ms-${w}x$h.jpg")
+}
+
+priv fn meter_enlaces(bultos: [Bulto], sin: Set<str>, dentro: [str], titulo: str, t: i64, mut carpetas: Map<str, i64>) -> (Importados, Vec<(i64, bool)>) needs { sql.Db } fails { sql.Error } {
+    let habia: Vec<i64> = []
+    for b in bultos {
+        if sin.contains(b.archivo) { continue }
+        if b.archivo.is_empty() { if library.id_of(b.e.url)? is .Some(i) { habia.push(i) } } else if library.file_with(b.archivo[0..64])? is .Some(x) { habia.push(x.id) }
+    }
+    let foto = library.photo(habia)?
+    let n = Importados {}
+    let ids: Vec<(i64, bool)> = []
+    let nuevos: Vec<i64> = []
+    for b in bultos {
+        if sin.contains(b.archivo) { ids.push((0, false)); n.fuera += 1; continue }
+        ids.push(meter_uno(b, dentro, t, mut carpetas, mut n, mut nuevos) catch { _ => { n.fuera += 1; (0, false) } })
+    }
+    let _ = library.record_many(titulo, foto, nuevos, 0 - t, t, true)?
+    (n, ids)
+}
+
+priv fn meter_uno(b: Bulto, dentro: [str], t: i64, mut carpetas: Map<str, i64>, mut n: Importados, mut nuevos: Vec<i64>) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    let x = b.e
+    let cuando = if x.created_ms > 0 { x.created_ms } else { t }
+    let coleccion = asegurar_carpeta(if x.folder.is_empty() { [y.clone() for y in dentro] } else { en_camino(dentro, x.folder) }, mut carpetas)?
+    let (id, nuevo) = if b.archivo.is_empty() { library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), body: b.cuerpo.clone(), collection: coleccion, source: if b.posts.is_empty() { "importado" } else { "x" }, note: x.note.clone(), tags: x.tags.clone(), own_title: b.titulo_de }, cuando)? }
+        else { library.add_file(library.NewFile { sha: b.archivo[0..64].clone(), name: b.archivo[65..b.archivo.len()].clone(), title: x.title.clone(), kind: b.clase.clone(), bytes: b.pesa, collection: coleccion, tags: x.tags.clone(), source: "archivo" }, cuando)? }
+    completar_importado(id, nuevo, x, cuando, dentro, mut carpetas)?
+    if nuevo {
+        nuevos.push(id)
+        n.nuevos += 1
+        library.unpack(id, b.clase, b.titulo_de, x.description, b.puesto)?
+        for k in 0..x.also.len() { if k < b.puestos.len() { library.set_place(id, asegurar_carpeta(en_camino(dentro, x.also[k]), mut carpetas)?, b.puestos[k])? } }
+        if b.capitulo > 0 { library.set_chapter(id, b.capitulo)? }
+        if b.archivo.is_empty() && !un_solo_uso(x.url) { apuntar_visita(id)? }
+    } else { n.estaban += 1 }
+    for f in b.fichas { if library.enrichment_of(id, f.lengua)? is .None { library.set_enrichment(id, f.lengua, library.Enrichment { title: f.titulo.clone(), summary: f.resumen.clone(), uses: f.usos.clone() }, t)? } }
+    // Lo que ya se trajo de X no vuelve a entrar al sincronizar.
+    for p in b.posts {
+        let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES(${p.tuit}, $id, $t) ON CONFLICT(tuit) DO NOTHING".exec()?
+        let post = std.json.decode<x.Tuit>(p.datos) catch { _ => continue }
+        let nueva = guardar_publicacion(post)?
+        if nueva && !p.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${p.hilo}, mirado = 2 WHERE tuit = ${p.tuit}".exec()? }
+    }
+    if !b.dicho.is_empty() && library.transcript_of(id)?.is_empty() {
+        library.begin_transcript(id, b.medio, "")?
+        library.add_lines(id, [library.Line { start_ms: d.ms, text: d.texto.clone() } for d in b.dicho])?
+        library.finish_transcript(id)?
+        apuntar_habla(id, false)?
+        anotar_habla(id, .Hecha, t)?
+    }
+    (id, nuevo)
+}

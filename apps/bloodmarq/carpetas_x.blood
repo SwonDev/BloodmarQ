@@ -1,7 +1,12 @@
 /// Las carpetas de X van por su número: si allí se les cambia el nombre, aquí también, y siguen siendo las mismas.
 namespace bloodmarq
 
-pub fn carpetas_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS x_carpetas(id TEXT PRIMARY KEY, nombre TEXT NOT NULL, coleccion INTEGER NOT NULL DEFAULT 0);")? }
+pub fn carpetas_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_carpetas(id TEXT PRIMARY KEY, nombre TEXT NOT NULL, coleccion INTEGER NOT NULL DEFAULT 0);")?
+    // `desde`, en qué puesto empezó la pasada que está a medias; `entera`, cuándo acabó la última, y `vacia`, desde cuándo viene sin nada.
+    let columnas: Vec<str> = [c.name.clone() for c in sql"PRAGMA table_info(x_carpetas)".query_as<Columna>()?]
+    for c in ["desde", "entera", "vacia"] { if !columnas.contains(c) { sql.exec_script("ALTER TABLE x_carpetas ADD COLUMN $c INTEGER NOT NULL DEFAULT 0;")? } }
+}
 
 @derive(sql.Row)
 priv struct Carpeta_x { pub nombre: str, pub coleccion: i64 }
@@ -30,3 +35,85 @@ pub fn coleccion_de_carpeta(nombre: str) -> i64 needs { sql.Db } fails { sql.Err
     let _ = sql"UPDATE x_carpetas SET coleccion = $c WHERE nombre = $nombre".exec()?
     c
 }
+
+// Que cada una quede igual que en X
+
+@derive(sql.Row)
+priv struct Pasada { pub nombre: str, pub coleccion: i64, pub desde: i64, pub entera: i64, pub vacia: i64 }
+priv fn pasada(id: str) -> Option<Pasada> needs { sql.Db } fails { sql.Error } { sql"SELECT nombre, coleccion, desde, entera, vacia FROM x_carpetas WHERE id = $id".query_opt<Pasada>()? }
+
+/// Lo nuevo de una carpeta está arriba, pero lo que se saca de ella no se nota sin recorrerla: se hace como mucho cada dos días, y solo si se la mira.
+priv const CADA_PASADA: i64 = 172_800_000
+/// Más que páginas tiene cualquier carpeta normal: se recorre de una vez, sin tener que saltar otro día a la mitad.
+priv const PAGINAS_DE_CARPETA: u64 = 60
+
+/// Empieza a mirarse una carpeta. Si ya le toca, se recorrerá entera, aunque todo lo de arriba se conozca.
+priv fn empezar_pasada(mut t: Tanda) needs { sql.Db } fails { sql.Error } {
+    let id = t.lista[2..t.lista.len()].clone()
+    let c = pasada(id)? ?? return
+    if c.vacia != 0 { let _ = sql"UPDATE x_carpetas SET vacia = 0 WHERE id = $id".exec()? }
+    t.quedan = std.num.max<u64>(t.quedan, PAGINAS_DE_CARPETA)
+    if t.empezo - c.entera < CADA_PASADA && c.entera <= t.empezo { return }
+    if sql"SELECT EXISTS(SELECT 1 FROM x_huecos WHERE lista = ${t.lista}) OR NOT EXISTS(SELECT 1 FROM x_firmes WHERE lista = ${t.lista})".scalar<i64>()? != 0 { return }
+    let _ = sql"INSERT INTO x_huecos(lista, repaso) VALUES(${t.lista}, 1)".exec()?
+    let _ = sql"UPDATE x_carpetas SET desde = ${t.puesto} WHERE id = $id".exec()?
+}
+
+/// Se ha llegado al final de una carpeta. Si se ha pasado por toda ella, lo que no se ha visto es que ya no está.
+priv fn acabar_pasada(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    let id = t.lista[2..t.lista.len()].clone()
+    let c = pasada(id)? ?? return
+    if sql"SELECT count(*) FROM x_huecos WHERE lista = ${t.lista}".scalar<i64>()? > 0 { return }
+    if c.desde != 0 { sacar_de_carpeta(id, c, c.desde - 1_000_000)? }
+    let _ = sql"UPDATE x_carpetas SET desde = 0, entera = ${t.empezo} WHERE id = $id".exec()?
+}
+
+/// Una carpeta que estaba llena ha venido vacía. Una vez puede ser X, que falla: se cree si vuelve a pasar otro día.
+priv fn carpeta_vacia(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    let id = t.lista[2..t.lista.len()].clone()
+    let c = pasada(id)? ?? return
+    if sql"SELECT count(*) FROM x_firmes WHERE lista = ${t.lista}".scalar<i64>()? == 0 { return }
+    if c.vacia == 0 || c.vacia > t.empezo { let _ = sql"UPDATE x_carpetas SET vacia = ${t.empezo} WHERE id = $id".exec()?; return }
+    if t.empezo - c.vacia < OTRO_DIA { return }
+    sacar_de_carpeta(id, c, std.i64.MAX)?
+    let _ = sql"DELETE FROM x_huecos WHERE lista = ${t.lista}".exec()?
+    let _ = sql"UPDATE x_carpetas SET desde = 0, entera = ${t.empezo}, vacia = 0 WHERE id = $id".exec()?
+}
+
+@derive(sql.Row)
+priv struct Sacada { pub tuit: str, pub marcador: i64, pub carpeta: str }
+
+/// Salen de la colección las que se vieron en la carpeta y ya no están en ella; las que su autor ha borrado, no: eso no lo ha decidido la persona. Lo que ella haya puesto
+/// en otra colección se queda donde lo puso.
+priv fn sacar_de_carpeta(id: str, c: Pasada, hasta: i64) needs { sql.Db } fails { sql.Error } {
+    let lista = "n/$id"
+    let idas = sql"SELECT f.tuit AS tuit, coalesce(v.marcador, 0) AS marcador, coalesce(v.carpeta, '') AS carpeta FROM x_firmes f LEFT JOIN x_vistos v ON v.tuit = f.tuit WHERE f.lista = $lista AND f.puesto < $hasta AND f.tuit NOT IN (SELECT tuit FROM x_ausentes WHERE motivo NOT IN ('falta', 'fuera')) AND f.tuit NOT IN (SELECT post FROM posts WHERE gone = $IDA)".query_as<Sacada>()?
+    for f in idas {
+        let _ = sql"DELETE FROM x_firmes WHERE lista = $lista AND tuit = ${f.tuit}".exec()?
+        if f.carpeta != c.nombre { continue }
+        // Puede seguir en otra.
+        let otra = sql"SELECT c.nombre FROM x_firmes f JOIN x_carpetas c ON f.lista = 'n/' || c.id WHERE f.tuit = ${f.tuit} ORDER BY f.puesto DESC LIMIT 1".scalar_opt<str>()? ?? ""
+        let _ = sql"UPDATE x_vistos SET carpeta = $otra WHERE tuit = ${f.tuit}".exec()?
+        // Y a su enlace puede llevar otra que siga aquí.
+        if sql"SELECT count(*) FROM x_vistos WHERE marcador = ${f.marcador} AND carpeta = ${c.nombre}".scalar<i64>()? > 0 { continue }
+        if library.get(f.marcador)? is .Some(b) && b.collection != 0 && b.collection == c.coleccion { library.move_to(b.id, if otra.is_empty() { 0 } else { coleccion_de_carpeta(otra)? }, b.updated_ms)? }
+    }
+}
+
+/// X ha dicho qué carpetas hay. De la que ya no está se deja de esperar nada; lo que se guardó de ella se queda en su colección.
+pub fn oir_carpetas(p: x.Pagina, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    for c in p.carpetas { conocer_carpeta(c.id, c.nombre)? }
+    if !p.carpetas_todas { return }
+    // Que de pronto no haya ninguna puede ser un mal rato: se cree si se repite otro día.
+    let desde = std.num.parse_i64(ajuste("x_sin_carpetas")?) ?? 0
+    if !p.carpetas.is_empty() { if desde != 0 { ajustar("x_sin_carpetas", "")? } }
+    else if desde == 0 || desde > ahora_ms { ajustar("x_sin_carpetas", "$ahora_ms")?; return }
+    else if ahora_ms - desde < OTRO_DIA { return }
+    for l in sql"SELECT DISTINCT lista AS name FROM (SELECT lista FROM x_huecos UNION SELECT lista FROM x_firmes) WHERE lista LIKE 'n/%'".query_as<Una_lista>()? {
+        if p.carpetas.any({ c => "n/${c.id}" == l.name }) { continue }
+        for t in ["x_huecos", "x_firmes"] { let _ = sql"DELETE FROM ${sql.frag(t)} WHERE lista = ${l.name}".exec()? }
+        let _ = sql"UPDATE x_carpetas SET desde = 0, entera = 0, vacia = 0 WHERE 'n/' || id = ${l.name}".exec()?
+    }
+}
+@derive(sql.Row)
+priv struct Una_lista { pub name: str }

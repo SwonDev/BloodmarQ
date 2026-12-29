@@ -24,13 +24,18 @@ priv fn relevar(v: str, t: x.Tuit, ahora_ms: i64) needs { sql.Db } fails { sql.E
     let _ = sql"UPDATE x_versiones SET ahora = ${t.id} WHERE ahora = $v".exec()?
     let _ = sql"UPDATE OR REPLACE x_firmes SET tuit = ${t.id} WHERE tuit = $v".exec()?
     let _ = sql"UPDATE x_huecos SET tras = ${t.id} WHERE tras = $v".exec()?
+    let _ = sql"UPDATE OR REPLACE x_orden SET tuit = ${t.id} WHERE tuit = $v".exec()?
     let _ = sql"UPDATE x_huecos SET indice = ${"<${t.id}"} WHERE indice = ${"<$v"}".exec()?
     let _ = sql"DELETE FROM x_ausentes WHERE tuit = $v".exec()?
     // Lo que no se quería sigue sin quererse.
     if let_descartado(v)? is .Some(datos) { let _ = library.undiscard(std.num.parse_i64(v) ?? 0)?; library.discard(std.num.parse_i64(t.id) ?? 0, datos, ahora_ms)? }
     library.renumber_post(v, t.id)?
     let _ = sql"UPDATE OR REPLACE x_videos SET tuit = ${t.id} WHERE tuit = $v".exec()?
-    let .Some(m) = marcador else { return }
+    let .Some(m) = marcador else {
+        // Entró con el número nuevo antes de saberse que era la que no se quería.
+        if descartado(t.id)? && sql"SELECT marcador FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(m) && m != 0 && como_vino(m)? && library.get(m)? is .Some(b) && b.deleted_ms == 0 { library.trash(m, ahora_ms)? }
+        return
+    }
     let _ = sql"DELETE FROM x_vistos WHERE tuit = $v AND EXISTS (SELECT 1 FROM x_vistos WHERE tuit = ${t.id})".exec()?
     // Con su fila nueva, y no con otro número en la de antes: así se entera el otro Mac.
     if sql"SELECT marcador FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(otro) { m = una_sola(m, otro, t.id, ahora_ms)? }
@@ -45,15 +50,23 @@ priv fn relevar(v: str, t: x.Tuit, ahora_ms: i64) needs { sql.Db } fails { sql.E
         if !a.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${std.json.encode<Vec<x.Tuit>>([if y.id == v { t.clone() } else { y.clone() } for y in a.hilo])}, mirado = 2 WHERE tuit = ${t.id}".exec()? }
         let _ = sql"DELETE FROM x_posts WHERE tuit = $v".exec()?
     }
+    // Con su dirección nueva también se la encuentra, y así no entra otra vez al pegarla ni desde otro Mac.
+    if library.get(m)? is .Some(b) && es_tuit(b.url) { library.add_address(m, t.url(), "", ahora_ms) catch { _ => {} } }
+    seguir_version(m, if antes is .Some(a) { .Some(a.post.clone()) } else { .None }, t, ahora_ms)?
+}
+
+/// Lo que se enseña y se busca de un enlace sigue a la versión nueva de su publicación, salvo lo que la persona haya cambiado.
+pub fn seguir_version(m: i64, antes: Option<x.Tuit>, t: x.Tuit, cuando: i64) needs { sql.Db } fails { sql.Error } {
     let b = library.get(m)? ?? return
+    let ahora_ms = if cuando > 0 { cuando } else { b.updated_ms }
     if es_tuit(b.url) {
-        // Con su dirección nueva también se la encuentra, y así no entra otra vez al pegarla ni desde otro Mac.
-        library.add_address(m, t.url(), "", ahora_ms) catch { _ => {} }
-        let suyo = antes is .None || antes is .Some(a) && b.description == recortar(texto_con_cita(a.post), 4000)
-        library.set_details(m, if b.own_title == 0 { titulo_tuit(t) } else { b.title }, if suyo { recortar(texto_con_cita(t), 4000) } else { b.description }, if antes is .Some(a) && b.cover == a.post.imagen { t.imagen.clone() } else { b.cover }, library.body_of(m)?, ahora_ms)?
-    } else if antes is .Some(a) && b.note == nota_de_tuit(a.post) { library.set_note(m, nota_de_tuit(t), ahora_ms)? }
+        let suyo = antes is .None || antes is .Some(a) && b.description == recortar(texto_con_cita(a), 4000)
+        library.set_details(m, if b.own_title == 0 && (antes is .None || antes is .Some(a) && b.title == titulo_tuit(a)) { titulo_tuit(t) } else { b.title }, if suyo { recortar(texto_con_cita(t), 4000) } else { b.description }, if antes is .Some(a) && b.cover == a.imagen { t.imagen.clone() } else { b.cover }, library.body_of(m)?, ahora_ms)?
+        if antes is .Some(a) && b.kind == clase_de_tuit(a) { library.set_kind(m, clase_de_tuit(t))? }
+    } else if antes is .Some(a) && b.note == nota_de_tuit(a) { library.set_note(m, nota_de_tuit(t), ahora_ms)? }
     library.set_body(m, cuerpo_con_x(m, b.url, library.body_of(m)?)?, ahora_ms)?
-    // Lo que se resumió decía lo de antes.
+    // Lo que se resumió decía lo de antes. Si dice lo mismo, sirve: rehacerlos todos tendría al modelo horas ocupado.
+    if antes is .Some(a) && texto_de_tuit(a) == texto_de_tuit(t) { return }
     let _ = sql"UPDATE enrichments SET had_body = 0 WHERE bookmark = $m".exec()?
     let _ = sql"DELETE FROM vectores WHERE id = $m".exec()?
 }
@@ -89,6 +102,7 @@ priv fn como_vino(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
 priv struct Con_versiones { pub datos: str }
 /// Lo que ha llegado de otro Mac puede traer la corrección de una que aquí se tenía, o la de antes de una que aquí ya está corregida.
 pub fn juntar_versiones(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    juntar_previas(ahora_ms)?
     for p in sql"SELECT datos FROM x_posts WHERE datos LIKE '%\"versiones\":[\"%' AND tuit NOT IN (SELECT ahora FROM x_versiones) ORDER BY length(tuit), tuit".query_as<Con_versiones>()? {
         let t = std.json.decode<x.Tuit>(p.datos) catch { _ => continue }
         let _ = poner_version(t, ahora_ms)?

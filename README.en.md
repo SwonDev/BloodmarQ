@@ -1,42 +1,111 @@
-<p align="center"><img src="arte/cabecera.gif" width="100%" alt="BloodmarQ"></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/rotulo.webp"><img src="arte/rotulo.webp" width="72%" alt="BloodmarQ, written in blood that hangs from the edge of the page"></picture></p>
 
-<h3 align="center">Your links, alive. On your Mac, no cloud, no accounts.</h3>
+<h3 align="center">Save it today. Find it when you’ve forgotten even the title.</h3>
 
-<p align="center"><a href="README.md">Español</a> · <b>English</b> · <a href="README.zh.md">中文</a></p>
+<p align="center">A bookmark manager for Mac that understands what you mean, with AI that runs on your own machine.</p>
 
-<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video.png" width="88%" alt="Watch the film"></a></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-en.webp"><img src="arte/buscar-en.webp" width="660" alt="Typing “plant that eats bugs” brings up the sundew; “that japanese wave painting”, The Great Wave off Kanagawa; “a rice dish for many people”, paella"></picture></p>
+
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-en.webp" width="300" alt="Download for Mac"></a><br><sub>Free · Apple silicon · macOS 15 or later</sub><br><a href="README.md">Español</a> · <b>English</b> · <a href="README.zh.md">中文</a></p>
+
+<h2 align="center">Copy a link. It’s saved</h2>
+
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-en.webp"><img src="arte/captura-en.webp" width="620" alt="A red panda’s card with its cover, summary and tags. Then, how it got there: the address is copied, a drop falls and the link shows up in the library"></picture></p>
+
+<p align="center">From any app, or every open tab at once (Firefox won’t allow it).<br>The cover, summary, tags and collection fill themselves in. And a link can live in several collections.</p>
+
+<h2 align="center">The page vanishes. Your copy doesn’t</h2>
+
+<p align="center"><img src="arte/copia-en.webp" width="760" alt="The address answers 404. Below, the app shows the copy saved on March 14, plates and text included, and notes that the site says the page no longer exists"></p>
+
+<p align="center">Saving a link also saves the whole page, images included, and it opens offline. No paid plan.<br><sub>It can’t copy pages behind a login, or pages drawn entirely by scripts. Copies and files stop at 5 GB; change it in Settings › Data. The example page is made up; the copy is the app’s own.</sub></p>
+
+<h2 align="center">Tell it about your project</h2>
+
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asistente-en.webp"><img src="arte/asistente-en.webp" width="420" alt="The assistant panel: it gathers the saved links that help build a search engine, finds what’s missing on GitHub and leaves the prompt with its copy button"></picture></p>
+
+<p align="center">It gathers what you already have, looks outside for what’s missing and writes the prompt.<br><sub>A real answer from Qwen4, with the waiting cut out.</sub></p>
+
+<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video-en.webp" width="560" alt="Watch the film (in Spanish)"></a><br><a href="arte/bloodmarq.mp4">Watch the film (in Spanish)</a></p>
+
+<h2 align="center">All your highlights in one place</h2>
+
+<p align="center"><img src="arte/subrayados-en.webp" width="660" alt="The highlights page: each sentence with its color, its note and the link it comes from"></p>
+
+<p align="center">With your notes and the source link. Copy it all as Markdown.</p>
+
+<h2 align="center">One library for all your agents</h2>
+
+<p align="center"><img src="arte/agentes.webp" width="660" alt="BloodmarQ joined by strands of blood to Claude Code, Codex and Cursor"></p>
+
+<p align="center">It ships with an MCP server and 26 tools to search, save, sort and highlight. In Settings › Data, “Copy MCP configuration” gives you what to paste into your agent.</p>
+
+<p align="center"><img src="arte/ceros-en.webp" width="480" alt="0 accounts, 0 clouds, 0 fees"></p>
+
+<p align="center"><sub>Your library and the model stay on your Mac. The app goes online to visit your links, look up what you ask for, sync X if you want it, download the model and update itself.</sub></p>
+
+<h2 align="center">What about my data?</h2>
 
 <table align="center">
 <tr>
-<td align="center" width="25%"><img src="arte/iconos/guardar.png" width="76" alt=""><br><b>Save</b><br><sub>Copy a link<br>and it’s in</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/encontrar.png" width="76" alt=""><br><b>Find</b><br><sub>By words<br>or by meaning</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/asistente.png" width="76" alt=""><br><b>Ask</b><br><sub>A local assistant<br>that does the work</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/leer.png" width="76" alt=""><br><b>Read</b><br><sub>Clean, highlighted,<br>in your language</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>It’s yours</b><br><sub>A folder on your disk</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Daily backup</b><br><sub>The last thirty are kept</sub></td>
 </tr>
 <tr>
-<td align="center" width="25%"><img src="arte/iconos/traer.png" width="76" alt=""><br><b>Bring</b><br><sub>Raindrop, X<br>and browsers</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/avisar.png" width="76" alt=""><br><b>Remember</b><br><sub>It reminds you<br>on time</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/privado.png" width="76" alt=""><br><b>Private</b><br><sub>Your library<br>stays on your Mac</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/dia.png" width="76" alt=""><br><b>Fresh</b><br><sub>Sets up, repairs and<br>updates itself</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Take it with you</b><br><sub>Export to HTML and CSV</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/codigo.webp" width="64" alt=""><br><b>Open source</b><br><sub>Under the Apache 2.0 license</sub></td>
 </tr>
 </table>
 
-<p align="center"><img src="arte/cifras.gif" width="88%" alt="BloodmarQ weighs 23 MB (Raindrop, 279), uses 98 MB of memory (Raindrop, 136) and opens in 0.25 s (Raindrop, 0.45)"><br><sub>December 2026, same Mac, freshly installed and empty apps. Raindrop 5.8.7 · Readwise Reader 0.1.3855 · Obsidian 1.16.2. The AI engine is another 710 MB.</sub></p>
+<p align="center"><b>What it doesn’t do yet:</b> sync between several Macs. There’s no iPhone or Windows version either.</p>
 
-<p align="center"><img src="arte/asistente.gif" width="49%" alt=""> <img src="arte/buscar.gif" width="49%" alt=""></p>
-<p align="center"><img src="arte/sangres.gif" width="72%" alt=""></p>
-<p align="center"><img src="arte/iconos.png" width="88%" alt=""></p>
+<h2 align="center">Fast. Here are the numbers</h2>
+
+<p align="center"><img src="arte/cifras-en.webp" width="440" alt="BloodmarQ opens in 0.23 s (Raindrop 0.46, Reader 0.31, Obsidian 0.43) and uses 102 MB of memory at rest (Raindrop 134, Reader 193, Obsidian 133)"></p>
+
+<p align="center"><sub>December 29, 2026, on an M5 Max with macOS 27.2.1 and empty libraries. Opening: median of ten, until the window shows. Memory: median of five, after 24 seconds, with the model asleep. Raindrop 5.8.7 · Readwise Reader 0.1.3857 · Obsidian 1.16.2.</sub></p>
+
+<table align="center">
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/importar.webp" width="64" alt=""><br><b>Bring it all</b><br><sub>Raindrop, browsers, CSV and Evernote</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/leer.webp" width="64" alt=""><br><b>Your files too</b><br><sub>PDF, EPUB, photos, audio, video and text</sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/ojo.webp" width="64" alt=""><br><b>Reads images</b><br><sub>Finds the words in photos and PDFs</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>Listens</b><br><sub>Search what’s said in videos and podcasts (needs macOS 26)</sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Your bookmarks, read-only</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>Reminders</b><br><sub>Back to a link on the day you pick</sub></td>
+</tr>
+</table>
 
 ## Install
 
-Get the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>, drag it and open it. The assistant picks and downloads the best model for your Mac.
+1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (208 MB) and drag the app to Applications.
+2. Open it. macOS will block it, because Apple hasn’t notarized it yet. Close the warning.
+3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. You only do this once.
 
-<sub>Apple silicon · macOS 15 or later. The app isn’t notarized by Apple yet: the first time, open it from <b>System Settings › Privacy &amp; Security › Open Anyway</b>.<br>The assistant acts without asking, terminal included. If you’d rather it asked, change it in Settings.</sub>
+On first launch it downloads the model that suits your Mac best. If you already have Ollama or LM Studio with a model that can see images, it uses that.
+
+| Your Mac’s memory | Download |
+|---|---|
+| 8 GB | 3.4 GB |
+| 16 GB | 27 GB |
+| 24 GB | 30 GB |
+| 32 GB or more | 45 GB |
+
+That’s the main model. With 16 GB or more, a 3.4 GB one comes first so you can get started, and every Mac gets a 0.3 GB one for search. The app itself takes 404 MB.
+
+<b>Before you use the assistant.</b> The models are uncensored. The assistant acts without asking: it can run commands and read or change your files. A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and your library’s backups, and keeps it off Docker and tmux. The rest of the disk is within its reach. Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first. In <b>Settings › Assistant</b> you can make it ask first; “Protect my secrets” is on by default.
 
 ## Build
 
+You need an Apple silicon Mac, Xcode 26 or later and a connection: the first script fetches the Blood compiler and the second one, the AI engine.
+
 ```sh
-herramientas/preparar.sh && empaquetado/empaquetar.sh
+herramientas/preparar.sh
+empaquetado/empaquetar.sh
 ```
 
-<p align="center"><img src="arte/icono.png" width="72" alt=""><br><sub>Written in <a href="https://github.com/anomalyco/blood">Blood</a> · Film made with <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Credits</a></sub></p>
+<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>Written in <a href="https://github.com/anomalyco/blood">Blood</a> · Images and film made with <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Credits</a></sub></p>

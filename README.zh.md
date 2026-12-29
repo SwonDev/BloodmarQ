@@ -1,42 +1,111 @@
-<p align="center"><img src="arte/cabecera.gif" width="100%" alt="BloodmarQ"></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/rotulo.webp"><img src="arte/rotulo.webp" width="72%" alt="用血写成的 BloodmarQ，悬在页面边缘"></picture></p>
 
-<h3 align="center">让你的链接活起来。就在你的 Mac 上，无需云端，无需账户。</h3>
+<h3 align="center">今天存下，忘了标题也能找到。</h3>
 
-<p align="center"><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></p>
+<p align="center">懂你在找什么的 Mac 书签管理器，AI 就在本机运行。</p>
 
-<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video.png" width="88%" alt="观看影片"></a></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-zh.webp"><img src="arte/buscar-zh.webp" width="660" alt="输入“吃虫子的植物”，出现茅膏菜；输入“机器人女主角的老电影”，出现《大都会》；输入“日本海浪的画”，出现《神奈川冲浪里》"></picture></p>
+
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="300" alt="下载 Mac 版"></a><br><sub>免费 · Apple 芯片 · macOS 15 或更高版本</sub><br><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></p>
+
+<h2 align="center">复制链接，自动保存</h2>
+
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-zh.webp"><img src="arte/captura-zh.webp" width="620" alt="墨西哥钝口螈的卡片，封面、摘要和标签齐全；随后展示它是怎么来的：复制网址，一滴血落下，链接出现在收藏库里"></picture></p>
+
+<p align="center">在任何应用里都行，也能一次保存所有打开的标签页（Firefox 不支持）。<br>封面、摘要、标签和收藏集自动补全，一个链接可以放进多个收藏集。</p>
+
+<h2 align="center">网页没了，副本还在</h2>
+
+<p align="center"><img src="arte/copia-zh.webp" width="760" alt="网址返回 404。下方的应用里打开着 3 月 14 日保存的副本，图版和文字都在，并提示该网站显示此页面已不存在"></p>
+
+<p align="center">保存链接时，整个网页连同图片一起存下，断网也能打开，不用付费套餐。<br><sub>需要登录的页面，以及完全靠脚本生成的页面，无法保存副本。副本和文件默认最多 5 GB，可在“设置 › 数据”里修改。示例网页是虚构的，副本由应用生成。</sub></p>
+
+<h2 align="center">说说你的项目</h2>
+
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asistente-zh.webp"><img src="arte/asistente-zh.webp" width="420" alt="助手面板：找出收藏里能用来做搜索引擎的链接，在 GitHub 上补齐缺少的部分，并写好带复制按钮的提示词"></picture></p>
+
+<p align="center">它先整理你已有的，再到外面找缺的，最后写好提示词。<br><sub>Qwen4 的真实回答，剪去了等待时间。</sub></p>
+
+<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video-zh.webp" width="560" alt="观看影片（西班牙语）"></a><br><a href="arte/bloodmarq.mp4">观看影片（西班牙语）</a></p>
+
+<h2 align="center">你划过的句子，都在一处</h2>
+
+<p align="center"><img src="arte/subrayados-zh.webp" width="660" alt="高亮页面：每句话都带有颜色、笔记和来源链接"></p>
+
+<p align="center">连同笔记和来源链接，可一次复制为 Markdown。</p>
+
+<h2 align="center">一个收藏库，所有智能体共用</h2>
+
+<p align="center"><img src="arte/agentes.webp" width="660" alt="BloodmarQ 用血丝连着 Claude Code、Codex 和 Cursor"></p>
+
+<p align="center">自带 MCP 服务器，26 个工具可搜索、保存、整理和高亮。在“设置 › 数据”里点“复制 MCP 配置”，粘贴到你的智能体即可。</p>
+
+<p align="center"><img src="arte/ceros-zh.webp" width="330" alt="0 账号，0 云端，0 订阅费"></p>
+
+<p align="center"><sub>收藏库和模型都留在你的 Mac 上。应用联网只为访问你的链接、查找你要的内容、按需同步 X、下载模型和自我更新。</sub></p>
+
+<h2 align="center">我的数据呢？</h2>
 
 <table align="center">
 <tr>
-<td align="center" width="25%"><img src="arte/iconos/guardar.png" width="76" alt=""><br><b>保存</b><br><sub>复制链接<br>即可保存</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/encontrar.png" width="76" alt=""><br><b>查找</b><br><sub>按文字<br>或按含义</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/asistente.png" width="76" alt=""><br><b>提问</b><br><sub>替你完成工作的<br>本地助手</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/leer.png" width="76" alt=""><br><b>阅读</b><br><sub>干净、可高亮<br>使用你的语言</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>归你所有</b><br><sub>就是你硬盘上的一个文件夹</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>每日备份</b><br><sub>保留最近三十份</sub></td>
 </tr>
 <tr>
-<td align="center" width="25%"><img src="arte/iconos/traer.png" width="76" alt=""><br><b>导入</b><br><sub>Raindrop、X<br>和浏览器</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/avisar.png" width="76" alt=""><br><b>提醒</b><br><sub>到时间<br>就告诉你</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/privado.png" width="76" alt=""><br><b>私密</b><br><sub>资料库<br>留在你的 Mac 上</sub></td>
-<td align="center" width="25%"><img src="arte/iconos/dia.png" width="76" alt=""><br><b>常新</b><br><sub>自动安装、修复<br>和更新</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>随时带走</b><br><sub>可导出 HTML 和 CSV</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/codigo.webp" width="64" alt=""><br><b>开源</b><br><sub>采用 Apache 2.0 许可证</sub></td>
 </tr>
 </table>
 
-<p align="center"><img src="arte/cifras.gif" width="88%" alt="BloodmarQ 体积 23 MB（Raindrop 279），内存 98 MB（Raindrop 136），0.25 秒打开（Raindrop 0.45）"><br><sub>2026 年 12 月，同一台 Mac，均为全新安装的空应用。Raindrop 5.8.7 · Readwise Reader 0.1.3855 · Obsidian 1.16.2。AI 引擎另占 710 MB。</sub></p>
+<p align="center"><b>目前还不能：</b>在多台 Mac 之间同步。也没有 iPhone 和 Windows 版本。</p>
 
-<p align="center"><img src="arte/asistente.gif" width="49%" alt=""> <img src="arte/buscar.gif" width="49%" alt=""></p>
-<p align="center"><img src="arte/sangres.gif" width="72%" alt=""></p>
-<p align="center"><img src="arte/iconos.png" width="88%" alt=""></p>
+<h2 align="center">快，而且有实测数据</h2>
+
+<p align="center"><img src="arte/cifras-zh.webp" width="440" alt="BloodmarQ 0.23 秒打开（Raindrop 0.46、Reader 0.31、Obsidian 0.43），待机内存 102 MB（Raindrop 134、Reader 193、Obsidian 133）"></p>
+
+<p align="center"><sub>2026 年 12 月 29 日，M5 Max，macOS 27.2.1，收藏库均为空。打开用时：十次的中位数，到窗口出现为止。内存：五次的中位数，24 秒后，模型休眠。Raindrop 5.8.7 · Readwise Reader 0.1.3857 · Obsidian 1.16.2。</sub></p>
+
+<table align="center">
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/importar.webp" width="64" alt=""><br><b>全部带来</b><br><sub>Raindrop、浏览器、CSV 和 Evernote</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/leer.webp" width="64" alt=""><br><b>文件也能存</b><br><sub>PDF、EPUB、照片、音频、视频和文本</sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/ojo.webp" width="64" alt=""><br><b>能认图里的字</b><br><sub>找到照片和 PDF 里的文字</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>还能听</b><br><sub>搜索视频和播客里说的话（需要 macOS 26）</sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>你的书签，只读</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>提醒</b><br><sub>到你选的那天再看</sub></td>
+</tr>
+</table>
 
 ## 安装
 
-下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>，拖入并打开。助手会为你的 Mac 选择并下载最合适的模型。
+1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（208 MB），把应用拖进“应用程序”。
+2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
+3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。只需操作这一次。
 
-<sub>Apple 芯片 · macOS 15 或更高版本。应用尚未经过 Apple 公证：首次请从<b>系统设置 › 隐私与安全性 › 仍要打开</b>启动。<br>助手无需询问即可操作，包括终端。如果希望它先询问，可在设置中更改。</sub>
+首次打开时，它会下载最适合你 Mac 的模型。如果你已经装了 Ollama 或 LM Studio，并且有能看图的模型，就直接用它。
+
+| Mac 内存 | 下载大小 |
+|---|---|
+| 8 GB | 3.4 GB |
+| 16 GB | 27 GB |
+| 24 GB | 30 GB |
+| 32 GB及以上 | 45 GB |
+
+表中是主模型。16 GB 及以上会先下载 3.4 GB 的模型供你开始使用；所有 Mac 还会下载一个 0.3 GB 的搜索模型。应用本身占 404 MB。
+
+<b>使用助手之前。</b>模型未经审查过滤。助手无需询问即可行动：可以执行命令，读取或修改你的文件。macOS 沙盒让它碰不到钥匙串、1Password、Bitwarden、<code>pass</code>、SSH、GitHub、npm、AWS、Google Cloud 和 Azure 密钥、终端历史记录、常用浏览器的登录状态，以及收藏库的备份，也不能使用 Docker 和 tmux；磁盘上的其他内容它都能访问。清空废纸篓无法撤销，所以只有你明确要求时它才会做，而且会先保存一份备份。在<b>设置 › 助手</b>里可以让它先询问；“保护我的密钥”默认开启。
 
 ## 构建
 
+需要 Apple 芯片的 Mac、Xcode 26 或更高版本，以及网络：第一个脚本下载 Blood 编译器，第二个下载 AI 引擎。
+
 ```sh
-herramientas/preparar.sh && empaquetado/empaquetar.sh
+herramientas/preparar.sh
+empaquetado/empaquetar.sh
 ```
 
-<p align="center"><img src="arte/icono.png" width="72" alt=""><br><sub>使用 <a href="https://github.com/anomalyco/blood">Blood</a> 编写 · 影片由 <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> 制作 · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">致谢</a></sub></p>
+<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>使用 <a href="https://github.com/anomalyco/blood">Blood</a> 编写 · 图片与影片由 <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> 制作 · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">致谢</a></sub></p>

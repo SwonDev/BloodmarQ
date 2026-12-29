@@ -1,0 +1,357 @@
+/// Las conexiones: TLS 1.3 en los dos sentidos, con la huella del otro comprobada aquí, y partidas en mensajes.
+///
+/// macOS avisa desde sus colas. Lo que llama solo apunta en una tubería qué ha pasado y a quién; lo lee un único hilo, que es el que decide. Lo que se
+/// escribe para la app va por una cola y lo del disco por otra, para que ninguna de las dos haga esperar a la red.
+namespace bloodmarq.enlace
+
+// Lo que se apunta: a quién le ha pasado, qué y tres datos.
+priv const ESTADO: u64 = 1
+priv const COMPRUEBA: u64 = 2
+priv const LLEGA: u64 = 3
+priv const DATOS: u64 = 4
+priv const MANDADO: u64 = 5
+priv const HALLADO: u64 = 6
+priv const DICHO: u64 = 7
+priv const PREPARADO: u64 = 8
+priv const LEIDO: u64 = 9
+priv const SUMADO: u64 = 10
+
+/// Lo capturado: en el primer hueco, la tubería; en el segundo, de quién es.
+fn captura(bloque: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(bloque + 32 + 8 * i).read() }
+fn apuntar(bloque: u64, que: u64, a: u64, b: u64, c: u64) needs { std.Unsafe, Apple } { let _ = Apple.escribir_u64(captura(bloque, 0).to_i32(), [captura(bloque, 1), que, a, b, c], 40) }
+
+@export("bloodmarq_enlace_estado") pub fn estado(bloque: u64, e: i32, fallo: u64) {
+    provide { std.Unsafe } { provide { Apple } { apuntar(bloque, ESTADO, e.to_u64(), if fallo == 0 { 0 } else { Apple.fallo_dominio(fallo).to_u64() }, if fallo == 0 { 0 } else { (0 - Apple.fallo_codigo(fallo).to_i64() + 1_000_000).to_u64() }) } }
+}
+@export("bloodmarq_enlace_comprueba") pub fn comprueba(bloque: u64, _meta: u64, confianza: u64, sigue: u64) {
+    provide { std.Unsafe } { provide { Apple } { apuntar(bloque, COMPRUEBA, Apple.tls_confianza(confianza), Apple.copiar_bloque(sigue), 0) } }
+}
+@export("bloodmarq_enlace_llega") pub fn llega(bloque: u64, c: u64) { provide { std.Unsafe } { provide { Apple } { apuntar(bloque, LLEGA, Apple.retener(c), 0, 0) } } }
+@export("bloodmarq_enlace_llegan") pub fn llegan(bloque: u64, d: u64, _contexto: u64, _entero: bool, fallo: u64) {
+    provide { std.Unsafe } { provide { Apple } { apuntar(bloque, DATOS, if d == 0 { 0 } else { Apple.retener(d) }, if fallo == 0 { 0 } else { 1 }, 0) } }
+}
+@export("bloodmarq_enlace_mandado") pub fn mandado(bloque: u64, fallo: u64) { provide { std.Unsafe } { provide { Apple } { apuntar(bloque, MANDADO, if fallo == 0 { 0 } else { 1 }, captura(bloque, 2), 0) } } }
+@export("bloodmarq_enlace_cambian") pub fn cambian(bloque: u64, antes: u64, ahora: u64, ultimo: bool) {
+    provide { std.Unsafe } { provide { Apple } { apuntar(bloque, HALLADO, if antes == 0 { 0 } else { Apple.hallado(antes) }, if ahora == 0 { 0 } else { Apple.hallado(ahora) }, if ultimo { 1 } else { 0 }) } }
+}
+/// Se queda con el primer certificado que enseña el otro lado: lo deja en la dirección capturada.
+@export("bloodmarq_enlace_ensena_cadena") pub fn ensena_cadena(bloque: u64, cert: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let hueco = std.ffi.MutPtr.from_raw<u64>(captura(bloque, 0))
+        if hueco.read() != 0 { return }
+        let c = Apple.tls_certificado(cert)
+        hueco.write(Apple.certificado_datos(c))
+        Apple.cf_soltar(c)
+    } }
+}
+
+@export("bloodmarq_enlace_configura_tls") pub fn configura_tls(bloque: u64, opciones: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let o = Apple.tls_de(opciones)
+        Apple.tls_soy(o, captura(bloque, 0))
+        Apple.tls_minimo(o, 0x0304)
+        Apple.tls_exige(o, true)
+        Apple.tls_vales(o, false)
+        Apple.tls_reanuda(o, false)
+        Apple.tls_comprueba(o, captura(bloque, 1), captura(bloque, 2))
+        Apple.soltar(o)
+    } }
+}
+/// Un Mac que se duerme no avisa: así se nota en un par de minutos sin despertar a nadie a cada rato.
+@export("bloodmarq_enlace_configura_tcp") pub fn configura_tcp(_bloque: u64, o: u64) {
+    provide { std.Unsafe } { provide { Apple } { Apple.tcp_ya(o, true); Apple.tcp_plazo(o, 10); Apple.tcp_late(o, true); Apple.tcp_reposo(o, 60); Apple.tcp_cada(o, 15); Apple.tcp_veces(o, 4) } }
+}
+
+/// Escribe una línea para la app, desde su cola. Si ya no hay quien lea, no queda nada que hacer.
+@export("bloodmarq_enlace_decir") pub fn decir(bloque: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let (p, n) = (captura(bloque, 2), captura(bloque, 3))
+        let van: u64 = 0
+        while van < n { let e = Apple.escribir(1, p + van, n - van); if e <= 0 { Apple.salir_ya(0) }; van += e.to_u64() }
+        Apple.liberar(p)
+        if captura(bloque, 1) != 0 { apuntar(bloque, DICHO, 0, 0, 0) }
+    } }
+}
+
+/// Lo que tiene que cumplir la huella de quien conteste o llame.
+enum Regla { Conocidas, Esta(str), OtraQueYo }
+
+enum Clase {
+    /// Con uno de los que se conocen. `con`, a quién se ha llamado; `suyo`, quién ha demostrado ser.
+    Conocido { con: str, suyo: str }
+    /// Emparejando, con alguien que dice saber el código que se enseña aquí.
+    Ensena { reto: str, suya: str, probado: bool }
+    /// Emparejando, con quien puede ser el que enseña el código que se ha escrito aquí.
+    Escribe { sitio: str, puerto: u16, reto: str, n: str }
+}
+
+/// Una conexión partida en mensajes: qué es, cuánto ocupa y lo que dice. Con `cuerpo`, lo que se espera ya es lo que dice.
+struct Hilo { c: u64, mia: bool, clase: Clase, desde_ms: i64, caduca_ms: i64 = 0, lista: bool = false, tipo: u8 = 0, espera: u64 = 0, cuerpo: bool = false }
+
+const TEXTO: u8 = 1
+const ARCHIVO: u8 = 2
+const TROZO: u8 = 3
+const FIN: u8 = 4
+const NO: u8 = 5
+/// Lo que puede ocupar un mensaje: una página de cambios con el texto más largo que se admite.
+priv const MAX_TEXTO: u64 = 40_000_000
+const MAX_TROZO: u64 = 262_144
+
+/// Lo que se hace cuando un mensaje ha salido.
+enum Luego { Cierra, Sigue(u64), Entregado(u64), Emparejado { huella: str, nombre: str } }
+
+fn con_cero(s: str) -> Vec<u8> { let b = letras_de(s); b.push(0); b }
+fn nuevo_id(mut k: Casa) -> u64 { k.siguiente += 1; k.siguiente }
+
+/// Una línea para la app. Con `hilo`, cuando la haya recogido se sigue leyendo de esa conexión.
+fn di(k: Casa, linea: str, hilo: u64 = 0) needs { Apple } {
+    let n = linea.len() + 1
+    let p = Apple.reservar(n)
+    let _ = Apple.poner_u8(p, std.bytes.of_str(linea), n - 1)
+    let _ = Apple.poner_u8(p + n - 1, [10], 1)
+    let b = bloque(k.fichas, Apple.decir_code().raw(), [k.tubo.to_u64(), hilo, p, n])
+    Apple.en_cola(k.salida, b)
+    Apple.soltar_bloque(b)
+}
+fn entre_comillas(s: str) -> str { std.json.encode<str>(s) }
+
+/// Las condiciones de una conexión. `de` es a quién se pregunta si vale la huella que enseñe el otro lado.
+priv fn condiciones(k: Casa, de: u64) -> u64 needs { Apple } {
+    let ve = bloque(k.fichas, Apple.comprueba_code().raw(), [k.tubo.to_u64(), de])
+    let (tls, tcp) = (bloque(k.fichas, Apple.configura_tls_code().raw(), [k.yo.secreta, ve, k.cola]), bloque(k.fichas, Apple.configura_tcp_code().raw(), []))
+    let p = Apple.parametros(tls, tcp)
+    for b in [ve, tls, tcp] { Apple.soltar_bloque(b) }
+    if !k.probando.is_empty() { Apple.parametros_por(p, 4) }
+    p
+}
+
+/// La huella del certificado que ha enseñado quien está al otro lado, antes de dejarle decir nada.
+fn atender_comprobacion(k: Casa, de: u64, confianza: u64, sigue: u64) needs { Apple, std.Unsafe } {
+    let h = ""
+    if confianza != 0 {
+        let cadena = Apple.cadena(confianza)
+        if cadena != 0 {
+            if Apple.cf_cuantos(cadena) > 0 { h = huella_de(sacar_datos(Apple.certificado_datos(Apple.cf_en(cadena, 0)))) }
+            Apple.cf_soltar(cadena)
+        }
+        Apple.cf_soltar(confianza)
+    }
+    let vale = !h.is_empty() && (match k.reglas.get_view(de) { .Some(.Conocidas) => k.conocidas.contains(h), .Some(.Esta(x)) => h == x, .Some(.OtraQueYo) => h != k.yo.huella, .None => false })
+    Apple.contestar(std.ffi.Ptr.from_raw<u64>(sigue + 16).read(), sigue, vale)
+    Apple.soltar_bloque(sigue)
+}
+
+/// La huella de quien está al otro lado de una conexión ya hecha.
+fn huella_del_otro(k: Casa, c: u64) -> str needs { Apple } {
+    let def = Apple.tls_definicion()
+    let m = Apple.conexion_meta(c, def)
+    Apple.soltar(def)
+    if m == 0 { return "" }
+    let s = Apple.tls_meta(m)
+    let hueco = Apple.reservar(8)
+    let _ = Apple.poner_u64(hueco, [0], 8)
+    let b = bloque(k.fichas, Apple.ensena_cadena_code().raw(), [hueco])
+    let _ = Apple.tls_cadena(s, b)
+    Apple.soltar_bloque(b)
+    let d: [u64; 1] = [0]
+    let _ = Apple.leer_u64(mut d, hueco, 8)
+    Apple.liberar(hueco)
+    Apple.soltar(s)
+    Apple.soltar(m)
+    if d[0] == 0 { "" } else { huella_de(sacar_datos(d[0])) }
+}
+
+/// Pone en marcha una conexión que se acaba de crear o que ha entrado.
+fn empezar(mut k: Casa, id: u64, c: u64, mia: bool, clase: Clase, caduca_ms: i64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    k.hilos.insert(id, Hilo { c, mia, clase: clase.clone(), desde_ms: reloj_ms(), caduca_ms })
+    Apple.conexion_cola(c, k.cola)
+    let b = bloque(k.fichas, Apple.estado_code().raw(), [k.tubo.to_u64(), id])
+    Apple.conexion_dice(c, b)
+    Apple.soltar_bloque(b)
+    Apple.conexion_ya(c)
+}
+fn llamar_a(mut k: Casa, sitio: u64, move regla: Regla, clase: Clase) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let id = nuevo_id(mut k)
+    k.reglas.insert(id, regla)
+    let p = condiciones(k, id)
+    let c = Apple.conexion(sitio, p)
+    Apple.soltar(p)
+    empezar(mut k, id, c, true, clase, 0)
+}
+/// Un sitio de este mismo Mac: es para probar sin tocar la red.
+fn aqui_mismo(puerto: u16) -> u64 needs { Apple } { Apple.sitio(con_cero("127.0.0.1"), con_cero("$puerto")) }
+
+priv fn pedir(k: Casa, id: u64, c: u64, n: u64) needs { Apple } {
+    let b = bloque(k.fichas, Apple.llegan_code().raw(), [k.tubo.to_u64(), id])
+    Apple.conexion_recibe(c, n.to_u32(), n.to_u32(), b)
+    Apple.soltar_bloque(b)
+}
+/// Lo siguiente que diga el otro: su tipo y cuánto ocupa.
+fn seguir_leyendo(mut k: Casa, id: u64) needs { Apple } {
+    let h = k.hilos.lookup(id) ?? return
+    h.espera = 5
+    h.cuerpo = false
+    pedir(k, id, h.c, 5)
+    k.hilos.insert(id, h)
+}
+
+fn mandar_datos(mut k: Casa, id: u64, tipo: u8, delante: [u8], detras: u64, n: u64, move luego: Option<Luego>) needs { Apple } {
+    let h = k.hilos.lookup(id) ?? { if detras != 0 { Apple.soltar(detras) }; return }
+    let largo = delante.len() + n
+    let cabeza: Vec<u8> = [tipo, (largo >> 24 & 255).to_u8(), (largo >> 16 & 255).to_u8(), (largo >> 8 & 255).to_u8(), (largo & 255).to_u8()]
+    for x in delante { cabeza.push(x) }
+    let d = Apple.datos(cabeza, cabeza.len(), 0, 0)
+    if detras != 0 { let j = Apple.datos_juntos(d, detras); Apple.soltar(d); Apple.soltar(detras); d = j }
+    let vale: u64 = 0
+    match move luego { .Some(l) => { vale = nuevo_id(mut k); k.luegos.insert(vale, move l) }, .None => {} }
+    let b = bloque(k.fichas, Apple.mandado_code().raw(), [k.tubo.to_u64(), id, vale])
+    Apple.conexion_manda(h.c, d, constante(c"_nw_content_context_default_message"), true, b)
+    Apple.soltar_bloque(b)
+    Apple.soltar(d)
+}
+fn mandar(mut k: Casa, id: u64, tipo: u8, cuerpo: [u8], move luego: Option<Luego> = .None) needs { Apple } { mandar_datos(mut k, id, tipo, cuerpo, 0, 0, move luego) }
+
+/// A la que no llegó a presentarse se la corta en seco. Y se suelta todo lo que la nombra: mientras algo lo haga, macOS la conserva abierta.
+fn cerrar(mut k: Casa, id: u64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let h = k.hilos.remove(id) ?? return
+    let _ = k.reglas.remove(id)
+    Apple.conexion_dice(h.c, 0)
+    if h.lista { Apple.conexion_acaba(h.c) } else { Apple.conexion_corta(h.c) }
+    Apple.soltar(h.c)
+    dejar_envios(mut k, id)
+    match h.clase {
+        .Conocido { con, suyo } => {
+            k.callados = [x for x in k.callados if x != id]
+            if !con.is_empty() { let _ = k.intentando.remove(con) }
+            if k.de.lookup(suyo) == .Some(id) { let _ = k.de.remove(suyo); di(k, "{\"desconectado\":\"$suyo\"}") }
+        }
+        .Ensena { .. } => {}
+        .Escribe { sitio, puerto, .. } => volver_a_probar(mut k, sitio, puerto)
+    }
+}
+
+/// El otro lado ha cambiado de estado.
+fn atender_estado(mut k: Casa, id: u64, e: u64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let h = k.hilos.lookup(id) ?? return
+    // 3, lista. Al otro lado no hay nadie o no nos conoce (1, 4 y 5): ya se volverá a probar.
+    if e == 3 {
+        h.lista = true
+        k.hilos.insert(id, h)
+        al_abrir(mut k, id)
+        seguir_leyendo(mut k, id)
+    } else if e == 1 || e >= 4 { cerrar(mut k, id) }
+}
+priv fn al_abrir(mut k: Casa, id: u64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let h = k.hilos.lookup(id) ?? return
+    match h.clase { .Conocido { con, .. } => presentado(mut k, id, h, con), .Ensena { reto, .. } => mandar(mut k, id, TEXTO, letras_de("{\"reto\":${entre_comillas(reto)}}")), .Escribe { .. } => {} }
+}
+
+fn atender_datos(mut k: Casa, id: u64, d: u64, mal: bool) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let h = k.hilos.lookup(id) ?? { if d != 0 { Apple.soltar(d) }; return }
+    let b: Vec<u8> = if d == 0 { [] } else { de_red(d) }
+    if mal || b.len() != h.espera { cerrar(mut k, id); return }
+    if h.cuerpo { recibido(mut k, id, h, b); return }
+    let n = b[1].to_u64() << 24 | b[2].to_u64() << 16 | b[3].to_u64() << 8 | b[4].to_u64()
+    h.tipo = b[0]
+    if h.tipo < TEXTO || h.tipo > NO || n > (if h.tipo == TEXTO { MAX_TEXTO } else { MAX_TROZO + 64 }) { cerrar(mut k, id); return }
+    if n == 0 { recibido(mut k, id, h, []); return }
+    h.espera = n
+    h.cuerpo = true
+    pedir(k, id, h.c, n)
+    k.hilos.insert(id, h)
+}
+priv fn de_red(d: u64) -> Vec<u8> needs { Apple } {
+    let (sitio, n): ([u64; 1], [u64; 1]) = ([0], [0])
+    let m = Apple.datos_mapa(d, mut sitio, mut n)
+    let out: Vec<u8> = Vec.filled(n[0], 0)
+    if n[0] > 0 { let _ = Apple.leer_u8(mut out, sitio[0], n[0]) }
+    Apple.soltar(m)
+    Apple.soltar(d)
+    out
+}
+
+/// Un mensaje entero. Lo siguiente no se lee de la red hasta que la app ha recogido esto, o el disco lo ha guardado: si no, un Mac que mande sin parar
+/// llenaría la memoria.
+priv fn recibido(mut k: Casa, id: u64, h: Hilo, b: [u8]) needs { Apple, macos.Cofre, std.sys.Clock } {
+    match h.clase {
+        .Conocido { suyo, .. } => {
+            if k.de.lookup(suyo) == .Some(id) {
+                if h.tipo == TEXTO { di(k, "{\"dice\":\"$suyo\",\"texto\":${entre_comillas(std.text.from_utf8_lossy(b))}}", id); return }
+                recibir_archivo(mut k, suyo, h.tipo, b)
+            }
+        }
+        .Ensena { reto, suya, probado } => { if h.tipo != TEXTO || b.len() >= 4096 { cerrar(mut k, id); return }; quien_escribe(mut k, id, h, leer_paso(b), reto, suya, probado) }
+        .Escribe { reto, n, .. } => { if h.tipo != TEXTO || b.len() >= 4096 { cerrar(mut k, id); return }; quien_ensena(mut k, id, h, leer_paso(b), reto, n) }
+    }
+    seguir_leyendo(mut k, id)
+}
+
+fn atender_mandado(mut k: Casa, id: u64, mal: bool, vale: u64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let l = k.luegos.remove(vale)
+    if mal { cerrar(mut k, id); return }
+    match move l {
+        .Some(.Cierra) => cerrar(mut k, id)
+        .Some(.Sigue(e)) => otro_trozo(mut k, e)
+        .Some(.Entregado(n)) => di(k, "{\"mandado\":$n}")
+        .Some(.Emparejado { huella, nombre }) => { di(k, "{\"emparejado\":\"${huella[0..16]}\",\"huella\":\"$huella\",\"nombre\":${entre_comillas(nombre)}}"); citar(mut k, 300, .AcabaPareja) }
+        .None => {}
+    }
+}
+
+// Escuchar, anunciarse y buscar
+
+/// Lo que está abierto y no es una conexión: quien escucha y quien busca. Los hay para los que ya se conocen y para emparejar.
+@derive(Copy)
+struct Aparato { o: u64, busca: bool, pareja: bool }
+
+/// Empieza a escuchar. `servicio` es el nombre con que se anuncia; no dice de quién es, que lo ve cualquiera que esté en la red.
+fn escuchar_en(mut k: Casa, move regla: Regla, servicio: str, tipo: str, puerto: u16, pareja: bool) -> u64 needs { Apple } {
+    let id = nuevo_id(mut k)
+    k.reglas.insert(id, regla)
+    let p = condiciones(k, id)
+    if !k.probando.is_empty() { let s = aqui_mismo(k.probando[0] + puerto); Apple.parametros_desde(p, s); Apple.soltar(s); Apple.parametros_repite(p, true) }
+    let l = Apple.oyente(p)
+    Apple.soltar(p)
+    if l == 0 { let _ = k.reglas.remove(id); return 0 }
+    k.aparatos.insert(id, Aparato { o: l, busca: false, pareja })
+    Apple.oyente_cola(l, k.cola)
+    if k.probando.is_empty() { let a = Apple.anuncio(con_cero(servicio), con_cero(tipo), 0); Apple.oyente_anuncia(l, a); Apple.soltar(a) }
+    let (e, n) = (bloque(k.fichas, Apple.estado_code().raw(), [k.tubo.to_u64(), id]), bloque(k.fichas, Apple.llega_code().raw(), [k.tubo.to_u64(), id]))
+    Apple.oyente_dice(l, e)
+    Apple.oyente_llega(l, n)
+    for b in [e, n] { Apple.soltar_bloque(b) }
+    Apple.oyente_ya(l)
+    id
+}
+fn buscar_en(mut k: Casa, tipo: str, pareja: bool) -> u64 needs { Apple } {
+    let id = nuevo_id(mut k)
+    let (p, que) = (Apple.parametros_vacios(), Apple.busqueda(con_cero(tipo), 0))
+    Apple.parametros_entre_dos(p, false)
+    let b = Apple.buscador(que, p)
+    Apple.soltar(p)
+    Apple.soltar(que)
+    k.aparatos.insert(id, Aparato { o: b, busca: true, pareja })
+    Apple.buscador_cola(b, k.cola)
+    let (h, e) = (bloque(k.fichas, Apple.cambian_code().raw(), [k.tubo.to_u64(), id]), bloque(k.fichas, Apple.estado_code().raw(), [k.tubo.to_u64(), id]))
+    Apple.buscador_halla(b, h)
+    Apple.buscador_dice(b, e)
+    for x in [h, e] { Apple.soltar_bloque(x) }
+    Apple.buscador_ya(b)
+    id
+}
+fn quitar_aparato(mut k: Casa, id: u64) needs { Apple } {
+    let a = k.aparatos.remove(id) ?? return
+    let _ = k.reglas.remove(id)
+    if a.busca { Apple.buscador_deja(a.o) } else { Apple.oyente_deja(a.o) }
+    Apple.soltar(a.o)
+}
+
+/// Lo que dice macOS de la red local: si ha contestado que no, o la persona aún no ha contestado, es un fallo de Bonjour con este número.
+fn permiso(e: u64, dominio: u64, codigo: i64) -> str { if e == 1 { "si" } else if (e == 2 || e == 4) && dominio == 2 && codigo == -65570 { "no" } else { "" } }
+
+fn atender_aparato(mut k: Casa, id: u64, e: u64, dominio: u64, codigo: i64) needs { Apple } {
+    let a = k.aparatos.get_view(id) ?? return
+    if a.busca { let p = permiso(e, dominio, codigo); if !p.is_empty() { di(k, "{\"permiso\":\"$p\"}") }; return }
+    // Si macOS deja caer la escucha, la vuelve a abrir el siguiente repaso.
+    if e == 3 { quitar_aparato(mut k, id); if k.escucha == id { k.escucha = 0 } }
+}

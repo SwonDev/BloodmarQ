@@ -1,0 +1,187 @@
+/// El cable entre los Mac de una misma persona. Encuentra a los demás en la red local, se asegura de que son ellos y lleva mensajes y archivos cifrados.
+/// No sabe qué dicen: de eso se ocupa la app, que lo pone en marcha solo si hay algún Mac emparejado o se está emparejando uno.
+///
+///   bloodmarq-enlace <nombre de este Mac> [clave-nueva | pasa <programa nuevo> | recibe <buzón>]
+///
+/// El Llavero solo deja leer la clave al programa exacto que la guardó, así que cada versión guarda la suya. La app conserva una copia del último que la
+/// leyó: si llega otra versión, al actualizar o al reinstalar a mano, esa copia se la «pasa» si la firmó el mismo certificado y no es más antigua. Si a uno
+/// nuevo no se la han pasado, lo dice; con «clave-nueva» la cambia por otra, y hay que volver a emparejar.
+///
+/// Habla con la app por líneas JSON. Le llega:
+///   {"orden":"macs","huellas":[…]}             con quién se puede hablar; ninguno, deja de escuchar
+///   {"orden":"ensenar"}                        enseña un código para que otro Mac lo escriba
+///   {"orden":"escribir","codigo":"…"}          el código que enseña el otro
+///   {"orden":"dejar"}                          deja de emparejar
+///   {"orden":"di","mac":"…","texto":"…"}
+///   {"orden":"espera","id":1,"ruta":"…","bytes":9,"tope":9}      dónde dejar un archivo que se ha pedido; sigue por donde se quedara
+///   {"orden":"manda","mac":"…","id":1,"ruta":"…","desde":0}
+///   {"orden":"corta","mac":"…"}
+/// Y contesta con «yo», «codigo», «emparejado», «sin_pareja», «conectado», «desconectado», «dice», «llegado», «roto», «mandado», «permiso» y «fallo».
+///
+/// Cada Mac tiene su certificado, con la clave en el Llavero, y solo habla con los que tienen una huella conocida, por TLS 1.3 en los dos sentidos.
+///
+/// Con BLOODMARQ_RED="4101,4102" no toca la red: escucha en 127.0.0.1:4101 y busca a otro en el 4102. Es para probar.
+namespace bloodmarq.enlace
+
+/// Todo lo que sabe el hilo que decide.
+struct Casa {
+    yo: Identidad
+    nombre: str
+    probando: Vec<u16>
+    fichas: u64
+    tubo: i32
+    cola: u64
+    salida: u64
+    disco: u64
+    siguiente: u64 = 0
+    /// Las conexiones, y quién vale en cada cosa que está abierta.
+    hilos: Map<u64, Hilo> = Map.new()
+    reglas: Map<u64, Regla> = Map.new()
+    aparatos: Map<u64, Aparato> = Map.new()
+    luegos: Map<u64, Luego> = Map.new()
+    /// Los que se conocen, por su huella; `de`, con qué conexión se habla con cada uno.
+    conocidas: Set<str> = Set.new()
+    de: Map<str, u64> = Map.new()
+    intentando: Set<str> = Set.new()
+    /// Los que se anuncian en la red, y desde cuándo se espera a que llame cada uno.
+    alrededor: Map<str, u64> = Map.new()
+    espera: Map<str, i64> = Map.new()
+    /// Las que han entrado y aún no han demostrado de quién son.
+    callados: Vec<u64> = []
+    escucha: u64 = 0
+    mira: u64 = 0
+    /// Cuándo toca el siguiente repaso; 0, nunca.
+    repaso_ms: i64 = 0
+    /// El emparejamiento en marcha: con qué se escucha o se busca, cuántas veces ha fallado alguien, si el código no era, y con quién se ha probado ya.
+    pareja: Option<Pareja> = .None
+    parejas: u64 = 0
+    de_pareja: u64 = 0
+    fallos: u64 = 0
+    mal: bool = false
+    hallados: Set<str> = Set.new()
+    citas: Vec<Cita> = []
+    llegadas: Map<u64, Llegada> = Map.new()
+    sumando: Map<u64, Llegada> = Map.new()
+    envios: Map<u64, Envio> = Map.new()
+    desdes: Map<u64, i64> = Map.new()
+}
+
+/// Un reloj que no va hacia atrás, en milésimas.
+fn reloj_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+@derive(std.Json)
+struct Orden {
+    @std.Json(default: true) orden: str, @std.Json(default: true) huellas: Vec<str>, @std.Json(default: true) codigo: str, @std.Json(default: true) mac: str, @std.Json(default: true) texto: str
+    @std.Json(default: true) id: i64, @std.Json(default: true) ruta: str, @std.Json(default: true) bytes: i64, @std.Json(default: true) tope: i64, @std.Json(default: true) desde: i64
+}
+
+/// Lo que pide la app.
+fn obedecer(mut k: Casa, linea: str) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let o = std.json.decode<Orden>(linea) catch { _ => return }
+    let vale = o.id > 0 && o.id <= 0xffff_ffff
+    match o.orden {
+        "macs" => poner_macs(mut k, o.huellas)
+        "ensenar" => ensenar(mut k)
+        "escribir" => escribir(mut k, o.codigo)
+        "dejar" => acabar_pareja(mut k, "")
+        "di" => if k.de.lookup(o.mac) is .Some(id) { mandar(mut k, id, TEXTO, std.bytes.of_str(o.texto)) }
+        "espera" => if vale { esperar_archivo(mut k, o.id.to_u64(), o.ruta, o.bytes, o.tope, o.mac) }
+        "manda" => if vale { mandar_archivo(mut k, o.mac, o.id.to_u64(), o.ruta, o.desde) }
+        "corta" => if k.de.lookup(o.mac) is .Some(id) { cerrar(mut k, id) }
+        _ => {}
+    }
+}
+
+/// Algo que ha pasado en la red, en el disco o al hablar con la app.
+priv fn atender(mut k: Casa, x: [u64]) needs { Apple, macos.Cofre, std.Unsafe, std.sys.Clock } {
+    let (de, a, b, c) = (x[0], x[2], x[3], x[4])
+    match x[1] {
+        ESTADO => if k.aparatos.contains(de) { atender_aparato(mut k, de, a, b, c.to_i64() - 1_000_000) } else { atender_estado(mut k, de, a) }
+        COMPRUEBA => atender_comprobacion(k, de, a, b)
+        LLEGA => if k.aparatos.get_view(de) is .Some(p) { if p.pareja { acoger_pareja(mut k, a) } else { acoger(mut k, a) } } else { Apple.conexion_corta(a); Apple.soltar(a) }
+        DATOS => atender_datos(mut k, de, a, b != 0)
+        MANDADO => atender_mandado(mut k, de, a != 0, b)
+        HALLADO => atender_hallado(mut k, de, a, b, c != 0)
+        DICHO => seguir_leyendo(mut k, de)
+        PREPARADO => atender_preparado(mut k, de, a, b, c)
+        LEIDO => atender_leido(mut k, de, a, b)
+        SUMADO => atender_sumado(mut k, de, a, b)
+        _ => {}
+    }
+}
+
+/// Cuánto se puede dormir sin faltar a nada, en milésimas; -1, lo que haga falta.
+priv fn hasta_lo_siguiente(k: Casa) -> i32 needs { std.sys.Clock } {
+    let cuando = if k.repaso_ms == 0 { std.i64.MAX } else { k.repaso_ms }
+    if k.pareja is .Some(p) { cuando = std.num.min<i64>(cuando, p.caduca_ms) }
+    for c in k.citas { cuando = std.num.min<i64>(cuando, c.ms) }
+    for h in k.hilos.values_view() { if h.caduca_ms != 0 { cuando = std.num.min<i64>(cuando, h.caduca_ms) } }
+    if cuando == std.i64.MAX { -1 } else { std.num.max<i64>(0, std.num.min<i64>(cuando - reloj_ms() + 1, 600_000)).to_i32() }
+}
+priv fn cumplir(mut k: Casa) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let ahora = reloj_ms()
+    if k.repaso_ms != 0 && k.repaso_ms <= ahora { repasar(mut k) }
+    if k.pareja is .Some(p) && p.caduca_ms <= ahora { caducar_pareja(mut k) }
+    for (id, h) in k.hilos.entries() { if h.caduca_ms != 0 && h.caduca_ms <= ahora { cerrar(mut k, id) } }
+    cumplir_citas(mut k)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let (nombre, que, con) = (std.sys.Env.arg(0) ?? "Mac", std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "")
+    std.sys.Process.ignore_sigpipe()
+    provide { std.Unsafe } { provide { Apple, macos.Cofre } {
+        let fichas = fichas_de_bloques()
+        morir_con_la_app(fichas)
+        if que == "pasa" { return if !con.is_empty() && pasar(con) { 0 } else { 1 } }
+        if que == "recibe" { return if !con.is_empty() && recibir(con) { 0 } else { 1 } }
+        let yo = match move identidad(que == "clave-nueva") { .Ok(yo) => yo, .Err(e) => { std.sys.Stdio.write_out("{\"fallo\":\"llavero\",\"estado\":$e}\n") ?? (); return 1 } }
+        let fds: [i32; 2] = [0, 0]
+        if Apple.tuberia(mut fds) != 0 { return 1 }
+        let red = std.sys.Env.var("BLOODMARQ_RED") ?? ""
+        let k = Casa {
+            yo
+            nombre: limpio(nombre)
+            probando: [std.num.parse_u64(x) ?? 0 for x in red.split(",") if (std.num.parse_u64(x) ?? 0) > 0 && (std.num.parse_u64(x) ?? 0) < 65536].map({ x => x.to_u16() })
+            fichas
+            tubo: fds[1]
+            cola: Apple.cola(c"enlace", 0)
+            salida: Apple.cola(c"salida", 0)
+            disco: Apple.cola(c"disco", 0)
+        }
+        di(k, "{\"yo\":\"${mac(k.yo.huella)}\",\"huella\":\"${k.yo.huella}\"}")
+        trabajar(mut k, fds[0])
+        0
+    } }
+}
+
+/// Espera a que pase algo, lo atiende y cumple lo que tocaba. Un mensaje largo de la app llega en muchos trozos: solo se mira el nuevo.
+priv fn trabajar(mut k: Casa, sucesos: i32) needs { Apple, macos.Cofre, std.Unsafe, std.sys.Clock } {
+    let (linea, trozo): (std.bytes.Bytes, Vec<u8>) = (std.bytes.Bytes.new(), Vec.filled(65_536, 0))
+    let apuntes: Vec<u64> = Vec.filled(5 * 64, 0)
+    while true {
+        // Dos `pollfd`: de quién y, encima, POLLIN.
+        let que: [u64; 2] = [sucesos.to_u64() | 1 << 32, 1 << 32]
+        let _ = Apple.mirar(mut que, 2, hasta_lo_siguiente(k))
+        let piscina = Apple.piscina()
+        if que[0] >> 48 != 0 {
+            let n = Apple.recoger_u64(sucesos, mut apuntes, 40 * 64)
+            for i in 0..std.num.max<i64>(0, n).to_u64() / 40 { let x: Vec<u64> = [y for y in apuntes[5 * i..5 * i + 5]]; atender(mut k, x) }
+        }
+        if que[1] >> 48 != 0 {
+            let n = Apple.recoger_u8(0, mut trozo, 65_536)
+            // La app ha cerrado su lado: se ha ido.
+            if n <= 0 { return }
+            let (desde, hasta): (u64, u64) = (0, n.to_u64())
+            for i in 0..hasta {
+                if trozo[i] != '\n' { continue }
+                linea.push_bytes(trozo[desde..i])
+                desde = i + 1
+                let entera = std.bytes.Bytes.into_str_lossy(std.mem.take(mut linea))
+                obedecer(mut k, entera)
+            }
+            linea.push_bytes(trozo[desde..hasta])
+        }
+        cumplir(mut k)
+        Apple.vaciar(piscina)
+    }
+}

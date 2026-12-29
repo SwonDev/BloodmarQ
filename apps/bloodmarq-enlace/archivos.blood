@@ -1,0 +1,201 @@
+/// Los archivos que van y vienen.
+namespace bloodmarq.enlace
+
+/// Uno que se ha pedido: dónde dejarlo, cuánto tiene que medir (0 si no se sabe), de cuánto no puede pasar y a quién.
+struct Llegada { ruta: str, bytes: i64, tope: i64, de: str, fd: i32 = -1, van: i64 = 0, total: i64 = 0, suma: str = "" }
+/// Uno que se está mandando. `fd` es -1 mientras se prepara.
+@derive(Copy)
+struct Envio { hilo: u64, encargo: u64, fd: i32 = -1 }
+
+@derive(std.Json)
+priv struct Cabecera { @std.Json(default: true) desde: i64, bytes: i64, suma: str }
+
+// Lo que se hace desde la cola del disco: medir, sumar y leer.
+
+priv fn escribir_direccion(p: u64, x: u64) needs { Apple } { let _ = Apple.poner_u64(p, [x], 8) }
+/// La suma de lo que hay en `fd`, en 32 bytes que hay que liberar; 0 si no se ha podido leer.
+priv fn sumar_todo(fd: i32) -> u64 needs { Apple } {
+    let (c, b) = (Apple.reservar(256), Apple.reservar(4_194_304))
+    let _ = Apple.sha256_empieza(c)
+    let bien = Apple.colocar(fd, 0, 0) == 0
+    while bien {
+        let n = Apple.recoger(fd, b, 4_194_304)
+        if n == 0 { break }
+        if n < 0 { bien = false } else { let _ = Apple.sha256_suma(c, b, n.to_u32()) }
+    }
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let _ = Apple.sha256_acaba(mut out, c)
+    Apple.liberar(b)
+    Apple.liberar(c)
+    if !bien { return 0 }
+    let p = Apple.reservar(32)
+    let _ = Apple.poner_u8(p, out, 32)
+    p
+}
+/// Abre lo que se va a mandar, lo suma y lo deja en `desde`. Contesta con el archivo, lo que mide y su suma; si no puede ser, sin suma.
+@export("bloodmarq_enlace_preparar") pub fn preparar(bloque: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let (ruta, desde) = (captura(bloque, 2), captura(bloque, 3).to_i64())
+        let fd = Apple.abrir(ruta, 0)
+        Apple.liberar(ruta)
+        let bytes = if fd < 0 { 0i64 } else { Apple.colocar(fd, 0, 2) }
+        let suma: u64 = if bytes > 0 && desde <= bytes { sumar_todo(fd) } else { 0 }
+        if suma != 0 && Apple.colocar(fd, desde, 0) != desde { Apple.liberar(suma); suma = 0 }
+        if suma == 0 && fd >= 0 { let _ = Apple.cerrar(fd) }
+        apuntar(bloque, PREPARADO, if suma == 0 { 0 } else { fd.to_u64() }, bytes.to_u64(), suma)
+    } }
+}
+@export("bloodmarq_enlace_trocear") pub fn trocear(bloque: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let (fd, p) = (captura(bloque, 2).to_i32(), Apple.reservar(MAX_TROZO))
+        let van: u64 = 0
+        while van < MAX_TROZO { let n = Apple.recoger(fd, p + van, MAX_TROZO - van); if n <= 0 { break }; van += n.to_u64() }
+        apuntar(bloque, LEIDO, p, van, 0)
+    } }
+}
+@export("bloodmarq_enlace_sumar") pub fn sumar(bloque: u64) {
+    provide { std.Unsafe } { provide { Apple } {
+        let ruta = captura(bloque, 2)
+        let fd = Apple.abrir(ruta, 0)
+        Apple.liberar(ruta)
+        apuntar(bloque, SUMADO, if fd < 0 { 0 } else { sumar_todo(fd) }, captura(bloque, 3), 0)
+        if fd >= 0 { let _ = Apple.cerrar(fd) }
+    } }
+}
+@export("bloodmarq_enlace_dejar_archivo") pub fn dejar_archivo(bloque: u64) { provide { std.Unsafe } { provide { Apple } { let _ = Apple.cerrar(captura(bloque, 2).to_i32()) } } }
+
+priv fn al_disco(k: Casa, codigo: u64, de: u64, a: u64, b: u64) needs { Apple } { let q = bloque(k.fichas, codigo, [k.tubo.to_u64(), de, a, b]); Apple.en_cola(k.disco, q); Apple.soltar_bloque(q) }
+priv fn suma_en(p: u64) -> str needs { Apple } { if p == 0 { return "" }; let b: Vec<u8> = Vec.filled(32, 0); let _ = Apple.leer_u8(mut b, p, 32); Apple.liberar(p); std.enc.hex_str(b) }
+
+// Llega
+
+fn mide(ruta: str) -> i64 needs { Apple } {
+    let c = en_c(ruta)
+    let fd = Apple.abrir(c, 0)
+    Apple.liberar(c)
+    if fd < 0 { return 0 }
+    let n = Apple.colocar(fd, 0, 2)
+    let _ = Apple.cerrar(fd)
+    std.num.max<i64>(0, n)
+}
+
+/// Siempre queda esto sin tocar, para que el Mac no se resienta.
+priv const HOLGURA: i64 = 1_000_000_000
+/// Si caben `bytes` en el disco donde se va a dejar. Si no se sabe, no: entonces no se escribe.
+fn cabe(bytes: i64, ruta: str) -> bool needs { Apple } {
+    let carpeta = std.path.parent(ruta) catch { _ => return false }
+    let u = Apple.cf_ruta(0, std.bytes.of_str(carpeta), carpeta.len().to_i64(), true)
+    if u == 0 { return false }
+    // Lo que macOS puede hacer sitio borrando lo que vuelve a traer es lo segundo. Calcularlo tarda: con miles de imágenes, solo si hace falta.
+    let bien = for que in [c"kCFURLVolumeAvailableCapacityKey", c"kCFURLVolumeAvailableCapacityForImportantUsageKey"] {
+        let r: [u64; 1] = [0]
+        if !Apple.cf_ruta_dice(u, constante(que), mut r, 0) || r[0] == 0 { continue }
+        let n: [i64; 1] = [0]
+        let _ = Apple.cf_entero(r[0], 4, mut n)
+        Apple.cf_soltar(r[0])
+        if n[0] - HOLGURA > bytes { break true }
+    } else { false }
+    Apple.cf_soltar(u)
+    bien
+}
+
+fn esperar_archivo(mut k: Casa, id: u64, ruta: str, bytes: i64, tope: i64, de: str) needs { Apple } {
+    if k.llegadas.remove(id) is .Some(l) { if l.fd >= 0 { let _ = Apple.cerrar(l.fd) } }
+    k.llegadas.insert(id, Llegada { ruta: ruta.clone(), bytes, tope, de: de.clone() })
+}
+priv fn romper(mut k: Casa, id: u64, borra: bool, no: bool = false) needs { Apple } {
+    let l = k.llegadas.remove(id) ?? return
+    if l.fd >= 0 { let _ = Apple.cerrar(l.fd) }
+    if borra { quitar_archivo(l.ruta) }
+    di(k, if no { "{\"roto\":$id,\"no\":true}" } else { "{\"roto\":$id}" })
+}
+priv fn quitar_archivo(ruta: str) needs { Apple } { let c = en_c(ruta); let _ = Apple.quitar_ruta(c); Apple.liberar(c) }
+
+/// Solo entra lo que se ha pedido, del Mac al que se le pidió, con el tamaño que dijo o, si no lo dijo, sin pasar de lo que mide algo así.
+fn recibir_archivo(mut k: Casa, m: str, tipo: u8, d: [u8]) needs { Apple } {
+    if d.len() < 4 { return }
+    let id = d[0].to_u64() << 24 | d[1].to_u64() << 16 | d[2].to_u64() << 8 | d[3].to_u64()
+    let resto = d[4..d.len()]
+    let l = k.llegadas.lookup(id) ?? return
+    if l.de != m { return }
+    match tipo {
+        ARCHIVO => {
+            let o = std.json.decode<Cabecera>(std.text.from_utf8_lossy(resto)) catch { _ => { romper(mut k, id, true); return } }
+            if (if l.bytes > 0 { o.bytes != l.bytes } else { o.bytes > l.tope }) || o.desde < 0 || o.desde != mide(l.ruta) || o.desde > o.bytes { romper(mut k, id, true); return }
+            if !cabe(o.bytes - o.desde, l.ruta) { romper(mut k, id, false); return }
+            if l.fd >= 0 { let _ = Apple.cerrar(l.fd) }
+            let c = en_c(l.ruta)
+            l.fd = if o.desde == 0 { Apple.crear(c, 0o644) } else { Apple.abrir(c, 1) }
+            Apple.liberar(c)
+            if l.fd >= 0 && o.desde > 0 && Apple.colocar(l.fd, 0, 2) != o.desde { let _ = Apple.cerrar(l.fd); l.fd = -1 }
+            l.van = o.desde
+            l.total = o.bytes
+            l.suma = o.suma.clone()
+            let mal = l.fd < 0
+            k.llegadas.insert(id, l)
+            if mal { romper(mut k, id, false) }
+        }
+        TROZO => {
+            if l.fd < 0 || l.van + resto.len().to_i64() > l.total { romper(mut k, id, true); return }
+            let van: u64 = 0
+            while van < resto.len() { let n = Apple.escribir_u8(l.fd, resto[van..resto.len()], resto.len() - van); if n <= 0 { romper(mut k, id, false); return }; van += n.to_u64() }
+            l.van += resto.len().to_i64()
+            k.llegadas.insert(id, l)
+        }
+        FIN => {
+            if l.fd < 0 || l.van != l.total { romper(mut k, id, true); return }
+            let _ = Apple.asegurar(l.fd)
+            let _ = Apple.cerrar(l.fd)
+            let _ = k.llegadas.remove(id)
+            let suyo = nuevo_id(mut k)
+            let c = en_c(l.ruta)
+            l.fd = -1
+            k.sumando.insert(suyo, l)
+            al_disco(k, Apple.sumar_code().raw(), suyo, c, id)
+        }
+        _ => romper(mut k, id, false, true)
+    }
+}
+fn atender_sumado(mut k: Casa, suyo: u64, p: u64, id: u64) needs { Apple } {
+    let s = suma_en(p)
+    let l = k.sumando.remove(suyo) ?? return
+    if !s.is_empty() && s == l.suma { di(k, "{\"llegado\":$id,\"suma\":\"$s\",\"bytes\":${l.total}}") } else { quitar_archivo(l.ruta); di(k, "{\"roto\":$id}") }
+}
+
+// Sale
+
+/// El número de un encargo, en cuatro bytes. Los que no caben no pasan de `obedecer`.
+priv fn cuatro(n: u64) -> Vec<u8> { [(n >> 24 & 255).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()] }
+
+fn mandar_archivo(mut k: Casa, m: str, encargo: u64, ruta: str, desde: i64) needs { Apple } {
+    let hilo = k.de.lookup(m) ?? return
+    if desde < 0 { mandar(mut k, hilo, NO, cuatro(encargo)); return }
+    let e = nuevo_id(mut k)
+    k.envios.insert(e, Envio { hilo, encargo })
+    al_disco(k, Apple.preparar_code().raw(), e, en_c(ruta), desde.to_u64())
+    k.desdes.insert(e, desde)
+}
+fn atender_preparado(mut k: Casa, e: u64, fd: u64, bytes: u64, suma: u64) needs { Apple } {
+    let s = suma_en(suma)
+    let desde = k.desdes.remove(e) ?? 0
+    let x = k.envios.remove(e) ?? { if !s.is_empty() { al_disco(k, Apple.dejar_archivo_code().raw(), 0, fd, 0) }; return }
+    if s.is_empty() { mandar(mut k, x.hilo, NO, cuatro(x.encargo)); return }
+    let (hilo, cuerpo) = (x.hilo, cuatro(x.encargo))
+    x.fd = fd.to_i32()
+    k.envios.insert(e, x)
+    for b in letras_de("{\"desde\":$desde,\"bytes\":$bytes,\"suma\":\"$s\"}") { cuerpo.push(b) }
+    mandar(mut k, hilo, ARCHIVO, cuerpo, .Some(.Sigue(e)))
+}
+/// Cada trozo espera a que haya salido el anterior: nunca hay más de uno en la memoria.
+fn otro_trozo(mut k: Casa, e: u64) needs { Apple } { if k.envios.get_view(e) is .Some(x) { al_disco(k, Apple.trocear_code().raw(), e, x.fd.to_u64(), 0) } }
+fn atender_leido(mut k: Casa, e: u64, p: u64, n: u64) needs { Apple } {
+    let (hilo, encargo) = if k.envios.get_view(e) is .Some(x) { (x.hilo, x.encargo) } else { Apple.liberar(p); return }
+    if n == 0 { Apple.liberar(p); dejar_envio(mut k, e); mandar(mut k, hilo, FIN, cuatro(encargo), .Some(.Entregado(encargo))); return }
+    // La memoria la libera quien la tenga el último, cuando ya ha salido.
+    mandar_datos(mut k, hilo, TROZO, cuatro(encargo), Apple.datos_de(p, n, 0, constante(c"_dispatch_data_destructor_free")), n, .Some(.Sigue(e)))
+}
+priv fn dejar_envio(mut k: Casa, e: u64) needs { Apple } { if k.envios.remove(e) is .Some(x) { if x.fd >= 0 { al_disco(k, Apple.dejar_archivo_code().raw(), 0, x.fd.to_u64(), 0) } } }
+fn dejar_envios(mut k: Casa, hilo: u64) needs { Apple } { for e in k.envios.keys() { if k.envios.get_view(e) is .Some(x) && x.hilo == hilo { dejar_envio(mut k, e) } } }
+
+/// Una ruta, como la quiere C. Se suelta con `liberar`.
+priv fn en_c(s: str) -> u64 needs { Apple } { let p = Apple.reservar(s.len() + 1); let b = con_cero(s); let _ = Apple.poner_u8(p, b, b.len()); p }

@@ -19,6 +19,8 @@ A=empaquetado/salida/BloodmarQ.app
 rm -rf "$A"; mkdir -p "$A/Contents/MacOS" "$A/Contents/Helpers" "$A/Contents/Resources"
 sh empaquetado/piezas.sh fijar
 .tools/blood/bin/blood build bloodmarq.main -o "$A/Contents/MacOS/BloodmarQ"
+# Sus figuras, ya compiladas: la primera vez que se abre no hay nada que esperar.
+sh empaquetado/sombras.sh "$A/Contents/MacOS/BloodmarQ" "$A/Contents/Resources/sombras" || { [ -z "$PUBLICAR" ] || exit 1; echo "Sin las herramientas de Metal: la app compilará sus figuras la primera vez que se abra" >&2; }
 # El puente MCP, para que otros agentes de este Mac usen la misma biblioteca.
 .tools/blood/bin/blood build bloodmarq.mcp.main -o "$A/Contents/Helpers/bloodmarq-mcp"
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-mcp"

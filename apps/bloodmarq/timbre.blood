@@ -1,0 +1,58 @@
+/// Lo que hacen solos los hilos de fondo no se pregunta cada poco: cada uno duerme hasta que suena su timbre. Suena cuando alguien escribe en la
+/// biblioteca —la app, la miniapp u otro agente—, y todos a la vez, para que el procesador se despierte una vez y no una por hilo.
+namespace bloodmarq
+
+/// Lo que se junta antes de tocar: escribir algo suelen ser varias escrituras seguidas.
+priv const JUNTA_MS: i64 = 500
+/// Tras un cambio, la ventana sigue mirando este rato: lo que cuentan los hilos se lee como mucho cada pocos segundos.
+priv const ATENTA_MS: i64 = 6_000
+/// Sin nada que contarle, la ventana da una vuelta de tarde en tarde: hay cosas que dependen de la hora.
+priv const VUELTA_MS: i64 = 5_000
+/// Y cada cuánto se mira el sitio que queda en el disco.
+priv const DISCO_MS: i64 = 5_000
+
+/// Duerme hasta que suene el timbre o pase ese rato, que es para lo que depende del reloj y no de un cambio.
+pub fn esperar_timbre(oido: std.sync.Channel<bool>, segundos: u64) { let _ = oido.recv_timeout(segundos * 1_000_000_000) }
+
+pub fn tocar(oidos: Vec<std.sync.Channel<bool>>) { for o in oidos { let _ = o.try_send(true) } }
+
+/// Cada cuánto tiene que mirar la ventana si ha llegado algo, en milisegundos; 0 si no hay nada en marcha. Mirar no la redibuja: solo lo que llega.
+pub fn Estado.prisa_de_mirar(s: Estado, ocupada: bool) -> u64 {
+    if s.pensando { 40 } else if s.trabajos > 0 || !s.modelos_vistos || (s.novedades && s.preparando > 0) { 120 } else if ocupada || s.cargando || s.novedades || s.oyendo || !s.gotas.is_empty() || !s.apartados.is_empty() { 1000 } else { 0 }
+}
+
+/// Quien toca el timbre y da la vez a la ventana (`Estado.novedad`). macOS no avisa de lo que se copia: eso es lo único que se mira cada segundo.
+/// `prisa` la pone la ventana, que da un toque a `c` cuando la cambia.
+pub fn latir_siempre(datos: str, c: macos.Centinela, oidos: Vec<std.sync.Channel<bool>>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, prisa: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Poll, macos.Sys } {
+    let diario = std.path.join(datos, "biblioteca.sqlite-wal")
+    let espera = std.sys.Poll.open() catch { _ => return }
+    std.sys.Poll.register(mut espera, c.cola, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => return }
+    let llegan: Vec<std.sys.PollEvent> = []
+    let archivo: Option<i32> = .None
+    let copiado = macos.cambios_portapapeles()
+    let (cambio, tocado, vuelta, copia_mirada): (i64, i64, i64, i64) = (0, 0, 0, 0)
+    let por_tocar = true
+    let (lleno, medido): (bool, i64) = (false, 0)
+    while true {
+        // Recién puesto, puede haberse escapado algo.
+        if archivo is .None { archivo = c.vigilar(diario); por_tocar = true }
+        let cada = prisa.load(.Relaxed)
+        // Lo que se escribe seguido cuenta una vez.
+        let descansa = if por_tocar { std.num.max<i64>(1, JUNTA_MS - (ahora() - tocado)).to_u64() } else { 1000 }
+        let _ = std.sys.Poll.wait(mut espera, mut llegan, .Some(std.num.min<u64>(if cada == 0 { 1000 } else { cada }, descansa) * 1_000_000)) ?? 0
+        while true {
+            match c.mirar() {
+                .Nada => break
+                .Tocado => {}
+                .Escrito => por_tocar = true
+                .SeHaIdo => { if archivo is .Some(a) { macos.dejar_de_vigilar(a) }; archivo = .None; por_tocar = true }
+            }
+        }
+        let t = ahora()
+        if por_tocar && t - tocado >= JUNTA_MS { por_tocar = false; tocado = t; cambio = t; tocar(oidos) }
+        if t - medido >= DISCO_MS { medido = t; vigilar_sitio(datos, mut lleno, trabajos, canal) }
+        let copian = if t - copia_mirada < 900 { false } else { copia_mirada = t; let n = macos.cambios_portapapeles(); let si = n != copiado; copiado = n; si }
+        let toca = if cada > 0 { t - vuelta >= cada.to_i64() - 5 } else { t - vuelta > VUELTA_MS || (t - cambio < ATENTA_MS && t - vuelta > 900) }
+        if copian || canal.len() > 0 || toca { vuelta = t; macos.despertar() }
+    }
+}

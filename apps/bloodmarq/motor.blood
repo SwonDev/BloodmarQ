@@ -22,9 +22,11 @@ pub enum Orden {
     Calentar
     /// La persona elige modelo; vacío es que lo elija la aplicación.
     Usar(str)
+    /// Que suelte ya la memoria.
+    Soltar
 }
 
-/// Tras este rato sin hablar se cierra el arnés, y con él se libera el modelo.
+/// Tras este rato sin hablar se cierra el arnés. El modelo se suelta un poco después (`vela.blood`).
 priv const DESCANSO: i64 = 240_000
 priv const PLAZO_ARRANQUE: i64 = 30_000
 /// Sin una sola señal en este rato, el modelo está colgado: cargar el mayor de ellos lleva bastante menos.
@@ -84,6 +86,7 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Cambiar(sesion) => { ajustar("sesion", sesion) ?? () }
             .Usar(id) => { ajustar("modelo", id) ?? (); let _ = mirar_modelos(datos, canal) }
             .Mirar => { let _ = mirar_modelos(datos, canal, true) }
+            .Soltar => soltar_modelo()
             .Calentar => if ahora() - caliente > 60_000 && calentar_uno(mirar_modelos(datos, canal), datos, avisos) { caliente = ahora(); ajustar("hablado", "$caliente") ?? () }
         }
     }
@@ -105,29 +108,34 @@ pub fn calentar_siempre(datos: str, avisos: std.sync.Channel<Arnes>) needs { mac
         let con = avisos.recv() catch { _ => return }
         let sujeto = Vec.new_linear<std.sys.PipeChild>()
         sujetar_modelo(con, mut sujeto)
-        calentar(con, datos)
+        if !con.de_brida { apuntar_prestado(con.base, con.modelo) }
+        let leido = calentar(con, datos)
+        if leido && con.base == "http://127.0.0.1:$PUERTO_PROPIO" { guardar_leido(datos, con.modelo, suma_instrucciones(datos)) }
         sujeto.drain_with { move p => std.sys.PipeChild.abort(move p) }
     }
 }
 
-priv fn calentar(con: Arnes, datos: str) needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let hijo = std.sys.spawn_stdin(argumentos_nativos(con, datos, "", true)) catch { _ => return }
+/// Dice si las ha leído hasta el final.
+priv fn calentar(con: Arnes, datos: str) -> bool needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let hijo = std.sys.spawn_stdin(argumentos_nativos(con, datos, "", true)) catch { _ => return false }
     defer std.sys.PipeChild.abort(move hijo)
     enviar(mut hijo, "{\"type\":\"get_state\"}")
     let bufer = std.bytes.Bytes.new()
     let desde = ahora()
     while ahora() - desde < PLAZO_MUDO {
-        if (std.sys.PipeChild.read_within(mut hijo, mut bufer, 1_000_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }) == 0 { return }
+        if (std.sys.PipeChild.read_within(mut hijo, mut bufer, 1_000_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }) == 0 { return false }
         while primera_linea(mut bufer) is .Some(l) {
             let o = std.json.Cursor.new(std.bytes.of_str(l))
             match dato(o, ["type"]) {
                 "response" => if dato(o, ["command"]) == "get_state" { enviar(mut hijo, "{\"type\":\"prompt\",\"message\":\".\"}") }
                 "extension_ui_request" => if pedida_nativa(o) is .Some(q) { contestar(mut hijo, true, q.id, if q.name == "_mcp" && usa_mcp() { conexiones_mcp() } else { "{}" }, false) }
-                "message_update" | "agent_settled" => return
+                "message_update" => return true
+                "agent_settled" => return false
                 _ => {}
             }
         }
     }
+    false
 }
 
 /// Los modelos que se probarán, por orden. Con `todos` se pregunta de cada uno si cabe ahora, que es lo que tarda. Si la persona ha elegido uno, solo ese: no se le cambia por otro sin decírselo.
@@ -307,6 +315,7 @@ pub fn quiere_omp() -> bool needs { sql.Db } { (ajuste("motor") ?? "") == "omp" 
 priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.sync.Channel<Resultado>) -> (Vec<Modelo>, Option<Orden>) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
     let dicho = false
     let ms = mirar_modelos(datos, canal)
+    let mirado = ahora()
     while hace_falta() {
         pedir_modelo()
         let sano = ajuste("motor_sano") ?? ""
@@ -314,9 +323,10 @@ priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.
         // En pausa no va a llegar solo: prometer una respuesta sería mentir.
         if ms.is_empty() && en_pausa() { let _ = canal.try_send(.Fallo("El asistente está en pausa. Pulsa «Seguir» para que acabe de descargarse y te contesto")); return ([], .None) }
         if ms.is_empty() && !dicho { dicho = true; let _ = canal.try_send(.Hecho("Me estoy preparando. Te contesto en cuanto acabe la descarga")) }
-        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None) }, .Mirar | .Calentar => {}, _ => return ([], .Some(o.clone())) } }
-        std.sys.Clock.sleep(std.time.millis(600))
-        ms = mirar_modelos(datos, canal)
+        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None) }, .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return ([], .None) }, .Mirar | .Calentar => {}, _ => return ([], .Some(o.clone())) } }
+        std.sys.Clock.sleep(std.time.millis(150))
+        // Mirar qué modelos hay cuesta más que saber si el nuestro ya contesta.
+        if ahora() - mirado > 3_000 || !(ajuste("motor_sano") ?? "").is_empty() { mirado = ahora(); ms = mirar_modelos(datos, canal) }
     }
     (ms, .None)
 }
@@ -324,6 +334,7 @@ priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.
 priv fn conversar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     let sujeto = Vec.new_linear<std.sys.PipeChild>()
     sujetar_modelo(con, mut sujeto)
+    if !con.de_brida { ajustar("sin_estrenar", "") ?? (); apuntar_prestado(con.base, con.modelo) }
     let salida = charlar(con, datos, texto, pedido, ordenes, trabajos, canal, mandos)
     sujeto.drain_with { move p => std.sys.PipeChild.abort(move p) }
     salida
@@ -345,8 +356,9 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
     let ultima = desde
     let latido: i64 = 0
     while true {
-        // Leer espera poco si se está hablando, y más si no: sin conversación no debe notarse.
-        let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, if c.ocupado { 25_000_000 } else { 150_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+        // Mientras habla se espera a lo que diga él; callado, a lo que diga la persona, que es lo único que puede pasar.
+        let llega: Option<Orden> = if c.ocupado { .None } else { match ordenes.recv_timeout(2_000_000_000) { .Ok(o) => .Some(o.clone()), .Err(_) => .None } }
+        let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, if c.ocupado { 25_000_000 } else { 1_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
         if n == 0 {
             // Se ha cerrado. Con una sesión guardada puede ser ella la que falla: se prueba otra vez sin ella.
             if !c.lista {
@@ -371,7 +383,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
             let _ = canal.try_send(.Acabado)
         }
         if !c.lista && ahora() - desde > PLAZO_ARRANQUE { return .NoArranca }
-        while ordenes.try_recv() is .Ok(o) {
+        while proxima(mut llega, ordenes) is .Some(o) {
             ultima = ahora()
             match o {
                 .Decir { texto: otro, contexto: visto } => {
@@ -403,12 +415,19 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                 }
                 .Calentar => {}
                 .Mirar => { let _ = mirar_modelos(datos, canal, true) }
+                .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return .Sigue(.None) }
                 .Cambiar(_) | .Usar(_) => return .Sigue(.Some(o.clone()))
             }
         }
         if !c.ocupado && ahora() - ultima > DESCANSO { return .Sigue(.None) }
     }
     .Sigue(.None)
+}
+
+/// La orden que ya ha llegado o, si no, la siguiente de la cola.
+priv fn proxima(mut llega: Option<Orden>, ordenes: std.sync.Channel<Orden>) -> Option<Orden> {
+    if std.mem.take(mut llega) is .Some(o) { return .Some(o.clone()) }
+    match ordenes.try_recv() { .Ok(o) => .Some(o.clone()), .Err(_) => .None }
 }
 
 /// Lo que la persona dice, con lo que tiene delante. El modelo recibe todo lo demás en español: si le hablan en otro idioma, se le recuerda ahí mismo.

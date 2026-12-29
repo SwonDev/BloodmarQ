@@ -48,8 +48,6 @@ pub fn Receta.partes(r: Receta) -> Vec<Parte> {
 }
 
 pub const PUERTO_PROPIO: u64 = 18797
-/// Tras este rato sin que nadie lo use, se suelta la memoria.
-priv const REPOSO: i64 = 600_000
 priv const HORA_MS: i64 = 3_600_000
 
 pub fn receta(id: str) -> Option<Receta> { for r in RECETAS { if r.id == id { return .Some(r.clone()) } }; .None }
@@ -230,6 +228,8 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
         ajustar("motor_meta", meta.id) ?? ()
         let chica = RECETAS[RECETAS.len() - 1].clone()
         let alguna = RECETAS.any({ r => receta_lista(dir, r) })
+        let entero = if receta_lista(dir, meta) { meta.id.clone() } else { "" }
+        if (ajuste("motor_entero") ?? "") != entero { ajustar("motor_entero", entero) ?? () }
         let falta: Option<Receta> = if !alguna && le_falta(dir, meta) > le_falta(dir, chica) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
         if prestada { std.sys.Clock.sleep(std.time.seconds(20)); continue }
         if falta is .Some(r) {
@@ -256,13 +256,15 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
 }
 
 /// Tiene el servidor en marcha mientras alguien lo use y lo levanta si se cae. Cambia a la buena en cuanto está entera y nadie está hablando.
-pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { http.Client, macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { http.Client, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys } {
     let dir = carpeta_modelos(datos)
     let ram = macos.memoria_gb()
     let caidas: u64 = 0
+    let guarda = Vec.new_linear<std.sys.PipeChild>()
+    defer guarda.drain_with { move p => std.sys.PipeChild.abort(move p) }
+    let de = ""
     while true {
-        std.sys.Clock.sleep(std.time.millis(800))
-        if !hace_falta() || !pedido_hace_poco() { continue }
+        if !hace_falta() || !en_vela(macos.memoria_justa()) { esperar_timbre(oido, if de.is_empty() { 60 } else { 5 }); cuidar_prestado(mut guarda, mut de, canal); continue }
         let .Some(r) = la_mejor_lista(dir, receta_buscada(ram), caidas) else { continue }
         let .Some(orden) = orden_servidor(datos, dir, r, ram, caidas) else { let _ = canal.try_send(.Motor { texto: "Falta el motor. Vuelve a instalar BloodmarQ", parte: -1.0 }); std.sys.Clock.sleep(std.time.seconds(60)); continue }
         let _ = canal.try_send(.Motor { texto: "Despertando ${r.nombre}", parte: 1.0 })
@@ -275,20 +277,26 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { ht
         let desde = ahora()
         let sano = false
         let mudo: u64 = 0
+        let mirado: i64 = 0
         while true {
-            let n = std.sys.PipeChild.read_within(mut hijo, mut nada, if sano { 5_000_000_000 } else { 700_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+            let n = std.sys.PipeChild.read_within(mut hijo, mut nada, if sano { 2_000_000_000 } else { 200_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
             if n == 0 { caidas += 1; break }
+            if !hace_falta() || !en_vela(macos.memoria_justa()) { break }
+            // Si se muere se sabe al momento, porque se cierra la tubería; preguntarle es por si se ha colgado.
+            if sano && ahora() - mirado < 15_000 { continue }
+            mirado = ahora()
             let responde = pedir_json("http://127.0.0.1:$PUERTO_PROPIO/health", "") is .Some(_)
-            if responde { mudo = 0; if !sano { sano = true; ajustar("motor_sano", r.id) ?? (); let _ = canal.try_send(.Motor { texto: "", parte: 0.0 }); let _ = canal.try_send(.Haz([.MotorDespierto])) } } else { mudo += 1 }
+            if responde { mudo = 0; if !sano { sano = true; recuperar_leido(datos, r); ajustar("sin_estrenar", "si") ?? (); ajustar("motor_sano", r.id) ?? (); let _ = canal.try_send(.Motor { texto: "", parte: 0.0 }); let _ = canal.try_send(.Vela(true)); let _ = canal.try_send(.Haz([.MotorDespierto])); macos.despertar() } } else { mudo += 1 }
             // Cargar un modelo grande desde un disco lento lleva su tiempo; una vez sano, un minuto callado es que se ha colgado.
-            if (sano && mudo > 12) || (!sano && ahora() - desde > 420_000) { caidas += 1; break }
+            if (sano && mudo > 3) || (!sano && ahora() - desde > 420_000) { caidas += 1; break }
             if sano && ahora() - desde > 900_000 { caidas = 0 }
-            if !hace_falta() || !pedido_hace_poco() { break }
             if !conversando() { if la_mejor_lista(dir, receta_buscada(ram), caidas) is .Some(otra) { if otra.id != r.id { break } } }
         }
         ajustar("motor_sano", "") ?? ()
         std.sys.PipeChild.abort(move hijo)
-        std.sys.Clock.sleep(std.time.seconds(std.num.min<u64>(1 + caidas * 3, 30).to_i64()))
+        let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
+        let _ = canal.try_send(.Vela(false))
+        if caidas > 0 { std.sys.Clock.sleep(std.time.seconds(std.num.min<u64>(1 + caidas * 3, 30).to_i64())) }
     }
 }
 
@@ -305,7 +313,35 @@ priv fn orden_servidor(datos: str, dir: str, r: Receta, ram: u64, caidas: u64) -
         }
     }
     let s = pieza(datos, "llama/llama-server") ?? return .None
-    .Some(["-c", VIDA_ATADA.clone(), "sh", s, "-m", "$base/${partes[0].nombre}", "--mmproj", ojos, "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--alias", r.id.clone(), "-c", "${contexto_para(ram) >> std.num.min<u64>(caidas, 2)}", "--jinja", "--no-webui", "--cors-origins", "localhost"])
+    .Some(["-c", VIDA_ATADA.clone(), "sh", s, "-m", "$base/${partes[0].nombre}", "--mmproj", ojos, "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--alias", r.id.clone(), "-c", "${contexto_para(ram) >> std.num.min<u64>(caidas, 2)}", "--jinja", "--no-webui", "--cors-origins", "localhost", "--slot-save-path", carpeta_leido(datos)])
+}
+
+// Lo que el modelo ya ha leído
+
+/// Antes de contestar tiene que leer sus instrucciones, y eso son segundos cada vez que despierta. Con llama.cpp se guarda una vez cómo queda tras
+/// leerlas, sin nada de la persona, y al despertar se le devuelve: medido, de 5,9 segundos a 0,3. Splash lo hace por su cuenta.
+priv fn carpeta_leido(datos: str) -> str needs { std.sys.Fs } { let d = std.path.join(datos, "motor/leido"); std.sys.Fs.make_dir_all(d) ?? (); d }
+
+/// Lleva la suma del modelo: lo leído por uno no vale para otro.
+priv fn nombre_leido(r: Receta) -> str { "${r.id}-${r.partes()[0].suma[0..12]}" }
+
+priv fn ranura(k: u64, hace: str, archivo: str) -> str needs { std.sys.Process } { correr("/usr/bin/curl", ["-sf", "--max-time", "20", "-H", "Content-Type: application/json", "-d", "{\"filename\":\"$archivo\"}", "http://127.0.0.1:$PUERTO_PROPIO/slots/$k?action=$hace"], 22) ?? "" }
+
+priv fn recuperar_leido(datos: str, r: Receta) needs { std.sys.Fs, std.sys.Process } {
+    if !r.splash && (std.sys.Fs.exists("${carpeta_leido(datos)}/${nombre_leido(r)}") ?? false) { let _ = ranura(0, "restore", nombre_leido(r)) }
+}
+
+/// Se llama cuando acaba de leer las instrucciones; solo vale recién despierto, antes de que haya oído nada de la persona. `suma` es la de ellas: mientras no cambien, lo guardado sirve.
+pub fn guardar_leido(datos: str, modelo: str, suma: str) needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    let r = receta(modelo) ?? return
+    let (dir, nombre) = (carpeta_leido(datos), nombre_leido(r))
+    // En cuanto se le pide otra cosa, lo que recuerda ya puede ser una conversación.
+    if (ajuste("sin_estrenar") ?? "") != "si" || r.splash || suma.is_empty() || (std.sys.Fs.read_text("$dir/$nombre.de") ?? "") == suma { return }
+    // Atiende a varios a la vez, y no dice en qué sitio ha leído esto: es el que más tiene.
+    let (cual, mas): (u64, i64) = (0, 0)
+    for k in 0..4u64 { let n = std.json.Cursor.new(std.bytes.of_str(ranura(k, "save", "$nombre.$k"))).i64_or("n_saved", 0) ?? 0; if n > mas { mas = n; cual = k } }
+    if mas > 0 && (ajuste("sin_estrenar") ?? "") == "si" { std.sys.Fs.rename("$dir/$nombre.$cual", "$dir/$nombre") ?? (); std.sys.Fs.write_atomic("$dir/$nombre.de", std.bytes.of_str(suma)) ?? () }
+    for k in 0..4u64 { std.sys.Fs.remove("$dir/$nombre.$k") ?? () }
 }
 
 /// Pone en marcha el modelo del sentido; si aún no está, lo trae. Nada si no se puede.
@@ -338,11 +374,6 @@ priv fn la_mejor_lista(dir: str, buscada: Receta, caidas: u64) -> Option<Receta>
     for r in RECETAS { if r.gb < buscada.gb && receta_lista(dir, r) { return .Some(r.clone()) } }
     if receta_lista(dir, buscada) { .Some(buscada.clone()) } else { .None }
 }
-
-priv fn pedido_hace_poco() -> bool needs { sql.Db, std.sys.Clock } { ahora() - (std.num.parse_i64(ajuste("modelo_pedido") ?? "0") ?? 0) < REPOSO }
-
-/// Lo llama quien va a usar el modelo, para que se despierte o no se duerma.
-pub fn pedir_modelo() needs { sql.Db, std.sys.Clock } { let t = ahora(); if t - (std.num.parse_i64(ajuste("modelo_pedido") ?? "0") ?? 0) > 20_000 { ajustar("modelo_pedido", "$t") ?? () } }
 
 // Al día
 

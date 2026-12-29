@@ -1,0 +1,150 @@
+/// Por dónde se llega a otro Mac. Bonjour dice por qué redes se le ve; si alguna va por cable, se prueba primero, de la más rápida a la más lenta, y si ninguna
+/// contesta elige macOS, como siempre. Por dónde se vaya no cambia nada de lo que se comprueba: la huella y el cifrado son los mismos.
+namespace bloodmarq.enlace
+
+/// Una red con cable por la que se le ve. `red` es de macOS y hay que soltarla.
+@derive(Copy)
+struct Camino { red: u64, veloz: u64 }
+
+/// nw_interface_type_wired: Ethernet y Thunderbolt.
+priv const CABLE: i32 = 3
+/// Lo que se espera a que conteste por el cable antes de ir por otro lado: si llega, lo hace en milésimas.
+priv const PLAZO_CABLE: i64 = 3_000
+/// Lo que se deja en paz un camino que no ha servido, salvo que Bonjour lo vuelva a encontrar antes. Probarlo no estorba: la de ahora sigue mientras tanto.
+priv const DESCANSO_CAMINO: i64 = 60_000
+/// Lo que tiene que llevar hecha una conexión para cambiarla por otra mejor: antes, quien contesta creería que se ha llamado dos veces.
+priv const ASENTADA: i64 = 12_000
+
+@export("bloodmarq_enlace_camino") pub fn camino(bloque: u64, red: u64) -> bool {
+    provide { std.Unsafe } { provide { Apple } {
+        let sitio = captura(bloque, 0)
+        let n = std.ffi.Ptr.from_raw<u64>(sitio).read()
+        if n < 16 && Apple.red_clase(red) == CABLE { std.ffi.MutPtr.from_raw<u64>(sitio + 8 * (n + 1)).write(Apple.retener(red)); std.ffi.MutPtr.from_raw<u64>(sitio).write(n + 1) }
+    } }
+    true
+}
+
+/// Las redes con cable por las que se ve a uno, de la más rápida a la más lenta.
+fn caminos_de(k: Casa, hallado: u64) -> Vec<Camino> needs { Apple } {
+    let hueco = Apple.reservar(8 * 17)
+    let _ = Apple.poner_u64(hueco, [0], 8)
+    let b = bloque(k.fichas, Apple.camino_code().raw(), [hueco])
+    Apple.hallado_redes(hallado, b)
+    Apple.soltar_bloque(b)
+    let x: Vec<u64> = Vec.filled(17, 0)
+    let _ = Apple.leer_u64(mut x, hueco, 8 * 17)
+    Apple.liberar(hueco)
+    let velocidades = velocidad_de_redes()
+    por_velocidad([Camino { red: r, veloz: velocidades.lookup(nombre_de_red(r)) ?? 0 } for r in x[1..1 + x[0]]])
+}
+fn por_velocidad(cs: Vec<Camino>) -> Vec<Camino> { let out = [c for c in cs]; out.sort_by { a, b => b.veloz.cmp(a.veloz) }; out }
+fn nombre_de_red(red: u64) -> str needs { Apple } { Apple.red_nombre(red) ?? "" }
+
+/// Los bits por segundo de cada red, que macOS cuenta con 32 bits: de cuatro gigas en adelante dice lo mismo de todas.
+priv fn velocidad_de_redes() -> Map<str, u64> needs { Apple } {
+    let out: Map<str, u64> = Map.new()
+    let primera: [u64; 1] = [0]
+    if Apple.redes(mut primera) != 0 { return out }
+    let esta = primera[0]
+    while esta != 0 {
+        // `struct ifaddrs`: la siguiente, el nombre, y en el cuarto y el séptimo sitio la dirección y los datos. La de clase 18 es la del aparato.
+        let x: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+        let _ = Apple.leer_u64(mut x, esta, 56)
+        let clase: [u8; 2] = [0, 0]
+        if x[3] != 0 { let _ = Apple.leer_u8(mut clase, x[3], 2) }
+        if clase[1] == 18 && x[6] != 0 {
+            let bits: [u32; 1] = [0]
+            let _ = Apple.leer_u32(mut bits, x[6] + 16, 4)
+            let letras: Vec<u8> = Vec.filled(16, 0)
+            let _ = Apple.leer_letras(mut letras, x[1], 16)
+            let n: u64 = 0
+            while n < 16 && letras[n] != 0 { n += 1 }
+            out.insert(std.text.from_utf8_lossy(letras[0..n]), bits[0].to_u64())
+        }
+        esta = x[0]
+    }
+    Apple.redes_fuera(primera[0])
+    out
+}
+
+fn olvidar_caminos(mut k: Casa, m: str) needs { Apple } { for c in k.caminos.remove(m) ?? [] { Apple.soltar(c.red) } }
+/// Los que hay ahora. Uno que no estaba se prueba aunque antes fallara: es el cable, que se ha vuelto a poner.
+fn apuntar_caminos(mut k: Casa, m: str, hallado: u64) needs { Apple } {
+    let antes: Vec<str> = [nombre_de_red(c.red) for c in k.caminos.lookup(m) ?? []]
+    let hay = caminos_de(k, hallado)
+    for c in hay { let n = nombre_de_red(c.red); if !antes.contains(n) { let _ = k.malos.remove("$m $n") } }
+    olvidar_caminos(mut k, m)
+    k.caminos.insert(m.clone(), hay)
+}
+/// El cable por el que probar ahora; 0 si no hay ninguno que probar.
+fn mejor_camino(k: Casa, m: str) -> u64 needs { Apple, std.sys.Clock } {
+    let ahora = reloj_ms()
+    for c in k.caminos.lookup(m) ?? [] { if (k.malos.lookup("$m ${nombre_de_red(c.red)}") ?? 0) <= ahora { return c.red } }
+    0
+}
+
+/// Llama a uno de los que se conocen por el mejor camino que quede por probar.
+fn llamar_por(mut k: Casa, m: str, huella: str, sitio: u64, red: u64) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let _ = k.intentando.insert(m.clone())
+    llamar_a(mut k, sitio, .Esta(huella.clone()), .Conocido { con: m.clone(), suyo: m.clone() }, red, if red == 0 { 0 } else { reloj_ms() + PLAZO_CABLE })
+}
+
+/// Las que van por el aire habiendo cable se cambian: la nueva se abre antes de soltar la de ahora. Lo hace quien llamó, que se sabe que puede.
+fn subir_de_camino(mut k: Casa) needs { Apple, macos.Cofre, std.sys.Clock } {
+    for f in k.conocidas.items() {
+        let m = mac(f)
+        let h = k.hilos.lookup(k.de.lookup(m) ?? continue) ?? continue
+        if !h.mia || k.intentando.contains(m) || reloj_ms() - h.desde_ms < ASENTADA { continue }
+        let red = mejor_camino(k, m)
+        if red != 0 && !va_por_cable(h.c) { let s = k.alrededor.lookup(m) ?? continue; llamar_por(mut k, m, f, s, red) }
+    }
+}
+priv fn va_por_cable(c: u64) -> bool needs { Apple } {
+    let p = Apple.conexion_camino(c)
+    if p == 0 { return false }
+    let si = Apple.camino_usa(p, CABLE)
+    Apple.soltar(p)
+    si
+}
+
+/// Un archivo que estaba llegando y se calla: el otro se ha ido sin avisar, o algo de en medio ha dejado de pasar lo que manda. Por el cable se nota antes; por
+/// el aire puede ser solo que va muy despacio.
+priv const MUDA_CABLE: i64 = 8_000
+priv const MUDA: i64 = 30_000
+/// Cuándo volver a mirar si alguna se ha quedado muda; nada, si no está llegando ningún archivo.
+fn vigilar_mudas(mut k: Casa) needs { Apple, macos.Cofre, std.sys.Clock } {
+    let ahora = reloj_ms()
+    if k.vigila_ms > ahora { return }
+    let de: Set<str> = Set.new()
+    for l in k.llegadas.values_view() { if l.fd >= 0 { let _ = de.insert(l.de.clone()) } }
+    k.vigila_ms = if de.is_empty() { 0 } else { ahora + 1_000 }
+    for m in de.items() {
+        let id = k.de.lookup(m) ?? continue
+        let h = k.hilos.lookup(id) ?? continue
+        if h.oye_ms == 0 || ahora - h.oye_ms < MUDA_CABLE || (ahora - h.oye_ms < MUDA && !va_por_cable(h.c)) { continue }
+        h.cortada = true
+        k.hilos.insert(id, h)
+        cerrar(mut k, id)
+    }
+}
+
+/// macOS dice que por donde iba ya no se llega, o que vuelve a llegarse. Por el cable no se espera; una Wi-Fi que cambia de antena vuelve sola.
+fn atender_viable(mut k: Casa, id: u64, si: bool) needs { std.sys.Clock } {
+    let h = k.hilos.lookup(id) ?? return
+    // Solo las de quien ya se sabe quién es: a las demás no se les alarga el plazo por esto.
+    if !(h.clase is .Conocido { .. } && h.lista) || h.cortada != si { return }
+    h.cortada = !si
+    h.caduca_ms = if si { 0 } else { reloj_ms() + (if h.via.is_empty() { 10_000 } else { 700 }) }
+    k.hilos.insert(id, h)
+}
+/// Se ha cortado una que iba bien: se vuelve a llamar ya, sin esperar al repaso. La que se corta nada más hacerse no, que sería insistir sin parar a quien no
+/// quiere hablar.
+fn volver_pronto(mut k: Casa, h: Hilo) needs { std.sys.Clock } { if k.repaso_ms != 0 && reloj_ms() - h.desde_ms > ASENTADA { k.repaso_ms = reloj_ms() + 200 } }
+/// Una de las que se llamaron se ha cerrado: si ha sido por su camino, se prueba ya con el siguiente.
+fn camino_perdido(mut k: Casa, h: Hilo, con: str) needs { std.sys.Clock } {
+    if h.via.is_empty() || (h.lista && !h.cortada) { return }
+    k.malos.insert("$con ${h.via}", reloj_ms() + DESCANSO_CAMINO)
+    // Ya le tocaba llamar a este Mac: con el siguiente camino no se vuelve a esperar.
+    let _ = k.llegue.insert(con.clone())
+    if k.repaso_ms != 0 { k.repaso_ms = reloj_ms() }
+}

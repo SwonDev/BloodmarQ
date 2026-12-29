@@ -260,3 +260,98 @@ test "si se dice que no, no se quedan abiertas en la memoria; y al exportar van 
         assert x.contains(hecha.replace("\"", "\"\"")) && x.contains("nuevo.es (por decidir)")
     }
 }
+
+/// La ficha de una cuenta buena, con su código, su nota y su sitio, y las contraseñas abiertas.
+priv fn con_ficha(dir: str, mut c: ui.Cmds<Msg>) -> Estado needs { std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys, macos.Cofre, sql.Db } fails { std.sys.IoError, std.sys.Nonzero } {
+    let s = mi_estado(dir)?
+    atender_clave(mut s, .Ver(true), mut c)
+    persona_responde(mut s, true, ahora(), mut c)
+    atender_clave(mut s, .Nueva, mut c)
+    for (campo, x) in [(Campo_clave.Sitios, "banco.es"), (.Usuario, "ana"), (.Clave, "Primera-1"), (.Nota, "la nota"), (.Otp, "JBSWY3DPEHPK3PXP")] { atender_clave(mut s, .Campo(campo, x.clone()), mut c) }
+    atender_clave(mut s, .GuardarEdicion, mut c)
+    s
+}
+/// Se empieza a cambiar un dato y se sale sin guardar. Devuelve el número de lo que queda por decidir.
+priv fn a_medias(mut s: Estado, id: i64, campo: Campo_clave, x: str, mut c: ui.Cmds<Msg>) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys, macos.Cofre, sql.Db } {
+    s.claves.elegida = id
+    atender_clave(mut s, .Editar, mut c)
+    atender_clave(mut s, .Campo(campo, x.clone()), mut c)
+    atender_clave(mut s, .Elegir(0), mut c)
+    let l = s.claves.boveda().pendientes
+    if l.is_empty() { 0 } else { l[l.len() - 1].id }
+}
+
+test "aceptar una ficha a medias cambia solo lo que se tocó, sobre la ficha de ahora" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let s = con_ficha(t.path(), mut c)?
+        let id = s.claves.elegida
+        // Un código y una dirección mal escritos no se llevan los buenos.
+        let malo = a_medias(mut s, id, .Otp, "esto no es un código", mut c)
+        atender_clave(mut s, .Quedarsela(malo), mut c)
+        let torcida = a_medias(mut s, id, .Sitios, "ban%co", mut c)
+        atender_clave(mut s, .Quedarsela(torcida), mut c)
+        let e = s.claves.boveda().entradas[0].clone()
+        std.test.assert_msg(e.otp == "JBSWY3DPEHPK3PXP" && e.sitios.contains("https://banco.es"), "código «${e.otp}», sitios ${e.sitios}")
+        assert e.nota.contains("la nota") && e.nota.contains("esto no es un código") && e.nota.contains("ban%co")
+        // Dos a medias de la misma: el segundo no se lleva lo del primero.
+        let uno = a_medias(mut s, id, .Usuario, "ana.nueva", mut c)
+        let dos = a_medias(mut s, id, .Nombre, "Mi banco", mut c)
+        atender_clave(mut s, .Quedarsela(uno), mut c)
+        atender_clave(mut s, .Quedarsela(dos), mut c)
+        let f = s.claves.boveda().entradas[0].clone()
+        std.test.assert_msg(f.usuario == "ana.nueva" && f.nombre == "Mi banco", "usuario ${f.usuario}, nombre ${f.nombre}")
+        // Si entre medias cambió la contraseña, sigue la nueva.
+        let tres = a_medias(mut s, id, .Nombre, "Banco de casa", mut c)
+        s.claves.elegida = id
+        atender_clave(mut s, .Editar, mut c)
+        atender_clave(mut s, .Campo(.Clave, "Segunda-2"), mut c)
+        atender_clave(mut s, .GuardarEdicion, mut c)
+        atender_clave(mut s, .Quedarsela(tres), mut c)
+        let g = s.claves.boveda().entradas[0].clone()
+        std.test.assert_msg(g.clave == "Segunda-2" && g.nombre == "Banco de casa" && g.anteriores == ["Primera-1"], "clave ${g.clave}, antes ${g.anteriores}")
+        assert s.claves.boveda().entradas.len() == 1 && s.claves.por_decidir == 0
+    }
+}
+
+test "si un dato ha cambiado por dos lados se escoge, y la otra queda en la ficha" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let s = con_ficha(t.path(), mut c)?
+        let id = s.claves.elegida
+        let uno = a_medias(mut s, id, .Nota, "nota uno", mut c)
+        let dos = a_medias(mut s, id, .Nota, "nota dos", mut c)
+        atender_clave(mut s, .Quedarsela(uno), mut c)
+        s.claves.elegida = dos
+        atender_clave(mut s, .Quedarsela(dos), mut c)
+        assert !s.claves.mal.is_empty() && s.claves.por_decidir == 1 && s.claves.boveda().entradas[0].nota == "nota uno"
+        atender_clave(mut s, .Escoger(.Nota, true, "nota uno"), mut c)
+        atender_clave(mut s, .Quedarsela(dos), mut c)
+        let e = s.claves.boveda().entradas[0].clone()
+        assert e.nota == "nota dos" && [x.valor.clone() for x in e.de_antes] == ["la nota", "nota uno"] && s.claves.por_decidir == 0 && s.claves.elegida == id && s.claves.escogido.is_empty()
+        // Desde la tira de la página, lo mismo: no se cambia nada, y se abre para escoger.
+        s.claves.preguntas = []
+        s.claves.puertas.clear()
+        oir_claves(mut s, 1, false, "CLAVES\nHAY\n{\"o\":\"https://banco.es\",\"p\":true,\"u\":false,\"c\":false,\"n\":true}", 10)
+        atender_clave(mut s, .PonerGenerada, mut c)
+        let q = s.pregunta_clave(false) ?? { assert false; return }
+        s.claves.preguntas[0].cambia = id
+        assert cambiar_claves(mut s, { mut b => b.completar("https://banco.es", q.clave, "ana", id) })
+        s.claves.elegida = id
+        atender_clave(mut s, .Editar, mut c)
+        atender_clave(mut s, .Campo(.Clave, "Por-otro-lado"), mut c)
+        atender_clave(mut s, .GuardarEdicion, mut c)
+        atender_clave(mut s, .Guardar(q.n), mut c)
+        assert s.claves.boveda().entradas[0].clave == "Por-otro-lado" && s.claves.por_decidir == 1 && s.claves.preguntas.is_empty() && s.claves.elegida == q.pendiente
+        atender_clave(mut s, .Escoger(.Clave, false, "Por-otro-lado"), mut c)
+        atender_clave(mut s, .Quedarsela(q.pendiente), mut c)
+        let f = s.claves.boveda().entradas[0].clone()
+        assert f.clave == "Por-otro-lado" && f.anteriores.contains(q.clave) && s.claves.por_decidir == 0
+    }
+}

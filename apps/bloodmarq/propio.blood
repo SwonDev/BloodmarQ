@@ -371,6 +371,11 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
     let avisa_de = ""
     // Cuándo se apagó por no usarlo.
     let suelto: i64 = 0
+    // Cuándo se cerró el último, que macOS tarda un momento en recuperar lo suyo.
+    let cerrado: i64 = 0
+    let apretado = false
+    // El último que ha estado en marcha: lo que se haya caído el pequeño no es culpa del grande.
+    let ultimo = ""
     while true {
         if !hace_falta() || !en_vela(macos.memoria_justa()) || !pedido_desde(suelto) { esperar_timbre(oido, 60); continue }
         // Otra BloodmarQ de este Mac puede tenerlo ya en marcha: se usa ese, que dos no caben, y no se le toca.
@@ -378,8 +383,16 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         // Antes que nada, qué hay elegido: si cambia mientras se prepara esto, se nota enseguida.
         let elegido = lo_elegido()
         let e = Equipo { manda: Con_motor.de(ajuste("motor_modelo") ?? ""), ..este_equipo(dir) }
+        if e.ocupado() && ahora() - cerrado < 6_000 { std.sys.Clock.sleep(std.time.millis(500)); continue }
         // Mientras no haya ninguno bajado no hay nada que levantar: en cuanto lo haya se apunta, y eso toca el timbre.
-        let .Some((r, a)) = la_mejor_lista(dir, e, receta_buscada(dir, e), caidas) else { esperar_timbre(oido, 10); continue }
+        let buscada = receta_buscada(dir, e)
+        let .Some((r, a)) = la_mejor_lista(dir, e, buscada, caidas) else {
+            if e.ocupado() && receta_lista(dir, buscada) && avisa_de != "espera" { avisa_de = "espera"; let _ = canal.try_send(.Motor { texto: "Otro programa está usando la memoria. Te contesto en cuanto haya sitio", parte: 0.0 }) }
+            esperar_timbre(oido, 10)
+            continue
+        }
+        if caidas > 0 && r.id == buscada.id && ultimo != r.id { caidas = 0; ultimo = r.id.clone(); continue }
+        ultimo = r.id.clone()
         // Con el motor parado se puede cambiar Splash por el que se haya bajado.
         if a.splash { estrenar_splash(datos) }
         let .Some(orden) = orden_servidor(datos, dir, r, a, e) else { let _ = canal.try_send(.Motor { texto: "Estoy trayendo el motor del asistente", parte: 0.0 }); std.sys.Clock.sleep(std.time.seconds(10)); continue }
@@ -392,8 +405,11 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         let hijo = std.sys.spawn_stdin(cmd) catch { _ => { std.sys.Clock.sleep(std.time.seconds(10)); continue } }
         let nada = std.bytes.Bytes.new()
         let desde = ahora()
-        if caidas > 0 && avisa_de != r.id && r.id != receta_buscada(dir, e).id && e.queda < 12_000_000_000 { let _ = canal.try_send(.Nota("Queda poca memoria libre: sigo con un modelo más pequeño hasta que haya sitio")) }
+        if avisa_de != r.id && r.id != buscada.id && (caidas > 0 || e.ocupado()) && receta_lista(dir, buscada) && e.queda < 12_000_000_000 { let _ = canal.try_send(.Nota("Queda poca memoria: sigo con uno más pequeño hasta que haya sitio")) }
         avisa_de = r.id.clone()
+        // El aviso pasa; en la cabecera se ve mientras dure.
+        let ahora_apretado = r.id != buscada.id && e.ocupado() && receta_lista(dir, buscada)
+        if ahora_apretado != apretado { apretado = ahora_apretado; let _ = canal.try_send(.Haz([.Apretado(apretado)])) }
         let ligero = a.splash
         ajustar("motor_contexto", "${a.contexto}") ?? ()
         ajustar("motor_huella", if r.es_del_mac() { cual_es(lleva_a(dir, r.id)) } else { "" }) ?? ()
@@ -440,14 +456,20 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
                 if lo_elegido() != elegido { caidas = 0; break }
                 if va { dar_por_bueno() } else { caidas = 2; sano = false; break }
             }
-            if !conversando() { if la_mejor_lista(dir, e, receta_buscada(dir, e), caidas) is .Some((otra, _)) { if otra.id != r.id { break } } }
+            // Cuando el que contesta no es el que toca, se mira si ya puede ser: porque ha acabado de bajar o porque otro programa ha soltado la memoria.
+            if !conversando() && r.id != receta_buscada(dir, e).id {
+                let ya = Equipo { manda: e.manda, ..este_equipo(dir) }.sin(r)
+                if la_mejor_lista(dir, ya, receta_buscada(dir, ya), caidas) is .Some((otra, _)) && otra.id != r.id { break }
+            }
         }
         ajustar("motor_sano", "") ?? ()
         ajustar("motor_dormido", "") ?? ()
         std.sys.PipeChild.abort(move hijo)
+        cerrado = ahora()
         // Los ojos que había al lado de un archivo suyo pueden ser de otro modelo: antes de darlo por perdido se prueba sin ellos.
         if r.id == TUYO && en_prueba() && !sano && caidas > 0 && prestada("$dir/$TUYO/ojos.gguf") { desunir("$dir/$TUYO/ojos.gguf"); caidas = 0; continue }
         // Lo recién elegido no ha podido, ni lo va a volver a intentar porque ya tocaría otro: vuelve lo de antes, y se dice.
+        if caidas == 1 && en_prueba() { std.sys.Clock.sleep(std.time.seconds(2)) }
         let queda_otra = la_mejor_lista(dir, Equipo { manda: e.manda, ..este_equipo(dir) }, receta_buscada(dir, e), caidas) is .Some((x, _)) && x.id == r.id
         if (caidas > 1 || (caidas == 1 && !queda_otra)) && !sano && en_prueba() && r.id == receta_buscada(dir, e).id && lo_elegido() == elegido {
             let nombre = nombre_de_receta(r)
@@ -597,13 +619,18 @@ pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Opti
     .None
 }
 
+/// Si cargarlo pide media memoria de un Mac normal. De un archivo suyo se mira lo que pesa.
+fn es_grande(dir: str, r: Receta) -> bool needs { std.sys.Fs } { if r.id == TUYO { pesa_entero(std.sys.Fs.resolve(lleva_a(dir, TUYO)) ?? "") > 6_000_000_000 } else { r.es_del_mac() || r.gb >= 10.0 } }
+
 /// La buscada si está entera, y cómo arrancarla tras esas caídas; si no, o si no hay manera de que arranque, la mayor de las demás que puedan.
-priv fn la_mejor_lista(dir: str, e: Equipo, buscada: Receta, caidas: u64) -> Option<(Receta, Ajuste)> needs { std.sys.Fs } {
-    let esta = receta_lista(dir, buscada)
+fn la_mejor_lista(dir: str, e: Equipo, buscada: Receta, caidas: u64) -> Option<(Receta, Ajuste)> needs { std.sys.Fs } {
+    // Con otro programa ocupando la memoria no se mete uno grande encima: contesta el pequeño si está y, si no, se espera.
+    let llena = e.ocupado()
+    let esta = receta_lista(dir, buscada) && !(llena && es_grande(dir, buscada))
     if esta && caidas < 4 { if como_va(e, buscada, caidas) is .Some(a) { return .Some((buscada.clone(), a)) } }
-    for r in todas() { if r.id != buscada.id && r.gb < buscada.gb && receta_lista(dir, r) { if como_va(e, r, caidas.saturating_sub(4)) is .Some(a) { return .Some((r.clone(), a)) } } }
+    for r in todas() { if r.id != buscada.id && r.gb < buscada.gb && receta_lista(dir, r) && !(llena && es_grande(dir, r)) { if como_va(e, r, caidas.saturating_sub(4)) is .Some(a) { return .Some((r.clone(), a)) } } }
     // Con el Mac lleno puede que no quepa ni la más pequeña. Se intenta con lo mínimo la menor que haya: macOS aparta lo que no se usa.
-    for i in 0..RECETAS.len() { let r = RECETAS[RECETAS.len() - 1 - i].clone(); if receta_lista(dir, r) { if como_va(Equipo { queda: e.grafica, ..e }, r, std.num.min<u64>(caidas, 3)) is .Some(a) { return .Some((r, if a.splash { a } else { Ajuste { contexto: 16_384, ligera: true, ..a } })) } } }
+    for i in 0..RECETAS.len() { let r = RECETAS[RECETAS.len() - 1 - i].clone(); if receta_lista(dir, r) && !(llena && es_grande(dir, r)) { if como_va(Equipo { queda: e.grafica, ..e }, r, std.num.min<u64>(caidas, 3)) is .Some(a) { return .Some((r, if a.splash { a } else { Ajuste { contexto: 16_384, ligera: true, ..a } })) } } }
     .None
 }
 

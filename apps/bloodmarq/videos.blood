@@ -1,0 +1,182 @@
+/// Los vídeos de X que la persona guarda en este Mac. Son suyos: tienen su carpeta y su cuenta, no entran en el límite de las copias de las páginas y ningún
+/// tope los borra. Cada uno es de la publicación que lo trae, vaya con el enlace que vaya: se va cuando ella lo quita o cuando vacía esa publicación.
+namespace bloodmarq
+
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Cuenta_videos { pub son: i64 = 0, pub pesan: i64 = 0 }
+@derive(sql.Row, Eq)
+pub struct Video_suyo { pub tuit: str, pub archivo: str, pub pesa: i64, pub ms: i64 }
+
+pub fn videos_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS x_videos(tuit TEXT NOT NULL, archivo TEXT NOT NULL, pesa INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(tuit, archivo)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS x_videos_por_archivo ON x_videos(archivo);")? }
+
+pub fn carpeta_videos(datos: str) -> str { std.path.join(datos, "videos") }
+/// Cómo se llama en su carpeta: el mismo vídeo en dos publicaciones es un solo archivo.
+pub fn nombre_video(url: str) -> str { "${numero_medio(url)}.mp4" }
+pub fn es_nombre_video(n: str) -> bool { n.ends_with(".mp4") && n.len() > 4 && n.len() < 30 && std.bytes.of_str(n[0..n.len() - 4]).all({ b => b >= '0' && b <= '9' }) }
+
+/// Los que trae una publicación, con los de su hilo y los de lo que cita.
+pub fn Publicacion.videos(p: Publicacion) -> Vec<x.Medio> {
+    let out: Vec<x.Medio> = []
+    let ts: Vec<x.Tuit> = []
+    for t in p.seguido() { ts.push(t.clone()); for c in t.citado { ts.push(c.clone()) } }
+    for t in ts { for m in t.medios { if m.video && !out.any({ o => o.url == m.url }) { out.push(m.clone()) } } }
+    out
+}
+
+pub fn apuntar_video(tuit: str, archivo: str, pesa: i64, ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO x_videos(tuit, archivo, pesa, ms) VALUES($tuit, $archivo, $pesa, $ms) ON CONFLICT(tuit, archivo) DO UPDATE SET pesa = excluded.pesa".exec()?; refichar(tuit)? }
+/// Si está en este Mac.
+pub fn video_en_casa(url: str) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM x_videos WHERE archivo = ${nombre_video(url)}".scalar<i64>() ?? 0) > 0 }
+pub fn cuenta_videos() -> Cuenta_videos needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) AS son, coalesce(sum(pesa), 0) AS pesan FROM (SELECT max(pesa) AS pesa FROM x_videos GROUP BY archivo)".query_one<Cuenta_videos>()? }
+pub fn nombres_de_videos() -> Set<str> needs { sql.Db } fails { sql.Error } { let out: Set<str> = Set.new(); for n in sql"SELECT DISTINCT archivo FROM x_videos".query_as<Nombre_video>()? { out.insert(n.archivo.clone()) }; out }
+@derive(sql.Row)
+priv struct Nombre_video { archivo: str }
+/// Cuántos archivos son: el mismo puede estar apuntado en dos publicaciones.
+pub fn sin_repetir_nombres(ws: [Video_suyo]) -> u64 { let v: Set<str> = Set.new(); for w in ws { v.insert(w.archivo.clone()) }; v.len() }
+@derive(sql.Row)
+priv struct De_enlace { id: i64, archivo: str }
+/// Cada vídeo con el enlace de su publicación.
+pub fn videos_con_enlace() -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } { [(r.id, r.archivo.clone()) for r in sql"SELECT v.marcador AS id, w.archivo AS archivo FROM x_videos w JOIN x_vistos v ON v.tuit = w.tuit WHERE v.tuit NOT IN (SELECT post FROM tossed)".query_as<De_enlace>()?] }
+/// Los de un enlace, sin los de las publicaciones tiradas.
+pub fn videos_de_enlace(id: i64) -> Vec<Video_suyo> needs { sql.Db } fails { sql.Error } { sql"SELECT w.tuit AS tuit, w.archivo AS archivo, w.pesa AS pesa, w.ms AS ms FROM x_videos w JOIN x_vistos v ON v.tuit = w.tuit WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY w.tuit, w.archivo".query_as<Video_suyo>()? }
+
+/// Que se pueda buscar por si tiene su vídeo aquí.
+priv fn refichar(tuit: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO por_fichar(tuit, n) SELECT tuit, 0 FROM x_vistos WHERE tuit = $tuit ON CONFLICT(tuit) DO UPDATE SET n = n + 1".exec()? }
+
+// Guardarlos
+
+/// Lo que se deja libre: un disco lleno del todo estropea más cosas que este vídeo.
+priv const RESPIRO_DISCO: i64 = 500_000_000
+
+/// Por qué no caben, o vacío si caben. Se pregunta antes de traer nada.
+pub fn no_caben(son: u64, pesan: i64, libre: i64) -> str {
+    if pesan <= 0 || pesan + RESPIRO_DISCO <= libre { return "" }
+    "${if son == 1 { "El vídeo no cabe" } else { "Los $son vídeos no caben" }} en el disco: hacen falta ${decir_bytes(pesan + RESPIRO_DISCO)} y quedan ${decir_bytes(std.num.max<i64>(0, libre))}. No he empezado"
+}
+
+/// Lo que dice el sitio que pesa; 0 si no lo dice.
+priv fn lo_que_ocupa(con: str, url: str) -> i64 needs { std.sys.Process } {
+    let dice = correr(con, ["-sSfI", "--proto", "=https", "--max-redirs", "0", "--max-time", "20", url.clone()], 25) ?? return 0
+    for l in std.text.lower(dice).split("\n") { if l.starts_with("content-length:") { return std.num.parse_i64(l[15..l.len()].trim()) ?? 0 } }
+    0
+}
+
+/// Trae a este Mac los vídeos de las publicaciones de un enlace. Devuelve lo que hay que contar. `libre` es lo que queda en el disco.
+pub fn guardar_videos(datos: str, id: i64, libre: i64, con: str = "/usr/bin/curl") -> str needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let dir = carpeta_videos(datos)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return "No se ha podido guardar el vídeo" }
+    // Cada uno con las publicaciones que lo traen: el mismo puede salir en dos, y se baja y se cuenta una vez.
+    let faltan: Vec<(Vec<str>, x.Medio)> = []
+    let (hechos, habia, sin) = (0u64, 0u64, 0u64)
+    for p in publicaciones_de(id) ?? [] { for m in p.videos() {
+        let n = nombre_video(m.url)
+        let igual: Option<u64> = .None
+        for i in 0..faltan.len() { if faltan[i].1.url == m.url { igual = .Some(i) } }
+        if video_en_casa(m.url) && (std.sys.Fs.exists(std.path.join(dir, n)) ?? false) { let ya = sql"SELECT max(pesa) FROM x_videos WHERE archivo = $n".scalar<i64>() ?? 0; apuntar_video(p.post.id, n, ya, ahora()) ?? (); habia += 1 }
+        else if igual is .Some(i) { faltan[i].0.push(p.post.id.clone()) }
+        else if x.es_video_de_x(m.ver) { faltan.push(([p.post.id.clone()], m.clone())) } else { sin += 1 }
+    } }
+    if faltan.is_empty() { return if habia + sin == 0 { "Aquí no hay ningún vídeo" } else if sin == 0 { "Ese vídeo ya estaba guardado" } else { "No se ha podido guardar el vídeo. Sigue en X" } }
+    let pesan: Vec<i64> = [lo_que_ocupa(con, m.ver) for (_, m) in faltan]
+    let total: i64 = 0
+    for x in pesan { total += x }
+    let no = no_caben(faltan.len(), total, libre)
+    if !no.is_empty() { return no }
+    let son = faltan.len() + sin
+    for i in 0..faltan.len() {
+        let (tuits, m) = faltan[i]
+        let n = nombre_video(m.url)
+        let paso = std.path.join(dir, "$n.parte")
+        // Si no dijo lo que pesa, que al menos no llene el disco.
+        let tope = if pesan[i] > 0 { pesan[i] } else { std.num.max<i64>(1, libre - RESPIRO_DISCO) }
+        let bien = correr(con, ["-sSf", "--proto", "=https", "--max-redirs", "0", "--max-filesize", "$tope", "--speed-limit", "1000", "--speed-time", "60", "-o", paso.clone(), m.ver.clone()], 14_400) is .Some(_)
+        let pesa = if (try std.sys.Fs.stat(paso)) is .Ok(e) { e.len.to_i64() } else { 0 }
+        // Un vídeo de verdad y entero: ni vacío, ni cortado, ni una página de error con su nombre.
+        if !bien || pesa < 1000 || (pesan[i] > 0 && pesa != pesan[i]) || !es_mp4(paso) { std.sys.Fs.remove(paso) ?? (); continue }
+        std.sys.Fs.rename(paso, std.path.join(dir, n)) catch { _ => { std.sys.Fs.remove(paso) ?? (); continue } }
+        for tuit in tuits { apuntar_video(tuit, n, pesa, ahora()) ?? () }
+        if !video_en_casa(m.url) { continue }
+        hechos += 1
+    }
+    if hechos == 0 { "No se ha podido guardar el vídeo. Sigue en X" }
+    else if hechos < son { "$hechos de $son vídeos guardados en el Mac. Los demás siguen en X" }
+    else if hechos == 1 { "Vídeo guardado en el Mac" } else { "$hechos vídeos guardados en el Mac" }
+}
+
+priv fn es_mp4(ruta: str) -> bool needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(ruta, .Read) catch { _ => return false }
+    let b = std.sys.Fs.read_exact_at(f, 4, 4) ?? []
+    std.sys.Fs.close(move f) ?? ()
+    b == std.bytes.of_str("ftyp")
+}
+
+// Quitarlos
+
+priv const QUITADO: str = ".quitado"
+
+/// Los quita la persona. Mientras se pueda deshacer, el archivo espera con otro nombre.
+pub fn quitar_videos(datos: str, id: i64) -> Vec<Video_suyo> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let suyos: Vec<Video_suyo> = []
+    for w in videos_de_enlace(id)? { for y in sql"SELECT tuit, archivo, pesa, ms FROM x_videos WHERE archivo = ${w.archivo}".query_as<Video_suyo>()? { if !suyos.any({ s => s == y }) { suyos.push(y.clone()) } } }
+    for w in suyos {
+        let _ = sql"DELETE FROM x_videos WHERE tuit = ${w.tuit} AND archivo = ${w.archivo}".exec()?
+        refichar(w.tuit)?
+        let ruta = std.path.join(carpeta_videos(datos), w.archivo)
+        std.sys.Fs.rename(ruta, "$ruta$QUITADO") ?? ()
+    }
+    suyos
+}
+pub fn devolver_videos(datos: str, ws: [Video_suyo]) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let todos = true
+    for w in ws {
+        let ruta = std.path.join(carpeta_videos(datos), w.archivo)
+        std.sys.Fs.rename("$ruta$QUITADO", ruta) ?? ()
+        if std.sys.Fs.exists(ruta) ?? false { apuntar_video(w.tuit, w.archivo, w.pesa, w.ms)? } else { todos = false }
+    }
+    todos
+}
+
+/// Borra del disco los que quitó la persona y los de las publicaciones que ha vaciado. Un archivo que no se sepa de quién es no se toca: si se reconoce, se
+/// vuelve a apuntar, y si no, ahí se queda. Pasa al volver a una copia de otro día, que no sabía de él.
+pub fn limpiar_videos(datos: str, ahora_ms: i64) needs { sql.Db, std.sys.Fs } {
+    let dir = carpeta_videos(datos)
+    let vaciados = sql"SELECT tuit, archivo, pesa, ms FROM x_videos WHERE tuit IN (SELECT tuit FROM x_vistos WHERE marcador = 0)".query_as<Video_suyo>() catch { _ => return }
+    for w in vaciados {
+        if (sql"DELETE FROM x_videos WHERE tuit = ${w.tuit} AND archivo = ${w.archivo}".exec() ?? 0) == 0 { continue }
+        if (sql"SELECT count(*) FROM x_videos WHERE archivo = ${w.archivo}".scalar<i64>() ?? 1) == 0 { std.sys.Fs.remove(std.path.join(dir, w.archivo)) ?? () }
+    }
+    let sueltos: Vec<str> = []
+    for x in std.sys.Fs.list(dir) catch { _ => return } {
+        if x.name.ends_with(QUITADO) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }
+        else if es_nombre_video(x.name) && (sql"SELECT count(*) FROM x_videos WHERE archivo = ${x.name}".scalar<i64>() ?? 1) == 0 { sueltos.push(x.name.clone()) }
+    }
+    reconocer_videos(datos, sueltos, ahora_ms) ?? ()
+}
+
+@derive(sql.Row)
+priv struct Con_video { tuit: str, marcador: i64 }
+/// De qué publicación es cada uno de estos archivos.
+priv fn reconocer_videos(datos: str, sueltos: [str], ahora_ms: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if sueltos.is_empty() { return }
+    for t in sql"SELECT p.tuit AS tuit, v.marcador AS marcador FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE v.marcador <> 0 AND (p.datos LIKE '%video.twimg.com%' OR p.hilo LIKE '%video.twimg.com%')".query_as<Con_video>()? {
+        let p = publicacion_de(t.tuit)? ?? continue
+        for m in p.videos() { let n = nombre_video(m.url); if sueltos.any({ x => x == n }) && (try std.sys.Fs.stat(std.path.join(carpeta_videos(datos), n))) is .Ok(e) { apuntar_video(t.tuit, n, e.len.to_i64(), ahora_ms)? } }
+    }
+}
+
+@derive(sql.Row)
+priv struct Entre_copias { id: i64, file: str }
+/// Antes iban entre las copias de las páginas, y a la quinta se borraban. Pasan a su carpeta los que quedan.
+pub fn mudar_videos(datos: str, ahora_ms: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let viejos = sql"SELECT id, file FROM page_copies WHERE file GLOB '*-v[0-9]*.mp4'".query_as<Entre_copias>()?
+    if viejos.is_empty() { return }
+    std.sys.Fs.make_dir_all(carpeta_videos(datos)) ?? ()
+    let mudados: Vec<str> = []
+    for v in viejos {
+        let n = v.file[(v.file.find("-v") ?? continue) + 2..v.file.len()].clone()
+        let (de, a) = (std.path.join(carpeta_paginas(datos), v.file), std.path.join(carpeta_videos(datos), n))
+        if (std.sys.Fs.exists(de) ?? false) && (try std.sys.Fs.rename(de, a)) is .Err(_) { continue }
+        library.drop_copy(v.id)?
+        mudados.push(n)
+    }
+    reconocer_videos(datos, mudados, ahora_ms)?
+}

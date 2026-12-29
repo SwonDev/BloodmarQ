@@ -17,7 +17,7 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 # Lo que no debe pasar de aquí, en (CPU %, GPU %, despertares/s, MB). Con margen sobre lo medido en un M5 Max: avisa de un retroceso, no del ruido.
 TOPES = {
     'abrir': (30, 12, 220, 280), 'bajando': (48, 32, 260, 640), 'buscando': (42, 16, 300, 470), 'leyendo': (18, 10, 220, 540),
-    'reposo': (2, .3, 25, 230), 'gota': (12, 9, 90, 460), 'tras gota': (3, 2, 45, 430), 'detras': (1, .3, 25, 230), 'tapada': (1, .3, 28, 230), 'oculta': (1, .3, 28, 230), 'barra': (1, .3, 6, 80),
+    'reposo': (2, .3, 25, 230), 'x': (2, .3, 25, 270), 'gota': (12, 9, 90, 460), 'tras gota': (3, 2, 45, 430), 'detras': (1, .3, 25, 230), 'tapada': (1, .3, 28, 230), 'oculta': (1, .3, 28, 230), 'barra': (1, .3, 6, 80),
 }
 # Fuera de Documentos: una app suelta no puede leer ahí sin que macOS pregunte a la persona, y el motor se quedaría esperando.
 PIEZAS = os.environ.get('BLOODMARQ_PIEZAS') or os.path.join(tempfile.gettempdir(), 'bq-consumo-piezas')
@@ -105,7 +105,7 @@ class App:
         # Una carpeta de modelos que no es la de la biblioteca: así un ensayo usa los que haya, pero no descarga ninguno.
         e |= {'HOME': s.dir + '/casa', 'BLOODMARQ_DATOS': s.dir + '/d', 'BLOODMARQ_PIEZAS': PIEZAS, 'MODELOS_LOCALES': os.environ.get('CONSUMO_MODELOS', s.dir + '/modelos')} | dict(entorno)
         if guion: e['BLOODMARQ_ENSAYO'] = guion
-        s.salida = s.dir + '/salida'; s.nace = time.time(); s.pid = poner([programa or m.programa], e, s.salida); s.ayuda = None; ABIERTAS.append(s)
+        s.salida = s.dir + '/salida'; s.nace = time.time(); s.pid = poner(m.jaula + [programa or m.programa], e, s.salida); s.ayuda = None; ABIERTAS.append(s)
     def pone(s, m, como):
         """Deja la ventana delante, detrás, tapada u oculta."""
         if s.ayuda: s.ayuda.kill(); s.ayuda.wait(); s.ayuda = None
@@ -176,9 +176,15 @@ def reposos(m, a):
             time.sleep(1.2); g = a.mide(3); g['delante'] = delante(m, a); m.apunta('gota', g); time.sleep(12); m.apunta('tras gota', a.mide(m.segundos))
     a.cierra()
 
-def fondo(m):
-    a = App(m, al_dia=False); a.pone(m, 'delante'); time.sleep(max(0, 14 - (time.time() - a.nace)))
-    m.apunta('fondo', a.mide(max(12, m.segundos))); a.cierra()
+def en_x(m):
+    """La sección de X, quieta y a la vista: tiene que costar lo mismo que la biblioteca."""
+    a = App(m, 'x|reposo'); a.pone(m, 'delante'); time.sleep(max(4, 24 - (time.time() - a.nace)))
+    r = a.mide(m.segundos); r['delante'] = delante(m, a); m.apunta('x', r); a.cierra()
+
+def fondo(m, nombre='fondo', guion=None):
+    """Con lo pendiente por hacer: cada cosa que llega vuelve a leer lo que se está viendo."""
+    a = App(m, guion, al_dia=False); a.pone(m, 'delante'); time.sleep(max(0, 14 - (time.time() - a.nace)))
+    m.apunta(nombre, a.mide(max(12, m.segundos))); a.cierra()
 
 def barra(m):
     if not m.barra: return
@@ -190,13 +196,14 @@ def tabla(r, contra=None):
         print(f'{n:<10}{x["cpu"]:>8.2f}{x["minstr"]:>10.1f}{x["desp"]:>8.1f}{x["gpu"]:>8.2f}{x["mw"]:>7.0f}{x["mb"]:>7.0f}   ' + ', '.join(f'{k} {v}' for k, v in list(x['quien'].items())[:5]) + ('' if x.get('delante', True) else '   (perdió el foco)'))
         if contra and n in contra: y = contra[n]; print(f'{"  antes":<10}{y["cpu"]:>8.2f}{y["minstr"]:>10.1f}{y["desp"]:>8.1f}{y["gpu"]:>8.2f}{y["mw"]:>7.0f}{y["mb"]:>7.0f}')
 
-ESTADOS = ['abrir', 'bajando', 'buscando', 'leyendo', 'reposo', 'gota', 'tras gota', 'detras', 'tapada', 'oculta', 'fondo', 'barra']
+ESTADOS = ['abrir', 'bajando', 'buscando', 'leyendo', 'reposo', 'gota', 'tras gota', 'detras', 'tapada', 'oculta', 'x', 'fondo', 'fondo x', 'barra']
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('programa'); p.add_argument('--datos', required=True, help='una biblioteca de prueba; se trabaja con una copia'); p.add_argument('--estados', default=','.join(ESTADOS))
     p.add_argument('--segundos', type=float, default=8); p.add_argument('--json'); p.add_argument('--contra'); p.add_argument('--barra')
-    m = p.parse_args(); m.estados = m.estados.split(','); m.programa = os.path.abspath(m.programa)
+    p.add_argument('--sin-red', action='store_true', help='que la app no pueda salir a internet')
+    m = p.parse_args(); m.estados = m.estados.split(','); m.jaula = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'] if m.sin_red else []; m.programa = os.path.abspath(m.programa)
     if m.programa.endswith('.app'):
         m.barra = m.barra or os.path.join(m.programa, 'Contents/Library/LoginItems/BloodmarQ Barra.app/Contents/MacOS/BloodmarQ Barra'); m.programa += '/Contents/MacOS/BloodmarQ'
     m.ventana = os.path.join(tempfile.gettempdir(), 'bq-consumo-ventana'); f = os.path.join(AQUI, 'ventana.swift')
@@ -218,7 +225,9 @@ def main():
                      'leyendo': f'espera 1500|leer {ids[0]}|espera 900000'}.items():
             if e in m.estados: usando(m, g, e)
         if a: reposos(m, a)
+        if 'x' in m.estados: en_x(m)
         if 'fondo' in m.estados: fondo(m)
+        if 'fondo x' in m.estados: fondo(m, 'fondo x', 'x|reposo')
         if b: b.result()
     shutil.rmtree(os.path.dirname(m.al_dia), ignore_errors=True); r = {e: r[e] for e in ESTADOS if e in r}
     antes = json.load(open(m.contra)) if m.contra else {}

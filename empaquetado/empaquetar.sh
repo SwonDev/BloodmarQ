@@ -25,9 +25,12 @@ codesign --sign - --force "$A/Contents/Helpers/bloodmarq-mcp"
 sh empaquetado/arnes.sh
 cp .tools/motor/pi-blood "$A/Contents/Helpers/pi-blood"
 codesign --sign - --force "$A/Contents/Helpers/pi-blood"
-# El que escucha los vídeos y pódcast. Se compila con las herramientas de Xcode; en macOS 15 funciona, pero solo para leer transcripciones.
-swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/habla/main.swift -o "$A/Contents/Helpers/bloodmarq-habla"
-codesign --sign - --force "$A/Contents/Helpers/bloodmarq-habla"
+# El que escucha los vídeos y pódcast. El reconocimiento de voz de macOS solo existe para Swift: esa pieza va a su lado, se compila con las herramientas
+# de Xcode y se carga al escuchar. En macOS 15 funciona, pero solo para leer transcripciones.
+.tools/blood/bin/blood build bloodmarq.habla.main -o "$A/Contents/Helpers/bloodmarq-habla"
+swiftc -O -swift-version 5 -parse-as-library -emit-library -module-name Oido -target arm64-apple-macosx15.0 -Xlinker -install_name -Xlinker @rpath/libbloodmarq-oido.dylib herramientas/oido/main.swift -o "$A/Contents/Helpers/libbloodmarq-oido.dylib"
+strip -x "$A/Contents/Helpers/libbloodmarq-oido.dylib"
+for f in libbloodmarq-oido.dylib bloodmarq-habla; do codesign --sign - --force "$A/Contents/Helpers/$f"; done
 # El que habla con los demás Mac de la persona por la red local.
 # Lleva dentro su versión, firmada con él: la clave de este Mac no se le pasa a una más antigua.
 V=$(mktemp); printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>es.bloodmarq.enlace</string><key>CFBundleVersion</key><string>%s</string></dict></plist>' "$(plutil -extract CFBundleShortVersionString raw empaquetado/Info.plist)" > "$V"
@@ -36,10 +39,10 @@ swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/enlace/ma
 codesign --sign "$F" --options runtime --identifier es.bloodmarq.enlace --force "$A/Contents/Helpers/bloodmarq-enlace"
 # «Compartir › BloodmarQ». Una extensión va siempre en su caja; con la firma local macOS la admite, y la app la enciende si la persona quiere.
 E="$A/Contents/PlugIns/Compartir.appex"; mkdir -p "$E/Contents/MacOS"
-swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name Compartir -target arm64-apple-macosx15.0 herramientas/compartir/main.swift -Xlinker -e -Xlinker _NSExtensionMain -o "$E/Contents/MacOS/Compartir"
-cp herramientas/compartir/Info.plist "$E/Contents/"
+.tools/blood/bin/blood build bloodmarq.compartir.main -o "$E/Contents/MacOS/Compartir"
+cp apps/bloodmarq-compartir/Info.plist "$E/Contents/"
 for k in CFBundleShortVersionString CFBundleVersion; do plutil -replace $k -string "$(plutil -extract $k raw empaquetado/Info.plist)" "$E/Contents/Info.plist"; done
-codesign --sign - --force --entitlements herramientas/compartir/caja.plist "$E"
+codesign --sign - --force --entitlements apps/bloodmarq-compartir/caja.plist "$E"
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"

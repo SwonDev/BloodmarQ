@@ -333,8 +333,37 @@ priv fn decir(mut s: Estado, voz: Voz, dicho: str) needs { sql.Db, std.sys.Clock
     if voz == .Accion && !texto.starts_with("Ha ejecutado") && !s.turnos.is_empty() && s.turnos[s.turnos.len() - 1].texto == texto { return }
     let t = Turno { voz, texto: texto.clone() }
     // La conversación sigue en pantalla aunque no se haya podido guardar.
-    guardar_turno(t, s.charla, ahora()) ?? ()
+    if !s.aparte { guardar_turno(t, s.charla, ahora()) ?? () }
     s.turnos.push(t)
+}
+
+priv const NO_SE_GUARDA: str = "Esto no se guarda: se borra al salir de la pestaña privada"
+
+/// La última pregunta era sobre la privada: se quita de lo guardado y se repite en la conversación que no se guarda. Devuelve cuál era.
+pub fn llevar_aparte(mut s: Estado) -> str needs { sql.Db, std.sys.Clock } {
+    let k = s.turnos.len()
+    while k > 0 && s.turnos[k - 1].voz != .Persona { k -= 1 }
+    if k == 0 { return "" }
+    let t = s.turnos[k - 1].texto.clone()
+    s.turnos.truncate(k - 1)
+    let _ = sql"DELETE FROM turnos WHERE conversacion = ${s.charla} AND id >= (SELECT max(id) FROM turnos WHERE conversacion = ${s.charla} AND voz = 'persona')".exec() ?? 0
+    let _ = sql"DELETE FROM conversaciones WHERE id = ${s.charla} AND NOT EXISTS (SELECT 1 FROM turnos WHERE conversacion = ${s.charla})".exec() ?? 0
+    // Tampoco se aprende de ello.
+    let _ = sql"DELETE FROM por_recordar WHERE id = (SELECT max(id) FROM por_recordar) AND texto = ${lo_suyo(t)}".exec() ?? 0
+    entrar_aparte(mut s, true)
+    decir(mut s, .Accion, NO_SE_GUARDA)
+    decir(mut s, .Persona, t)
+    t
+}
+
+/// Entra o sale de la conversación que no se guarda.
+pub fn entrar_aparte(mut s: Estado, si: bool) {
+    if s.aparte == si { return }
+    s.aparte = si
+    if si { s.antes_de_aparte = s.turnos.len() } else { s.turnos.truncate(std.num.min<u64>(s.antes_de_aparte, s.turnos.len())) }
+    s.hablando = ""
+    s.cortada = ""
+    s.propuestas = []
 }
 
 priv fn encargar(mut s: Estado, trabajos: std.sync.Channel<Trabajo>, move t: Trabajo) {
@@ -396,7 +425,7 @@ priv fn guardar_direcciones(mut s: Estado, texto: str, trabajos: std.sync.Channe
 }
 
 /// Lo que ha escrito ella, y no una propuesta ni una rutina, se aparta por si dice algo que recordar. Con una pestaña privada delante, no.
-priv fn Estado.apartar(s: Estado, texto: str) needs { sql.Db, std.sys.Clock } { if !(s.web.viendo && s.web.privada()) { apartar_dicho(texto, ahora()) ?? () } }
+priv fn Estado.apartar(s: Estado, texto: str) needs { sql.Db, std.sys.Clock } { if !s.aparte && !(s.web.viendo && s.web.privada()) { apartar_dicho(texto, ahora()) ?? () } }
 
 /// Abre algo guardado. Lo que abra el asistente mientras trabaja no dice nada de ella.
 priv fn Estado.ha_abierto(s: Estado, ids: [i64]) needs { sql.Db, std.sys.Clock } { if s.pensando { library.mark_opened(ids, ahora()) ?? () } else { abierto(ids, ahora()) ?? () } }
@@ -411,16 +440,58 @@ priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) n
     s.charla_subida = 0.0
     if !s.hablando.is_empty() { s.cortada = apartar_propuestas(s.hablando).0; decir(mut s, .Asistente, std.mem.take(mut s.hablando)) }
     // Lo que se dice mientras trabaja es del mismo encargo.
-    if !s.pensando { ajustar("encargo", "${ahora()}") ?? () }
+    if !s.pensando {
+        ajustar("encargo", "${ahora()}") ?? ()
+        // Todo lo que el asistente cambie por este encargo se deshará de una vez, también lo que se le añada mientras trabaja.
+        ajustar("tanda", "${ahora()}") ?? ()
+        s.encargo += 1
+        ajustar("en_curso", "${s.encargo}") ?? ()
+        // Con el navegador en su ventana se ven las dos cosas: lo que se pregunta es de la biblioteca mientras no se diga otra cosa (`pasar_aparte`).
+        let aqui = s.web.privada() && (s.web.viendo || (s.aparte && s.iman.en_ventana()))
+        if aqui && !s.aparte { entrar_aparte(mut s, true); decir(mut s, .Accion, NO_SE_GUARDA) } else if !aqui { entrar_aparte(mut s, false) }
+    }
     decir(mut s, .Persona, t)
-    // Todo lo que el asistente cambie por este encargo se deshará de una vez.
-    ajustar("tanda", "${ahora()}") ?? ()
-    tocar_conversacion(s.charla, recortar(t, 80), ahora()) ?? ()
+    if !s.aparte { tocar_conversacion(s.charla, recortar(t, 80), ahora()) ?? () }
     s.ultimo_uso = ahora()
     if !s.pensando { s.espera_ms = ahora() }
     s.pensando = true
     s.propuestas = []
-    let _ = ordenes.try_send(.Decir { texto: t.clone(), contexto: en_pantalla(s) })
+    // Lo que se le enseña de las pestañas ya puede nombrarlo.
+    if (s.web.viendo || s.iman.en_ventana()) && !s.equis.viendo { let van: Vec<i64> = [p.id for p in s.web.pestanas if s.aparte || !p.privada]; van.truncate(EN_PANTALLA); s.web.ensenadas = van }
+    let _ = ordenes.try_send(.Decir { texto: t.clone(), contexto: en_pantalla(s), aparte: s.aparte, encargo: s.encargo })
+}
+
+/// Para ya para quien mira, aunque quien trabaja tarde un momento en soltar lo que tenga entre manos. Lo que llevaba dicho se queda.
+priv fn parar_encargo(mut s: Estado, ordenes: std.sync.Channel<Orden>) needs { sql.Db, std.sys.Clock } {
+    if s.pensando || s.pendiente is .Some(_) {
+        if !s.hablando.trim().is_empty() { decir(mut s, .Asistente, std.mem.take(mut s.hablando)) }
+        dejar_encargo(mut s)
+    }
+    let _ = ordenes.try_send(.Parar)
+}
+
+/// El encargo en marcha ya no interesa: se deja dicho para quien esté trabajando en él, y lo que aún llegue de él no se atiende.
+priv fn dejar_encargo(mut s: Estado) needs { sql.Db } {
+    ajustar("parado", "${s.encargo}") ?? ()
+    s.encargo += 1
+    s.hablando = ""
+    s.cortada = ""
+    s.pensando = false
+    s.pendiente = .None
+    s.permiso = ""
+    s.propuestas = []
+}
+
+priv const EN_PANTALLA: u64 = 12
+/// Las pestañas que tiene delante, con su número. Muchas no caben: para eso está su herramienta.
+priv fn en_la_fila(s: Estado) -> str {
+    let hay: Vec<Pestana> = [p.clone() for p in s.web.pestanas if s.aparte || !p.privada]
+    let ls: Vec<str> = ["${p.id}. ${una_linea(nombre_pestana(p, .Es), 70)}${if p.id == s.web.activa { " (la que se ve)" } else { "" }}" for p in hay[0..std.num.min<u64>(hay.len(), EN_PANTALLA)]]
+    let ultima = if s.web.cerradas.is_empty() { "" } else { "\nLa última pestaña cerrada: «${una_linea(s.web.cerradas[s.web.cerradas.len() - 1].titulo, 70)}»" }
+    let bajan: Vec<str> = ["${d.n}. ${d.nombre}${if d.parte < 0.0 { "" } else { ", ${(d.parte * 100.0).to_i64()} %" }}" for d in s.web.descargas if d.fin == .Va && (s.aparte || !d.privada)]
+    if !bajan.is_empty() { ultima.push("\nSe está descargando, y se para con pestanas: ${std.text.join(bajan, "; ")}") }
+    if hay.len() < 2 && ultima.is_empty() { return "" }
+    "\nSus pestañas abiertas (${hay.len()}), que no son enlaces guardados y se manejan con la herramienta pestanas: ${std.text.join(ls, "; ")}${if hay.len() > EN_PANTALLA { "; y ${hay.len() - EN_PANTALLA} más" } else { "" }}$ultima"
 }
 
 /// Lo que la persona tiene delante, en pocas líneas, para que el asistente entienda «este» y «estos». Y cómo se llaman sus colecciones: sin saberlo, un modelo pequeño
@@ -437,10 +508,11 @@ pub fn colecciones_dichas(cs: [library.Collection]) -> str {
 }
 
 priv fn lo_de_delante(s: Estado) -> str {
-    let web = if s.web.privada() { "Una pestaña privada del navegador: no se ve desde aquí" } else { "Navegador de la app: ${recortar(s.web.titulo, 120)} — ${recortar(s.web.url, 200)}" }
+    let web = if s.web.privada() && !s.aparte { "Una pestaña privada del navegador: no se ve desde aquí. Si lo que pregunta es sobre ella, pestanas con accion leer_privada" } else { "Navegador de la app: ${recortar(s.web.titulo, 120)} — ${recortar(s.web.url, 200)}${en_la_fila(s)}" }
     if s.web.viendo { return web }
-    // En su ventana se ve a la vez que lo demás.
-    let al_lado = if s.iman.en_ventana() { "\nAl lado. $web" } else { "" }
+    // En su ventana se ve a la vez que lo demás, y va delante lo que se está usando: «esta» es de ahí.
+    let usa_web = s.iman.en_ventana() && s.iman.delante
+    let al_lado = if s.iman.en_ventana() && !usa_web { "\nAl lado. $web" } else { "" }
     if s.equis.viendo { return "Sección de X (donde: «x»). ${s.equis.dicho(0)}$al_lado" }
     let l: Vec<str> = ["Ámbito: ${s.titulo_alcance()} (${s.total} enlaces)"]
     if !s.consulta.is_empty() { l.push("Búsqueda: ${recortar(s.consulta, 120)}") }
@@ -450,7 +522,7 @@ priv fn lo_de_delante(s: Estado) -> str {
         let primeros: Vec<str> = ["$x" for x in enlaces_de(s.marcados.slice(0, std.num.min<u64>(200, s.marcados.len())))]
         l.push("Enlaces marcados (${enlaces_de(s.marcados).len()}): ids ${std.text.join(primeros, ", ")}")
     }
-    "${std.text.join(l, "\n")}$al_lado"
+    if usa_web { "$web\nAl lado, la biblioteca. ${std.text.join(l, "\n")}" } else { "${std.text.join(l, "\n")}$al_lado" }
 }
 
 /// Lo que hay en el disco de lo que se tiene abierto: sus copias, sus capítulos y lo que pesa.
@@ -642,14 +714,12 @@ priv fn quitar_subrayado(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs {
 
 /// Pasa a otra conversación. La sesión de cada una la apunta quien habla con el arnés.
 priv fn cambiar_charla(mut s: Estado, id: i64, ordenes: std.sync.Channel<Orden>) needs { sql.Db } {
+    entrar_aparte(mut s, false)
+    dejar_encargo(mut s)
     let sesion = ""
     for c in conversaciones() ?? [] { if c.id == id { sesion = c.sesion.clone() } }
     s.charla = id
     s.turnos = turnos_recientes(id, 80) ?? []
-    s.hablando = ""
-    s.propuestas = []
-    s.pensando = false
-    s.pendiente = .None
     s.viendo_charlas = false
     s.viendo_modelos = false
     s.charla_subida = 0.0
@@ -667,7 +737,7 @@ fn completar(mut s: Estado, entero: str) -> bool needs { sql.Db } {
     for k in 0..std.num.min<u64>(n, 4) {
         let i = n - 1 - k
         if s.turnos[i].voz != .Asistente || s.turnos[i].texto.trim() != cortada { continue }
-        completar_turno(s.charla, s.turnos[i].texto, entero) ?? ()
+        if !s.aparte { completar_turno(s.charla, s.turnos[i].texto, entero) ?? () }
         s.turnos[i].texto = entero.clone()
         return true
     }
@@ -787,6 +857,13 @@ pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos
     apuntar_y_atender(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
     if !fijo { let foco = s.foco_vivo; seguir_capas(mut s, capas, foco, fila, teclas, ui.WindowHost.now_ns()) }
     if std.mem.take(mut s.linea_movida) && s.linea_nota >= 0 { cmds.focus(id_linea(s.linea_nota.to_u64())) }
+    if std.mem.take(mut s.pasar_aparte) {
+        let t = llevar_aparte(mut s)
+        if !t.is_empty() { s.pensando = true; let _ = ordenes.try_send(.Decir { texto: t, contexto: en_pantalla(s), aparte: true, encargo: s.encargo }) }
+    }
+    // Fuera de la privada no queda nada de lo hablado en ella, tampoco en la memoria del modelo.
+    if s.aparte && !s.pensando && !s.web.privada() { entrar_aparte(mut s, false); s.renovar_charla = true }
+    if s.renovar_charla && !s.pensando { s.renovar_charla = false; let _ = ordenes.try_send(.Cambiar(ajuste("sesion") ?? "", s.charla)) }
     // «Ir al principio» solo sirve mientras se lee.
     if leia != 0 && s.leyendo != leia && s.aviso is .Some(a) && a.hacer is .Some((_, .AlPrincipio)) { s.aviso = .None }
     if !asiento.igual(s.asiento_nav()) { enfocar_nav(mut s) }
@@ -815,6 +892,7 @@ priv fn cuadrar(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } { if s
 priv fn apuntar_y_atender(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
     // Hacer algo quita el rótulo; el latido y lo que llega solo, no.
     if s.rotulo is .Some(_) && !(msg is .Rotular(_, _, _) | .QuitarRotulo(_) | .VerRotulo(_) | .Latido | .Sondeo | .Nada | .Portapapeles | .DeGota(.Caen) | .DeGota(.Mirar)) { quitar_rotulo(mut s, 0) }
+    if msg is .DelAsistente(ms, tanda) { let mios: Vec<Msg> = [m.clone() for m in ms]; s.tanda = tanda; for m in move mios { apuntar_y_atender(mut s, move m, mut cmds, trabajos, ordenes, resultados) }; s.tanda = 0; return }
     if en_lote(s, msg) is .Some((ids, x)) { encargar_lote(mut s, ids, x, trabajos); return }
     let .Some(x) = cambio_previsto(s, msg) else { atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados); return }
     let foto = match x.que { .Datos => try library.photo(x.ids), .Orden => try library.photo_order(x.ids), .Pliegues => try library.photo_folds(), .Repetidos => try library.photo_repeats(x.ids) }
@@ -823,7 +901,7 @@ priv fn apuntar_y_atender(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, 
     if foto is .Ok(f) {
         // De los repetidos puede quedarse alguno: el historial cuenta los que se han ido.
         let titulo = if x.que == .Repetidos { titulo_lote(.Tirar, n_enlaces(x.ids.len() - (library.keepers_of(x.ids) ?? Map.new()).len())) } else { x.titulo }
-        if library.record(titulo, f, 0, x.seguido, ahora()) ?? false {
+        if library.record(titulo, f, s.tanda, x.seguido, ahora()) ?? false {
             if s.siguiente_aviso > primero { ofrecer_vuelta(mut s, .Deshacer) }
             // Mientras el asistente trabaja, el cambio puede ser suyo.
             if x.seguido.is_empty() && !s.pensando { for id in aprender_del_cambio(ahora()) ?? [] { contar_regla(mut s, id, mut cmds) } }
@@ -1001,7 +1079,7 @@ priv fn Estado.a_la_vista(s: Estado) -> A_la_vista {
 
 priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
     match move msg {
-        .Latido | .Nada => {}
+        .Latido | .Nada | .DelAsistente(_, _) => {}
         .DeGota(que) => atender_gota(mut s, move que, trabajos, mut cmds)
         .Ventana(i) => {
             // Pasar de la ventana del navegador a esta no es volver a la app.
@@ -1097,8 +1175,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             ajustar("idioma", c) ?? ()
             s.idioma = idioma_actual()
             ajustar("idioma_en_uso", s.idioma) ?? ()
-            // La conversación con el modelo lleva dentro el idioma: se renueva con la próxima pregunta.
-            let _ = ordenes.try_send(.Cambiar(ajuste("sesion") ?? "", s.charla))
+            // La conversación con el modelo lleva dentro el idioma: se renueva con la próxima pregunta. Si lo está cambiando él, cuando acabe de hablar.
+            if s.pensando { s.renovar_charla = true } else { let _ = ordenes.try_send(.Cambiar(ajuste("sesion") ?? "", s.charla)) }
             recargar(mut s)
             // Lo que se ofrece para volver lleva el título en el idioma de antes: se pide otra vez.
             s.vuelve_dia = 0
@@ -1138,7 +1216,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             s.viendo_modelos = false
             s.espera_ms = ahora()
             s.pensando = true
-            let _ = ordenes.try_send(.Decir { texto: x, contexto: en_pantalla(s) })
+            ajustar("en_curso", "${s.encargo}") ?? ()
+            let _ = ordenes.try_send(.Decir { texto: x, contexto: en_pantalla(s), aparte: s.aparte, encargo: s.encargo })
         }
         .Ir(a) => {
             // Pulsar la sección en la que ya se está lleva arriba.
@@ -1245,7 +1324,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Escribir(t) => { if !t.is_empty() && !t.starts_with("http") { if s.motor_propio { pedir_modelo() }; if s.barra.is_empty() { let _ = ordenes.try_send(.Calentar) } }; s.barra = move t; s.ultimo_uso = ahora() }
         .Sugerir(t) => preguntar(mut s, t, ordenes)
         // Parar mientras pregunta también retira la pregunta: contestarla después ya no serviría de nada.
-        .Parar => { if std.mem.take(mut s.pendiente) is .Some(_) { s.permiso = "" }; let _ = ordenes.try_send(.Parar) }
+        .Parar => parar_encargo(mut s, ordenes)
         .NuevaCharla => if !s.turnos.is_empty() { cambiar_charla(mut s, conversacion_nueva() ?? s.charla + 1, ordenes) } else { s.viendo_charlas = false }
         .AbrirCharla(id) => if id != s.charla { cambiar_charla(mut s, id, ordenes) } else { s.viendo_charlas = false }
         .BorrarCharla(id) => {
@@ -2347,7 +2426,11 @@ pub fn hilo_que_pedir(e: Equis, p: Option<Publicacion>, id: i64) -> Option<str> 
 }
 
 priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if r is .DelEncargo(n) { s.oye = n; return }
+    if s.oye != s.encargo && (r is .Trozo(_) | .Razona | .Dicho(_) | .Acabado | .Hecho(_) | .Respuesta(_) | .Propuestas(_) | .Permiso(_) | .SinPermiso | .PreguntaWeb { .. } | .Fallo(_)) { return }
     match r {
+        .DelEncargo(_) => {}
+        .SinPermiso => { s.pendiente = .None; s.permiso = "" }
         .Biblioteca | .Visitado(_) => s.novedades = true
         .Equipaje(e) => { s.equipaje = .Some(e.clone()); s.importacion = .Some(exchange.Summary { items: [], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }); s.aviso = .None; cmds.focus(id_confirmar()) }
         .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
@@ -2394,11 +2477,13 @@ priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql
             relistar(mut s)
         }
         .Permiso(c) => { s.pensando = false; s.permiso = pedir_permiso(c); s.pendiente = .Some(c.clone()); s.lateral = .Agente }
-        .Fallo(t) => { s.pensando = false; s.pendiente = .None; decir(mut s, .Fallo, t) }
+        // Lo que llegó a decir se queda en su sitio: si no, se pegaría a la respuesta siguiente.
+        .Fallo(t) => { s.pensando = false; s.pendiente = .None; if !s.hablando.trim().is_empty() { decir(mut s, .Asistente, std.mem.take(mut s.hablando)) }; s.hablando = ""; decir(mut s, .Fallo, t) }
         .Encargado => s.trabajos += 1
         .Web(o) => s.ordenes_web.push(o.clone())
         .PreguntaWeb { llamada, texto } => { s.pensando = false; s.permiso = texto.clone(); s.pendiente = .Some(llamada.clone()); s.lateral = .Agente }
-        .Haz(ms) => for m in ms { cmds.send(m.clone()) }
+        // Lo que hace en la ventana se deshace con lo demás de su encargo.
+        .Haz(ms) => for m in ms { if cambio_previsto(s, m) is .Some(_) { cmds.send(.DelAsistente([m.clone()], encargo_actual())) } else { cmds.send(m.clone()) } }
         .Motivos { consulta, de, frases } => if de != 0 { if de == s.elegido { s.motivos_ficha = frases.clone() } } else if consulta == s.consulta {
             for b in s.filas { if frases.lookup(b.id) is .Some(x) { s.motivos.insert(b.id, motivo_escogido(b, x, consulta)) } }
         }

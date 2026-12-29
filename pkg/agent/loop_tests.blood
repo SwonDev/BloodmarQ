@@ -3,10 +3,12 @@ namespace agent
 priv struct FakeState {
     calls: Vec<ToolCall>,
     replies: Vec<str>,
+    stop_after: u64 = 99,
 }
 
 priv layer FakeToolbox(state: std.sync.Shared<std.sync.Mutex<FakeState>>): Toolbox needs { http.ClientStubCtrl } {
     fn needs_approval(call: ToolCall, _history: [Message]) -> bool { call.arguments_json.contains("vigilar") }
+    fn stopped() -> bool { state.with_mutex { st => st.calls.len() >= st.stop_after } }
     fn run(call: ToolCall) -> str {
         state.with_mutex { mut st =>
             st.calls.push(call.clone())
@@ -215,4 +217,37 @@ test "una herramienta corriente puede exigir permiso según lo que se le pida, y
         close_pending(mut history)
         assert history[history.len() - 1].role == .Tool
     }
+}
+
+priv fn cut_body(dice: str) -> str { "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":${std.json.encode<str>(dice)}}}]}" }
+
+test "una respuesta cortada por larga se sigue, y si no acaba se dice que está cortada" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, cut_body("Primero, "))
+        let history: Vec<Message> = [Message { role: .User, content: "Cuéntamelo" }]
+        assert turn(loop_cfg(), mut history, [])? == .Cut("Primero, Primero, Primero, ")
+        // Cortada mientras aún pensaba no es una respuesta vacía.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, cut_body("<think>a ver"))
+        let otra: Vec<Message> = [Message { role: .User, content: "Hola" }]
+        assert turn(loop_cfg(), mut otra, [])? == .Cut("")
+    }
+}
+
+test "parado a mitad no usa más herramientas ni contesta" {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], replies: [done_body(), done_body(), done_body()], stop_after: 1 })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeToolbox(state) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"segura","arguments":{}}},{"id":"b","type":"function","function":{"name":"despues","arguments":{}}}]}}]}"#)
+        let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+        assert turn(loop_cfg(), mut history, loop_tools())? == .Stopped
+        assert state.with_mutex { st => st.calls.len() } == 1
+    }
+}
+
+test "cerrar lo que esperaba permiso avisa de que había algo" {
+    let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }, Message { role: .Assistant, content: "", calls: [ToolCall { id: "r", name: "peligrosa", arguments_json: "{}" }] }]
+    assert close_pending(mut history) && !close_pending(mut history) && history.len() == 3
 }

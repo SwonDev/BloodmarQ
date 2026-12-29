@@ -182,6 +182,9 @@ pub struct Navegador {
     pub prisa_sueno: bool = false
     /// Lo que ha ido diciendo WebKit, para los ensayos.
     pub diario: Vec<str> = []
+    /// Lo que ha pedido el asistente sobre las pestañas y está ocurriendo, y las que se le han enseñado: solo puede nombrar esas.
+    pub mando: Option<Mando_web> = .None
+    pub ensenadas: Vec<i64> = []
     /// El asistente la está manejando ahora.
     pub con_manos: i64 = 0
     /// El enlace que se completará con lo que enseñe la página; 0 si ninguno. `de` es su dirección, `antes` la que había abierta y `quieta` desde
@@ -244,7 +247,7 @@ pub fn Estado.web_atenta(s: Estado) -> bool {
     let w = s.web
     s.ensayando || s.pensando || w.cargando || w.pide_foco || !w.pides.is_empty() || !s.ordenes_web.is_empty() || w.espera_datos || w.pide_datos is .Some(_) || w.cierre is .Some(_) || w.lista.esperan > 0
         || w.completa != 0 || w.completa_privada != 0 || w.hallar_al_llegar != 0 || w.tor is .Bajando(_) | .Arrancando(_) || s.claves.viendo || s.claves.pidiendo || s.claves.hasta != 0 || s.claves.copiada_hasta != 0 || !s.claves.mira.is_empty() || s.claves.candidata is .Some(_)
-        || w.descargas.any({ d => d.fin == .Va }) || w.pestanas.any({ p => p.cargando || p.espera || p.por_mirar != 0 || !p.preguntas.is_empty() })
+        || w.mando is .Some(_) || w.descargas.any({ d => d.fin == .Va }) || w.pestanas.any({ p => p.cargando || p.espera || p.por_mirar != 0 || !p.preguntas.is_empty() })
 }
 /// Si la página se ve en alguna parte.
 pub fn Navegador.se_ve(w: Navegador) -> bool { if w.suya { w.ventana.numero != 0 } else { w.viendo } }
@@ -257,6 +260,9 @@ pub enum OrdenWeb {
     Escribir { x: bool, n: i64, texto: str, enviar: bool, permitido: bool }
     Bajar { x: bool, veces: i64 }
     Atras { x: bool }
+    Avanzar { x: bool }
+    Recargar { x: bool }
+    Pestanas(Que_pestanas)
 }
 
 /// Una orden del asistente que espera respuesta.
@@ -699,7 +705,7 @@ pub fn mover_navegador(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel
                 let c = m.find_from("\n", 7) ?? continue
                 if nueva.privada { if s.web.completa_privada != 0 { let _ = completar_sin_ir(s.web.completa_privada, m[7..c].clone(), m[c + 1..m.len()].clone(), t) ?? (); s.web.completa_privada = 0; sale.push(.Revisar) } }
                 else if suya && s.web.completa != 0 { let _ = trabajos.try_send(.Completar { id: s.web.completa, url: m[7..c].clone(), fuente: m[c + 1..m.len()].clone() }); s.trabajos += 1 }
-            } else if suya && !nueva.privada { atender_manos(m, mut g, false, mandos) }
+            } else if suya && (!nueva.privada || s.aparte) { atender_manos(m, mut g, false, mandos) }
         }
         if nueva.url != s.web.pestanas[k].url { g.vivas[i].puede = false }
         if s.web.donde(v.id) is .Some(k2) { s.web.pestanas[k2] = nueva.clone() }
@@ -715,7 +721,8 @@ pub fn mover_navegador(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel
     for id in cerrar { soltar_viva(mut g, id) }
     if g.vista is .Some(w) { mover_x_paseo(mut g, mut s, w, t, mut sale) }
     reflejar(mut s, t)
-    g.nav = if s.web.privada() { .None } else if g.viva(s.web.activa) is .Some(i) { g.vivas[i].web } else { .None }
+    // De una privada el asistente solo tiene las manos mientras se le habla desde ella.
+    g.nav = if s.web.privada() && !s.aparte { .None } else if g.viva(s.web.activa) is .Some(i) { g.vivas[i].web } else { .None }
     // Se le pide lo que enseña cuando lleva un momento quieta, y otra vez cada poco: la persona puede estar pasando una puerta.
     if g.nav is .Some(w) { if ve && !tapada && t - s.web.quieta > 1500 && sirve_para_completar(s.web) && (s.web.actual() ?? Pestana {}).fallo == .Ninguno { s.web.quieta = t + 1500; w.manos("fuente()") } }
     mover_descargas(mut s, t, mut sale)
@@ -1207,22 +1214,32 @@ pub fn atender_manos(m: str, mut g: Paginas, x: bool, mandos: std.sync.Channel<s
     if g.espera is .Some(e) { if e.x == x { g.espera = .None; let _ = mandos.try_send(m[6..m.len()].clone()) } }
 }
 
+/// Por qué no se puede leer lo que hay en una pestaña, si no se puede. Con `mueve`, lo que se pide es salir de ahí o volver a cargarla.
+pub fn sin_pagina(p: Pestana, mueve: bool) -> str {
+    if p.cargando { return "" }
+    if p.url.is_empty() && p.pedida.is_empty() { return "La pestaña que se ve está vacía: no hay ninguna página abierta en ella." }
+    if p.fallo == .Ninguno || mueve { return "" }
+    "Esa página no se ha abierto: ${match p.fallo { .NoContesta => "el sitio no contesta", .SinCifrar => "el sitio no admite una conexión cifrada", .Certificado => "su certificado no es de fiar", .SinRed => "no hay conexión a internet", .NoExiste => "la dirección no existe", _ => "ha fallado" }}. Recargar la pide otra vez."
+}
+
 /// Empieza una orden del asistente. La respuesta llega cuando la página ha terminado de cambiar.
-pub fn empezar_orden(o: OrdenWeb, mut g: Paginas, mut s: Estado, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+pub fn empezar_orden(o: OrdenWeb, mut g: Paginas, mut s: Estado, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
     let t = ahora()
-    let x = match o { .Abrir { x, .. } => x, .Ver { x, .. } => x, .Pulsar { x, .. } => x, .Escribir { x, .. } => x, .Bajar { x, .. } => x, .Atras { x } => x }
+    let x = match o { .Abrir { x, .. } => x, .Ver { x, .. } => x, .Pulsar { x, .. } => x, .Escribir { x, .. } => x, .Bajar { x, .. } => x, .Atras { x } => x, .Avanzar { x } => x, .Recargar { x } => x, .Pestanas(que) => { empezar_pestanas(que, mut s, mandos); return } }
     s.leyendo = 0
     if x || s.iman.sitio == .Dentro || s.iman.dentro_por_ahora { s.equis.viendo = x }
     s.web.viendo = false
     if !x { mostrar_web(mut s, true) }
     s.web.con_manos = t
-    // En una pestaña privada no entra: va a otra de las de siempre, o abre una.
-    if !x && s.web.privada() { ir_a_normal(mut s) }
-    g.espera = .Some(Espera { x, desde: t, mirar: t + (if o is .Abrir { .. } { 2200 } else if o is .Atras { .. } { 1800 } else { 5000 }) })
+    // En una pestaña privada no entra si no se le habla desde ella: va a otra de las de siempre, o abre una.
+    if !x && s.web.privada() && !s.aparte { ir_a_normal(mut s) }
+    g.espera = .Some(Espera { x, desde: t, mirar: t + (if o is .Abrir { .. } { 2200 } else if o is .Atras { .. } | .Avanzar { .. } | .Recargar { .. } { 1800 } else { 5000 }) })
     if o is .Abrir { url, .. } {
         if x { s.equis.orden = .Ir; s.equis.destino = url.clone() } else { s.web.pides.push(.Ir(url.clone())) }
         return
     }
+    // Sin página no hay a quién esperar: se dice ya qué pasa, en vez de agotar el plazo.
+    if !x { let no = sin_pagina(s.web.actual() ?? Pestana {}, o is .Recargar { .. } | .Atras { .. }); if !no.is_empty() { g.espera = .None; let _ = mandos.try_send(fallida(no)); return } }
     let w = (if x { g.vista } else { g.nav }) ?? { g.espera = .Some(Espera { x, desde: t, mirar: t + 4000 }); return }
     // Las dos comparten la sesión de la persona: en X solo se actúa desde su sección, donde se mira si lo ha pedido.
     if !x && (o is .Pulsar { .. } | .Escribir { .. }) && es_de_x(w.estado().url) { g.espera = .None; let _ = mandos.try_send("{\"error\":\"Esta página es de X. Ábrela con donde: x para actuar en ella.\"}"); return }
@@ -1232,6 +1249,9 @@ pub fn empezar_orden(o: OrdenWeb, mut g: Paginas, mut s: Estado, mandos: std.syn
         .Escribir { n, texto, enviar, permitido, .. } => w.manos("escribir($n,${std.json.encode<str>(texto)},$enviar,$permitido)")
         .Bajar { veces, .. } => w.manos("bajar($veces)")
         .Atras { .. } => w.volver()
+        .Avanzar { .. } => w.avanzar()
+        // La que no llegó a cargar se vuelve a pedir, como con su botón.
+        .Recargar { .. } => if x { w.recargar() } else { s.web.pides.push(.Recargar) }
         _ => {}
     }
 }
@@ -1249,12 +1269,14 @@ pub fn insistir(mut g: Paginas, mandos: std.sync.Channel<str>) needs { std.sys.C
 }
 
 /// Desde el hilo del asistente: pide algo y espera a que ocurra en la ventana.
-pub fn pedir_web(o: OrdenWeb, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> str needs { std.sys.Clock } {
+pub fn pedir_web(o: OrdenWeb, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> str needs { std.sys.Clock, sql.Db } {
+    let mio = en_curso()
     while mandos.try_recv() is .Ok(_) {}
     let _ = canal.try_send(.Web(o.clone()))
-    for _ in 0..800u64 {
+    for i in 0..800u64 {
         std.sys.Clock.sleep(std.time.millis(40))
         if mandos.try_recv() is .Ok(r) { return r.clone() }
+        if i % 10 == 9 && han_parado(mio) { return fallida("Parado.") }
     }
     "{\"error\":\"La página no responde.\"}"
 }

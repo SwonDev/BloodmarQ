@@ -69,6 +69,8 @@ pub struct Mis_claves {
     pub elegida: i64 = 0
     pub ensena: bool = false
     pub edita: Option<claves.Entrada> = .None
+    /// Cómo estaba esa ficha al abrirla: en una nueva, solo con la contraseña que propone la app.
+    pub original: claves.Entrada = claves.Entrada {}
     pub hoja: Hoja_claves = .Nada
     pub frase: str = ""
     pub frase2: str = ""
@@ -195,30 +197,53 @@ priv fn cambiar_claves(mut s: Estado, f: |mut claves.Boveda| -> ()) -> bool need
 }
 /// Fuera de la memoria, con todo lo que dependía de ellas.
 pub fn olvidar_claves(mut s: Estado) needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
-    rescatar_edicion(mut s)
+    // Si no cabe, se queda aquí hasta que se vuelvan a abrir: no se ve sin permiso.
+    let _ = apartar_edicion(mut s)
     soltar_sin_permiso(mut s)
     s.claves.hasta = 0
     s.claves.ensena = false
-    s.claves.edita = .None
+    if s.claves.edita is .None { s.claves.original = claves.Entrada {} }
     s.claves.frase = ""
     s.claves.frase2 = ""
     if s.claves.hoja != .Traidas { s.claves.hoja = .Nada }
 }
 
-/// Lo que se estaba escribiendo cuando hay que cerrar no se tira: queda por decidir.
-priv fn rescatar_edicion(mut s: Estado) needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
-    let e = std.mem.take(mut s.claves.edita) ?? return
-    if e.clave.is_empty() { return }
-    // Una recién abierta con la que propone la app, sin nada escrito, no es de nadie.
-    let vacia = e.usuario.is_empty() && e.nombre.is_empty() && e.nota.is_empty() && e.otp.is_empty() && e.sitios.all({ x => x.trim().is_empty() })
-    let b = s.claves.boveda()
-    let igual = if b.donde(e.id) is .Some(i) { b.entradas[i].clave == e.clave } else { vacia }
-    if igual { return }
-    let sitios: Vec<str> = []
-    for x in e.sitios { let o = claves.origen(if x.contains("://") { x.clone() } else { "https://$x" }); if !o.is_empty() { sitios.push(o) } }
-    let p = claves.Entrada { sitios, anteriores: [], ..e.clone() }
-    if p.nombre.is_empty() && !p.sitios.is_empty() { p.nombre = claves.casa_de(p.sitios[0]) }
-    if !cambiar_claves(mut s, { mut b => { let _ = b.apuntar(p.clone()) } }) { s.claves.mal = "No se ha podido guardar lo que estabas escribiendo" }
+/// Las direcciones escritas en una ficha, y lo que ahí no es una dirección.
+fn sitios_escritos(l: [str]) -> (Vec<str>, Vec<str>) {
+    let (bien, raras): (Vec<str>, Vec<str>) = ([], [])
+    for x in std.text.join([y.clone() for y in l], " ").replace(",", " ").split(" ") {
+        if x.trim().is_empty() { continue }
+        let o = claves.origen(if x.contains("://") { x.clone() } else { "https://$x" })
+        if o.is_empty() { raras.push(x.clone()) } else if !bien.contains(o) { bien.push(o) }
+    }
+    (bien, raras)
+}
+
+/// Lo que se estaba escribiendo no se tira al salir de la ficha, se salga por donde se salga: queda por decidir. Solo «Cancelar» lo tira. Falso si no se ha
+/// podido guardar: entonces la ficha sigue como estaba.
+priv fn apartar_edicion(mut s: Estado) -> bool needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
+    let e = if s.claves.edita is .Some(x) { x.clone() } else { return true }
+    e.sitios.retain({ x => !x.trim().is_empty() })
+    let vacia = claves.Entrada {}
+    if e != s.claves.original && e != vacia {
+        let (sitios, raras) = sitios_escritos(e.sitios)
+        let p = claves.Entrada { sitios, anteriores: [], cambia: e.id, entera: true, ..e.clone() }
+        // Lo que aún no se entiende tampoco se tira.
+        for x in raras { p.anotar(x) }
+        if !p.otp.trim().is_empty() && claves.semilla(p.otp) is .None { let x = p.otp.trim().clone(); p.anotar(x); p.otp = "" }
+        if p.nombre.is_empty() { p.nombre = if !p.sitios.is_empty() { claves.casa_de(p.sitios[0]) } else { p.usuario.clone() } }
+        if !cambiar_claves(mut s, { mut b => { let _ = b.apuntar(p.clone()) } }) { s.claves.mal = "No se ha podido guardar lo que estabas escribiendo"; return false }
+    }
+    s.claves.edita = .None
+    s.claves.ensena = false
+    true
+}
+/// Lo mismo, cuando sale la persona: si no se ha podido, no se va de la ficha; y si ha quedado algo, se le dice dónde.
+priv fn dejar_ficha(mut s: Estado, mut cmds: ui.Cmds<Msg>) -> bool needs { macos.Sys, macos.Cofre, std.sys.Fs, std.sys.Process } {
+    let habia = s.claves.por_decidir
+    if !apartar_edicion(mut s) { tropezar(mut s, "No se ha podido guardar lo que estabas escribiendo", mut cmds); return false }
+    if s.claves.por_decidir > habia { avisar(mut s, "Lo que escribías sigue en Contraseñas, por decidir", mut cmds) }
+    true
 }
 
 /// Al cerrar la app: lo copiado no se queda en el portapapeles, ni ellas en memoria.
@@ -237,14 +262,16 @@ priv fn con_permiso(mut s: Estado, que: Tras_persona, t: i64, mut cmds: ui.Cmds<
     s.claves.pidiendo = true
     // Con un llavero de mentira contesta el guion de la prueba.
     if s.claves.ensayo { return }
-    if !macos.pedir_persona(decir_en(Idioma.de(s.idioma), "usar tus contraseñas")) { s.claves.pidiendo = false; s.claves.luego = .Nada; tropezar(mut s, "Este Mac no tiene contraseña, así que no se puede comprobar que eres tú. Ponle una en Ajustes del Sistema", mut cmds) }
+    if !macos.pedir_persona(decir_en(Idioma.de(s.idioma), "usar tus contraseñas")) { soltar_sin_permiso(mut s); s.claves.pidiendo = false; s.claves.luego = .Nada; tropezar(mut s, "Este Mac no tiene contraseña, así que no se puede comprobar que eres tú. Ponle una en Ajustes del Sistema", mut cmds) }
 }
 /// Lo que ha contestado macOS.
 pub fn persona_responde(mut s: Estado, si: bool, t: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys, macos.Cofre, std.sys.Fs, std.sys.Process } {
     if !s.claves.pidiendo { return }
     s.claves.pidiendo = false
     let que = std.mem.replace(mut s.claves.luego, .Nada)
-    if !si { return }
+    // Ha dicho que no: tampoco se quedan abiertas en la memoria.
+    if !si { if !s.claves.permitida(t) { soltar_sin_permiso(mut s) }; return }
+    if !abrir_claves(mut s) { return }
     s.claves.hasta = t + RATO_CLAVES
     macos.vigilar_cierre()
     tras_persona(mut s, que, t, mut cmds)
@@ -280,7 +307,7 @@ priv fn tras_persona(mut s: Estado, que: Tras_persona, t: i64, mut cmds: ui.Cmds
             else { tropezar(mut s, "No se ha podido guardar el cambio", mut cmds) }
         }
         .Copiar(id, cual) => copiar_de(mut s, id, cual, t, mut cmds)
-        .Editar(id) => if s.claves.abierta is .Some(a) && a.boveda.donde(id) is .Some(i) { s.claves.edita = .Some(a.boveda.entradas[i].clone()); s.claves.ensena = true }
+        .Editar(id) => if dejar_ficha(mut s, mut cmds) && s.claves.abierta is .Some(a) && a.boveda.donde(id) is .Some(i) { s.claves.original = a.boveda.entradas[i].clone(); s.claves.edita = .Some(s.claves.original.clone()); s.claves.ensena = true }
         .Exportar => s.claves.hoja = .Exportar
         .HacerCopia => { s.claves.hoja = .HacerCopia; s.claves.frase = ""; s.claves.frase2 = ""; s.claves.mal = "" }
     }
@@ -377,7 +404,7 @@ pub fn mover_claves(mut g: Paginas, mut s: Estado, t: i64, mut sale: Vec<Msg>) n
     if s.claves.hasta != 0 && s.claves.vuelta != 0 && t - s.claves.vuelta > 90_000 { s.claves.hasta = 1 }
     s.claves.vuelta = t
     // Ha bloqueado la pantalla, el Mac se duerme o entra otra persona: se cierran ya, y lo copiado se va con ellas.
-    if macos.se_ha_ido() { if s.claves.hasta != 0 { s.claves.hasta = 1 }; if s.claves.copiada_hasta != 0 { s.claves.copiada_hasta = 1 } }
+    if macos.se_ha_ido() { if s.claves.hasta != 0 { s.claves.hasta = 1 } else { soltar_sin_permiso(mut s) }; if s.claves.copiada_hasta != 0 { s.claves.copiada_hasta = 1 } }
     if s.claves.copiada_hasta != 0 && t > s.claves.copiada_hasta { if !s.ensayando { macos.olvidar_copia(s.claves.copiada) }; s.claves.copiada = 0; s.claves.copiada_hasta = 0 }
     if s.claves.pidiendo && !s.claves.ensayo { if macos.persona_dicha() is .Some(si) { sale.push(.Persona(si)) } }
     if s.claves.hasta != 0 && t > s.claves.hasta { let _ = g.puerto; olvidar_claves(mut s); s.claves.viendo = false; if s.web.cajon == .Claves { s.web.cajon = .Nada }; sale.push(.Nada) }
@@ -407,8 +434,8 @@ pub fn mover_claves(mut g: Paginas, mut s: Estado, t: i64, mut sale: Vec<Msg>) n
 /// Apunta en la que espera el usuario con que se ha enviado y, si era un cambio, a qué cuenta le toca.
 priv fn enviada_la_hecha(mut s: Estado, c: Candidata) needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
     if !abrir_claves(mut s) { return }
-    if !c.usuario.is_empty() { let _ = cambiar_claves(mut s, { mut b => b.completar(c.origen, c.clave, c.usuario) }) }
     let nueva = s.claves.boveda().novedad(c.origen, c.usuario, c.clave, c.actual)
+    decir_de_quien(mut s, c, nueva)
     if !s.claves.permitida(s.claves.vuelta) { soltar_sin_permiso(mut s) }
     for i in 0..s.claves.preguntas.len() {
         if s.claves.preguntas[i].pestana != c.pestana { continue }
@@ -417,12 +444,19 @@ priv fn enviada_la_hecha(mut s: Estado, c: Candidata) needs { macos.Cofre, std.s
     }
 }
 
+/// Se apunta en la que espera: así vale también si se decide otro día.
+priv fn decir_de_quien(mut s: Estado, c: Candidata, nueva: claves.Novedad) needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
+    let cambia = if nueva is .Cambia(id) && (!c.usuario.is_empty() || !c.actual.is_empty()) { id } else { 0 }
+    if c.usuario.is_empty() && cambia == 0 { return }
+    if s.claves.boveda().pendientes.any({ p => p.clave == c.clave && (p.usuario.is_empty() || p.cambia == 0) }) { let _ = cambiar_claves(mut s, { mut b => b.completar(c.origen, c.clave, c.usuario, cambia) }) }
+}
+
 priv fn preguntar_si_guardar(mut s: Estado, c: Candidata, t: i64) needs { macos.Cofre, std.sys.Fs, std.sys.Process } {
     if !abrir_claves(mut s) { return }
-    // Si es una de las que hizo la app, aunque ya se quitara la pregunta, se queda con su usuario.
-    if !c.usuario.is_empty() && s.claves.boveda().pendientes.any({ p => p.clave == c.clave && p.usuario.is_empty() }) { let _ = cambiar_claves(mut s, { mut b => b.completar(c.origen, c.clave, c.usuario) }) }
     let b = s.claves.boveda()
     let nueva = b.novedad(c.origen, c.usuario, c.clave, c.actual)
+    // Puede ser una de las que hizo la app, aunque ya se quitara la pregunta.
+    decir_de_quien(mut s, c, nueva)
     // Lo abierto solo para comparar no se queda en memoria.
     if !s.claves.permitida(t) { soltar_sin_permiso(mut s) }
     if b.nunca.contains(c.origen) { return }
@@ -484,7 +518,7 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
         .Quedarsela(id) => {
             if !s.claves.permitida(t) { return }
             let queda: i64 = 0
-            if cambiar_claves(mut s, { mut b => for i in 0..b.pendientes.len() { if b.pendientes[i].id == id { let e = b.pendientes[i].clone(); queda = b.quedarse(e, 0, t); break } } }) {
+            if cambiar_claves(mut s, { mut b => queda = b.aceptar(id, t) }) {
                 s.claves.preguntas.retain({ q => q.pendiente != id })
                 if s.claves.por_decidir == 0 { s.claves.parte = .Todas }
                 s.claves.elegida = queda
@@ -496,7 +530,7 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
             if cambiar_claves(mut s, { mut b => b.recuperar(id) }) { s.claves.parte = .Todas; s.claves.elegida = id; avisar(mut s, "Contraseña recuperada", mut cmds) } else { tropezar(mut s, "No se ha podido recuperar la contraseña", mut cmds) }
         }
         .Ver(si) => {
-            if !si { s.claves.viendo = false; s.claves.elegida = 0; s.claves.ensena = false; s.claves.edita = .None; s.claves.hoja = .Nada; return }
+            if !si { if !dejar_ficha(mut s, mut cmds) { return }; s.claves.viendo = false; s.claves.elegida = 0; s.claves.ensena = false; s.claves.hoja = .Nada; return }
             s.web.cajon = .Nada
             s.claves.viendo = true
             if s.claves.hoja == .Traidas { s.claves.hoja = .Nada; s.claves.traida = Traida_dicha {} }
@@ -505,11 +539,11 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
         }
         .Buscar(x) => { s.claves.busca = move x }
         .Parte(p) => { s.claves.parte = p; s.claves.elegida = 0 }
-        .Elegir(id) => { s.claves.elegida = if s.claves.elegida == id { 0 } else { id }; s.claves.ensena = false; s.claves.edita = .None; s.claves.hoja = .Nada }
+        .Elegir(id) => if dejar_ficha(mut s, mut cmds) { s.claves.elegida = if s.claves.elegida == id { 0 } else { id }; s.claves.ensena = false; s.claves.hoja = .Nada }
         .Ensenar => s.claves.ensena = !s.claves.ensena && s.claves.permitida(t)
         .Copiar(id, cual) => con_permiso(mut s, .Copiar(id, cual), t, mut cmds)
         .Anterior(x) => if s.claves.permitida(t) { copiar_oculto(mut s, x, t); avisar(mut s, "Contraseña copiada. Se borra del portapapeles en 30 segundos", mut cmds) }
-        .Nueva => if s.claves.permitida(t) { s.claves.elegida = 0; s.claves.hoja = .Nada; s.claves.ensena = true; s.claves.mal = ""; s.claves.edita = .Some(claves.Entrada { clave: claves.generar(s.claves.receta) }) }
+        .Nueva => if s.claves.permitida(t) && dejar_ficha(mut s, mut cmds) { s.claves.elegida = 0; s.claves.hoja = .Nada; s.claves.ensena = true; s.claves.mal = ""; s.claves.original = claves.Entrada { clave: claves.generar(s.claves.receta) }; s.claves.edita = .Some(s.claves.original.clone()) }
         .Editar => { s.claves.mal = ""; con_permiso(mut s, .Editar(s.claves.elegida), t, mut cmds) }
         .Campo(cual, x) => if s.claves.edita is .Some(e) {
             let n = e.clone()
@@ -521,13 +555,8 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
         .GuardarEdicion => {
             let e = if s.claves.edita is .Some(x) { x.clone() } else { return }
             if !s.claves.permitida(t) { return }
-            let sitios: Vec<str> = []
-            for x in std.text.join([y.clone() for y in e.sitios], " ").replace(",", " ").split(" ") {
-                if x.trim().is_empty() { continue }
-                let o = claves.origen(if x.contains("://") { x.clone() } else { "https://$x" })
-                if o.is_empty() { s.claves.mal = "Esa dirección no se entiende"; return }
-                if !sitios.contains(o) { sitios.push(o) }
-            }
+            let (sitios, raras) = sitios_escritos(e.sitios)
+            if !raras.is_empty() { s.claves.mal = "Esa dirección no se entiende"; return }
             if !e.otp.trim().is_empty() && claves.semilla(e.otp) is .None { s.claves.mal = "Ese código no se entiende. Pega el enlace otpauth o la clave que da el sitio"; return }
             if e.clave.is_empty() && e.nota.trim().is_empty() && e.otp.trim().is_empty() { s.claves.mal = "Falta la contraseña"; return }
             let nombre = if !e.nombre.trim().is_empty() { e.nombre.trim().clone() } else if !sitios.is_empty() { claves.casa_de(sitios[0]) } else { e.usuario.clone() }
@@ -561,8 +590,8 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
             if !s.claves.permitida(t) { return }
             if !cambiar_claves(mut s, { mut b => b.nunca.retain({ x => x != o }) }) { tropezar(mut s, "No se ha podido guardar el cambio", mut cmds) }
         }
-        .Generar => if s.claves.edita is .Some(e) { let n = e.clone(); n.clave = claves.generar(s.claves.receta); s.claves.edita = .Some(n) }
-        .Receta(r) => { s.claves.receta = r; if s.claves.edita is .Some(e) { let n = e.clone(); n.clave = claves.generar(r); s.claves.edita = .Some(n) } }
+        .Generar => if s.claves.edita is .Some(e) { let n = e.clone(); n.clave = claves.generar(s.claves.receta); if n.id == 0 { s.claves.original.clave = n.clave.clone() }; s.claves.edita = .Some(n) }
+        .Receta(r) => { s.claves.receta = r; if s.claves.edita is .Some(e) { let n = e.clone(); n.clave = claves.generar(r); if n.id == 0 { s.claves.original.clave = n.clave.clone() }; s.claves.edita = .Some(n) } }
         // Una nueva, para la página que la pide. Antes de escribirla queda en el archivo, por decidir: el sitio puede aceptarla aunque después no se sepa.
         .PonerGenerada => {
             let p = s.puerta() ?? return
@@ -580,7 +609,7 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
             s.claves.pon = .Some((p.pestana, "pon(${std.json.encode<Orden_clave>(Orden_clave { o: p.origen, nueva: clave })})"))
             s.web.cajon = .Nada
         }
-        .Hoja(h) => { s.claves.mal = ""; s.claves.por_traer = ""; s.claves.frase = ""; s.claves.frase2 = ""; s.claves.edita = .None; s.claves.elegida = 0; if h == .HacerCopia { con_permiso(mut s, .HacerCopia, t, mut cmds) } else if h == .Exportar { con_permiso(mut s, .Exportar, t, mut cmds) } else { s.claves.hoja = h } }
+        .Hoja(h) => { if !dejar_ficha(mut s, mut cmds) { return }; s.claves.mal = ""; s.claves.por_traer = ""; s.claves.frase = ""; s.claves.frase2 = ""; s.claves.elegida = 0; if h == .HacerCopia { con_permiso(mut s, .HacerCopia, t, mut cmds) } else if h == .Exportar { con_permiso(mut s, .Exportar, t, mut cmds) } else { s.claves.hoja = h } }
         // Los paneles de macOS paran la ventana: los abre el bucle, y vuelven con la ruta.
         .ElegirCsv => s.pide = .Some(.ClavesCsv)
         .TraerDe(ruta) => traer_csv(mut s, ruta, t, mut cmds)
@@ -623,7 +652,7 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
         }
         .ExportarEn(ruta) => {
             if !s.claves.permitida(t) { return }
-            if (try claves.escribir_privado(ruta, std.bytes.of_str(s.claves.boveda().a_csv()))) is .Ok(_) { s.claves.hoja = .Nada; avisar(mut s, "Exportadas. Ese archivo no va cifrado: bórralo en cuanto lo uses", mut cmds) }
+            if (try claves.escribir_privado(ruta, std.bytes.of_str(s.claves.boveda().a_csv(decir_en(Idioma.de(s.idioma), "por decidir"))))) is .Ok(_) { s.claves.hoja = .Nada; avisar(mut s, "Exportadas. Ese archivo no va cifrado: bórralo en cuanto lo uses", mut cmds) }
             else { tropezar(mut s, "No se ha podido escribir el archivo", mut cmds) }
         }
         .PedirAlLlavero => { if abrir_claves(mut s, true) { con_permiso(mut s, .Lista, t, mut cmds) } }
@@ -645,7 +674,7 @@ pub fn atender_clave(mut s: Estado, move que: Que_clave, mut cmds: ui.Cmds<Msg>)
             }
         }
         .Soltado(ruta) => {
-            if s.claves.edita is .Some(_) { rescatar_edicion(mut s) }
+            if !dejar_ficha(mut s, mut cmds) { return }
             s.claves.por_traer = ruta
             s.claves.mal = ""
             s.claves.hoja = .Traer
@@ -742,6 +771,7 @@ pub fn ensayar_claves(paso: str, mut s: Estado) -> Vec<Msg> needs { std.sys.Stdi
         "recupera" => [.DeClaves(.CopiaDe(con))]
         "lee" => [.DeClaves(.LeerCopia)]
         "exporta" => [.DeClaves(.ExportarEn(con))]
+        "exportar" => [.DeClaves(.Hoja(.Exportar))]
         "busca" => [.DeClaves(.Buscar(con))]
         "parte" => [.DeClaves(.Parte(if con == "flojas" { .Flojas } else if con == "decidir" { .PorDecidir } else if con == "borradas" { .Borradas } else if con == "repetidas" { .Repetidas } else { .Todas }))]
         "cierra" => [.DeClaves(.Cerrar)]

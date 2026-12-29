@@ -1,0 +1,102 @@
+namespace bloodmarq
+
+priv fn pagina_leida(fuente: str) -> Pagina { let p = leer_pagina("https://a.es/x", fuente); p.fuente = fuente.clone(); p }
+priv fn como_quedo(id: i64) -> Quedo needs { sql.Db } { (captura_de((library.get(id) ?? .None) ?? return .SinMirar) ?? Captura {}).quedo }
+priv fn relleno_de(n: u64) -> str { std.text.join(["palabra" for _ in 0..n], " ") }
+
+test "una página vacía, una puerta, un cascarón y un artículo de pago no pasan por enteros" {
+    for (fuente, clase, articulo, espera) in [
+        ("<title>Informe</title><body></body>", "article", 0u64, VACIA)
+        ("<body><p>Entra para seguir</p><form><input type=\"password\"></form></body>", "article", 0, HAY_QUE_ENTRAR)
+        ("<body><div id=root></div><noscript>Activa JavaScript</noscript><script src=app.js></script></body>", "article", 0, CON_PROGRAMAS)
+        ("<script type=\"application/ld+json\">{\"isAccessibleForFree\": \"False\"}</script><p>${relleno_de(120)}</p>", "article", 120, DE_PAGO)
+        // Estas sí están enteras: una corta de verdad, aunque cuente visitas, una de pago que ha venido completa, una con la contraseña en la cabecera y un vídeo.
+        ("<h1>Hola</h1><p>Soy una página pequeña.</p><script async src=https://cuenta.es/x.js></script>", "article", 0, "")
+        ("<script>{\"isAccessibleForFree\":false}</script><p>${relleno_de(900)}</p>", "article", 900, "")
+        ("<input type=password><p>${relleno_de(300)}</p><script>x</script>", "article", 300, "")
+        ("<script>x</script>", "video", 0, "")
+    ] { std.test.assert_msg(falta_de(pagina_leida(fuente), clase, articulo) == espera, "${recortar(fuente, 60)}: ${falta_de(pagina_leida(fuente), clase, articulo)}") }
+}
+
+test "lo que no se guardó se cuenta como es, se vuelve a intentar y deja de decirse al conseguirlo" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemProcess, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let ids: Vec<i64> = []
+        for i in 0..3u64 { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i" }, 1)?; ids.push(id); anotar_portada(id, 0, 0)? }
+        assert como_quedo(ids[0]) == .Entero
+        apuntar_visita(ids[0])?
+        assert como_quedo(ids[0]) == .EnCamino
+        for _ in 0..3u64 { visita_fallida(ids[0], 0, NO_DEJA)? }
+        assert como_quedo(ids[0]) == .Fallido
+        // Tener el texto y no la copia es estar a medias, y se dice cuál de las dos cosas falta.
+        encargar_copia(ids[1], false)?
+        copia_fallida(ids[1], Copiada { falta: "La página es demasiado grande" }, 0)?
+        let c = captura_de(library.get(ids[1])?.get()?)?
+        assert c.quedo == .AMedias && c.motivo.ends_with("La página es demasiado grande")
+        assert library.ids_incomplete()?.len() == 2 && motivos_de_captura(library.list(.Incomplete, "", 9, 0)?)?.len() == 2
+        for i in library.ids_incomplete()? { reintentar_captura("/nada", i)? }
+        assert siguiente_visita(1)? is .Some(v) && v.id == ids[0] && por_copiar(1)? is .Some(k) && k.id == ids[1]
+        // Mientras se vuelve a intentar, no se finge que ya está.
+        assert como_quedo(ids[0]) == .Fallido
+        visita_hecha(ids[0])?
+        copia_hecha(ids[1], "2-1.html", Copiada { tipo: "html", bytes: 9 }, 5)?
+        assert como_quedo(ids[0]) == .Entero && como_quedo(ids[1]) == .Entero && library.ids_incomplete()?.is_empty()
+        // A la que ya tenía su texto, que hoy el sitio no conteste no le quita nada.
+        library.set_body(ids[2], relleno_de(60), 2)?
+        visita_fallida(ids[2], 0, NO_DEJA)?
+        assert como_quedo(ids[2]) == .Entero
+    }
+}
+
+test "un hilo del que solo se tiene el primer mensaje no está entero" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemProcess, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let t = x.Tuit { id: "8", usuario: "ada", texto: "Abro hilo 🧵" }
+        let _ = guardar_tuits([t.clone()], "", 1)?
+        let b = library.list(.All, "", 5, 0)?[0].clone()
+        visita_hecha(b.id)?
+        assert captura_de(b)?.quedo == .AMedias && captura_de(b)?.motivo == SOLO_EL_PRIMERO
+        // Aún se va a ir a por él: no está en la lista de lo que no se pudo.
+        assert library.ids_incomplete()?.is_empty()
+        for _ in 0..3u64 { hilo_sin_leer("8", 0)? }
+        assert library.ids_incomplete()? == [b.id]
+        reintentar_captura("/nada", b.id)?
+        assert siguiente_hilo(1)? is .Some(_)
+        assert guardar_hilo([t, x.Tuit { id: "9", usuario: "ada", texto: "y sigo", responde_a: "8" }], "8")?
+        assert captura_de(library.get(b.id)?.get()?)?.quedo == .Entero && library.ids_incomplete()?.is_empty()
+    }
+}
+
+test "un PDF o un EPUB sin texto dentro lo dicen" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let ids: Vec<i64> = []
+        for (n, kind) in [("a.pdf", "document"), ("b.pdf", "document"), ("c.jpg", "image")] { let (id, _) = library.add_file(library.NewFile { sha: n.clone(), name: n.clone(), title: n.clone(), kind: kind.clone(), bytes: 9 }, 1)?; ids.push(id); apuntar_mirada(id)? }
+        assert captura_de(library.get(ids[0])?.get()?)?.quedo == .EnCamino
+        for x in [SinMirar { id: ids[0], url: "", pdf: true, file: "a.pdf", desde: 0 }, SinMirar { id: ids[2], url: "", pdf: false, file: "c.jpg", desde: 0 }] { mirada_hecha(x, Mirado { bien: true, total: 1 }, 5)? }
+        mirada_hecha(SinMirar { id: ids[1], url: "", pdf: true, file: "b.pdf", desde: 0 }, Mirado { bien: true, total: 1, hojas: [macos.Hoja { n: 1, texto: "Memoria anual de la cooperativa" }] }, 5)?
+        // Una foto sin letras sí está entera.
+        assert library.ids_incomplete()? == [ids[0]] && captura_de(library.get(ids[0])?.get()?)?.motivo == SIN_LETRA
+        apuntar_mirada(ids[1])?
+        for _ in 0..3u64 { mirada_fallida(ids[1], 0)? }
+        assert captura_de(library.get(ids[1])?.get()?)?.motivo == NO_SE_LEE_DENTRO
+    }
+}
+
+test "lo guardado antes de saber decirlo se repasa una vez" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let ids: Vec<i64> = []
+        for (i, cuerpo) in [(0u64, ""), (1, "Con su texto de siempre")] { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i", title: "Uno", body: cuerpo.clone() }, 1)?; ids.push(id); anotar_portada(id, 0, 0)? }
+        let (sin_visitar, _) = library.add(library.NewBookmark { url: "https://a.es/9" }, 1)?
+        repasar_capturas()?
+        assert library.ids_incomplete()? == [ids[0]] && library.shortfall_of(ids[0])?.get()?.partial && captura_de(library.get(sin_visitar)?.get()?)?.quedo == .SinMirar
+        library.set_shortfall(ids[0], "", false)?
+        repasar_capturas()?
+        assert library.ids_incomplete()?.is_empty()
+    }
+}

@@ -57,9 +57,99 @@ priv fn filas_de(copia: str, ahora_: [(str, Vec<str>)]) -> Vec<str> needs { std.
     out
 }
 
-/// Deja la biblioteca como en esa copia. La de ahora se guarda antes; si algo falla no cambia nada.
+/// Lo que cambiaría al volver a una copia, contado antes de hacerlo. Con `igual` no cambia nada: ya se está en ella.
+@derive(Eq, Show)
+pub struct Comparada { pub de: str = "", pub vuelven: i64 = 0, pub se_van: i64 = 0, pub cambian: i64 = 0, pub igual: bool = false, pub nombres_vuelven: Vec<str> = [], pub nombres_van: Vec<str> = [], pub se_lee: bool = true }
+
+/// Lo que la persona ve de un enlace. Lo que la app averigua sola, como la portada o el texto de la página, no es un cambio suyo.
+priv const SE_NOTA: [str; 9] = ["url", "title", "description", "note", "favorite", "read", "collection", "reminder_ms", "own_cover"]
+/// Lo demás que es de la persona. Cómo mira sus colecciones no cuenta.
+priv const TAMBIEN: [str; 9] = ["collections", "bookmark_collections", "bookmark_urls", "highlights", "preferencias", "conversaciones", "turnos", "rutinas", "chapters"]
+priv const NO_SE_NOTA: [str; 5] = ["expanded", "view", "sort", "hide", "position"]
+/// Cuántos títulos se dicen de los que vuelven y de los que se van.
+priv const EJEMPLOS: u64 = 3
+
+@derive(sql.Row)
+priv struct Enlace_en { id: i64, url: str, titulo: str, tirado: bool, sello: str }
+
+priv struct Vista_de { enlaces: Map<str, Enlace_en>, sellos: Map<str, str> }
+
+priv fn vista_de(columnas: [(str, Vec<str>)]) -> Vista_de needs { sql.Db } fails { sql.Error } {
+    let out = Vista_de { enlaces: Map.new(), sellos: Map.new() }
+    for (tabla, cs) in columnas {
+        let junto = std.text.join(["quote($c)" for c in cs], " || ',' || ")
+        if tabla == "bookmarks" {
+            for e in sql.frag("SELECT id, url, title AS titulo, deleted_ms > 0 AS tirado, $junto || '|' || coalesce((SELECT group_concat(n, ',') FROM (SELECT t.name AS n FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id = bookmarks.id ORDER BY t.name)), '') AS sello FROM bookmarks WHERE deleted_ms >= 0").query_as<Enlace_en>()? { out.enlaces.insert("${e.id} ${library.duplicate_key(e.url)}", e.clone()) }
+            continue
+        }
+        let h = std.crypto.Sha256.new()
+        let hay = false
+        for x in sql.frag("SELECT $junto AS texto FROM $tabla ORDER BY 1").query_as<Texto_suelto>()? { hay = true; h.update(std.bytes.of_str("${x.texto}\n")) }
+        // Vacía es lo mismo que no tenerla: las copias viejas no traen las tablas que aún no existían.
+        if hay { out.sellos.insert(tabla.clone(), std.enc.hex_str(h.finish())) }
+    }
+    out
+}
+
+/// Compara la biblioteca de ahora con una copia, por las columnas que tengan las dos.
+pub fn comparar_copia(copia: backup.Copy) -> Comparada needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let r = Comparada { de: copia.path.clone() }
+    try {
+        let mias: Vec<(str, Vec<str>)> = [("bookmarks", [c.clone() for c in SE_NOTA])]
+        for t in tablas_propias()? { if TAMBIEN.any({ x => x == t }) { mias.push((t.clone(), [c.clone() for c in columnas_de(t)? if !NO_SE_NOTA.any({ n => n == c })])) } }
+        let comunes: Vec<(str, Vec<str>)> = []
+        let antes = Vista_de { enlaces: Map.new(), sellos: Map.new() }
+        provide { sql.sqlite.Open(copia.path, .{}) } {
+            for (t, cs) in mias { let suyas = columnas_de(t)?; let las: Vec<str> = [c.clone() for c in cs if suyas.contains(c)]; if !las.is_empty() { comunes.push((t.clone(), las)) } }
+            antes = vista_de(comunes)?
+        }
+        let hoy = vista_de(comunes)?
+        // Lo que hoy tiene algo y la copia ni conocía también cambiaría.
+        let otras = 0i64
+        for (t, _) in mias { if !comunes.any({ x => x.0 == t }) && sql.frag("SELECT count(*) FROM $t").scalar<i64>()? > 0 { otras += 1 } }
+        let tocados: u64 = 0
+        for (k, e) in antes.enlaces.entries() {
+            let ahora_ = hoy.enlaces.lookup(k)
+            let estaba = if ahora_ is .Some(x) { !x.tirado } else { false }
+            if !e.tirado && !estaba { r.vuelven += 1; if r.nombres_vuelven.len() < EJEMPLOS { r.nombres_vuelven.push(como_se_llama(e)) } }
+            else if ahora_ is .Some(x) { if x.sello != e.sello { if !e.tirado { r.cambian += 1 } else { tocados += 1 } } }
+            if e.tirado && ahora_ is .None { tocados += 1 }
+        }
+        for (k, e) in hoy.enlaces.entries() {
+            let queda = if antes.enlaces.lookup(k) is .Some(x) { !x.tirado } else { false }
+            if !e.tirado && !queda { r.se_van += 1; if r.nombres_van.len() < EJEMPLOS { r.nombres_van.push(como_se_llama(e)) } } else if e.tirado && antes.enlaces.lookup(k) is .None { tocados += 1 }
+        }
+        r.igual = r.vuelven + r.se_van + r.cambian + otras == 0 && tocados == 0 && antes.sellos == hoy.sellos
+    } catch { _ => r.se_lee = false }
+    r
+}
+
+priv fn como_se_llama(e: Enlace_en) -> str { recortar(if e.titulo.is_empty() { library.name_from_url(e.url, library.site_of(e.url)) } else { e.titulo.clone() }, 40) }
+
+/// Lo que se dice en la pregunta, de más a menos importante.
+pub fn decir_comparada(c: Comparada, l: Idioma) -> Vec<str> {
+    if !c.se_lee { return [decir_en(l, "Esta copia no se deja leer")] }
+    if c.igual { return [decir_en(l, "Ya estás en esta copia: no cambiaría nada")] }
+    let partes: Vec<str> = []
+    if c.vuelven > 0 { partes.push(decir_en(l, if c.vuelven == 1 { "vuelve 1 enlace" } else { "vuelven ${cifra(c.vuelven)} enlaces" })) }
+    if c.se_van > 0 { partes.push(decir_en(l, if c.se_van == 1 { "se va 1 enlace" } else { "se van ${cifra(c.se_van)} enlaces" })) }
+    if c.cambian > 0 { partes.push(decir_en(l, if c.cambian == 1 { "cambia 1 enlace" } else { "cambian ${cifra(c.cambian)} enlaces" })) }
+    let out: Vec<str> = [if partes.is_empty() { decir_en(l, "Tus enlaces siguen igual. Cambian colecciones, subrayados o conversaciones") } else { mayuscula(enumerar_en(l, partes)) }]
+    for (nombres, n, dice) in [(c.nombres_van.clone(), c.se_van, "Se van"), (c.nombres_vuelven.clone(), c.vuelven, "Vuelven")] {
+        if nombres.is_empty() { continue }
+        let ls: Vec<str> = [if l == .Es { "«$x»" } else { "“$x”" } for x in nombres]
+        if n > nombres.len().to_i64() { ls.push(decir_en(l, "${cifra(n - nombres.len().to_i64())} más")) }
+        out.push("${decir_en(l, dice)}: ${enumerar_en(l, ls)}")
+    }
+    out
+}
+
+/// Deja la biblioteca como en esa copia. La de ahora se guarda antes; si algo falla no cambia nada, y si ya se estaba en ella, tampoco.
 pub fn volver_a_copia(datos: str, imagenes: str, copia: backup.Copy, ahora_ms: i64) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
-    if !backup.verify(copia.path) || (try backup.keep_current(datos, ahora_ms)) is .Err(_) { return false }
+    if !backup.verify(copia.path) { return false }
+    // Volver dos veces deja lo mismo que volver una, y no llena la lista de copias iguales.
+    if comparar_copia(copia).igual { return true }
+    if (try backup.keep_current(datos, ahora_ms)) is .Err(_) { return false }
     let eran: Map<i64, str> = Map.new()
     let bien = try {
         for b in sql"SELECT id, clave AS texto FROM bookmarks".query_as<Con_direccion>()? { eran.insert(b.id, b.texto.clone()) }

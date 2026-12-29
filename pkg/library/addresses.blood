@@ -1,0 +1,74 @@
+/// Las demás direcciones de un enlace: su documentación, su repositorio, otra forma de llegar a lo mismo. Guardar o buscar cualquiera de ellas lleva a
+/// la misma ficha. La primera sigue en `bookmarks.url`, que es la que se abre, se visita y se copia.
+namespace library
+
+@derive(sql.Row, Eq, Show)
+pub struct Address { pub url: str, pub name: str }
+
+priv fn otras_direcciones() needs { sql.Db } fails { sql.Error } {
+    for orden in [
+        "CREATE TABLE IF NOT EXISTS bookmark_urls(clave TEXT PRIMARY KEY, bookmark INTEGER NOT NULL, url TEXT NOT NULL, site TEXT NOT NULL, name TEXT NOT NULL DEFAULT '')"
+        "CREATE INDEX IF NOT EXISTS por_otra_direccion ON bookmark_urls(bookmark)"
+        "CREATE TRIGGER IF NOT EXISTS sin_direcciones AFTER DELETE ON bookmarks BEGIN DELETE FROM bookmark_urls WHERE bookmark = old.id; END"
+    ] { let _ = sql.frag(orden).exec()? }
+}
+
+pub fn addresses_of(id: i64) -> Vec<Address> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT url, name FROM bookmark_urls WHERE bookmark = $id ORDER BY rowid".query_as<Address>()?
+}
+
+/// Cómo se suele llamar lo que hay en una dirección; si no lo dice, su sitio.
+pub fn address_name(url: str) -> str {
+    let sitio = site_of(url)
+    let bajo = minusculas(url)
+    if ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "sr.ht"].any({ x => sitio == x || sitio.ends_with(".$x") }) { return "Repositorio" }
+    if sitio.starts_with("docs.") || sitio.starts_with("doc.") || sitio.ends_with("readthedocs.io") || ["/docs", "/doc/", "/documentation", "/manual"].any({ x => bajo.contains(x) }) { return "Documentación" }
+    sitio
+}
+
+/// De quién es una dirección: primero quien la tiene por suya, después quien la tiene entre las otras, y lo último lo que está en la papelera.
+priv fn dueno(clave: str, can: str) -> sql.Query {
+    sql"SELECT id FROM (SELECT id, deleted_ms <> 0 AS tirado, 0 AS otra, url <> $can AS distinta FROM bookmarks WHERE clave = $clave AND deleted_ms >= 0 UNION ALL SELECT b.id AS id, b.deleted_ms <> 0 AS tirado, 1 AS otra, 0 AS distinta FROM bookmark_urls u JOIN bookmarks b ON b.id = u.bookmark WHERE u.clave = $clave AND b.deleted_ms >= 0) ORDER BY tirado, otra, distinta, id LIMIT 1"
+}
+
+/// Suma una dirección a un enlace. No puede ser la de otro ni una que ya tenga.
+pub fn add_address(id: i64, url: str, name: str, now_ms: i64) needs { sql.Db } fails { sql.Error, UrlError } {
+    let can = canonical_url(url)?
+    let clave = duplicate_key(can)
+    if dueno(clave, can).query_opt<Id>()? is .Some(_) { fail UrlError.Repeated }
+    let limpio = nombre_limpio(name)
+    let nombre = if limpio.is_empty() { address_name(can) } else { limpio }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO bookmark_urls(clave, bookmark, url, site, name) VALUES($clave, $id, $can, ${site_of(can)}, $nombre) ON CONFLICT(clave) DO NOTHING")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+pub fn drop_address(id: i64, url: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM bookmark_urls WHERE bookmark = $id AND url = $url")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
+        reindexar(mut tx, id)?
+    })?
+}
+
+@derive(sql.Row)
+priv struct De_quien { pub bookmark: i64, pub url: str, pub name: str }
+
+/// Las de cada uno, escritas en renglones «nombre, tabulador, dirección», para el historial.
+priv fn direcciones_en(mut tx: sql.Tx, ids: [i64]) -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, str> = Map.new()
+    for d in tx.query_as<De_quien>(sql"SELECT bookmark, url, name FROM bookmark_urls WHERE bookmark IN (${lista_ids(ids)}) ORDER BY rowid")? { out.insert(d.bookmark, "${out.lookup(d.bookmark) ?? ""}${d.name}\t${d.url}\n") }
+    out
+}
+
+/// Las deja como dicen esos renglones. Una que entretanto sea de otro enlace no se le quita.
+priv fn poner_direcciones(mut tx: sql.Tx, id: i64, renglones: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bookmark_urls WHERE bookmark = $id")?
+    for l in renglones.split("\n") {
+        let i = l.find("\t") ?? continue
+        let (nombre, url) = (l[0..i].clone(), l[i + 1..l.len()].clone())
+        let _ = tx.exec(sql"INSERT INTO bookmark_urls(clave, bookmark, url, site, name) VALUES(${duplicate_key(url)}, $id, $url, ${site_of(url)}, $nombre) ON CONFLICT(clave) DO NOTHING")?
+    }
+}

@@ -76,10 +76,10 @@ pub struct NewBookmark {
 
 /// Cuántos enlaces hay de cada cosa, para la navegación.
 @derive(sql.Row, Copy, Eq)
-pub struct Tally { pub total: i64 = 0, pub inbox: i64 = 0, pub favorites: i64 = 0, pub unread: i64 = 0, pub trash: i64 = 0, pub notes: i64 = 0, pub reminders: i64 = 0, pub broken: i64 = 0, pub duplicates: i64 = 0, pub untagged: i64 = 0, pub highlights: i64 = 0, pub stale: i64 = 0 }
+pub struct Tally { pub total: i64 = 0, pub inbox: i64 = 0, pub favorites: i64 = 0, pub unread: i64 = 0, pub trash: i64 = 0, pub notes: i64 = 0, pub reminders: i64 = 0, pub broken: i64 = 0, pub duplicates: i64 = 0, pub untagged: i64 = 0, pub highlights: i64 = 0, pub stale: i64 = 0, pub incomplete: i64 = 0 }
 
 /// `deleted_ms` es cuándo se tiró; menor que cero, cuándo se quitó al deshacer una importación: no está en ninguna parte, pero «Rehacer» lo repone.
-pub enum Scope { All, Inbox, Favorites, Unread, Trash, Collection(i64), Tag(str), Untagged, Duplicates, Broken, Stale, Files, WithNote, WithReminder, WithHighlights, Kind(str) }
+pub enum Scope { All, Inbox, Favorites, Unread, Trash, Collection(i64), Tag(str), Untagged, Duplicates, Broken, Stale, Files, WithNote, WithReminder, WithHighlights, Kind(str), Incomplete }
 
 @derive(Copy, Eq)
 pub enum Sort { Newest, Oldest, TitleAsc, TitleDesc, DomainAsc, DomainDesc, Manual, Relevance, PublishedNewest, PublishedOldest, Shortest, Longest }
@@ -117,7 +117,7 @@ pub fn upgrade_pending() -> Upgrade needs { sql.Db } fails { sql.Error } {
     let columnas: Vec<str> = [c.name.clone() for c in sql"PRAGMA table_info(bookmarks)".query_as<ColInfo>()?]
     if columnas.is_empty() { return .Nada }
     if sql"PRAGMA user_version".scalar<i64>()? < VERSION || !columnas.contains("clave") { return .Entera }
-    let faltan = sql"SELECT 3 - count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('bookmark_collections', 'breves', 'por_indexar')".scalar<i64>()?
+    let faltan = sql"SELECT 4 - count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('bookmark_collections', 'breves', 'por_indexar', 'bookmark_urls')".scalar<i64>()?
     if faltan > 0 || ["published_ms", "own_title", "own_cover"].any({ c => !columnas.contains(c) }) { .Ligera } else { .Nada }
 }
 
@@ -135,6 +135,7 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     columna_titulo()?
     columna_clave()?
     varias_colecciones()?
+    otras_direcciones()?
     breves()?
     zona()?
     if version < VERSION { rehacer_indice()? }
@@ -233,7 +234,7 @@ priv struct Con_clave { pub id: i64, pub url: str, pub clave: str }
 /// La clave con que se reconoce una dirección repetida. Se calcula para los enlaces que aún no la tienen, así que cortarla no pierde nada.
 priv fn columna_clave() needs { sql.Db } fails { sql.Error } {
     if !sql"PRAGMA table_info(bookmarks)".query_as<ColInfo>()?.any({ c => c.name == "clave" }) { sql.exec_script("ALTER TABLE bookmarks ADD COLUMN clave TEXT NOT NULL DEFAULT '';")? }
-    sql.exec_script("CREATE INDEX IF NOT EXISTS por_clave ON bookmarks(clave); CREATE INDEX IF NOT EXISTS por_aviso ON bookmarks(reminder_ms) WHERE reminder_ms <> 0;")?
+    sql.exec_script("CREATE INDEX IF NOT EXISTS por_clave ON bookmarks(clave); CREATE INDEX IF NOT EXISTS por_aviso ON bookmarks(reminder_ms) WHERE reminder_ms <> 0; CREATE INDEX IF NOT EXISTS por_copia_fallida ON bookmarks(id) WHERE archive = 'failed';")?
     let faltan = sql"SELECT id, url FROM bookmarks WHERE clave = ''".query_as<Direccion>()?
     // «?ref=twitter» contaba como otra página: esas claves se rehacen.
     for d in sql"SELECT id, url, clave FROM bookmarks WHERE clave LIKE '%ref=%'".query_as<Con_clave>()? { if duplicate_key(d.url) != d.clave { faltan.push(Direccion { id: d.id, url: d.url.clone() }) } }
@@ -267,7 +268,7 @@ priv fn zona() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TA
 pub fn set_zone(seconds: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO zona(id, segundos) VALUES(1, $seconds) ON CONFLICT(id) DO UPDATE SET segundos = excluded.segundos".exec()? }
 
 @derive(sql.Row)
-priv struct Textos { pub url: str, pub source: str, pub own_title: i64, pub file: str, pub titulos: str, pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str, pub media: str }
+priv struct Textos { pub otras: str, pub url: str, pub source: str, pub own_title: i64, pub file: str, pub titulos: str, pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str, pub media: str }
 
 /// El título con que se le encuentra es el que se ve: el suyo y, si no lo ha escrito nadie, también el que le ha puesto la app en cada idioma; sin
 /// ninguno, el que sale de su dirección.
@@ -286,6 +287,14 @@ priv fn apuntar_titulos() needs { sql.Db } fails { sql.Error } {
         let _ = tx.exec(sql"CREATE TABLE por_indexar(puesto INTEGER PRIMARY KEY, id INTEGER NOT NULL)")?
         let _ = tx.exec(sql"INSERT INTO por_indexar(id) SELECT id FROM bookmarks WHERE title = '' OR (own_title = 0 AND file = '' AND id IN (SELECT bookmark FROM enrichments WHERE title <> '')) ORDER BY title <> '', id DESC")?
     })?
+}
+
+/// Apunta para rehacer los enlaces cuyo texto lleva palabras partidas, que se indexaron cuando no se sabía juntarlas. Recorre todos los textos: no es para
+/// el hilo de la ventana.
+pub fn queue_broken_words() needs { sql.Db } fails { sql.Error } {
+    let suyos = sql"SELECT id FROM bookmarks WHERE instr(body, char(173)) > 0 OR instr(body, char(8203)) > 0 OR instr(body, char(8288)) > 0 UNION SELECT bookmark AS id FROM media_text WHERE instr(text, '-' || char(10)) > 0 OR instr(text, char(173)) > 0 OR instr(text, char(64257)) > 0 OR instr(text, char(64258)) > 0".query_as<Id>()?
+    if suyos.is_empty() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () { for r in suyos { let _ = tx.exec(sql"INSERT INTO por_indexar(id) VALUES(${r.id})")? } })?
 }
 
 @derive(sql.Row, Copy)
@@ -311,11 +320,11 @@ priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
 }
 
 priv fn indexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
-    let t = tx.query_opt<Textos>(sql"SELECT url, source, own_title, file, coalesce((SELECT group_concat(e.title, char(10)) FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS titulos, title, description, site, note, body || coalesce((SELECT char(10) || group_concat(text, ' ') FROM transcript_lines l WHERE l.bookmark = bookmarks.id), '') AS body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas, coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = bookmarks.id), '') AS media FROM bookmarks WHERE id = $id")? ?? return
+    let t = tx.query_opt<Textos>(sql"SELECT coalesce((SELECT group_concat(u.site || ' ' || u.name, ' ') FROM bookmark_urls u WHERE u.bookmark = bookmarks.id), '') AS otras, url, source, own_title, file, coalesce((SELECT group_concat(e.title, char(10)) FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS titulos, title, description, site, note, body || coalesce((SELECT char(10) || group_concat(text, ' ') FROM transcript_lines l WHERE l.bookmark = bookmarks.id), '') AS body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas, coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = bookmarks.id), '') AS media FROM bookmarks WHERE id = $id")? ?? return
     let subrayados: Vec<str> = []
     for h in tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark = $id ORDER BY id")? {
         subrayados.push("${h.text} ${h.note}".clone())
     }
-    let v: Vec<str> = [separar(x) for x in [titulo_indexado(t), "${t.description}${t.fichas}", t.site.clone(), t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), "${t.body} ${t.media}", std.text.join(subrayados, " ")]]
+    let v: Vec<str> = [separar(x) for x in [titulo_indexado(t), "${t.description}${t.fichas}", if t.otras.is_empty() { t.site.clone() } else { "${t.site} ${t.otras}" }, t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), "${t.body} ${t.media}", std.text.join(subrayados, " ")]]
     let _ = tx.exec(sql"INSERT INTO bookmarks_fts(rowid, title, description, site, note, tags, body, highlights, starts) VALUES($id, ${v[0]}, ${v[1]}, ${v[2]}, ${v[3]}, ${v[4]}, ${v[5]}, ${v[6]}, ${comienzos(v)})")?
 }

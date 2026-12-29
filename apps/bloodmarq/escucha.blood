@@ -1,0 +1,223 @@
+/// Escuchar un artículo con las voces del Mac: empieza donde se pulse, la frase que suena se ve señalada y siempre a la vista, y otro día sigue por donde
+/// se dejó. Aquí se decide qué se dice; quien habla es `macos.Locutor`, desde el bucle de la ventana.
+namespace bloodmarq
+
+/// Una frase: de qué bloque del artículo es y qué palabras suyas ocupa.
+@derive(Eq, Show)
+pub struct Frase_dicha { pub bloque: u64, pub desde: u64, pub hasta: u64, pub texto: str }
+
+pub struct Escucha {
+    /// Qué se escucha; 0, nada. Con `capitulo`, si es un libro.
+    pub de: i64 = 0, pub capitulo: u64 = 0
+    pub frases: Vec<Frase_dicha> = [], pub va: u64 = 0
+    pub suena: bool = false
+    /// Cuántas veces se ha saltado de sitio: lo que cuente la voz de un salto anterior ya no importa.
+    pub salto: i64 = 0
+    /// Hasta qué frase se le han dado ya, y si antes tiene que callarse o pararse.
+    pub dadas: u64 = 0, pub calla: bool = false, pub pausa: bool = false
+    pub lengua: str = ""
+    /// Hay que llevar la frase a la vista.
+    pub asoma: bool = false
+    /// Dónde se pulsó por última vez sin estar escuchando: por ahí se empezará.
+    pub punto: Option<(u64, u64)> = .None
+    /// Se lee lo que se dice en un vídeo, y no su página.
+    pub oyendo: bool = false
+}
+
+/// El número del tramo que señala la frase que suena.
+pub const SONANDO: i64 = -2
+/// Cuántas frases tiene la voz por delante: con una sola se oiría el hueco entre ellas.
+priv const POR_DELANTE: u64 = 3
+priv const SALTOS_VOZ: i64 = 1_000_000
+
+/// Detrás de estas un punto no acaba la frase.
+priv const ABREVIATURAS: [str; 24] = ["sr.", "sra.", "dr.", "dra.", "d.", "dña.", "prof.", "pág.", "págs.", "núm.", "art.", "fig.", "cap.", "vol.", "aprox.", "mr.", "mrs.", "ms.", "st.", "vs.", "no.", "p.", "ej.", "i.e."]
+
+pub fn escuchas_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS escuchas(id INTEGER PRIMARY KEY, capitulo INTEGER NOT NULL, bloque INTEGER NOT NULL, palabra INTEGER NOT NULL);")?
+}
+
+/// Lo que se dice de un bloque. Un trozo de código o una foto no se leen en voz alta.
+priv fn lo_que_se_dice(b: reader.Block) -> str { if b is .Heading { text, .. } { text.clone() } else { texto_bloque(b) } }
+
+/// El artículo partido en frases, en orden.
+pub fn frases_dichas(a: reader.Article) -> Vec<Frase_dicha> {
+    let out: Vec<Frase_dicha> = []
+    for i in 0..std.num.min<u64>(a.blocks.len(), MAX_BLOQUES_VISTOS) {
+        let ps = palabras_de(lo_que_se_dice(a.blocks[i]))
+        let desde: u64 = 0
+        for k in 0..ps.len() {
+            if k + 1 < ps.len() && !acaba_frase(ps[k], ps[k + 1]) { continue }
+            let trozo: Vec<str> = [ps[j].clone() for j in desde..k + 1]
+            out.push(Frase_dicha { bloque: i, desde, hasta: k, texto: std.text.join(trozo, " ") })
+            desde = k + 1
+        }
+    }
+    out
+}
+
+/// Si una frase acaba en `p`, seguida de `otra`.
+priv fn acaba_frase(p: str, otra: str) -> bool {
+    let x = sin_cierres(p)
+    if ["。", "！", "？", "…", "!", "?"].any({ c => x.ends_with(c) }) { return !empieza_en_minuscula(otra) }
+    if !x.ends_with(".") { return false }
+    let bajo = std.text.lower(x)
+    // «J. R. R.», «EE. UU.» y «3.» delante de lo que numera.
+    if ABREVIATURAS.any({ a => a == bajo }) || x.len() <= 3 && x.byte(0) >= 'A' && x.byte(0) <= 'Z' { return false }
+    !empieza_en_minuscula(otra)
+}
+
+priv fn sin_cierres(p: str) -> str {
+    let x = p.clone()
+    let sigue = true
+    while sigue { sigue = false; for c in ["»", "\"", "”", "’", "'", ")", "]"] { if x.len() > c.len() && x.ends_with(c) { x = x[0..x.len() - c.len()].clone(); sigue = true } } }
+    x
+}
+
+priv fn empieza_en_minuscula(p: str) -> bool { let c = p[0..std.text.decode_char(p, 0).len]; std.text.upper(c) != c }
+
+/// La frase en la que cae una palabra o, si esa no se dice, la siguiente.
+pub fn frase_en(fs: [Frase_dicha], bloque: u64, palabra: u64) -> u64 {
+    for i in 0..fs.len() { if fs[i].bloque > bloque || (fs[i].bloque == bloque && fs[i].hasta >= palabra) { return i } }
+    0
+}
+
+/// El tramo que se señala: la frase que suena, si es de lo que se tiene delante.
+pub fn Estado.frase_sonando(s: Estado) -> Option<Tramo> {
+    let e = s.escucha
+    if e.de == 0 || e.de != s.leyendo || e.capitulo != s.capitulo || e.va >= e.frases.len() { return .None }
+    let f = e.frases[e.va]
+    .Some(Tramo { bloque: f.bloque, desde: f.desde, hasta: f.hasta, id: SONANDO })
+}
+
+@derive(sql.Row, Copy)
+priv struct Dejada_en { capitulo: i64, bloque: i64, palabra: i64 }
+
+/// Por dónde se dejó de escuchar.
+priv fn escucha_dejada(id: i64) -> Option<Dejada_en> needs { sql.Db } fails { sql.Error } { sql"SELECT capitulo, bloque, palabra FROM escuchas WHERE id = $id".query_opt<Dejada_en>()? }
+
+priv fn apuntar_escucha(e: Escucha) needs { sql.Db } fails { sql.Error } {
+    if e.de == 0 || e.va >= e.frases.len() { return }
+    let f = e.frases[e.va]
+    let _ = sql"INSERT INTO escuchas(id, capitulo, bloque, palabra) VALUES(${e.de}, ${e.capitulo.to_i64()}, ${f.bloque.to_i64()}, ${f.desde.to_i64()}) ON CONFLICT(id) DO UPDATE SET capitulo = excluded.capitulo, bloque = excluded.bloque, palabra = excluded.palabra".exec()?
+}
+
+priv fn olvidar_escucha(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM escuchas WHERE id = $id".exec()? }
+
+/// Empieza a hablar por una frase, callando lo que hubiera.
+fn Escucha.ir(mut e: Escucha, a: u64) { e.va = a; e.dadas = a; e.salto += 1; e.calla = true; e.pausa = false; e.suena = true; e.asoma = true }
+
+/// El botón y la tecla H: empieza, se para o sigue.
+priv fn alternar_escucha(mut s: Estado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    if s.leyendo == 0 { return }
+    if s.escucha.de == s.leyendo && s.escucha.capitulo == s.capitulo { s.escucha.suena = !s.escucha.suena; s.escucha.pausa = !s.escucha.suena; s.escucha.asoma = true; return }
+    let punto = s.escucha.punto
+    if punto is .None { if (escucha_dejada(s.leyendo) ?? .None) is .Some(d) {
+        let suyo = d.capitulo.to_u64()
+        // Lo que se dejó en otro capítulo sigue en él: al abrirse, la voz empieza sola.
+        if suyo != s.capitulo && suyo < s.capitulos.len() { s.escucha = Escucha { de: s.leyendo, capitulo: s.capitulo, suena: true, salto: s.escucha.salto }; cmds.send(.Capitulo(suyo)); return }
+        if suyo == s.capitulo { empezar_escucha(mut s, d.bloque.to_u64(), d.palabra.to_u64(), mut cmds); return }
+    } }
+    let (bloque, palabra) = punto ?? (0, 0)
+    empezar_escucha(mut s, bloque, palabra, mut cmds)
+}
+
+priv fn empezar_escucha(mut s: Estado, bloque: u64, palabra: u64, mut cmds: ui.Cmds<Msg>) needs { macos.Sys } {
+    let .Some(a) = s.lectura else { return }
+    let frases = frases_dichas(a)
+    if frases.is_empty() { avisar(mut s, "Aquí no hay texto que escuchar", mut cmds); return }
+    // La lengua que declara una página a menudo no es la suya: manda lo que está escrito.
+    let muestra = ""
+    for f in frases { muestra.push("${f.texto} "); if muestra.len() > 600 { break } }
+    let lengua = macos.lengua_de(muestra)
+    if lengua.is_empty() { lengua = if a.language.is_empty() { s.idioma.clone() } else { a.language.replace("_", "-") } }
+    let e = Escucha { de: s.leyendo, capitulo: s.capitulo, lengua, salto: s.escucha.salto, oyendo: s.oyendo }
+    let k = frase_en(frases, bloque, palabra)
+    e.frases = frases
+    e.ir(k)
+    s.escucha = e
+    s.sub_abierto = 0
+}
+
+/// Lo que cuenta la voz: la frase `n` empieza o acaba.
+priv fn oir_voz(mut s: Estado, que: str, n: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    if s.escucha.de == 0 || n / SALTOS_VOZ != s.escucha.salto { return }
+    let k = (n % SALTOS_VOZ).to_u64()
+    if que == "empieza" {
+        s.escucha.va = k
+        s.escucha.asoma = true
+        apuntar_escucha(s.escucha) ?? ()
+    } else if k + 1 >= s.escucha.frases.len() {
+        // Un libro sigue en la parte siguiente; lo demás se ha acabado, y otro día se empezará por el principio.
+        if s.capitulo + 1 < s.capitulos.len() && s.escucha.capitulo == s.capitulo { cmds.send(.Capitulo(s.capitulo + 1)); return }
+        olvidar_escucha(s.escucha.de) ?? ()
+        s.escucha = Escucha { salto: s.escucha.salto, calla: true }
+    }
+}
+
+/// En cada vuelta de la ventana: le da a la voz lo que le toca decir y la calla al dejar de leer.
+pub fn mover_voz(mut locutor: Option<macos.Locutor>, mut s: Estado, mut cmds_: Vec<Msg>) needs { macos.Sys, sql.Db } {
+    let e = s.escucha
+    if e.de != 0 && (s.leyendo != e.de || s.oyendo != e.oyendo) { s.escucha = Escucha { salto: e.salto, calla: true } }
+    // Otro capítulo, elegido o porque se ha acabado el anterior: se sigue por su principio, o por donde se dejó.
+    else if e.de != 0 && e.capitulo != s.capitulo && s.lectura_de == s.leyendo { cmds_.push(.EscucharCapitulo) }
+    if s.escucha.de == 0 && locutor is .None { return }
+    if locutor is .None {
+        locutor = macos.Locutor.nuevo()
+        if locutor is .None { s.escucha = Escucha {}; cmds_.push(.SinVoces); return }
+    }
+    let .Some(l) = locutor else { return }
+    if s.escucha.calla { s.escucha.calla = false; l.callar(); if s.escucha.de == 0 { l.soltar(); locutor = .None; return } }
+    if s.escucha.pausa { s.escucha.pausa = false; l.pausar(); return }
+    if !s.escucha.suena { return }
+    l.seguir()
+    while s.escucha.dadas < std.num.min<u64>(s.escucha.va + POR_DELANTE, s.escucha.frases.len()) {
+        let k = s.escucha.dadas
+        l.decir(s.escucha.frases[k].texto, s.escucha.lengua, s.escucha.salto * SALTOS_VOZ + k.to_i64(), s.ensayando)
+        s.escucha.dadas = k + 1
+    }
+}
+
+/// El renglón de su bloque en que empieza la frase que suena, y dónde está dibujado el bloque.
+pub fn sitio_de_la_voz(s: Estado) -> Option<(ui.Id, u64)> {
+    let x = s.frase_sonando() ?? return .None
+    if x.bloque >= s.renglones.len() { return .None }
+    let id = id_lectura(s.leyendo, s.capitulo).child("marco").child("columna").child("articulo").child("b${x.bloque}")
+    for k in 0..s.renglones[x.bloque].len() { if franja(s.renglones[x.bloque][k], x, s.hueco) is .Some(_) { return .Some((id, k)) } }
+    .Some((id, 0))
+}
+
+/// Cuánto hay que bajar el texto para que se vea ese renglón; cero si ya se ve bien.
+pub fn lo_que_falta(y: f32, alto: f32) -> f32 { if y < CORNISA + 84.0 || y > alto - 170.0 { y - alto * 0.36 } else { 0.0 } }
+
+/// Al pie del lector mientras se escucha: atrás, parar o seguir, adelante y por dónde va.
+fn mandos_de_voz(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let e = s.escucha
+    if e.de == 0 || e.de != s.leyendo || e.frases.is_empty() { return }
+    v.col("ancla-voz", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("voz", ui.Box { w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { enter_dy: 14.0, ..hoja_flotante(t) }) }) { mut v =>
+            flecha_paso(mut v, t, "antes", "‹", di(t, "Frase anterior"), if e.va > 0 { .Some(.SaltarFrase(-1)) } else { .None })
+            v.stack("alternar", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 }, style: v.style(t.foco(ui.Style { radius: 14.0 })) }) { mut v =>
+                piel(mut v, p, ui.Rect.new(1.0, 1.0, 40.0, 40.0), 13.0, 0.15 + 0.4 * ui.clamp01(v.spring("vivo", if encima(mut v) || e.suena { 1.0 } else { 0.0 }, motion.MORPH)), 0.5, 0.0)
+                v.row("centro", ui.Box { h: .Fill, gap: 5.0, align: .Center, justify: .Center }) { mut v => if e.suena { for k in 0..2u64 { v.rect(if k == 0 { "uno" } else { "dos" }, ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 15.0 }, style: v.style(ui.Style { bg: .Some(SOBRE_SANGRE), radius: 1.5 }) }) } } else { punta_de_sonar(mut v, SOBRE_SANGRE) } }
+            }
+            v.on_click(.Escuchar)
+            al_oido(mut v, di(t, if e.suena { "Parar la voz" } else { "Seguir escuchando" }))
+            con_rotulo(mut v, s, di(t, if e.suena { "Parar la voz" } else { "Seguir escuchando" }), "H")
+            flecha_paso(mut v, t, "despues", "›", di(t, "Frase siguiente"), if e.va + 1 < e.frases.len() { .Some(.SaltarFrase(1)) } else { .None })
+            v.col("textos", ui.Box { w: .Fixed { pt: 206.0 }, gap: 1.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.text_box("donde", di(t, "Frase ${e.va + 1} de ${e.frases.len()}"), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, ui.FACE_SEMIBOLD, t.tinta)))
+                v.text_box("como", di(t, "Pulsa en otra para saltar a ella"), .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, 0u8, t.suave)))
+            }
+            boton_rotulo(s, mut v, t, p, "cerrar", .Cerrar, di(t, "Dejar de escuchar"), false, .CallarVoz)
+        }
+    }
+}
+
+/// El triángulo de poner en marcha.
+priv fn punta_de_sonar(mut v: ui.View<Msg>, ink: ui.Color) {
+    v.canvas_static("punta", ui.Size { w: 15.0, h: 16.0 }) { mut c =>
+        // Relleno a renglones: el lienzo solo traza líneas.
+        for k in 0..14u64 { let y = 1.0 + k.to_f32(); let largo = 13.0 * (1.0 - std.f32.abs(y - 8.0) / 7.5); if largo > 0.5 { c.line(ui.canvas.Pt.new(2.0, y), ui.canvas.Pt.new(2.0 + largo, y), ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }) } }
+    }
+}

@@ -1,0 +1,147 @@
+/// Cómo ha quedado guardado cada enlace, sin fingir: entero, a medias o sin guardar, con el motivo dicho para una persona y otra oportunidad.
+namespace bloodmarq
+
+@derive(Copy, Eq, Show)
+pub enum Quedo { SinMirar, EnCamino, Entero, AMedias, Fallido }
+
+/// `insiste`: la app lo va a volver a intentar sola.
+@derive(Eq, Show)
+pub struct Captura { pub quedo: Quedo = .SinMirar, pub motivo: str = "", pub insiste: bool = false }
+
+pub const VACIA: str = "La página ha llegado vacía"
+pub const CON_PROGRAMAS: str = "La página se dibuja con programas y sin ellos no enseña nada"
+pub const HAY_QUE_ENTRAR: str = "Para verla hay que entrar en el sitio"
+pub const DE_PAGO: str = "Es de pago: solo tengo lo que enseña sin cuenta"
+pub const SOLO_EL_PRIMERO: str = "Es un hilo y solo tengo su primer mensaje"
+pub const SIN_LETRA: str = "Está guardado, pero dentro no hay texto que buscar ni leer"
+pub const NO_SE_LEE_DENTRO: str = "Está guardado, pero no he podido leer lo que pone dentro"
+pub const SIN_ALGUNA_IMAGEN: str = "A la copia le falta alguna imagen"
+
+/// Con menos palabras que estas, un campo de contraseña es la puerta del sitio y no un adorno de su cabecera.
+priv const PALABRAS_PUERTA: u64 = 150
+/// Un artículo de pago enseña unos párrafos; con más de esto, está entero aunque diga que es de pago.
+priv const PALABRAS_DE_PAGO: u64 = 500
+
+/// Qué le falta a una página que ha contestado bien; vacío si no le falta nada. `articulo` son las palabras de lo que se ha podido sacar para leer. Un vídeo,
+/// una foto o un documento no son su texto: de esos se sabe al mirarlos por dentro.
+pub fn falta_de(p: Pagina, clase: str, articulo: u64) -> str {
+    if p.fuente.is_empty() || ["video", "audio", "image", "document", "book"].any({ x => x == clase }) { return "" }
+    let palabras = cuantas_palabras(p.texto)
+    if palabras < PALABRAS_PUERTA && contrasena_en(p.fuente) { return HAY_QUE_ENTRAR.clone() }
+    if palabras == 0 { return VACIA.clone() }
+    if es_cascaron(palabras, p.fuente) { return CON_PROGRAMAS.clone() }
+    if std.num.max<u64>(articulo, palabras) < PALABRAS_DE_PAGO && dice_de_pago(p.fuente) { return DE_PAGO.clone() }
+    ""
+}
+
+/// Dónde dejan los programas de una página el hueco que van a llenar.
+priv const HUECOS: [str; 9] = ["id=\"root\"", "id=root", "id=\"app\"", "id=app", "id=\"__next\"", "id=\"__nuxt\"", "<app-root", "enable javascript", "activa javascript"]
+
+/// Casi sin texto, y con el hueco donde lo escribirían sus programas. Una página corta que solo cuenta visitas es, sin más, corta.
+priv fn es_cascaron(palabras: u64, fuente: str) -> bool {
+    if palabras >= PALABRAS_COPIA || buscar(fuente, 0, "<script") is .None { return false }
+    palabras < 4 || HUECOS.any({ h => buscar(fuente, 0, h) is .Some(_) })
+}
+
+priv fn cuantas_palabras(t: str) -> u64 { let n: u64 = 0; for x in t.split(" ") { if !x.is_empty() { n += 1 } }; n }
+
+/// Lo que los medios escriben para los buscadores en lo que no es gratis.
+priv fn dice_de_pago(fuente: str) -> bool {
+    let i = buscar(fuente, 0, "\"isaccessibleforfree\"") ?? return false
+    let sigue = std.text.lower(fuente[i + 21..fuente.floor_char_boundary(std.num.min<u64>(i + 36, fuente.len()))]).replace(" ", "").replace("\"", "")
+    sigue.starts_with(":false")
+}
+
+/// Cómo está lo guardado de un enlace. Lo que falta de su página manda sobre lo que falte de la copia.
+pub fn captura_de(b: library.Bookmark) -> Captura needs { sql.Db } fails { sql.Error } {
+    let insiste = sql"SELECT count(*) FROM visitas WHERE id = ${b.id}".scalar<i64>()? > 0
+    if library.shortfall_of(b.id)? is .Some(f) { return Captura { quedo: if f.partial { .AMedias } else { .Fallido }, motivo: f.reason.clone(), insiste } }
+    if insiste { return Captura { quedo: .EnCamino } }
+    if hilo_por_leer(b.id)? { return Captura { quedo: .AMedias, motivo: SOLO_EL_PRIMERO.clone(), insiste: true } }
+    if se_lee(b.id)? && sql"SELECT count(*) FROM por_mirar WHERE id = ${b.id}".scalar<i64>()? > 0 { return Captura { quedo: .EnCamino } }
+    if !b.file.is_empty() { return Captura { quedo: .Entero } }
+    let copias = library.copies_of(b.id)?
+    let falta = copia_pendiente(b.id)? ?? ""
+    if copias.is_empty() && !falta.is_empty() && no_copiable(b.url).is_empty() { return Captura { quedo: .AMedias, motivo: "No tengo la copia de la página: $falta" } }
+    if !copias.is_empty() && copias[0].partial { return Captura { quedo: .AMedias, motivo: SIN_ALGUNA_IMAGEN.clone() } }
+    // Lo que aún no se ha visitado no está entero ni a medias.
+    let mirado = b.source == "x" || sql"SELECT count(*) FROM portadas WHERE id = ${b.id}".scalar<i64>()? > 0
+    Captura { quedo: if mirado { .Entero } else { .SinMirar } }
+}
+
+/// Si es una publicación de X que sigue en otras y aún no se ha ido a por ellas.
+priv fn hilo_por_leer(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND p.mirado = 1 AND p.hilo = ''".scalar<i64>()? > 0
+}
+
+/// Vuelve a intentar lo que no se guardó: la página, el hilo, la copia o lo de dentro de un archivo. Lo que se decía sigue dicho hasta conseguirlo.
+pub fn reintentar_captura(datos: str, id: i64) needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let b = library.get(id)? ?? return
+    if b.deleted_ms != 0 { return }
+    if !b.file.is_empty() {
+        let _ = sql"UPDATE stored_files SET opened = 0 WHERE bookmark = $id".exec()?
+        abrir_por_dentro(datos, id)
+        return
+    }
+    let _ = sql"UPDATE x_posts SET mirado = 1, veces = 0, luego = 0 WHERE hilo = '' AND mirado <> 0 AND tuit IN (SELECT tuit FROM x_vistos WHERE marcador = $id)".exec()?
+    let de_hilo = library.shortfall_of(id)? is .Some(f) && f.reason == SOLO_EL_PRIMERO
+    if !(copia_pendiente(id)? ?? "").is_empty() && no_copiable(b.url).is_empty() || library.copies_of(id)?.any({ c => c.partial }) { encargar_copia(id, true)? }
+    if library.shortfall_of(id)? is .None || de_hilo { return }
+    if b.kind == "document" { apuntar_mirada(id)? }
+    let _ = sql"INSERT INTO visitas(id) VALUES($id) ON CONFLICT(id) DO UPDATE SET intentos = 0, despues = 0, caidas = 0".exec()?
+}
+
+@derive(sql.Row)
+priv struct Vacio { id: i64, algo: bool }
+
+/// Lo que se guardó antes de que la app supiera decir la verdad: páginas visitadas de las que no quedó texto. Una sola vez, y fuera de la ventana.
+pub fn repasar_capturas() needs { sql.Db } fails { sql.Error } {
+    if !ajuste("capturas_repaso")?.is_empty() { return }
+    let vacios = sql"SELECT id, title <> '' AND title <> url AS algo FROM bookmarks WHERE deleted_ms = 0 AND file = '' AND source <> 'x' AND kind IN ('link', 'article') AND length(body) < 12 AND id IN (SELECT id FROM portadas) AND id NOT IN (SELECT id FROM visitas) AND id NOT IN (SELECT id FROM fallidas)".query_as<Vacio>()?
+    for v in vacios { library.set_shortfall(v.id, VACIA, v.algo)? }
+    ajustar("capturas_repaso", "si")?
+}
+
+/// Por qué está cada uno en la lista de lo que no se guardó del todo.
+pub fn motivos_de_captura(bs: [library.Bookmark]) -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, str> = Map.new()
+    for b in bs { let c = captura_de(b)?; if !c.motivo.is_empty() { out.insert(b.id, c.motivo.clone()) } }
+    out
+}
+
+/// Qué le falta a una fila de «Sin guardar del todo», en su idioma; vacío en cualquier otro sitio.
+fn Estado.falta_de_fila(s: Estado, id: i64) -> str { if s.alcance is .Incomplete && s.consulta.is_empty() { decir_en(Idioma.de(s.idioma), s.faltas.lookup(id) ?? "") } else { "" } }
+
+/// En la ficha: si está entero, una línea que no estorba; si no, qué falta y cómo arreglarlo.
+fn ver_captura(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    if b.deleted_ms != 0 { return }
+    let c = s.captura
+    if c.quedo == .SinMirar { return }
+    if c.quedo == .Entero || c.quedo == .EnCamino {
+        v.row("quedo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            icono(mut v, p, "icono", if c.quedo == .Entero { .Visto } else { .Reloj }, 16.0)
+            v.text("texto", di(t, if c.quedo == .EnCamino { "Guardándolo…" } else if !b.file.is_empty() || s.copias_web.is_empty() { "Guardado entero" } else { "Guardado entero, con su copia" }), v.style(t.texto(12.5, 0u8, t.suave)))
+        }
+        return
+    }
+    let no_esta = c.motivo == NO_ESTA
+    // Lo que se arregla abriendo la página como una persona: lo que el sitio no enseña a un programa.
+    let de_visita = b.file.is_empty() && c.motivo != SOLO_EL_PRIMERO && s.motivo == c.motivo
+    v.col("motivo", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 11.0 }, style: v.style(ui.Style { bg: .Some(t.velo(0.06)), radius: 12.0, squircle: true }) }) { mut v =>
+        v.row("que", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            icono(mut v, p, "icono", .Roto, 22.0, 0.4)
+            v.col("textos", ui.Box { gap: 2.0 }) { mut v =>
+                v.text_box("quedo", di(t, if c.quedo == .AMedias { "Guardado a medias" } else { "No se ha podido guardar" }), .Fill, .Hug, v.style(t.texto(13.0, ui.FACE_SEMIBOLD, t.tinta)))
+                v.text_box("texto", di(t, c.motivo), .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.media)))
+                v.describe_live_polite()
+            }
+        }
+        let como = if c.motivo == SOLO_EL_PRIMERO { if s.equis.conectada { "Iré a por los demás en cuanto pueda." } else { "Entra en X y traeré los demás." } } else if de_visita && !no_esta { "Si lo abres en el navegador de la app se completa solo." } else if c.insiste { "Volveré a intentarlo en un rato." } else { "" }
+        if !como.is_empty() { v.text_box("como", di(t, como), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.suave))) }
+        v.row("hacer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if c.motivo == SOLO_EL_PRIMERO && !s.equis.conectada { boton(mut v, t, p, "x", .X, di(t, "Entrar en X"), .VerX) }
+            else { boton(mut v, t, p, "otra", .Restaurar, di(t, "Reintentar"), .Reintentar([b.id])) }
+            if de_visita { enlace_texto(mut v, t, "abrir", di(t, if no_esta { "Abrirlo aquí" } else { "Abrir y completar" }), t.media, .VerAqui(b.id)) }
+        }
+    }
+}

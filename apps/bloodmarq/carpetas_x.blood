@@ -19,7 +19,7 @@ pub fn conocer_carpeta(id: str, nombre: str) needs { sql.Db } fails { sql.Error 
         let otra = sql"SELECT count(*) FROM x_carpetas WHERE nombre = $nombre".scalar<i64>()? > 0
         let _ = sql"INSERT INTO x_carpetas(id, nombre) VALUES($id, $nombre)".exec()?
         // Lo que se apuntó cuando iban por su nombre.
-        if !otra { for t in ["x_firmes", "x_huecos"] { let _ = sql"UPDATE OR REPLACE ${sql.frag(t)} SET lista = ${"n/$id"} WHERE lista = ${"c/$nombre"}".exec()? } }
+        if !otra { for t in ["x_firmes", "x_tramos"] { let _ = sql"UPDATE OR REPLACE ${sql.frag(t)} SET lista = ${"n/$id"} WHERE lista = ${"c/$nombre"}".exec()? } }
         return
     }
     if antes.nombre == nombre { return }
@@ -54,17 +54,18 @@ priv fn empezar_pasada(mut t: Tanda) needs { sql.Db } fails { sql.Error } {
     let c = pasada(t.lista)? ?? return
     t.quedan = std.num.max<u64>(t.quedan, PAGINAS_DE_CARPETA)
     if t.empezo - c.entera < CADA_PASADA && c.entera <= t.empezo { return }
-    if sql"SELECT EXISTS(SELECT 1 FROM x_huecos WHERE lista = ${t.lista}) OR NOT EXISTS(SELECT 1 FROM x_firmes WHERE lista = ${t.lista})".scalar<i64>()? != 0 { return }
-    let _ = sql"INSERT INTO x_huecos(lista, repaso) VALUES(${t.lista}, 1)".exec()?
+    if recorrida_entera(t.lista)? == 0 { return }
+    // Se empieza de nuevo: las que al acabar no estén en ningún tramo son las que no se han visto.
+    olvidar_lo_leido(t.lista)?
     // Si antes de esta página ya se había callado algo, no empieza limpia.
-    let _ = sql"UPDATE x_carpetas SET desde = ${t.puesto}, pasada = ${t.empezo}, limpia = ${if t.calla.is_empty() { 1i64 } else { 0 }} WHERE 'n/' || id = ${t.lista}".exec()?
+    let _ = sql"UPDATE x_carpetas SET desde = ${t.puesto}, pasada = ${t.empezo}, limpia = ${if t.rota { 0i64 } else { 1 }} WHERE 'n/' || id = ${t.lista}".exec()?
 }
 
 /// A la pasada le ha faltado algo: una página vacía, un error, un atasco o un salto. De lo que no se vea en ella ya no se deduce nada.
 priv fn ensuciar_pasada(t: Tanda) needs { sql.Db } fails { sql.Error } { if t.lista.starts_with("n/") { let _ = sql"UPDATE x_carpetas SET limpia = 0 WHERE 'n/' || id = ${t.lista} AND limpia = 1".exec()? } }
 
 /// Lo que trae una página de la carpeta sigue en ella. Si la pasada viene de otra tanda, o hay una que no se sabe cuál es, no está limpia.
-priv fn ver_en_carpeta(t: Tanda, h: Option<Hueco_x>, p: x.Pagina) needs { sql.Db } fails { sql.Error } {
+priv fn ver_en_carpeta(t: Tanda, h: Option<Leido_x>, p: x.Pagina) needs { sql.Db } fails { sql.Error } {
     for o in p.orden { let _ = sql"DELETE FROM x_salidas WHERE 'n/' || carpeta = ${t.lista} AND tuit = ${o.id}".exec()? }
     let sigue = h is .Some(x) && x.repaso != 0 && x.veces == 0 && pasada(t.lista)? is .Some(c) && c.pasada != t.empezo
     if sigue || p.faltas.any({ f => f.0.starts_with("?") }) { ensuciar_pasada(t)? }
@@ -73,8 +74,7 @@ priv fn ver_en_carpeta(t: Tanda, h: Option<Hueco_x>, p: x.Pagina) needs { sql.Db
 /// Se ha llegado al final de una carpeta. Si se ha pasado por toda ella sin que falte nada, lo que no se ha visto parece que ya no está: se comprobará.
 priv fn acabar_pasada(t: Tanda) needs { sql.Db } fails { sql.Error } {
     let c = pasada(t.lista)? ?? return
-    if sql"SELECT count(*) FROM x_huecos WHERE lista = ${t.lista}".scalar<i64>()? > 0 { return }
-    if c.desde != 0 && c.limpia != 0 { let _ = sql"INSERT INTO x_salidas(carpeta, tuit) SELECT ${t.lista[2..t.lista.len()]}, tuit FROM x_firmes WHERE lista = ${t.lista} AND puesto < ${c.desde - 1_000_000} ON CONFLICT(carpeta, tuit) DO NOTHING".exec()? }
+    if c.desde != 0 && c.limpia != 0 { let _ = sql"INSERT INTO x_salidas(carpeta, tuit) SELECT ${t.lista[2..t.lista.len()]}, tuit FROM x_firmes WHERE lista = ${t.lista} AND tramo = 0 ON CONFLICT(carpeta, tuit) DO NOTHING".exec()? }
     let _ = sql"UPDATE x_carpetas SET desde = 0, limpia = 0, entera = ${t.empezo} WHERE 'n/' || id = ${t.lista}".exec()?
 }
 
@@ -94,7 +94,7 @@ pub fn confirmar_salida(tuit: str) -> bool needs { sql.Db } fails { sql.Error } 
         let _ = sql"UPDATE x_vistos SET carpeta = $otra WHERE tuit = $tuit".exec()?
         // Y a su enlace puede llevar otra que siga aquí.
         if sql"SELECT count(*) FROM x_vistos WHERE marcador = ${f.marcador} AND carpeta = ${f.nombre}".scalar<i64>()? > 0 { continue }
-        if library.get(f.marcador)? is .Some(b) && b.collection != 0 && b.collection == f.coleccion { library.move_to(b.id, if otra.is_empty() { 0 } else { coleccion_de_carpeta(otra)? }, b.updated_ms)? }
+        if library.get(f.marcador)? is .Some(b) && b.source == "x" && b.collection != 0 && b.collection == f.coleccion { library.move_to(b.id, if otra.is_empty() { 0 } else { coleccion_de_carpeta(otra)? }, b.updated_ms)? }
     }
     !suyas.is_empty()
 }
@@ -108,9 +108,9 @@ pub fn oir_carpetas(p: x.Pagina, ahora_ms: i64) needs { sql.Db } fails { sql.Err
     if !p.carpetas.is_empty() { if desde != 0 { ajustar("x_sin_carpetas", "")? } }
     else if desde == 0 || desde > ahora_ms { ajustar("x_sin_carpetas", "$ahora_ms")?; return }
     else if ahora_ms - desde < OTRO_DIA { return }
-    for l in sql"SELECT DISTINCT lista AS name FROM (SELECT lista FROM x_huecos UNION SELECT lista FROM x_firmes) WHERE lista LIKE 'n/%'".query_as<Una_lista>()? {
+    for l in sql"SELECT DISTINCT lista AS name FROM (SELECT lista FROM x_tramos UNION SELECT lista FROM x_firmes) WHERE lista LIKE 'n/%'".query_as<Una_lista>()? {
         if p.carpetas.any({ c => "n/${c.id}" == l.name }) { continue }
-        for t in ["x_huecos", "x_firmes", "x_callados"] { let _ = sql"DELETE FROM ${sql.frag(t)} WHERE lista = ${l.name}".exec()? }
+        for t in ["x_tramos", "x_firmes"] { let _ = sql"DELETE FROM ${sql.frag(t)} WHERE lista = ${l.name}".exec()? }
         let _ = sql"DELETE FROM x_salidas WHERE 'n/' || carpeta = ${l.name}".exec()?
         let _ = sql"UPDATE x_carpetas SET desde = 0, limpia = 0, entera = 0 WHERE 'n/' || id = ${l.name}".exec()?
     }

@@ -73,10 +73,14 @@ pub struct Equis {
     pub vacias: u64 = 0
     /// Ha llegado una lista y no se entiende: queda apuntado, sin nada de la persona, para poder arreglarlo.
     pub cambiada: bool = false
+    /// Ha llegado algo que se pidió como lista y no se reconoce. Si además no hay manera de seguir, es que X ha cambiado.
+    pub extrana: bool = false
     /// El hilo que se está leyendo, cuándo toca el siguiente y cuántos van.
     pub hilo: str = ""
     pub hilo_toca: i64 = 0
     pub hilos: u64 = 0
+    /// La persona quiere leerlos todos seguidos, sin esperar a cada tanda.
+    pub leyendo_todo: bool = false
     /// El de la publicación que la persona ha abierto para leer: va delante de todos.
     pub hilo_pedido: str = ""
     /// La última pista de una página que no se entiende; solo se escribe en modo ensayo.
@@ -398,7 +402,7 @@ priv fn puesto_de_x(tuit: str) -> Option<i64> needs { sql.Db } fails { sql.Error
 /// Un tuit con un enlace se guarda como ese enlace, con el tuit y su dirección en la nota; así no se pierde ni el destino ni quién lo dijo. Si el enlace o
 /// la publicación ya estaban, se juntan con lo que había. Lo que la persona ha tirado no vuelve. Devuelve los que han entrado; con `tras`, la que va
 /// justo encima en la lista, se fechan a su lado, que es lo que toca al dar con una antigua que faltaba. Un enlace sale tantas veces como publicaciones
-/// nuevas lleven a él.
+/// nuevas lleven a él. El que la persona ya tenía por su cuenta se queda como estaba: ni cambia de sitio, ni recibe nota, ni portada, ni fecha.
 pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let nuevos: Vec<i64> = []
     let destino: i64 = if carpeta.is_empty() { 0 } else { coleccion_de_carpeta(carpeta)? }
@@ -415,7 +419,7 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
             // La que está en dos se queda en la suya; la que se acaba de meter en otra, va con ella.
             if !carpeta.is_empty() && v.carpeta != carpeta && (v.carpeta.is_empty() || sql"SELECT count(*) FROM x_firmes f JOIN x_carpetas c ON f.lista = 'n/' || c.id WHERE c.nombre = $carpeta AND f.tuit = ${t.id}".scalar<i64>()? == 0) {
                 let de_antes = if v.carpeta.is_empty() { 0 } else { sql"SELECT coleccion FROM x_carpetas WHERE nombre = ${v.carpeta} LIMIT 1".scalar_opt<i64>()? ?? 0 }
-                if library.get(v.marcador)? is .Some(b) { if (b.collection == 0 || b.collection == de_antes) && b.deleted_ms == 0 { library.move_to(b.id, destino, lote)? } }
+                if library.get(v.marcador)? is .Some(b) { if b.source == "x" && (b.collection == 0 || b.collection == de_antes) && b.deleted_ms == 0 { library.move_to(b.id, destino, lote)? } }
                 let _ = sql"UPDATE x_vistos SET carpeta = $carpeta WHERE tuit = ${t.id}".exec()?
             }
             continue
@@ -430,16 +434,22 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
         let entra = true
         // Dos publicaciones con el mismo enlace son dos, aunque el enlace ya estuviera.
         let de_enlace = false
+        let suyo = false
         for y in suyos { if tuit_de(y.url) == t.id { id = y.id; entra = false } }
         if id == 0 && !enlace.is_empty() {
             if en_la_papelera(enlace)? is .Some((tirado, nota)) {
                 // La trajo esta misma publicación, aquí o en otro Mac. Si fue otra, esta entra por sí misma y el enlace sigue tirado.
                 if nota.ends_with(t.url()) { id = tirado; entra = false }
+            } else if (library.id_of(enlace) ?? .None) is .Some(n) && library.get(n)? is .Some(b) && b.deleted_ms == 0 && b.source != "x" {
+                id = n
+                entra = false
+                de_enlace = true
+                suyo = true
             } else if (try library.add(library.NewBookmark { url: enlace, cover: t.imagen.clone(), collection: destino, source: "x" }, cuando)) is .Ok((n, nuevo)) {
                 id = n
                 entra = nuevo
                 de_enlace = true
-                if library.get(id)? is .Some(b) { if b.note.is_empty() { library.set_note(id, nota_de_tuit(t), cuando)? } }
+                if nuevo { library.set_note(id, nota_de_tuit(t), cuando)? }
             }
         }
         if id == 0 { if en_la_papelera(t.url())? is .Some((tirado, _)) { id = tirado; entra = false } }
@@ -454,10 +464,12 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
         // Con algo nuevo, las carpetas de X pueden haber cambiado.
         if carpeta.is_empty() { ajustar("x_carpetas", "0")? }
         if sql"SELECT deleted_ms FROM bookmarks WHERE id = $id".scalar_opt<i64>()? != .Some(0) { continue }
-        library.set_published(id, if t.creado_ms > 0 { t.creado_ms } else { fecha_tuit(t.id) }, lote)?
-        apuntar_visita(id)?
-        // Con lo que dice el tuit ya se puede ordenar: no hay que esperar a la página.
-        if destino == 0 { apuntar_orden(id)? }
+        if !suyo {
+            library.set_published(id, if t.creado_ms > 0 { t.creado_ms } else { fecha_tuit(t.id) }, lote)?
+            apuntar_visita(id)?
+            // Con lo que dice el tuit ya se puede ordenar: no hay que esperar a la página.
+            if destino == 0 { apuntar_orden(id)? }
+        }
         if entra || de_enlace { nuevos.push(id) }
     }
     nuevos
@@ -568,10 +580,13 @@ priv fn mirar_pronto(mut e: Equis, t: i64, margen: i64) {
 
 /// Lo que falta por traer, completar o leer sigue cada tres horas mientras la app esté abierta, aunque nadie la mire. Si X no deja hacerlo por partes, no.
 priv fn seguir_solo(mut e: Equis, t: i64) {
-    if e.apura || !((e.cuentas.repasa && !e.cuentas.parado) || e.cuentas.a_medias || (e.cuentas.leer != 0 && t >= e.cuentas.leer)) { return }
+    if e.apura || !((e.cuentas.repasa && !e.cuentas.parado) || (e.cuentas.a_medias && t >= e.cuentas.luego) || (e.cuentas.leer != 0 && t >= e.cuentas.leer)) { return }
     let desde = std.num.max<i64>(e.ultima, e.empezada)
     if desde > t || t - desde >= CADA { mirar_pronto(mut e, t, 0) }
 }
+
+/// Cuándo se vuelve solo a lo que se quedó a medias, con la app abierta.
+pub fn Equis.vuelve_a(e: Equis) -> i64 { std.num.max<i64>(e.cuentas.luego, std.num.max<i64>(e.ultima, e.empezada) + CADA) }
 
 /// Lo que elige la persona: que se traigan solos o solo lo que guarde navegando.
 pub fn Estado.elegir_modo_x(mut s: Estado, solos: bool) needs { sql.Db } {
@@ -589,7 +604,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
     if std.mem.take(mut s.equis.vuelve) { mirar_pronto(mut s.equis, t, 0) }
     if g.obrero is .None { seguir_solo(mut s.equis, t) }
     let toca_lista = s.equis.pide || s.equis.apura
-    let toca_hilo = !s.equis.hilo_pedido.is_empty() && t >= s.equis.hilo_toca
+    let toca_hilo = (!s.equis.hilo_pedido.is_empty() || s.equis.leyendo_todo) && t >= s.equis.hilo_toca
     if g.obrero is .None && s.equis.conectada && t >= s.equis.hasta && (toca_lista || toca_hilo) {
         g.obrero = macos.Web.nueva("x.com", "${red_fingida(g.prueba)}$VELA$GUION", !g.prueba.is_empty())
         if g.obrero is .Some(w) {
@@ -619,6 +634,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
             .Fin(fallos) => if s.equis.etapa == .Hilos { dejar_hilo(mut s, t) } else if !s.equis.guardando && s.equis.cola.is_empty() {
                 if fallos > 0 { sin_red(mut s.equis, t); acaba = true }
                 else if s.equis.tanda.paginas == 0 { sin_entender(mut s.equis); acaba = true }
+                else if s.equis.extrana && !s.equis.tanda.sin_mas { lista_agotada(s.equis.tanda) ?? (); sin_entender(mut s.equis); acaba = true }
                 else { lista_agotada(s.equis.tanda) ?? (); s.equis.manda = .Some(.Basta) }
             }
             .Pista(q) => s.equis.pista = q
@@ -652,7 +668,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
         if !s.equis.hilo.is_empty() { if t - s.equis.senal > 40_000 { dejar_hilo(mut s, t) } }
         else if s.equis.pide && t >= s.equis.hasta { acaba = true }
         else if t >= s.equis.hilo_toca {
-            if proximo_hilo(mut s, t) is .Some(u) { s.equis.senal = t; s.equis.vino = false; navegar(g, w, u) } else { acaba = true; s.equis.hilo_toca = t + 60_000 }
+            if proximo_hilo(mut s, t) is .Some(u) { s.equis.senal = t; s.equis.vino = false; navegar(g, w, u) } else { acaba = true; s.equis.leyendo_todo = false; s.equis.hilo_toca = t + 60_000 }
         }
     }
     if acaba { w.cerrar(); g.obrero = .None; s.equis.hilo = ""; s.equis.etapa = .Hilos; s.equis.cola = []; s.equis.manda = .None }
@@ -663,7 +679,7 @@ priv fn empezar_tanda(mut e: Equis, t: i64, lista: bool) {
     e.etapa = if lista { .Guardados } else { .Hilos }
     e.pedida = lista && e.pide
     e.hilos = if e.pedida { 0 } else if lista && e.solos { HILOS_POR_TANDA - HILOS_SOLOS } else { HILOS_POR_TANDA }
-    e.tanda = Tanda.nueva("", t)
+    e.tanda = Tanda { pedida: e.pedida, ..Tanda.nueva("", t) }
     if e.todo { e.tanda.quedan = std.u64.MAX; e.todo = false }
     if lista { e.empezada = t; e.primera = e.ultima == 0 || e.total == 0 }
     e.senal = t
@@ -681,6 +697,7 @@ priv fn empezar_tanda(mut e: Equis, t: i64, lista: bool) {
     e.paginas = 0
     e.vino = false
     e.oida = false
+    e.extrana = false
     e.guardando = false
     if lista { e.pide = false; e.apura = false }
 }
@@ -720,7 +737,7 @@ priv fn lista_acabada(g: Paginas, w: macos.Web, mut s: Estado, t: i64) needs { s
     if con_carpetas && s.equis.carpeta < s.equis.carpetas.len().to_i64() {
         let c = s.equis.carpetas[s.equis.carpeta.to_u64()].clone()
         s.equis.etapa = .Carpetas
-        s.equis.tanda = Tanda.nueva(c.id, t, c.nombre)
+        s.equis.tanda = Tanda { pedida: s.equis.pedida, ..Tanda.nueva(c.id, t, c.nombre) }
         s.equis.cola = []
         navegar(g, w, "$GUARDADOS/${c.id}")
         return
@@ -740,6 +757,7 @@ pub fn Estado.pagina_guardada(mut s: Estado, a: Avance, leidos: i64, raros: i64,
     e.raros += raros
     e.tanda = a.tanda.clone()
     e.manda = .Some(a.manda.clone())
+    e.extrana = a.extrana || (e.extrana && a.manda is .Espera)
     for c in carpetas { if !e.carpetas.any({ y => y.id == c.id }) { e.carpetas.push(c.clone()) } }
     if !a.nuevos.is_empty() {
         if e.nuevos == 0 { e.recien = []; e.recien_n = 0 }
@@ -764,7 +782,7 @@ priv fn proximo_hilo(mut s: Estado, t: i64) -> Option<str> needs { sql.Db } {
     let pedido = std.mem.take(mut s.equis.hilo_pedido)
     // Abrir en la biblioteca una guardada en privado no puede ir a preguntarle a X por ella.
     if !pedido.is_empty() && guardada_en_privado("https://x.com/i/status/$pedido") { return .None }
-    let (id, url) = if !pedido.is_empty() { (pedido.clone(), "https://x.com/i/status/$pedido") } else if s.equis.hilos < HILOS_POR_TANDA { let suelta = siguiente_suelta(t) ?? .None; (if suelta is .Some(_) { suelta } else { siguiente_hilo(t) ?? .None }) ?? return .None } else { return .None }
+    let (id, url) = if !pedido.is_empty() { (pedido.clone(), "https://x.com/i/status/$pedido") } else if s.equis.hilos < HILOS_POR_TANDA || s.equis.leyendo_todo { let suelta = siguiente_suelta(t) ?? .None; (if suelta is .Some(_) { suelta } else { siguiente_hilo(t) ?? .None }) ?? return .None } else { return .None }
     let (van, hasta) = contar_pagina(t) ?? (0, 0)
     if van > TOPE_DIA { parar_por_prudencia(mut s.equis, hasta); return .None }
     s.equis.hilos += 1
@@ -781,7 +799,7 @@ priv fn dejar_hilo(mut s: Estado, t: i64) needs { sql.Db } {
 }
 
 /// X no ha dado nada que se entienda. Puede ser un mal rato o que haya cambiado: se vuelve a probar en la siguiente ocasión.
-priv fn sin_entender(mut e: Equis) { e.fase = .Muda }
+priv fn sin_entender(mut e: Equis) { e.fase = .Muda; if e.extrana { e.cambiada = true } }
 
 /// X dice que no hay nada guardado, y no es verdad: se vuelve a mirar a los cinco minutos y a la media hora, y después cuando toque.
 priv fn sin_lista(mut e: Equis, t: i64) {
@@ -810,6 +828,7 @@ priv fn sin_red(mut e: Equis, t: i64) {
 /// La página de trabajo se ha encontrado sin sesión. A veces es X, que tropieza: se mira otra vez al rato y solo a la segunda se dice, una vez.
 priv fn sesion_cerrada(mut s: Estado, t: i64, trabajos: std.sync.Channel<Trabajo>) needs { sql.Db } {
     s.equis.fase = .SinSesion
+    s.equis.leyendo_todo = false
     s.equis.hasta = t + 600_000
     s.equis.apura = s.equis.solos && s.equis.caidas == 0
     s.equis.caidas += 1
@@ -835,13 +854,13 @@ priv fn entrar(mut s: Estado, si: bool) needs { sql.Db } {
     ajustar("x_conectada", if si { "si" } else { "no" }) ?? ()
 }
 
-/// Cómo va, en una línea.
-pub fn Equis.dicho(e: Equis, ahora_ms: i64) -> str {
+/// Cómo va, en una línea. `desfase`, el de la hora del Mac, en segundos.
+pub fn Equis.dicho(e: Equis, ahora_ms: i64, desfase: i64 = 0) -> str {
     match e.fase {
         .Apagada => if e.conectada { "Miraré tus guardados enseguida" } else { "Entra una vez en tu cuenta y tus guardados llegarán solos" }
         .SinSesion => "Entra en tu cuenta para seguir trayendo tus guardados. Lo que tienes sigue aquí"
         .Trayendo => if e.nuevos > 0 { "Trayendo tus guardados: ${cifra(e.nuevos)}" } else { "Buscando guardados nuevos" }
-        .AlDia => if !e.decidido { "Elige cómo quieres traer tus guardados" } else if e.ultima == 0 { if e.solos { "Miraré tus guardados enseguida" } else { "Entra lo que guardes navegando aquí" } } else if e.etapa == .Carpetas && e.trabaja() { "Mirando tus carpetas de X" } else if e.cuentas.a_medias { if e.solos { "Me quedé a medias. Sigo solo en un rato, o cuando me lo pidas" } else { "Me quedé a medias. Sigo cuando me lo pidas" } } else if e.total == 0 && e.paginas > 0 && e.tanda.vista.is_empty() { "X dice que no tienes nada guardado" } else { "Al día, ${hace(ahora_ms, e.ultima)}" }
+        .AlDia => if !e.decidido { "Elige cómo quieres traer tus guardados" } else if e.ultima == 0 { if e.solos { "Miraré tus guardados enseguida" } else { "Entra lo que guardes navegando aquí" } } else if e.etapa == .Carpetas && e.trabaja() { "Mirando tus carpetas de X" } else if e.cuentas.a_medias { if e.solos { if e.vuelve_a() > ahora_ms { "Me quedé a medias. Vuelvo a probar ${decir_fecha(e.vuelve_a() + desfase * 1000, ahora_ms + desfase * 1000)}, o cuando me lo pidas" } else { "Me quedé a medias. Sigo solo en un rato, o cuando me lo pidas" } } else { "Me quedé a medias. Sigo cuando me lo pidas" } } else if e.total == 0 && e.paginas > 0 && e.tanda.vista.is_empty() { "X dice que no tienes nada guardado" } else { "Al día, ${hace(ahora_ms, e.ultima)}" }
         .Limitada => if e.prudente { if ahora_ms < e.hasta { "He pedido demasiadas páginas a X y paro por prudencia. Podré seguir en ${std.num.max<i64>(1, (e.hasta - ahora_ms + 3_599_999) / 3_600_000)} h" } else { "Paré por prudencia. Sigo cuando vuelvas o me lo pidas" } } else if ahora_ms < e.hasta { "X ha pedido parar y he parado. Podré seguir en ${std.num.max<i64>(1, (e.hasta - ahora_ms + 59_999) / 60_000)} min" } else { "X pidió parar y paré. Sigo cuando vuelvas o me lo pidas" }
         .Bloqueada => "X quiere comprobar que eres tú. Resuélvelo aquí y continúo"
         .Muda => if e.cambiada { "X ha cambiado y aún no lo entiendo" } else { "X no responde como siempre" }

@@ -82,7 +82,7 @@
 
 ## 安装
 
-1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（210 MB），把应用拖进“应用程序”。
+1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（200 MB），把应用拖进“应用程序”。
 2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
 3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。只需操作这一次。
 

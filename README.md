@@ -82,7 +82,7 @@
 
 ## Instalar
 
-1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (210 MB) y arrastra la app a Aplicaciones.
+1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (200 MB) y arrastra la app a Aplicaciones.
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
 3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. Solo hace falta la primera vez.
 

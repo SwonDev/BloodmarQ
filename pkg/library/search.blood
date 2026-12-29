@@ -10,11 +10,13 @@ pub struct ParsedQuery {
     /// Condiciones sobre una columna; vacía, sobre cualquiera.
     pub exige: Vec<(str, str)> = []
     pub excluye: Vec<(str, str)> = []
+    /// Con «a b OR c», cada alternativa: basta con que se cumpla una, entera. Sus palabras están también en `palabras`, que son todas las escritas.
+    pub alternativas: Vec<Vec<(str, str)>> = []
     /// Filtros con un valor que no se entiende («creado:pronto»). No encuentran nada: enseñarlo todo sería fingir que se han aplicado.
     pub dudas: Vec<str> = []
 }
 
-fn ParsedQuery.is_empty(q: ParsedQuery) -> bool { q.texto.is_empty() && q.exige.is_empty() && q.excluye.is_empty() && q.dudas.is_empty() }
+fn ParsedQuery.is_empty(q: ParsedQuery) -> bool { q.texto.is_empty() && q.alternativas.is_empty() && q.exige.is_empty() && q.excluye.is_empty() && q.dudas.is_empty() }
 
 /// Si un trozo suelto es un filtro ya completo, como «sitio:youtube.com», «#receta» o «-leído:no»: su columna y su valor. Nada si no lo es o si
 /// aún no se entiende.
@@ -172,60 +174,94 @@ priv fn parece_filtro(v: str) -> bool {
     true
 }
 
+/// Si un trozo une dos alternativas, como lo escribe la gente y lo escriben los modelos: «salud OR seguro», «salud | seguro». En minúsculas es una palabra más.
+priv fn es_o(trozo: str) -> bool { trozo == "OR" || trozo == "|" || trozo == "||" }
+
 pub fn parse_query(query: str) -> ParsedQuery {
     let q = ParsedQuery {}
-    let partes: Vec<str> = []
     // El corazón del teclado del Mac lleva detrás una marca invisible que dice que es de color.
-    for trozo in trozos(query.replace("\u{fe0f}", "")) {
-        let (prefijo, valor, es_frase) = descomponer(trozo)
-        let neg = trozo.starts_with("-")
-        let resto = if es_frase { if neg { prefijo[1..prefijo.len()].clone() } else { prefijo.clone() } } else { if neg { trozo[1..trozo.len()].clone() } else { trozo.clone() } }
-        if resto == "match:OR" && !neg { q.or_mode = true; continue }
-        let valor_eff = if neg && !es_frase { trozo[1..trozo.len()].clone() } else { valor.clone() }
-        if valor_eff == "❤" && !es_frase {
-            if neg { q.excluye.push(("❤", "true")) } else { q.exige.push(("❤", "true")) }
-            continue
-        }
-        if resto.starts_with("#") {
-            let t = if es_frase { frase(valor) } else { termino(valor) }
-            if t.is_empty() { continue }
-            if neg { q.excluye.push(("tags", t)) } else { q.exige.push(("tags", t)) }
-            continue
-        }
-        let (col, val0) = if es_frase { operador(resto) } else { operador(if neg { resto.clone() } else { trozo.clone() }) }
-        let val = if es_frase { valor.clone() } else { val0 }
-        if val.is_empty() && !col.is_empty() { continue }
-        if col.is_empty() && (if es_frase { resto.ends_with(":") && parece_filtro(resto) } else { !es_direccion(val) && !val.ends_with(":") && parece_filtro(val) }) { q.dudas.push(trozo.clone()); continue }
-        if col.is_empty() && !es_frase && (es_direccion(val) || con_signos(val)) {
-            let como: str = if es_direccion(val) { "url" } else { "tal cual" }
-            if neg { q.excluye.push((como, val)) } else { q.exige.push((como, val)) }
-        } else if col.is_empty() {
-            let t = if es_frase { frase(val) } else { termino(val) }
-            if t.is_empty() { continue }
-            if neg { q.excluye.push(("", t)) } else { partes.push(t) }
-        } else if col == "created" || col == "lastUpdate" {
-            if !es_fecha(val) { q.dudas.push(trozo.clone()); continue }
-            if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
-        } else if (col == "type" && clase(val).is_empty()) || (col == "cache.status" && !["ready", "failed", "no"].any({ x => x == val })) {
-            q.dudas.push(trozo.clone())
-        } else if col == "❤" || col == "read" || col == "broken" || col == "duplicate" {
-            let .Some(si) = si_o_no(val) else { q.dudas.push(trozo.clone()); continue }
-            if si != neg { q.exige.push((col, "true")) } else { q.exige.push((col, "false")) }
-        } else if col == "collection" {
-            if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
-        } else if col == "file" || col == "notag" || col == "reminder" || col == "cache.status" || col == "type" {
-            if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
-        } else if col == "link" {
-            if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
-        } else {
-            let t = if es_frase { frase(val) } else { termino(val) }
-            if t.is_empty() { continue }
-            if neg { q.excluye.push((col, t)) } else { q.exige.push((col, t)) }
-        }
+    let ts = trozos(query.replace("\u{fe0f}", ""))
+    let partes: Vec<Vec<(str, str)>> = [[]]
+    for i in 0..ts.len() {
+        if es_o(ts[i]) { partes.push([]); continue }
+        // «y» es lo que se hace siempre.
+        if ts[i] == "AND" { continue }
+        let (palabras, exige) = (q.palabras.len(), q.exige.len())
+        leer_trozo(ts[i], mut q)
+        let k = partes.len() - 1
+        if q.palabras.len() > palabras { partes[k].push(("", q.palabras[palabras].clone())) }
+        // Un filtro solo es una alternativa si va pegado al «OR»: «moho OR pared sitio:a.es» busca las dos cosas en ese sitio.
+        else if q.exige.len() > exige && ((i > 0 && es_o(ts[i - 1])) || (i + 1 < ts.len() && es_o(ts[i + 1]))) { partes[k].push(q.exige.pop() ?? ("", "")) }
     }
-    q.texto = std.text.join(partes, " ")
-    q.palabras = partes
+    let valen: Vec<Vec<(str, str)>> = [p.clone() for p in partes if !p.is_empty()]
+    if valen.len() > 1 { q.alternativas = valen } else { for p in valen { for (c, v) in p { if !c.is_empty() { q.exige.push((c.clone(), v.clone())) } } } }
+    q.texto = std.text.join(q.palabras, " ")
     q
+}
+
+/// Las palabras de una consulta que dicen algo, cada una suelta: para saber cuál está y cuál no cuando juntas no encuentran nada. Vacío si lleva filtros.
+pub fn loose_words(query: str) -> Vec<str> { if trozos(query).any({ t => t != "match:OR" && es_filtro(t) }) { [] } else { plain_words(query) } }
+
+priv fn es_filtro(t: str) -> bool { t.starts_with("-") || t.starts_with("#") || t.contains(":") }
+
+/// Las mismas, haya o no filtros con ellas.
+pub fn plain_words(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in trozos(query) {
+        if es_o(t) || t == "AND" || es_filtro(t) { continue }
+        let p = t.replace("\"", "").replace("(", "").replace(")", "").replace(",", "").trim().clone()
+        if p.len() < 3 || termino(p).is_empty() || NEXOS.any({ n => n == minusculas(p) }) || out.contains(p) { continue }
+        out.push(p)
+    }
+    out
+}
+
+priv fn leer_trozo(trozo: str, mut q: ParsedQuery) {
+    let (prefijo, valor, es_frase) = descomponer(trozo)
+    let neg = trozo.starts_with("-")
+    let resto = if es_frase { if neg { prefijo[1..prefijo.len()].clone() } else { prefijo.clone() } } else { if neg { trozo[1..trozo.len()].clone() } else { trozo.clone() } }
+    if resto == "match:OR" && !neg { q.or_mode = true; return }
+    let valor_eff = if neg && !es_frase { trozo[1..trozo.len()].clone() } else { valor.clone() }
+    if valor_eff == "❤" && !es_frase {
+        if neg { q.excluye.push(("❤", "true")) } else { q.exige.push(("❤", "true")) }
+        return
+    }
+    if resto.starts_with("#") {
+        let t = if es_frase { frase(valor) } else { termino(valor) }
+        if t.is_empty() { return }
+        if neg { q.excluye.push(("tags", t)) } else { q.exige.push(("tags", t)) }
+        return
+    }
+    let (col, val0) = if es_frase { operador(resto) } else { operador(if neg { resto.clone() } else { trozo.clone() }) }
+    let val = if es_frase { valor.clone() } else { val0 }
+    if val.is_empty() && !col.is_empty() { return }
+    if col.is_empty() && (if es_frase { resto.ends_with(":") && parece_filtro(resto) } else { !es_direccion(val) && !val.ends_with(":") && parece_filtro(val) }) { q.dudas.push(trozo.clone()); return }
+    if col.is_empty() && !es_frase && (es_direccion(val) || con_signos(val)) {
+        let como: str = if es_direccion(val) { "url" } else { "tal cual" }
+        if neg { q.excluye.push((como, val)) } else { q.exige.push((como, val)) }
+    } else if col.is_empty() {
+        let t = if es_frase { frase(val) } else { termino(val) }
+        if t.is_empty() { return }
+        if neg { q.excluye.push(("", t)) } else { q.palabras.push(t) }
+    } else if col == "created" || col == "lastUpdate" {
+        if !es_fecha(val) { q.dudas.push(trozo.clone()); return }
+        if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+    } else if (col == "type" && clase(val).is_empty()) || (col == "cache.status" && !["ready", "failed", "no"].any({ x => x == val })) {
+        q.dudas.push(trozo.clone())
+    } else if col == "❤" || col == "read" || col == "broken" || col == "duplicate" {
+        let .Some(si) = si_o_no(val) else { q.dudas.push(trozo.clone()); return }
+        if si != neg { q.exige.push((col, "true")) } else { q.exige.push((col, "false")) }
+    } else if col == "collection" {
+        if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+    } else if col == "file" || col == "notag" || col == "reminder" || col == "cache.status" || col == "type" {
+        if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+    } else if col == "link" {
+        if neg { q.excluye.push((col, val)) } else { q.exige.push((col, val)) }
+    } else {
+        let t = if es_frase { frase(val) } else { termino(val) }
+        if t.is_empty() { return }
+        if neg { q.excluye.push((col, t)) } else { q.exige.push((col, t)) }
+    }
 }
 
 /// Separa operador y valor; el operador debe ir antes de los dos puntos.
@@ -354,7 +390,8 @@ priv fn filtro(q: ParsedQuery) -> sql.Query {
     let exige: Vec<sql.Query> = [condicion_amplia(c, v) for (c, v) in q.exige]
     // Las que no tienen otras formas van en una sola pregunta al índice, que es más barato.
     let simples: Vec<str> = []
-    for t in q.palabras { if q.or_mode || !variantes(t).is_empty() { exige.push(condicion_amplia("", t)) } else { simples.push(atajo(t)) } }
+    if !q.alternativas.is_empty() { exige.push(sql.or_all([sql.and_all([condicion_amplia(c, v) for (c, v) in g]) for g in q.alternativas])) }
+    else { for t in q.palabras { if q.or_mode || !variantes(t).is_empty() { exige.push(condicion_amplia("", t)) } else { simples.push(atajo(t)) } } }
     if !simples.is_empty() { let juntas = std.text.join(simples, " "); exige.push(sql"id IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH $juntas)") }
     let todo: Vec<sql.Query> = []
     if !exige.is_empty() { todo.push(if q.or_mode { sql.or_all(exige) } else { sql.and_all(exige) }) }

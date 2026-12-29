@@ -48,7 +48,7 @@ priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool) -> sql.Query needs
         .Duplicates => sql"id IN (${lista_ids(ids_copias()?)})"
         _ => donde(scope)
     }
-    let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, ..q.clone() }
+    let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, alternativas: [con_colecciones(g)? for g in q.alternativas], ..q.clone() }
     sql"(${base}) AND (${filtro(r)})"
 }
 
@@ -155,19 +155,32 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
         let otras: Vec<str> = []
         for t in q.palabras { for x in variantes(t) { otras.push(x.clone()) } }
         // Lo que cumple y puede no salir en las preguntas con relevancia va al final, primero lo más reciente.
-        let sobran = q.or_mode || cortas || !otras.is_empty()
+        let alguna = q.or_mode || !q.alternativas.is_empty()
+        let sobran = alguna || cortas || !otras.is_empty()
         let cumplen = if sobran { sql"SELECT id FROM bookmarks WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? }
         let valen: Set<i64> = Set.new()
         for r in cumplen { valen.insert(r.id) }
         // Con una o dos letras casi todo casa y la relevancia no dice nada: primero quien tiene esa palabra tal cual.
         let tal_cual: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } for t in q.palabras]
-        let textos: Vec<str> = if q.or_mode { tal_cual }
+        let textos: Vec<str> = if alguna { tal_cual }
             else if cortas { [std.text.join(tal_cual, " ")] }
             else { [std.text.join([atajo(t) for t in q.palabras], " ")] }
         if q.palabras.len() == 1 { for x in otras { textos.push(x.clone()) } }
+        // Si vale cualquiera de las palabras, delante quien tenga más de ellas, y pesan más las menos corrientes. El índice no sabe ordenar por varias a la vez.
+        let puntos: Map<i64, f64> = Map.new()
         for texto in textos {
             if valen.is_empty() { break }
-            for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()? { if valen.remove(r.id) { ids.push(r.id) } }
+            let suyos = sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()?
+            for i in 0..suyos.len() {
+                let id = suyos[i].id
+                if !alguna { if valen.remove(id) { ids.push(id) } }
+                else if valen.contains(id) { puntos.insert(id, (puntos.lookup(id) ?? 0.0) + (1.0 + 1.0 / (i.to_f64() + 1.0)) / std.f64.log10(suyos.len().to_f64() + 9.0)) }
+            }
+        }
+        if alguna {
+            let notas: Vec<(i64, f64)> = [(id, p) for (id, p) in puntos.entries()]
+            notas.sort_by { a, b => if a.1 > b.1 || (a.1 == b.1 && a.0 > b.0) { .Less } else { .Greater } }
+            for (id, _) in notas { if valen.remove(id) { ids.push(id) } }
         }
         if sobran { for r in cumplen { if valen.remove(r.id) { ids.push(r.id) } } }
         // Quien escribe un título busca ese enlace: los que llevan todas las palabras en el suyo van delante, sea cual sea la relevancia del resto.
@@ -186,7 +199,7 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
 pub fn found_by_title(query: str) -> Set<i64> needs { sql.Db } fails { sql.Error } {
     let quedan: Set<i64> = Set.new()
     let q = parse_query(query)
-    if q.or_mode { return quedan }
+    if q.or_mode || !q.alternativas.is_empty() { return quedan }
     for k in 0..q.palabras.len() {
         let t = q.palabras[k]
         // Con una o dos letras, solo la palabra entera: como principio las llevan casi todos.

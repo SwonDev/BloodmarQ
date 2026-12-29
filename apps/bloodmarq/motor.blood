@@ -41,15 +41,15 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
     let siguiente: Option<Orden> = .None
     // Si el modelo ya está en memoria, dejarlo a punto no cuesta nada que se note.
     let despiertos: Vec<Modelo> = [m.clone() for m in mirar_modelos(datos, canal) if m.activo]
-    let caliente: i64 = if despiertos.is_empty() { 0 } else { ahora() }
-    calentar_uno(despiertos, datos, avisos)
+    // Lo de fondo le deja paso un momento: si no, leer las instrucciones se reparte el modelo con los resúmenes pendientes.
+    let caliente: i64 = if calentar_uno(despiertos, datos, avisos) { ajustar("hablado", "${ahora() - 40_000}") ?? (); ahora() } else { 0 }
     while true {
         let o: Orden = if std.mem.take(mut siguiente) is .Some(x) { x.clone() } else { ordenes.recv() catch { _ => return } }
         match o {
             .Decir { texto, contexto } => {
                 let hecho = false
                 if (ajuste("motor") ?? "") != "propio" {
-                    let mensaje_ = mensaje(texto, contexto)
+                    let mensaje_ = mensaje(texto, contexto, de_hoy())
                     let (ms, llega) = esperar_modelo(datos, ordenes, canal)
                     if llega is .Some(x) { siguiente = .Some(x.clone()); continue }
                     if ms.is_empty() && hace_falta() { let _ = canal.try_send(.Acabado); continue }
@@ -84,18 +84,20 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Cambiar(sesion) => { ajustar("sesion", sesion) ?? () }
             .Usar(id) => { ajustar("modelo", id) ?? (); let _ = mirar_modelos(datos, canal) }
             .Mirar => { let _ = mirar_modelos(datos, canal, true) }
-            .Calentar => if ahora() - caliente > 60_000 { caliente = ahora(); calentar_uno(mirar_modelos(datos, canal), datos, avisos) }
+            .Calentar => if ahora() - caliente > 60_000 && calentar_uno(mirar_modelos(datos, canal), datos, avisos) { caliente = ahora(); ajustar("hablado", "$caliente") ?? () }
         }
     }
 }
 
-priv fn calentar_uno(ms: Vec<Modelo>, datos: str, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if ms.is_empty() || (ajuste("motor") ?? "") == "propio" { return }
+/// Dice si ha podido. El motor de la app, mientras se despierta, aún no tiene a quién leérselas: se vuelve a pedir en cuanto está.
+priv fn calentar_uno(ms: Vec<Modelo>, datos: str, avisos: std.sync.Channel<Arnes>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ms.is_empty() || (ajuste("motor") ?? "") == "propio" || (ms[0].base == "http://127.0.0.1:$PUERTO_PROPIO" && !ms[0].activo) { return false }
     let l = programas(datos, ms[0])
-    if !l.is_empty() && l[0].nativo { let _ = avisos.try_send(l[0].clone()) }
+    if l.is_empty() || !l[0].nativo { return false }
+    avisos.try_send(l[0].clone()) is .Ok(_)
 }
 
-/// Antes de la primera palabra el modelo tiene que leer ocho mil fichas de instrucciones y herramientas, y eso son unos diez segundos. Una vez leídas las
+/// Antes de la primera palabra el modelo tiene que leer sus instrucciones y herramientas, y eso son varios segundos. Una vez leídas las
 /// recuerda, así que se las lee otro arnés igual, sin guardar nada, mientras la persona escribe. Si pregunta antes de que acabe, las dos lecturas
 /// se juntan en una. En cuanto el modelo va a hablar, se le corta.
 pub fn calentar_siempre(datos: str, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -207,7 +209,7 @@ pub fn pedida_nativa(o: std.json.Cursor) -> Option<agent.ToolCall> {
     let nombre = dato(dentro, ["name"])
     if nombre.is_empty() { return .None }
     let args = (dentro.get_field("arguments") ?? .None) ?? return .None
-    .Some(agent.ToolCall { id: dato(o, ["id"]), name: nombre, arguments_json: std.text.from_utf8_slice(args.raw() ?? return .None) ?? "{}" })
+    .Some(por_dentro(agent.ToolCall { id: dato(o, ["id"]), name: nombre, arguments_json: std.text.from_utf8_slice(args.raw() ?? return .None) ?? "{}" }))
 }
 
 /// Si el asistente hace las cosas sin preguntar. Es lo normal; «preguntar» lo cambia.
@@ -218,9 +220,17 @@ priv const SISTEMA_LIBRE: str = "Además de las herramientas de BloodmarQ tienes
 
 priv const SOLO_LO_SUYO: str = "Solo tienes las herramientas de BloodmarQ."
 
-/// Las instrucciones con lo que la persona prefiere hoy, en su idioma.
-priv fn instrucciones_ya() -> str needs { sql.Db } {
-    instrucciones(["${p.id}. ${p.texto}" for p in preferencias() ?? []], ["${r.id}. ${decir_rutina(r)}: ${r.texto}" for r in rutinas() ?? []], nombre_idioma(idioma_en_uso()))
+/// Lo que cambia de un día a otro: la fecha, lo que la persona prefiere y lo que se hace solo. Va con cada mensaje y no en las instrucciones, porque
+/// basta con que cambie una letra de ellas para que el modelo las relea enteras, y eso son segundos de espera.
+priv fn de_hoy() -> str needs { sql.Db, std.sys.Process } {
+    let hoy = (correr("/bin/date", ["+%u %F"], 5) ?? "").trim().split(" ")
+    let dia = if hoy.len() == 2 { "${["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"][std.num.clamp<u64>((std.num.parse_i64(hoy[0]) ?? 1).to_u64(), 1, 7) - 1]} ${hoy[1]}" } else { "" }
+    let out = "\n\n<hoy>$dia</hoy>"
+    let gustos: Vec<str> = ["${p.id}. ${p.texto}" for p in preferencias() ?? []]
+    let repite: Vec<str> = ["${r.id}. ${decir_rutina(r)}: ${r.texto}" for r in rutinas() ?? []]
+    if !gustos.is_empty() { out.push("\n\n<preferencias>\n${std.text.join(gustos, "\n")}\n</preferencias>") }
+    if !repite.is_empty() { out.push("\n\n<rutinas>\n${std.text.join(repite, "\n")}\n</rutinas>") }
+    out
 }
 
 priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -252,7 +262,7 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command n
     if libre { std.sys.arg(mut cmd, "--tools"); std.sys.arg(mut cmd, "read,bash,edit,write,glob,grep") } else { std.sys.arg(mut cmd, "--no-tools") }
     let vacia = std.path.join(datos, "asistente")
     // Con el proveedor delante: el mismo nombre podría existir también en un servicio de internet.
-    for (k, v) in [("--cwd", vacia.clone()), ("--session-dir", std.path.join(vacia, "sesiones")), ("--model", "$proveedor/${con.modelo}"), ("--append-system-prompt", if libre { SISTEMA_LIBRE.clone() } else { SOLO_LO_SUYO.clone() }), ("--system-prompt", instrucciones_ya())] { std.sys.arg(mut cmd, k); std.sys.arg(mut cmd, v) }
+    for (k, v) in [("--cwd", vacia.clone()), ("--session-dir", std.path.join(vacia, "sesiones")), ("--model", "$proveedor/${con.modelo}"), ("--append-system-prompt", if libre { SISTEMA_LIBRE.clone() } else { SOLO_LO_SUYO.clone() }), ("--system-prompt", instrucciones(nombre_idioma(idioma_en_uso())))] { std.sys.arg(mut cmd, k); std.sys.arg(mut cmd, v) }
     if !sesion.is_empty() { std.sys.arg(mut cmd, "--session"); std.sys.arg(mut cmd, sesion) }
     cmd.stderr = .Null
     cmd.stdout = .Capture
@@ -368,7 +378,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                     c.dichos.push(otro.clone())
                     c.decidido = []
                     c.pasos = 0
-                    let m = mensaje(otro, visto)
+                    let m = mensaje(otro, visto, de_hoy())
                     c.en_x = viene_de_x(m)
                     if c.ocupado { c.pedido.push("\n\n$m") } else { c.pedido = m.clone(); c.respondio = false }
                     if !c.lista { c.primero.push("\n\n$m") }
@@ -402,9 +412,9 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
 }
 
 /// Lo que la persona dice, con lo que tiene delante. El modelo recibe todo lo demás en español: si le hablan en otro idioma, se le recuerda ahí mismo.
-priv fn mensaje(texto: str, contexto: str) -> str {
+priv fn mensaje(texto: str, contexto: str, hoy: str = "") -> str {
     let en = match idioma_hablado(texto) { "en" => "\n\n<idioma>Answer entirely in English, including anything you say while you work.</idioma>", "zh" => "\n\n<idioma>请全程用中文回答，包括工作过程中说的话。</idioma>", "es" => "\n\n<idioma>Contesta en español, también lo que digas mientras trabajas.</idioma>", _ => "" }
-    "$texto$en${if contexto.is_empty() { "" } else { "\n\n<en_pantalla>\n$contexto\n</en_pantalla>" }}"
+    "$texto$en$hoy${if contexto.is_empty() { "" } else { "\n\n<en_pantalla>\n$contexto\n</en_pantalla>" }}"
 }
 
 /// En qué idioma está escrita una petición, por sus palabras más corrientes. Vacío si no está claro.
@@ -477,7 +487,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
     let o = std.json.Cursor.new(std.bytes.of_str(linea))
     match dato(o, ["type"]) {
         "ready" => {
-            let defs: Vec<str> = ["{\"name\":\"${h.name}\",\"description\":${std.json.encode<str>(h.description)},\"parameters\":${h.parameters_json},\"loadMode\":\"essential\"}" for h in herramientas()]
+            let defs: Vec<str> = ["{\"name\":\"${h.name}\",\"description\":${std.json.encode<str>(h.description)},\"parameters\":${h.parameters_json},\"loadMode\":\"essential\"}" for h in ofrecidas()]
             enviar(mut hijo, "{\"type\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\",\"agent_start\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}")
             enviar(mut hijo, "{\"type\":\"set_host_tools\",\"tools\":[${std.text.join(defs, ",")}]}")
             enviar(mut hijo, "{\"type\":\"get_state\"}")
@@ -515,7 +525,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             _ => {}
         }
         "message_end" => if dato(o, ["message", "role"]) == "assistant" {
-            if !c.texto.trim().is_empty() { c.ultimo = c.texto.trim().clone(); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
+            if !c.texto.trim().is_empty() { c.ultimo = con_direcciones(c.texto.trim()); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
             c.texto = ""
             // El arnés reintenta por su cuenta: solo cuenta el fallo con el que termina.
             c.fallo = if dato(o, ["message", "stopReason"]) == "error" { explicar_fallo(dato(o, ["message", "errorMessage"])) } else { "" }
@@ -523,7 +533,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
         "host_tool_call" => {
             c.respondio = true
             let q = agent.ToolCall { id: dato(o, ["id"]), name: dato(o, ["toolName"]), arguments_json: std.text.from_utf8_slice(((o.get_field("arguments") ?? .None) ?? return).raw() ?? return) ?? "{}" }
-            c.espera.push(q)
+            c.espera.push(por_dentro(q))
             despachar(mut c, mut hijo, trabajos, canal, mandos)
         }
         "extension_ui_request" => {

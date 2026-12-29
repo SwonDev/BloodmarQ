@@ -12,17 +12,49 @@ test "limpiar se encuentra con las palabras de cualquiera, y se entra por donde 
     for q in ["recetas", "de", "a", "python"] { assert limpieza_en_paleta(s, q).is_empty() }
 }
 
-test "tirar una parte de la limpieza va a la papelera y se deshace" {
+test "tirar los repetidos dice antes cuál se queda, le pasa lo de los demás y se deshace de una vez" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         library.migrate()?
         memoria_migrar()?
-        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 10)?
-        let b = library.add_copy(library.NewBookmark { url: "https://a.es/1" }, 20)?
-        let foto = library.photo([b])?
-        aplicar_lote([x.id for x in library.list(.Duplicates, "", 10, 0)?], .Tirar, 30)?
-        assert library.record("Tirar 1 enlace", foto, 0, "", 30)? && library.count(.Duplicates)? == 0 && library.get(a)?.get()?.deleted_ms == 0 && library.get(b)?.get()?.deleted_ms > 0
-        let _ = library.undo(40)?
-        assert library.count(.Duplicates)? == 1
+        let cocina = library.ensure_collection("Cocina", 0)?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno", collection: cocina, body: "algo" }, 1_714_730_000_000)?
+        let b = library.add_copy(library.NewBookmark { url: "https://a.es/1", title: "Dos" }, 1_714_830_000_000)?
+        let c = library.add_copy(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 1_714_930_000_000)?
+        library.set_note(b, "mía", 1_714_830_000_000)?
+        library.set_favorite(a, true, 1_714_830_000_000)?
+        let s = Estado { alcance: .Duplicates }
+        recargar(mut s)
+        assert s.falta_de_fila(b) == "Se queda «Uno», del 3 de mayo de 2024, en «Cocina», y recibe la nota" && s.falta_de_fila(c) == "Se queda el del 3 de mayo de 2024, en «Cocina», que ya lo tiene todo"
+        assert concretar(s, .Tirar) is .TirarRepetidos(false) && que_tira(s, .Tirar) == .Repetidos && que_tira(Estado {}, .Tirar) == .Datos
+        s.idioma = "en"
+        recargar(mut s)
+        assert s.falta_de_fila(b) == "Keeping “Uno”, from May 3, 2024, in “Cocina”; it gets the note"
+        // Quedarse con otro cambia los que sobran.
+        library.choose_keeper(b)?
+        recargar(mut s)
+        assert [x.id for x in s.filas] == [c, a] && s.falta_de_fila(b).is_empty()
+        library.choose_keeper(a)?
+        una_parte("Tirar 2 enlaces", [b, c], .TirarRepetidos(true), 0, 1_800_000_000_000)?
+        assert dicho_repetidos([b, c]) == "2 enlaces en la papelera" && library.count(.Duplicates)? == 0 && library.get(a)?.get()?.note == "mía"
+        let _ = library.undo(1_800_000_000_001)?
+        assert library.count(.Duplicates)? == 2 && library.get(a)?.get()?.note.is_empty() && library.get(b)?.get()?.note == "mía"
+    }
+}
+
+test "el que se queda sin portada ni artículo los toma de su repetido" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sql.sqlite.Memory } {
+        library.migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("bq-presta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let a = library.add_copy(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 10)?
+        let b = library.add_copy(library.NewBookmark { url: "https://a.es/1", title: "Uno", body: "Un texto" }, 20)?
+        let _ = sql"INSERT INTO portadas(id, w, h) VALUES($b, 8, 6)".exec()?
+        std.sys.Fs.write(archivo_portada(dir, b), [1, 2])?
+        std.sys.Fs.write(archivo_lectura(dir, b), [3])?
+        library.choose_keeper(a)?
+        let _ = library.trash_repeats([b], 30)?
+        assert prestar_archivos(dir) == [a] && std.sys.Fs.read(archivo_portada(dir, a))? == [1, 2] && std.sys.Fs.read(archivo_lectura(dir, a))? == [3] && prestar_archivos(dir).is_empty()
     }
 }
 
@@ -48,4 +80,20 @@ test "la lista enseña la fecha por la que va, y la ficha las dos" {
     let b = library.Bookmark { id: 1, url: "https://a.es/", title: "A", description: "", site: "a.es", cover: "", collection: 0, favorite: false, read: false, source: "", note: "", created_ms: 9_000, updated_ms: 0, deleted_ms: 0, kind: "link", file: "", position: 0, reminder_ms: 0, health: "", archive: "", published_ms: 5_000 }
     assert Estado {}.fecha_de(b) == 9_000 && Estado { orden: .Oldest }.fecha_de(b) == 9_000 && Estado { orden: .PublishedNewest }.fecha_de(b) == 5_000
     assert cuando_salio(1_798_500_000_000, 1_798_300_000_000) == "publicado hace 2 días" && cuando_salio(1_798_500_000_000, 1_011_571_200_000) == "publicado en 2002"
+}
+
+test "el repaso del índice va por pasos y, si se corta, sigue donde iba" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        for i in 0..50i64 { let _ = library.add(library.NewBookmark { url: "https://a.es/$i", body: if i % 25 == 24 { "la re\u{ad}forma" } else { "nada" } }, 1)? }
+        let _ = sql"DELETE FROM bookmarks_fts".exec()?
+        // Los veinte primeros no llevan nada; aquí se cierra la app.
+        assert repasar_indice()? && ajuste("palabras_partidas")? == "20" && library.to_reindex()? == 0
+        let pasos: u64 = 0
+        while repasar_indice()? { pasos += 1 }
+        // Dos tandas más, los dos enlaces y la que ve que no quedan.
+        assert pasos == 5 && ajuste("palabras_partidas")? == "si" && library.list(.All, "reforma", 5, 0)?.len() == 2
+        assert !repasar_indice()?
+    }
 }

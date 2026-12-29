@@ -6,18 +6,20 @@ namespace bloodmarq
 priv const FRASES_POR_ENLACE: u64 = 9
 /// Al buscar: las de su ficha y las que más comparten con lo que se busca.
 priv const DE_FICHA: u64 = 2
-priv const QUE_LO_DICEN: u64 = 6
+priv const QUE_LO_DICEN: u64 = 4
 /// Si pocas comparten algo, se completa hasta estas con las primeras de su texto; si ninguna comparte nada, porque el artículo está en otro
 /// idioma o lo dice de otra manera, hasta `REPARTIDAS` de todo él.
 priv const AL_MENOS: u64 = 4
 priv const REPARTIDAS: u64 = 18
+/// Las que se miran de las partes de su texto que más se acercan.
+priv const CERCANAS: u64 = 8
 /// Lo que lee el modelo de cada una: con esto ya sabe de qué va, y tarda menos.
 priv const LEE: u64 = 340
 /// A cuántos resultados se les escoge: más allá nadie lee.
 priv const CON_PORQUE: u64 = 24
 /// Cuánto pesa que además lo diga con las mismas palabras. Medido con cuarenta y ocho búsquedas de respuesta conocida: la frase buena sale en 38, y
 /// en 25 cuando se elegía solo por las palabras.
-priv const PESAN_PALABRAS: f64 = 0.1
+priv const PESAN_PALABRAS: f64 = 0.07
 
 @derive(sql.Row)
 priv struct Con_textos { pub id: i64, pub titulo: str, pub ficha: str, pub suyo: str, pub cuerpo: str }
@@ -63,25 +65,32 @@ pub fn la_que_mas_comparte(frases: [str], con: str) -> str {
 /// Una frase que se compara: lo que se enseña, lo que lee el modelo y lo que lleva ganado por sus palabras.
 priv struct Aspirante { de: i64, texto: str, lee: str, puntos: f64 }
 
-/// Las de un enlace al buscar. El modelo las lee con su título delante, que es como se le presenta un texto: suelta, «el mayor es el Mauna Loa» no dice de qué.
-priv fn al_buscar(x: Con_textos, consulta: str) -> Vec<Aspirante> {
+/// Las de un enlace al buscar: las de su ficha, las que más comparten con lo que se busca y las de las partes de su texto que más se le acercan. El
+/// modelo las lee con su título delante, que es como se le presenta un texto: suelta, «el mayor es el Mauna Loa» no dice de qué.
+priv fn al_buscar(x: Con_textos, consulta: str, pregunta: [u8]) -> Vec<Aspirante> needs { sql.Db } {
     let suyo = "${x.suyo}\n${x.cuerpo}"
     let dicen = library.telling_sentences(suyo, consulta, QUE_LO_DICEN)
     let tope: f64 = if dicen.is_empty() { 1.0 } else { dicen[0].points }
     let out: Vec<Aspirante> = []
     let de_ficha = en_frases(x.ficha)
-    for f in de_ficha.slice(0, std.num.min<u64>(DE_FICHA, de_ficha.len())) { let suyas = library.telling_sentences(f, consulta, 1); out.push(Aspirante { de: x.id, texto: f.clone(), lee: "", puntos: if suyas.is_empty() { 0.0 } else { std.f64.min(1.0, suyas[0].points / tope) } }) }
-    for d in dicen { if !out.any({ y => y.texto == d.text }) { out.push(Aspirante { de: x.id, texto: d.text.clone(), lee: "", puntos: d.points / tope }) } }
+    for f in de_ficha.slice(0, std.num.min<u64>(DE_FICHA, de_ficha.len())) { out.push(Aspirante { de: x.id, texto: f.clone(), lee: "", puntos: 0.0 }) }
+    for d in dicen { if !out.any({ y => y.texto == d.text }) { out.push(Aspirante { de: x.id, texto: d.text.clone(), lee: "", puntos: d.share * d.points / tope }) } }
+    let cercanas = frases_cercanas(x.id, pregunta, CERCANAS)
+    for f in cercanas { if !out.any({ y => y.texto == f }) { out.push(Aspirante { de: x.id, texto: f.clone(), lee: "", puntos: comparte(f, consulta, tope) }) } }
+    // Lo que aún no se ha entendido por partes se mira a ciegas.
     let a_ciegas = dicen.is_empty()
-    if a_ciegas || out.len() < AL_MENOS {
+    if cercanas.is_empty() && (a_ciegas || out.len() < AL_MENOS) {
         let todas: Vec<str> = [f.clone() for f in en_frases(if a_ciegas { library.without_sources(suyo) } else { recortar(suyo, 2400) }) if !library.is_citation(f) && !library.es_rotulo(f) && !out.any({ y => y.texto == f })]
         let caben = std.num.min<u64>(todas.len(), (if a_ciegas { REPARTIDAS } else { AL_MENOS }).saturating_sub(out.len()))
         // Más juntas al principio, que es donde un artículo dice lo que es.
         for k in 0..caben { let van = (k * k + k) / 2; let j = if todas.len() <= caben { k } else { std.num.max<u64>(k, van * todas.len() / ((caben * caben + caben) / 2)) }; out.push(Aspirante { de: x.id, texto: todas[j].clone(), lee: "", puntos: 0.0 }) }
     }
-    for i in 0..out.len() { if library.es_rotulo(out[i].texto) { out[i].puntos -= 2.0 }; out[i].lee = "title: ${x.titulo} | text: ${recortar(reader.without_notes(out[i].texto), LEE)}" }
+    for i in 0..out.len() { if library.es_rotulo(out[i].texto) { out[i].puntos -= 2.0 }; out[i].lee = con_titulo(x.titulo, out[i].texto, LEE) }
     out
 }
+
+/// Cuánto comparte una frase suelta con lo que se busca, contra la que más comparte.
+priv fn comparte(f: str, consulta: str, tope: f64) -> f64 { let suyas = library.telling_sentences(f, consulta, 1); if suyas.is_empty() { 0.0 } else { suyas[0].share * std.f64.min(1.0, suyas[0].points / tope) } }
 
 priv fn traer_textos(id: i64, idioma: str) -> Option<Con_textos> needs { sql.Db } {
     sql"SELECT b.id AS id, b.title AS titulo, coalesce((SELECT e.summary FROM enrichments e WHERE e.bookmark = b.id AND e.lang = $idioma), '') AS ficha, b.description || char(10) || b.note AS suyo, substr(b.body, 1, ${library.TEXTO_MAX}) AS cuerpo FROM bookmarks b WHERE b.id = $id".query_opt<Con_textos>() ?? .None
@@ -100,6 +109,47 @@ priv fn escoger(pregunta: [u8], hay: [Aspirante]) -> Map<i64, str> needs { http.
     out
 }
 
+/// Lo que se ve de una frase en la lista, y a partir de cuánto empieza otro trozo de ella.
+priv const SE_VE: u64 = 180
+priv const OTRO_TROZO: u64 = 60
+
+/// Por dónde puede empezar a enseñarse una frase larga: su principio y detrás de sus comas.
+priv fn comienzos(x: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < x.len() && out.len() < 6 {
+        let d = std.text.decode_char(x, i)
+        i += d.len
+        let pausa = d.c == 0xFF0C || d.c == 0xFF1B || d.c == 0xFF1A || ((d.c == ',' || d.c == ';' || d.c == ':') && i < x.len() && x.byte(i) == ' ')
+        if pausa && i - out[out.len() - 1] >= OTRO_TROZO && x.len() - i >= OTRO_TROZO / 2 { out.push(i) }
+    }
+    out
+}
+
+/// De una frase larga solo se ve el principio, y a veces lo que contesta va detrás. Se le pregunta al modelo desde dónde conviene enseñarla; si no es
+/// desde el principio, empieza por puntos suspensivos.
+priv fn encuadrar(pregunta: [u8], mut elegidas: Map<i64, str>, titulos: Map<i64, str>) needs { http.Client } {
+    let textos: Vec<str> = []
+    let de: Vec<(i64, u64)> = []
+    for (id, x) in elegidas.entries() {
+        if peso(x) <= SE_VE { continue }
+        for c in comienzos(x) { textos.push(con_titulo(titulos.lookup(id) ?? "", x[c..x.len()], if peso(x) * 10 < x.len() * 8 { SE_VE * 3 / 2 } else { SE_VE })); de.push((id, c)) }
+    }
+    if textos.is_empty() { return }
+    let vs = sentidos(textos) ?? return
+    let mejores: Map<i64, (f64, u64)> = Map.new()
+    for i in 0..vs.len() {
+        let (id, c) = de[i]
+        // A igualdad, desde el principio: una frase entera se entiende mejor.
+        let p = parecido(pregunta, vs[i]) + (if c == 0 { 0.02 } else { 0.0 })
+        if p > (mejores.lookup(id) ?? (-2.0, 0)).0 { mejores.insert(id, (p, c)) }
+    }
+    for (id, (_, c)) in mejores.entries() { if c > 0 { if elegidas.lookup(id) is .Some(x) { elegidas.insert(id, "…${x[c..x.len()].trim()}") } } }
+}
+
+/// Una frase escogida, como se enseña en su fila.
+fn motivo_escogido(b: library.Bookmark, x: str, consulta: str) -> library.Passage { library.passage_of(x, consulta, if b.description.contains(x.replace("…", "")) { .Summary } else { .Body }) }
+
 /// Un porqué, como se enseña.
 fn decir_motivo(x: str, tope: u64) -> str { if x.is_empty() { "" } else { "«${una_linea(x, tope)}»" } }
 
@@ -109,8 +159,11 @@ pub fn pregunta_de(consulta: str) -> Vec<u8> needs { http.Client } { let q = sen
 /// Para una búsqueda.
 pub fn motivos_de_busqueda(consulta: str, pregunta: [u8], ids: [i64], idioma: str) -> Map<i64, str> needs { sql.Db, http.Client } {
     let hay: Vec<Aspirante> = []
-    for id in ids { if traer_textos(id, idioma) is .Some(x) { hay.append_move(al_buscar(x, consulta)) } }
-    escoger(pregunta, hay)
+    let titulos: Map<i64, str> = Map.new()
+    for id in ids { if traer_textos(id, idioma) is .Some(x) { titulos.insert(id, x.titulo.clone()); hay.append_move(al_buscar(x, consulta, pregunta)) } }
+    let out = escoger(pregunta, hay)
+    if !pregunta.is_empty() { encuadrar(pregunta, mut out, titulos) }
+    out
 }
 
 /// Qué resultados necesitan que se escoja su frase, los primeros delante: los que solo se parecen; en una frase, también los que llevan sus palabras; y

@@ -1,0 +1,232 @@
+/// Los repetidos: una misma página guardada más de una vez. Se queda el más completo, o el que elija la persona, y antes de tirar los demás lo suyo pasa a
+/// él, con la fecha del más antiguo. Los subrayados y las copias de la página se copian, para que en la papelera cada uno siga entero; las direcciones se
+/// mudan, porque cada una es de un solo enlace.
+namespace library
+
+/// Lo que el que se queda recibe de uno de sus repetidos. Con `clash`, los dos tienen una portada elegida por la persona y solo cabe una.
+pub struct Legacy {
+    pub keeper: i64
+    /// Cómo quedan la nota, el título o la descripción; vacíos si no cambian.
+    pub note: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub tags: Vec<str> = []
+    pub collections: Vec<i64> = []
+    pub highlights: Vec<Highlight> = []
+    pub addresses: i64 = 0
+    pub copies: i64 = 0
+    pub favorite: bool = false
+    pub read: bool = false
+    /// Hasta dónde se había leído, si es más que en el que se queda.
+    pub reading: bool = false
+    pub reminder: bool = false
+    pub cover: str = ""
+    /// La portada que encontró la app, el texto y la ficha.
+    pub found_cover: bool = false
+    pub body: bool = false
+    pub sheet: bool = false
+    pub created_ms: i64 = 0
+    pub clash: bool = false
+}
+
+/// `lecturas` y `portadas` las llena la app: por dónde se va en cada lectura y lo que mide la portada que encontró. `repeat_choice`, con cuál ha dicho la
+/// persona que se queda; `more_reminders`, los avisos que esperan a que suene el de antes, y `borrowed`, de quién tiene que copiar la app la portada y el artículo.
+priv fn prepare_repeats() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS lecturas(id INTEGER PRIMARY KEY, capitulo INTEGER NOT NULL, parte REAL NOT NULL, quedan INTEGER NOT NULL, vista_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS portadas(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, h INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS repeat_choice(bookmark INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS more_reminders(bookmark INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(bookmark, ms)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS borrowed(bookmark INTEGER PRIMARY KEY, lender INTEGER NOT NULL);")?
+}
+
+/// Cuánto tiene cada enlace: lo que ha puesto la persona vale el doble que lo que ha sacado la app de la página.
+priv const TIENE: str = "2 * (b.favorite + (b.note <> '') + (b.collection <> 0) + (b.reminder_ms <> 0) + (b.own_cover <> '') + (b.read OR EXISTS (SELECT 1 FROM lecturas l WHERE l.id = b.id)) + EXISTS (SELECT 1 FROM highlights h WHERE h.bookmark = b.id) + EXISTS (SELECT 1 FROM bookmark_tags t WHERE t.bookmark_id = b.id) + EXISTS (SELECT 1 FROM bookmark_urls u WHERE u.bookmark = b.id)) + (SELECT length(x.body) > 200 FROM bookmarks x WHERE x.id = b.id) + EXISTS (SELECT 1 FROM portadas p WHERE p.id = b.id AND p.w > 0) + EXISTS (SELECT 1 FROM enrichments e WHERE e.bookmark = b.id) + EXISTS (SELECT 1 FROM page_copies k WHERE k.bookmark = b.id)"
+/// Cada uno de los que están más de una vez, con el que se queda de los suyos: el elegido, el que más tiene o, a igualdad, el más antiguo.
+priv const IGUALES: str = "SELECT b.id AS id, first_value(b.id) OVER (PARTITION BY b.clave ORDER BY EXISTS (SELECT 1 FROM repeat_choice c WHERE c.bookmark = b.id) DESC, $TIENE DESC, b.created_ms, b.id) AS queda FROM breves b WHERE b.deleted_ms = 0 AND b.clave IN (SELECT clave FROM breves WHERE deleted_ms = 0 GROUP BY clave HAVING count(*) > 1)"
+/// Los que sobran: nunca el que se queda.
+priv const COPIAS: str = "SELECT id FROM ($IGUALES) WHERE id <> queda"
+
+@derive(sql.Row, Copy)
+priv struct Pareja { pub id: i64, pub queda: i64 }
+
+/// De estos enlaces, los que sobran y cuál se queda en su lugar.
+pub fn keepers_of(ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, i64> = Map.new()
+    for p in sql"SELECT id, queda FROM (${sql.frag(IGUALES)}) WHERE id <> queda AND id IN (${lista_ids(ids)})".query_as<Pareja>()? { out.insert(p.id, p.queda) }
+    out
+}
+
+/// La persona prefiere quedarse con este.
+pub fn choose_keeper(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM repeat_choice WHERE bookmark IN (SELECT id FROM breves WHERE clave = (SELECT clave FROM breves WHERE id = $id))")?
+        let _ = tx.exec(sql"INSERT INTO repeat_choice(bookmark) VALUES($id)")?
+    })?
+}
+
+/// Dos textos de la persona en uno, sin repetir lo que ya diga el primero.
+priv fn juntar_textos(a: str, b: str) -> str {
+    let (x, y) = (a.trim(), b.trim())
+    if y.is_empty() || x.contains(y) { a.clone() } else if x.is_empty() || y.contains(x) { b.clone() } else { "$x\n\n$y" }
+}
+
+priv fn cuantos(mut tx: sql.Tx, q: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT count(*) FROM $q")? }
+
+/// Lo que `de` tiene y le falta a `a`.
+priv fn legado(mut tx: sql.Tx, de: i64, a: i64) -> Option<Legacy> needs { sql.Db } fails { sql.Error } {
+    let x = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $de")? ?? return .None
+    let y = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $a")? ?? return .None
+    let l = Legacy { keeper: a }
+    let nota = juntar_textos(y.note, x.note)
+    // Solo cabe un título. Si los dos los ha escrito la persona, el que se va queda dicho en la nota.
+    if x.own_title == 2 && x.title != y.title { if y.own_title == 2 { nota = juntar_textos(nota, x.title) } else { l.title = x.title.clone() } }
+    if nota != y.note { l.note = nota }
+    if y.description.trim().is_empty() { l.description = x.description.trim().clone() }
+    let suyas = etiquetas_en(mut tx, a)?
+    l.tags = [t.clone() for t in etiquetas_en(mut tx, de)? if !suyas.contains(t)]
+    let estan: Vec<i64> = [c.id for c in tx.query_as<Id>(sql"SELECT collection AS id FROM bookmarks WHERE id = $a UNION SELECT collection AS id FROM bookmark_collections WHERE bookmark = $a")?]
+    l.collections = [c.id for c in tx.query_as<Id>(sql"SELECT collection AS id FROM bookmarks WHERE id = $de AND collection <> 0 UNION ALL SELECT collection AS id FROM (SELECT collection FROM bookmark_collections WHERE bookmark = $de ORDER BY collection)")? if !estan.contains(c.id)]
+    let subrayados = tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark IN ($de, $a) ORDER BY id")?
+    l.highlights = [h.clone() for h in subrayados if h.bookmark == de && !subrayados.any({ o => o.bookmark == a && o.text == h.text && (o.note == h.note || h.note.is_empty()) })]
+    l.addresses = cuantos(mut tx, sql"bookmark_urls WHERE bookmark = $de")?
+    l.copies = cuantos(mut tx, sql"page_copies WHERE bookmark = $de AND file NOT IN (SELECT file FROM page_copies WHERE bookmark = $a)")?
+    l.favorite = x.favorite && !y.favorite
+    l.read = x.read && !y.read
+    l.reading = !y.read && !x.read && cuantos(mut tx, sql"lecturas WHERE id = $de AND capitulo + parte > coalesce((SELECT o.capitulo + o.parte FROM lecturas o WHERE o.id = $a), 0)")? > 0
+    // Un aviso que ya sonó no es nada que guardar. Si los dos tienen el suyo, sonarán los dos.
+    l.reminder = cuantos(mut tx, sql"bookmarks d WHERE d.id = $de AND d.reminder_ms <> 0 AND d.reminded = 0 AND NOT EXISTS (SELECT 1 FROM bookmarks o WHERE o.id = $a AND o.reminded = 0 AND o.reminder_ms = d.reminder_ms)")? > 0
+    if y.own_cover.is_empty() { l.cover = x.own_cover.clone() }
+    l.clash = !y.own_cover.is_empty() && !x.own_cover.is_empty() && x.own_cover != "no" && x.own_cover != y.own_cover
+    l.found_cover = cuantos(mut tx, sql"portadas WHERE id = $de AND w > 0 AND NOT EXISTS (SELECT 1 FROM portadas o WHERE o.id = $a AND o.w > 0)")? > 0
+    l.body = cuantos(mut tx, sql"bookmarks d WHERE d.id = $de AND trim(d.body) <> '' AND EXISTS (SELECT 1 FROM bookmarks o WHERE o.id = $a AND trim(o.body) = '')")? > 0
+    l.sheet = cuantos(mut tx, sql"enrichments WHERE bookmark = $de AND NOT EXISTS (SELECT 1 FROM enrichments o WHERE o.bookmark = $a)")? > 0
+    if x.created_ms < y.created_ms { l.created_ms = x.created_ms }
+    .Some(l)
+}
+
+/// Lo que pasaría al que se queda si se tirase cada uno de estos repetidos.
+pub fn legacies(ids: [i64]) -> Map<i64, Legacy> needs { sql.Db } fails { sql.Error } {
+    let quedan = keepers_of(ids)?
+    sql.tx(|mut tx: sql.Tx| -> Map<i64, Legacy> {
+        let out: Map<i64, Legacy> = Map.new()
+        for (de, a) in quedan.entries() { if legado(mut tx, de, a)? is .Some(l) { out.insert(de, l) } }
+        out
+    })?
+}
+
+/// Tira estos enlaces; de los que son repetidos, pasa antes al que se queda todo lo que tienen. Con `careful` no toca los que perderían la portada que eligió
+/// la persona. Devuelve los que ha tirado.
+pub fn trash_repeats(ids: [i64], now_ms: i64, careful: bool = false) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let quedan = keepers_of(ids)?
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<i64> {
+        let out: Vec<i64> = []
+        for id in ids {
+            if quedan.lookup(id) is .Some(a) {
+                // El que se queda puede ir también entre los que se tiran: entonces no recibe nada nadie.
+                if !ids.any({ i => i == a }) { if legado(mut tx, id, a)? is .Some(l) { if careful && l.clash { continue }; heredar(mut tx, id, l, now_ms)? } }
+            }
+            let _ = tx.exec(sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE deleted_ms = 0 AND id = $id")?
+            out.push(id)
+        }
+        out
+    })?
+}
+
+priv fn heredar(mut tx: sql.Tx, de: i64, l: Legacy, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let a = l.keeper
+    if !l.title.is_empty() { let _ = tx.exec(sql"UPDATE bookmarks SET title = ${l.title}, own_title = 2 WHERE id = $a")? }
+    for (campo, v) in [("note", l.note.clone()), ("description", l.description.clone()), ("own_cover", l.cover.clone())] { if !v.is_empty() { let _ = tx.exec(sql"UPDATE bookmarks SET ${sql.frag(campo)} = $v WHERE id = $a")? } }
+    if l.reminder {
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO more_reminders(bookmark, ms) SELECT $a, reminder_ms FROM bookmarks WHERE id = $de")?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO more_reminders(bookmark, ms) SELECT $a, reminder_ms FROM bookmarks WHERE id = $a AND reminder_ms <> 0 AND reminded = 0")?
+        siguiente_aviso(mut tx, a)?
+    }
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO more_reminders(bookmark, ms) SELECT $a, ms FROM more_reminders WHERE bookmark = $de")?
+    if l.body { let _ = tx.exec(sql"UPDATE bookmarks SET body = (SELECT o.body FROM bookmarks o WHERE o.id = $de) WHERE id = $a")? }
+    if l.sheet { let _ = tx.exec(sql"INSERT OR IGNORE INTO enrichments(bookmark, lang, title, summary, uses, had_body, made_ms) SELECT $a, lang, title, summary, uses, had_body, made_ms FROM enrichments WHERE bookmark = $de")? }
+    if l.found_cover { let _ = tx.exec(sql"INSERT OR REPLACE INTO portadas(id, w, h) SELECT $a, w, h FROM portadas WHERE id = $de")? }
+    if l.found_cover || l.body { let _ = tx.exec(sql"INSERT OR REPLACE INTO borrowed(bookmark, lender) VALUES($a, $de)")? }
+    if l.reading { let _ = tx.exec(sql"INSERT OR REPLACE INTO lecturas(id, capitulo, parte, quedan, vista_ms) SELECT $a, capitulo, parte, quedan, vista_ms FROM lecturas WHERE id = $de")? }
+    if l.created_ms != 0 {
+        let _ = tx.exec(sql"UPDATE bookmarks SET created_ms = ${l.created_ms} WHERE id = $a")?
+        contar_fecha(mut tx, a)?
+    }
+    let _ = tx.exec(sql"UPDATE bookmarks SET favorite = favorite OR ${l.favorite}, read = read OR ${l.read}, updated_ms = $now_ms WHERE id = $a")?
+    if !l.tags.is_empty() { let todas = etiquetas_en(mut tx, a)?; for t in l.tags { todas.push(t.clone()) }; poner_etiquetas(mut tx, a, todas)? }
+    for c in l.collections { anadir_en(mut tx, [a], c, now_ms)? }
+    for h in l.highlights { let _ = tx.exec(sql"INSERT INTO highlights(bookmark, text, note, color, created_ms) VALUES($a, ${h.text}, ${h.note}, ${h.color}, ${h.created_ms})")? }
+    let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) SELECT $a, made_ms, file, bytes, partial, text FROM page_copies WHERE bookmark = $de AND file NOT IN (SELECT file FROM page_copies WHERE bookmark = $a) ORDER BY id")?
+    let _ = tx.exec(sql"UPDATE bookmark_urls SET bookmark = $a WHERE bookmark = $de")?
+    // Que se abriera uno es que se abrió la página: sin esto, el que se queda pasaría por olvidado.
+    let _ = tx.exec(sql"INSERT INTO openings(bookmark, ms) SELECT $a, ms FROM openings WHERE bookmark = $de ON CONFLICT(bookmark) DO UPDATE SET ms = max(ms, excluded.ms)")?
+    reindexar(mut tx, a)?
+}
+
+/// La fecha de guardado no la cambia nadie más, y por eso ningún disparador la cuenta a los otros Mac.
+priv fn contar_fecha(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_sucios'")? > 0 { let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) VALUES('b', $id, 'creado')")? }
+}
+
+/// Pone el primero de los avisos que esperan, si hay alguno.
+priv fn siguiente_aviso(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"UPDATE bookmarks SET reminder_ms = (SELECT min(ms) FROM more_reminders WHERE bookmark = $id), reminded = 0 WHERE id = $id AND EXISTS (SELECT 1 FROM more_reminders WHERE bookmark = $id)")? > 0 {
+        let _ = tx.exec(sql"DELETE FROM more_reminders WHERE bookmark = $id AND ms = (SELECT reminder_ms FROM bookmarks WHERE id = $id)")?
+    }
+}
+
+/// Quién espera la portada y el artículo de quién. Lo pide la app, que es la que tiene los archivos, y al acabar lo dice con `lent`.
+pub fn borrowed() -> Vec<(i64, i64)> needs { sql.Db } fails { sql.Error } { [(p.id, p.queda) for p in sql"SELECT bookmark AS id, lender AS queda FROM borrowed".query_as<Pareja>()?] }
+pub fn lent(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM borrowed WHERE bookmark = $id".exec()? }
+
+// Para deshacerlo
+
+@derive(std.Json, sql.Row)
+priv struct FilaCopia { pub id: i64, pub bookmark: i64, pub made_ms: i64, pub file: str, pub bytes: i64, pub partial: i64, pub text: str }
+@derive(sql.Row)
+priv struct Dato { pub id: i64, pub campo: str, pub valor: str }
+
+/// Lo que solo cambia al juntar repetidos y se apunta aparte. Lo que es largo no se guarda: basta saber de qué se compone, y se vuelve a tomar del repetido.
+priv const DE_REPETIDO: [(str, str); 6] = [
+    ("created_ms", "SELECT created_ms FROM bookmarks WHERE id = b.id")
+    ("body", "SELECT CASE WHEN trim(body) = '' THEN 0 ELSE length(body) END FROM bookmarks WHERE id = b.id")
+    ("sheet", "SELECT group_concat(lang, ',') FROM enrichments WHERE bookmark = b.id")
+    ("found_cover", "SELECT w || '|' || h FROM portadas WHERE id = b.id")
+    ("reading", "SELECT capitulo || '|' || parte || '|' || quedan || '|' || vista_ms FROM lecturas WHERE id = b.id")
+    ("later", "SELECT group_concat(ms, ',') FROM more_reminders WHERE bookmark = b.id")
+]
+
+priv fn es_de_repetido(clave: str) -> bool { clave.starts_with("k|") || DE_REPETIDO.any({ x => clave.ends_with("|${x.0}") }) }
+
+/// Para tirar repetidos: cómo están ellos y los que se quedan, con lo que en ningún otro cambio se toca.
+pub fn photo_repeats(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
+    let todos: Vec<i64> = [i for i in ids]
+    for (_, a) in keepers_of(ids)?.entries() { if !todos.contains(a) { todos.push(a) } }
+    sql.tx(|mut tx: sql.Tx| -> Photo { let f = foto_en(mut tx, todos)?; f.repetidos = true; foto_repetidos(mut tx, mut f)?; f })?
+}
+
+priv fn foto_repetidos(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
+    let l = lista_ids(f.ids)
+    for c in tx.query_as<FilaCopia>(sql"SELECT id, bookmark, made_ms, file, bytes, partial, text FROM page_copies WHERE bookmark IN ($l)")? { f.cells.insert("k|${c.id}|fila", std.json.encode(c)) }
+    for (campo, que) in DE_REPETIDO { for d in tx.query_as<Dato>(sql"SELECT b.id AS id, $campo AS campo, CAST(coalesce((${sql.frag(que)}), '') AS TEXT) AS valor FROM breves b WHERE b.id IN ($l)")? { f.cells.insert("b|${d.id}|${d.campo}", d.valor.clone()) } }
+}
+
+/// Devuelve a su sitio uno de esos datos. Dice si era uno.
+priv fn poner_de_repetido(mut tx: sql.Tx, id: i64, clave: str, v: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !es_de_repetido(clave) { return false }
+    let p = v.split("|")
+    let n = std.num.parse_i64(p[0].clone()) ?? 0
+    let gemelo = sql"SELECT o.id FROM bookmarks o, bookmarks m WHERE m.id = $id AND o.clave = m.clave AND o.id <> m.id"
+    if clave.ends_with("|created_ms") {
+        let _ = tx.exec(sql"UPDATE bookmarks SET created_ms = $n, updated_ms = $now_ms WHERE id = $id")?
+        contar_fecha(mut tx, id)?
+    } else if clave.ends_with("|body") {
+        let _ = tx.exec(sql"UPDATE bookmarks SET body = coalesce((SELECT o.body FROM bookmarks o WHERE $n > 0 AND o.id IN ($gemelo) AND length(o.body) = $n LIMIT 1), ''), updated_ms = $now_ms WHERE id = $id")?
+    } else if clave.ends_with("|sheet") {
+        if v.is_empty() { let _ = tx.exec(sql"DELETE FROM enrichments WHERE bookmark = $id")? } else { let _ = tx.exec(sql"INSERT OR IGNORE INTO enrichments(bookmark, lang, title, summary, uses, had_body, made_ms) SELECT $id, lang, title, summary, uses, had_body, made_ms FROM enrichments WHERE bookmark IN ($gemelo)")? }
+    } else if clave.ends_with("|found_cover") {
+        if p.len() < 2 { let _ = tx.exec(sql"DELETE FROM portadas WHERE id = $id")? } else { let _ = tx.exec(sql"INSERT OR REPLACE INTO portadas(id, w, h) VALUES($id, $n, ${std.num.parse_i64(p[1].clone()) ?? 0})")? }
+    } else if clave.ends_with("|reading") {
+        let _ = tx.exec(sql"DELETE FROM lecturas WHERE id = $id")?
+        if p.len() == 4 { let _ = tx.exec(sql"INSERT INTO lecturas(id, capitulo, parte, quedan, vista_ms) VALUES($id, $n, CAST(${p[1]} AS REAL), CAST(${p[2]} AS INTEGER), CAST(${p[3]} AS INTEGER))")? }
+    } else {
+        let _ = tx.exec(sql"DELETE FROM more_reminders WHERE bookmark = $id")?
+        for x in v.split(",") { let ms = std.num.parse_i64(x.clone()) ?? 0; if ms != 0 { let _ = tx.exec(sql"INSERT OR IGNORE INTO more_reminders(bookmark, ms) VALUES($id, $ms)")? } }
+    }
+    true
+}

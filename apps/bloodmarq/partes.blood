@@ -1,0 +1,223 @@
+/// Un artículo entendido por partes. Resumido de una vez dice de qué trata, pero no lo que cuenta en su tercer párrafo; y en otro idioma no hay palabras
+/// en común que lo salven. Cada par de frases seguidas se resume aparte, y al buscar cuentan el enlace entero y su mejor parte.
+namespace bloodmarq
+
+/// Lo que mide una parte, lo que lee el modelo de ella y hasta dónde se parte un texto: un libro no necesita quinientas.
+priv const PARTE_MIDE: u64 = 500
+priv const PARTE_LEE: u64 = 900
+priv const PARTIR_HASTA: u64 = 24_000
+/// Cuántas se resumen de una vez con el Mac libre y con alguien delante, que la gráfica también es suya.
+priv const DE_UNA_VEZ: u64 = 24
+priv const CON_ALGUIEN: u64 = 8
+
+/// Las frases de un texto, también las largas, sin menús, direcciones ni bibliografía.
+priv fn oraciones(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let desde: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let sigue = i + std.text.decode_char(t, i).len
+        if library.ends_sentence(t, i) || sigue >= t.len() {
+            let x = t[desde..sigue].trim().clone()
+            // Cinco palabras; en chino, que no las separa, otras tantas letras.
+            if x.len() >= 20 && (x.split(" ").len() >= 5 || peso(x) * 10 < x.len() * 8) && library.is_prose(x) && !library.is_citation(x) { out.push(x) }
+            desde = sigue
+        }
+        i = sigue
+    }
+    out
+}
+
+/// Cuánto dice: una letra china ocupa tres octetos y dice como dos.
+priv fn peso(t: str) -> u64 {
+    let n = t.len()
+    for b in std.bytes.of_str(t) { if b >= 0xE3 { n -= 1 } }
+    n
+}
+
+@derive(sql.Row)
+priv struct Por_partir { pub id: i64, pub sello: i64, pub titulo: str, pub ficha: str, pub cuerpo: str }
+
+priv fn por_partir(id: i64) -> Option<Por_partir> needs { sql.Db } {
+    sql"SELECT b.id AS id, v.sello AS sello, b.title AS titulo, trim(coalesce((SELECT e.title || '. ' || e.summary || ' ' || e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), substr(b.description, 1, 500)) || ' ' || substr(b.note, 1, 400)) AS ficha, substr(b.body, 1, $PARTIR_HASTA) AS cuerpo FROM bookmarks b JOIN vectores v ON v.id = b.id WHERE b.id = $id".query_opt<Por_partir>() ?? .None
+}
+
+/// En qué partes se entiende un enlace. La primera es su ficha; de un mismo texto salen siempre las mismas.
+priv fn partes_de(x: Por_partir) -> Vec<str> {
+    let out: Vec<str> = []
+    if x.ficha.len() > 12 { out.push(recortar(x.ficha, PARTE_LEE)) }
+    let junta = ""
+    let pesa: u64 = 0
+    for f in oraciones(library.without_sources(x.cuerpo)) {
+        let suyo = peso(f)
+        if !junta.is_empty() && pesa + suyo > PARTE_MIDE { out.push(recortar(junta, PARTE_LEE)); junta = ""; pesa = 0 }
+        junta = if junta.is_empty() { f.clone() } else { "$junta $f" }
+        pesa += suyo
+    }
+    if !junta.is_empty() { out.push(recortar(junta, PARTE_LEE)) }
+    if out.is_empty() && !x.titulo.is_empty() { out.push(recortar(x.titulo, PARTE_LEE)) }
+    out
+}
+
+/// Como se le presenta al modelo un texto con su título: suelta, una frase no dice de qué habla.
+priv fn con_titulo(titulo: str, texto: str, tope: u64) -> str { "title: ${recortar(titulo, 200)} | text: ${recortar(reader.without_notes(texto), tope)}" }
+
+/// Lo que se ha leído para resumirlo: marcar un favorito cambia el enlace, pero no lo que dice.
+priv fn huella_de(textos: [str]) -> i64 {
+    let h: u64 = 7
+    for t in textos { for b in std.bytes.of_str(t) { h = (h * 131 + b.to_u64()) % 0xFFFFFFFFFFFF } }
+    h.to_i64()
+}
+
+@derive(sql.Row, Copy)
+priv struct Sin_partir { id: i64, huella: i64 }
+
+/// Entiende por partes unos cuantos de los que ya se entienden enteros, primero los últimos. Dice si quedaba alguno; nada si no hay modelo que conteste.
+priv fn entender_partes(reciente: bool, caben: u64 = DE_UNA_VEZ) -> Option<bool> needs { sql.Db, http.Client } {
+    let faltan = sql"SELECT v.id AS id, coalesce(p.huella, -1) AS huella FROM vectores v JOIN breves b ON b.id = v.id LEFT JOIN partidos p ON p.id = v.id WHERE b.deleted_ms = 0 AND (p.id IS NULL OR ($reciente AND p.sello <> v.sello)) ORDER BY v.id DESC LIMIT $DE_UNA_VEZ".query_as<Sin_partir>() ?? []
+    if faltan.is_empty() { return .Some(false) }
+    let hechas: u64 = 0
+    for f in faltan {
+        let x = por_partir(f.id) ?? continue
+        let textos: Vec<str> = [con_titulo(x.titulo, t, PARTE_LEE) for t in partes_de(x)]
+        let huella = huella_de(textos)
+        if huella == f.huella { let _ = sql"UPDATE partidos SET sello = ${x.sello} WHERE id = ${f.id}".exec() ?? 0; continue }
+        let v: Vec<u8> = []
+        let i: u64 = 0
+        while i < textos.len() {
+            for y in sentidos(textos[i..std.num.min<u64>(i + caben, textos.len())]) ?? return .None { for b in y { v.push(b) } }
+            i += caben
+        }
+        let _ = sql"INSERT OR REPLACE INTO partes(id, v) VALUES(${f.id}, $v)".exec() ?? 0
+        // Lo que se mira a menudo va aparte: buscar lo que falta no puede recorrer todo lo entendido.
+        let _ = sql"INSERT OR REPLACE INTO partidos(id, sello, huella) VALUES(${f.id}, ${x.sello}, $huella)".exec() ?? 0
+        hechas += textos.len()
+        if hechas >= caben { break }
+    }
+    .Some(true)
+}
+
+/// Lo que tienen en común las partes de textos cualesquiera, como `FONDO` para los enlaces enteros.
+priv const FONDO_PARTES: str = "gHuDfoOGg3mCW3R0eYeDfJOAkIl5eX+JdX+NeHi/dXaCf4uAe4eGdoCIeomFd398eoODeXqFh4V3gYSJiIR/iHyCjImHg4eDj4l6fW2KfYp4d4N/iYR9h3mEkIeHf4RxhYl5iYB+iImBgnZ/g3eJJH6NfP+CdY+Ce5l9f3t/i392g32Ag4KAd3x0mXp+f4CFe4h9dIh9dXt0f3uIiXKCfnWCgoB7fX95g4J1fnaIi4aEfISFeXODf399fXFwgoCAhXWBd31/fYOFe4SCd4aAhoCClHeFgISFhp5+d4CDiH57f5CFf4+LgIVzl4Vzf3+JcIB6hIZ6fn6FfYl/gnyFgQ=="
+priv const FONDO_PARTES_MIDE: f64 = 0.753
+
+/// Cuánto se parece a la pregunta la mejor parte de un enlace, y si apenas tiene partes.
+@derive(Copy)
+priv struct Mejor_parte { p: f64, sola: bool }
+
+/// La de cada enlace, descontado lo que se parecen todas entre sí.
+priv fn puntuar_partes(pregunta: [u8], todas: [Entendido]) -> Map<i64, Mejor_parte> {
+    let out: Map<i64, Mejor_parte> = Map.new()
+    let largo = pregunta.len()
+    if largo == 0 { return out }
+    let comun: Vec<f64> = Vec.filled(largo, 0.0)
+    let miden: Vec<f64> = []
+    for e in todas {
+        for j in 0..e.v.len() / largo {
+            let suma: i64 = 0
+            let a = j * largo
+            for k in 0..largo { let x = e.v[a + k].to_i64() - 128; suma += x * x }
+            let mide = std.f64.sqrt(suma.to_f64())
+            miden.push(mide)
+            if mide > 0.0 { for k in 0..largo { comun[k] += (e.v[a + k].to_f64() - 128.0) / mide } }
+        }
+    }
+    let crudo: Vec<u8> = []
+    let _ = std.enc.base64_decode(std.bytes.of_str(FONDO_PARTES), .Standard, mut crudo.items) ?? 0
+    let pesa = if crudo.len() == largo { 5.0 * std.f64.max(0.0, 40.0 - todas.len().to_f64()) } else { 0.0 }
+    if pesa > 0.0 { let fondo = unitario(crudo); for k in 0..largo { comun[k] += fondo[k] * FONDO_PARTES_MIDE * pesa } }
+    let cuantas = miden.len().to_f64() + pesa
+    if cuantas <= 0.0 { return out }
+    for k in 0..largo { comun[k] /= cuantas }
+    let q = unitario(pregunta)
+    let pide: Vec<f64> = [q[k] - comun[k] for k in 0..largo]
+    let largo_pide = std.f64.sqrt(producto(pide, pide))
+    let (cc, cp) = (producto(comun, comun), producto(comun, pide))
+    let n: u64 = 0
+    for e in todas {
+        let mejor: f64 = -1.0
+        for j in 0..e.v.len() / largo {
+            let mide = miden[n]
+            n += 1
+            if mide <= 0.0 { continue }
+            let (vp, vc): (f64, f64) = (0.0, 0.0)
+            let a = j * largo
+            for k in 0..largo { let x = e.v[a + k].to_f64() - 128.0; vp += x * pide[k]; vc += x * comun[k] }
+            let suyo = std.f64.sqrt(std.f64.max(0.0, 1.0 - 2.0 * vc / mide + cc))
+            if suyo > 0.0 && largo_pide > 0.0 { mejor = std.f64.max(mejor, (vp / mide - cp) / (suyo * largo_pide)) }
+        }
+        out.insert(e.id, Mejor_parte { p: mejor, sola: e.v.len() <= largo * 2 })
+    }
+    out
+}
+
+/// Lo que se parece cada enlace, entero y en su mejor parte, que pesa `pesa`; del que más al que menos. El que apenas tiene texto se quedaría siempre
+/// detrás de los largos, que tienen muchas partes donde elegir: a ese se le cuenta de más el entero.
+fn sumar_partes(notas: [(i64, f64)], partes: Map<i64, Mejor_parte>, pesa: f64) -> Vec<(i64, f64)> {
+    let out: Vec<(i64, f64)> = []
+    for (id, p) in notas {
+        let suya = partes.lookup(id) ?? Mejor_parte { p, sola: false }
+        out.push((id, p + pesa * std.f64.max(0.0, if suya.sola { std.f64.max(suya.p, 1.4 * p) } else { suya.p })))
+    }
+    de_mas_a_menos(out)
+}
+
+priv fn de_mas_a_menos(move notas: Vec<(i64, f64)>) -> Vec<(i64, f64)> {
+    notas.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    notas
+}
+
+/// Cuántos se miran de cerca cuando varios se parecen casi igual.
+priv const EMPATADOS: u64 = 4
+
+@derive(sql.Row)
+priv struct Con_fichas { resumen: str, usos: str, suyo: str }
+
+/// Entre dos que tratan casi de lo mismo la diferencia es de centésimas. De los primeros se compara además lo que dice su ficha, el resumen y para qué
+/// sirve por separado: ahí está dicho como lo diría cualquiera. Devuelve lo que gana o pierde cada uno.
+priv fn desempatar(pregunta: [u8], notas: [(i64, f64)]) -> Map<i64, f64> needs { sql.Db, http.Client } {
+    let out: Map<i64, f64> = Map.new()
+    let textos: Vec<str> = []
+    let de: Vec<i64> = []
+    for (id, p) in notas[0..std.num.min<u64>(EMPATADOS, notas.len())] {
+        if p < notas[0].1 * 0.6 { break }
+        let x = (sql"SELECT coalesce((SELECT e.summary FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS resumen, coalesce((SELECT e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS usos, trim(substr(b.description, 1, 400) || ' ' || substr(b.note, 1, 400)) AS suyo FROM bookmarks b WHERE b.id = $id".query_opt<Con_fichas>() ?? .None) ?? continue
+        for y in [x.resumen.clone(), x.usos.clone(), x.suyo.clone()] { if y.len() > 12 { textos.push(y.clone()); de.push(id) } }
+    }
+    if textos.is_empty() { return out }
+    let vs = sentidos(textos) ?? return out
+    for i in 0..vs.len() { out.insert(de[i], std.f64.max(out.lookup(de[i]) ?? 0.0, parecido(pregunta, vs[i]))) }
+    // De uno sin nada que leer no se sabe: no gana ni pierde.
+    let suman: f64 = 0.0
+    for (_, m) in out.entries() { suman += m }
+    let media = suman / out.len().to_f64()
+    let gana: Map<i64, f64> = Map.new()
+    for (id, m) in out.entries() { gana.insert(id, m - media) }
+    gana
+}
+
+/// Las frases que más pueden acercarse a la pregunta, unas `cuantas`: las de sus mejores partes, por orden, y las que tocan a la mejor por los lados, porque
+/// dónde se parte un texto es casualidad. Vacío si aún no se ha entendido por partes o ha cambiado desde entonces.
+priv fn frases_cercanas(id: i64, pregunta: [u8], cuantas: u64) -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    if pregunta.is_empty() { return out }
+    let e = (sql"SELECT id, v FROM partes WHERE id = $id".query_opt<Entendido>() ?? .None) ?? return out
+    let x = por_partir(id) ?? return out
+    let textos = partes_de(x)
+    if textos.len() * pregunta.len() != e.v.len() { return out }
+    // La ficha va la primera y ya se mira aparte.
+    let desde: u64 = if x.ficha.len() > 12 { 1 } else { 0 }
+    let notas: Vec<(u64, f64)> = [(j, parecido(pregunta, e.v[j * pregunta.len()..(j + 1) * pregunta.len()])) for j in desde..textos.len()]
+    notas.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    for k in 0..notas.len() {
+        if out.len() >= cuantas { break }
+        let j = notas[k].0
+        let suyas = oraciones(textos[j])
+        if k == 0 {
+            if j > desde { let previas = oraciones(textos[j - 1]); if !previas.is_empty() { suyas.push(previas[previas.len() - 1].clone()) } }
+            if j + 1 < textos.len() { let otras = oraciones(textos[j + 1]); if !otras.is_empty() { suyas.push(otras[0].clone()) } }
+        }
+        for f in suyas { if out.len() < cuantas && !library.es_rotulo(f) && !out.contains(f) { out.push(f.clone()) } }
+    }
+    out
+}

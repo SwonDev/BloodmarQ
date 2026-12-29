@@ -1,0 +1,133 @@
+namespace library
+
+/// Un enlace que trajo X y las publicaciones que llevan a él.
+priv fn con_posts(n: str, posts: [str], ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = add(NewBookmark { url: "https://sitio.org/$n", title: "Uno sobre $n", source: "x" }, ms)?.0
+    set_posts([Post { post: p.clone(), bookmark: id, author: "a$p", name: "", face: "" } for p in posts])?
+    id
+}
+/// Lo que se ve en «Guardados», lo que hay en la papelera y cuántos dice que hay en ella.
+priv fn se_ve() -> str needs { sql.Db } fails { sql.Error } {
+    let vivas = [p.post.clone() for p in posts_of(ids()?)?]
+    vivas.sort()
+    let tiradas: Vec<str> = [if b.turn == 0 { site_path(b.url) } else { tossed_of([b.id])?[b.turn.to_u64() - 1].post.clone() } for b in trash_rows(list_sorted(.Trash, "", .Oldest, true, 50, 0)?)?]
+    tiradas.sort()
+    "${std.text.join(vivas, " ")} | ${std.text.join(tiradas, " ")} | ${count(.Trash)?}=${tally()?.trash} | ${count(.All)?}"
+}
+priv fn site_path(url: str) -> str { url["https://sitio.org/".len()..url.len()].clone() }
+
+test "tirar una publicación tira solo esa: el enlace se queda mientras otra lo sostenga o se haya guardado aparte" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b) = (con_posts("a", ["11", "12"], 1000)?, con_posts("b", ["21"], 2000)?)
+        assert se_ve()? == "11 12 21 |  | 0=0 | 2"
+        toss_posts([a], ["11"], 5000)?
+        assert se_ve()? == "12 21 | 11 | 1=1 | 2" && count_posts("")? == 2 && post_authors("de:@a11")?.is_empty()
+        // La última se lleva el enlace, y en la papelera siguen siendo dos.
+        toss_posts([a], ["12"], 6000)?
+        assert se_ve()? == "21 | 11 12 | 2=2 | 1" && get(a)?.map({ move x => x.deleted_ms }) == .Some(6000)
+        // Se devuelve suelta: vuelve ella con su enlace, y la otra sigue tirada.
+        restore_posts([a], ["11"], 7000)?
+        assert se_ve()? == "11 21 | 12 | 1=1 | 2"
+        // Y se vacía suelta.
+        toss_posts([b], ["21"], 8000)?
+        purge_posts([b], ["21"])?
+        assert se_ve()? == "11 | 12 | 1=1 | 1" && get(b)? is .None
+        assert empty_trash()? == 1
+        assert se_ve()? == "11 |  | 0=0 | 1" && is_purged("12")? && is_purged("21")?
+        // Guardado después por la persona, ya no depende de X.
+        let _ = add(NewBookmark { url: "https://sitio.org/a", source: "manual" }, 9000)?
+        toss_posts([a], ["11"], 9500)?
+        assert se_ve()? == " | 11 | 1=1 | 1"
+    }
+}
+
+test "deshacer deja las publicaciones y su enlace como estaban, y rehacer vuelve a tirarlas" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = con_posts("a", ["11", "12"], 1000)?
+        let pasos: Vec<str> = [se_ve()?]
+        for (k, p) in [(1i64, "11"), (2, "12")] {
+            let foto = photo([a])?
+            toss_posts([a], [p.clone()], 5000 + k)?
+            assert record("Tirar 1 publicación", foto, 0, "", 5000 + k)?
+            pasos.push(se_ve()?)
+        }
+        assert undo(6000)? is .Some(u) && u.skipped == 0 && se_ve()? == pasos[1]
+        assert undo(6001)? is .Some(_) && se_ve()? == pasos[0]
+        assert redo(6002)? is .Some(_) && redo(6003)? is .Some(_) && se_ve()? == pasos[2]
+        // El enlace entero, tirado después de una suya, vuelve sin ella.
+        restore_many([a], 7000)?
+        assert se_ve()? == "12 | 11 | 1=1 | 1"
+        trash(a, 7500)?
+        assert se_ve()? == "12 | 11 a | 2=2 | 0"
+        restore_posts([a], ["11"], 8000)?
+        assert se_ve()? == "11 | 12 | 1=1 | 1"
+    }
+}
+
+/// Toda la lista, pedida de `n` en `n`.
+priv fn de_corrido(orden: Sort, n: u64) -> str needs { sql.Db } fails { sql.Error } {
+    let (out, va): (Vec<str>, u64) = ([], 0)
+    while true { let p = list_posts("", orden, n, va)?; for x in p.rows { out.push("${x.id}.${x.turn}") }; va = p.next; if !p.more { break } }
+    std.text.join(out, " ")
+}
+
+test "cada publicación sale en su puesto de la lista de X, aunque otra lleve al mismo enlace" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, b, c) = (con_posts("a", ["11"], 1000)?, con_posts("b", ["21"], 2000)?, con_posts("c", ["31"], 3000)?)
+        // Llegó la última y lleva al primero de todos.
+        set_posts([Post { post: "12", bookmark: a, author: "luis", name: "", face: "", placed: 4000, published_ms: 5 }])?
+        for n in [1u64, 2, 50] {
+            assert de_corrido(.Newest, n)? == "$a.0 $c.0 $b.0 $a.1"
+            assert de_corrido(.Oldest, n)? == "$a.1 $b.0 $c.0 $a.0"
+        }
+        // Por sitio o por título manda el enlace: las suyas van seguidas.
+        assert de_corrido(.DomainAsc, 2)? == "$c.0 $b.0 $a.0 $a.1"
+        toss_posts([a], ["12"], 9000)?
+        assert de_corrido(.Newest, 2)? == "$c.0 $b.0 $a.0"
+    }
+}
+
+/// Dos Mac con el mismo enlace: cada uno sabe de unas publicaciones y hace lo suyo sin que lo sepa el otro. Al juntarse, lo que se ve en los dos.
+priv fn dos_mac(sabe_a: [str], sabe_b: [str], hacen: [(str, str, str)]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let a = nuevo_mac("/m", "a", HOY)?
+    let b = nuevo_mac("/m", "b", HOY + 500)?
+    provide { sql.sqlite.Open(en(mut a), .{}) } { let _ = con_posts("a", sabe_a, 1000)? }
+    coincidir(mut a, mut b)?
+    provide { sql.sqlite.Open(en(mut b), .{}) } { set_posts([Post { post: p.clone(), bookmark: id_of("https://sitio.org/a")? ?? 0, author: "a$p", name: "", face: "" } for p in sabe_b])? }
+    for (quien, que, post) in hacen {
+        if que == "junta" { coincidir(mut a, mut b)?; continue }
+        provide { sql.sqlite.Open(if quien == "a" { en(mut a) } else { en(mut b) }, .{}) } {
+            let id = id_of("https://sitio.org/a")? ?? 0
+            match que { "tira" => toss_posts([id], [post.clone()], son())?, "vuelve" => restore_posts([id], [post.clone()], son())?, "vacía" => purge_posts([id], [post.clone()])?, "borra" => erase(id)?, _ => trash(id, son())? }
+        }
+    }
+    coincidir(mut a, mut b)?
+    let (x, y) = (provide { sql.sqlite.Open(en(mut a), .{}) } { se_ve()? }, provide { sql.sqlite.Open(en(mut b), .{}) } { se_ve()? })
+    assert distintos(mut a, mut b)? == ""
+    for l in ["a", "b"] { std.sys.Fs.remove("/m/$l.sqlite") ?? () }
+    if x == y { x } else { "$x / $y" }
+}
+
+test "entre dos Mac, tirar una no se lleva la otra: se junta lo que cada uno tiró, devolvió o vació" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let las_dos: Vec<str> = ["11", "12"]
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11")])? == "12 | 11 | 1=1 | 1"
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("", "junta", ""), ("b", "vuelve", "11")])? == "11 12 |  | 0=0 | 1"
+        // Cada uno tira una distinta, o los dos la misma.
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("b", "tira", "12")])? == " | 11 12 | 2=2 | 0"
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("b", "tira", "11")])? == "12 | 11 | 1=1 | 1"
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("b", "tira", "12"), ("", "junta", ""), ("b", "vuelve", "12")])? == "12 | 11 | 1=1 | 1"
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("a", "tira", "12"), ("", "junta", ""), ("b", "vuelve", "11")])? == "11 | 12 | 1=1 | 1"
+        // El que solo conocía una la tira o la vacía: el que tiene otra no pierde el enlace, y lo devuelve.
+        assert dos_mac(["11"], las_dos, [("a", "tira", "11")])? == " | 11 | 1=1 | 1 / 12 | 11 | 1=1 | 1"
+        assert dos_mac(["11"], las_dos, [("a", "tira", "11"), ("a", "vacía", "11")])? == " |  | 0=0 | 1 / 12 |  | 0=0 | 1"
+        // Y si era la única, se va de los dos.
+        assert dos_mac(["11"], ["11"], [("a", "tira", "11"), ("", "junta", ""), ("a", "vacía", "11")])? == " |  | 0=0 | 0"
+        // Tirar el enlace entero sigue tirándolo entero, y borrarlo también, aunque antes se hubiera vaciado una suelta.
+        assert dos_mac(las_dos, las_dos, [("a", "entero", "")])? == "11 12 | a | 1=1 | 0"
+        assert dos_mac(las_dos, las_dos, [("a", "tira", "11"), ("a", "vacía", "11"), ("a", "entero", ""), ("a", "borra", "")])? == " |  | 0=0 | 0"
+    }
+}

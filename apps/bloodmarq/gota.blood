@@ -53,7 +53,7 @@ priv fn dentro(cuerpo: str) -> Vec<De_gota> { std.json.decode<Vec<De_gota>>(cuer
 /// Separa de lo que ha llegado de X lo que aún no se tiene ni se ha descartado.
 pub fn apartar_nuevos(ts: [x.Tuit], ahora_ms: i64 = 0) -> (Vec<x.Tuit>, Vec<x.Tuit>) needs { sql.Db } fails { sql.Error } {
     let (viejos, nuevos): (Vec<x.Tuit>, Vec<x.Tuit>) = ([], [])
-    for t in ts { if !poner_version(t, ahora_ms)? { continue }; if sql"SELECT 1 FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(_) { viejos.push(t.clone()) } else if !descartado(t.id)? { nuevos.push(t.clone()) } }
+    for t in ts { if !poner_version(t, ahora_ms)? { continue }; if sql"SELECT 1 FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(_) { viejos.push(t.clone()) } else if !descartado(t.id)? && !library.is_purged(t.id)? { nuevos.push(t.clone()) } }
     (viejos, nuevos)
 }
 pub fn descartado(tuit: str) -> bool needs { sql.Db } fails { sql.Error } { library.is_discarded(std.num.parse_i64(tuit) ?? 0)? }
@@ -152,8 +152,9 @@ pub fn volver_a_querer(tuit: str) -> bool needs { sql.Db } fails { sql.Error } {
     let _ = library.undiscard(std.num.parse_i64(tuit) ?? 0)?
     let m = sql"SELECT marcador FROM x_vistos WHERE tuit = $tuit".scalar_opt<i64>()? ?? return false
     let tirada = sql"SELECT deleted_ms FROM bookmarks WHERE id = $m".scalar_opt<i64>()? ?? -1
-    if tirada < 0 { let _ = sql"DELETE FROM x_vistos WHERE tuit = $tuit".exec()? }
-    tirada > 0
+    let suelta = library.tossed_at(tuit)?
+    if tirada < 0 || suelta < 0 { let _ = sql"DELETE FROM x_vistos WHERE tuit = $tuit".exec()?; library.forget_toss(tuit)?; return false }
+    tirada > 0 || suelta > 0
 }
 
 /// Las que estaban en la papelera y se quieren otra vez: esperan en su gota como cualquier nueva. Con `dura` a 0 salen ya.
@@ -164,11 +165,14 @@ pub fn dejar_volver(ts: [x.Tuit], lote: i64, dura: i64, ahora_ms: i64) -> Vec<i6
     n
 }
 priv fn sacar_de_la_papelera(t: x.Tuit, lote: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let m = sql"SELECT v.marcador FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = ${t.id} AND b.deleted_ms > 0".scalar_opt<i64>()? ?? return .None
+    let m = sql"SELECT v.marcador FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = ${t.id} AND (b.deleted_ms > 0 OR v.tuit IN (SELECT post FROM tossed WHERE at_ms > 0))".scalar_opt<i64>()? ?? return .None
+    let se_fue = library.get(m)? is .Some(b) && b.deleted_ms > 0
     let orden = sql"SELECT count(*) FROM x_vistos WHERE lote = $lote".scalar<i64>()?
-    library.restore(m, lote)?
-    library.set_saved(m, lote - orden * 1000)?
-    let _ = sql"UPDATE x_vistos SET lote = $lote WHERE tuit = ${t.id}".exec()?
+    // Solo ella: si otra llevaba al mismo enlace y se había ido con él, sigue tirada.
+    library.restore_posts([m], [t.id.clone()], lote)?
+    if se_fue { library.set_saved(m, lote - orden * 1000)? }
+    let _ = sql"UPDATE x_vistos SET lote = $lote, cuando = ${lote - orden * 1000} WHERE tuit = ${t.id}".exec()?
+    let _ = sql"INSERT OR REPLACE INTO por_fichar(tuit, n) VALUES(${t.id}, 0)".exec()?
     // Puede no saberse de ella más que el número: entonces su detalle sigue faltando.
     if !t.usuario.is_empty() || !t.texto.is_empty() { guardar_publicacion(t)?; ya_no_falta(t.id, m)? }
     .Some(m)

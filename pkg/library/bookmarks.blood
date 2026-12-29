@@ -43,6 +43,7 @@ pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { 
         let id = match previo {
             .Some(p) => {
                 let _ = tx.exec(sql"UPDATE bookmarks SET own_title = CASE WHEN title = '' AND ${b.title} <> '' THEN ${b.own_title} ELSE own_title END, title = CASE WHEN title = '' THEN ${b.title} ELSE title END, description = CASE WHEN description = '' THEN ${b.description} ELSE description END, cover = CASE WHEN cover = '' THEN ${b.cover} ELSE cover END, body = CASE WHEN body = '' THEN ${b.body} ELSE body END, collection = CASE WHEN collection = 0 THEN ${b.collection} ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
+                aparte_en(mut tx, p.id, b.source)?
                 p.id
             }
             .None => {
@@ -57,6 +58,10 @@ pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { 
         (id, previo is .None)
     })?
 }
+
+/// Lo que trajo X y además guarda la persona ya no depende de sus publicaciones. Lo de una pestaña privada no se apunta en lo que ya se tenía.
+pub fn keep_apart(id: i64, source: str) needs { sql.Db } fails { sql.Error } { sql.tx_write(|mut tx: sql.Tx| -> () { aparte_en(mut tx, id, source)? })? }
+priv fn aparte_en(mut tx: sql.Tx, id: i64, source: str) needs { sql.Db } fails { sql.Error } { if source != "x" && source != "tor" { let _ = tx.exec(sql"UPDATE bookmarks SET source = $source WHERE id = $id AND source = 'x'")? } }
 
 /// Como `add`, pero siempre crea una fila nueva, aunque la dirección ya exista.
 pub fn add_copy(b: NewBookmark, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -229,6 +234,7 @@ priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
     let _ = tx.exec(sql"DELETE FROM media_text WHERE bookmark = $id")?
     let _ = tx.exec(sql"DELETE FROM openings WHERE bookmark = $id")?
     for t in ["repeat_choice", "more_reminders", "posts"] { let _ = tx.exec(sql"DELETE FROM ${sql.frag(t)} WHERE bookmark = $id")? }
+    let _ = tx.exec(sql"UPDATE tossed SET bookmark = 0 WHERE bookmark = $id")?
     borrar_dicho(mut tx, id)?
     borrar_guardado(mut tx, id)?
     let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
@@ -255,17 +261,20 @@ pub fn forget_undone(now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Borra para siempre, solo lo que ya está en la papelera.
 pub fn erase(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms > 0")? is .Some(_) { borrar_en(mut tx, id)?; olvidar_en(mut tx, [id])? }
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms > 0")? is .Some(_) { borrar_con_ellas(mut tx, id)?; olvidar_en(mut tx, [id])? }
     })?
 }
 
-/// Vacía la papelera y devuelve cuántos enlaces ha borrado.
+/// Vacía la papelera y devuelve cuánto había en ella: enlaces y publicaciones sueltas.
 pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
+    let habia = en_la_papelera()?
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let ids: Vec<i64> = [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms > 0")?]
-        for id in ids { borrar_en(mut tx, id)? }
+        for id in ids { borrar_con_ellas(mut tx, id)? }
         olvidar_en(mut tx, ids)?
-        ids.len().to_i64()
+        // Y las publicaciones sueltas de enlaces que se quedan.
+        for r in tx.query_as<Id>(sql"SELECT DISTINCT p.bookmark AS id FROM posts p JOIN tossed t ON t.post = p.post WHERE t.at_ms > 0")? { let _ = vaciar_suyas(mut tx, r.id, .None)? }
+        habia
     })?
 }
 
@@ -282,7 +291,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .Inbox => sql"deleted_ms = 0 AND collection = 0"
         .Favorites => sql"deleted_ms = 0 AND favorite = 1"
         .Unread => sql"deleted_ms = 0 AND read = 0"
-        .Trash => sql"deleted_ms > 0"
+        .Trash => sql"(deleted_ms > 0 OR (deleted_ms = 0 AND id IN (SELECT p.bookmark FROM posts p JOIN tossed t ON t.post = p.post WHERE t.at_ms > 0)))"
         .Collection(c) => sql"deleted_ms = 0 AND ${en_alguna([c])}"
         .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n)"
         .Untagged => sql"deleted_ms = 0 AND id NOT IN (SELECT bookmark_id FROM bookmark_tags)"
@@ -294,7 +303,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .WithHighlights => sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM highlights)"
         .Incomplete => sql"deleted_ms = 0 AND ${incompletos()}"
         .Kind(k) => sql"deleted_ms = 0 AND kind = $k"
-        .Posts => sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM posts)"
+        .Posts => sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM ${sql.frag(VIVAS)})"
         // Las copias se calculan aparte.
         .Duplicates => sql"deleted_ms = 0"
     }
@@ -312,6 +321,7 @@ priv fn lista_ids(ids: [i64]) -> sql.Query { sql.frag(if ids.is_empty() { "-1" }
 
 pub fn count(scope: Scope) -> i64 needs { sql.Db } fails { sql.Error } {
     if scope is .Duplicates { return ids_copias()?.len().to_i64() }
+    if scope is .Trash { return en_la_papelera()? }
     sql"SELECT count(*) FROM breves WHERE ${donde(scope)}".scalar<i64>()?
 }
 
@@ -374,9 +384,7 @@ pub fn trash(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE bookmarks SET deleted_ms = $now_ms, updated_ms = $now_ms WHERE id = $id".exec()?
 }
 
-pub fn restore(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET deleted_ms = 0, updated_ms = $now_ms WHERE id = $id".exec()?
-}
+pub fn restore(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } { restore_many([id], now_ms)? }
 
 pub fn tags_of(id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     [t.name.clone() for t in en_orden(sql"SELECT t.name AS name, 0 AS count FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id = $id ORDER BY t.name".query_as<TagCount>()?)]
@@ -469,5 +477,8 @@ pub fn trash_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } 
 }
 
 pub fn restore_many(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET deleted_ms = 0, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})".exec()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for id in ids { devolver_las_de(mut tx, id)? }
+        let _ = tx.exec(sql"UPDATE bookmarks SET deleted_ms = 0, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})")?
+    })?
 }

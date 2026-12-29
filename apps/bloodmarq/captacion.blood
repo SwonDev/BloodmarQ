@@ -4,9 +4,9 @@ namespace bloodmarq
 @derive(Copy, Eq, Show)
 pub enum Quedo { SinMirar, EnCamino, Entero, AMedias, Fallido }
 
-/// `insiste`: la app lo va a volver a intentar sola.
+/// `insiste`: la app lo va a volver a intentar sola. `sin_video`, cuántos de sus vídeos no están en el Mac: con alguno fuera no está entero.
 @derive(Eq, Show)
-pub struct Captura { pub quedo: Quedo = .SinMirar, pub motivo: str = "", pub insiste: bool = false }
+pub struct Captura { pub quedo: Quedo = .SinMirar, pub motivo: str = "", pub insiste: bool = false, pub sin_video: u64 = 0 }
 
 pub const VACIA: str = "La página ha llegado vacía"
 pub const CON_PROGRAMAS: str = "La página se dibuja con programas y sin ellos no enseña nada"
@@ -77,7 +77,7 @@ pub fn captura_de(b: library.Bookmark) -> Captura needs { sql.Db } fails { sql.E
     if de_x is .Some(c) && c.quedo != .Entero { return c.clone() }
     // Lo que aún no se ha visitado no está entero ni a medias.
     let mirado = de_x is .Some(_) || sql"SELECT count(*) FROM portadas WHERE id = ${b.id}".scalar<i64>()? > 0
-    Captura { quedo: if mirado { .Entero } else { .SinMirar } }
+    Captura { quedo: if mirado { .Entero } else { .SinMirar }, sin_video: if de_x is .Some(c) { c.sin_video } else { 0 } }
 }
 
 @derive(sql.Row)
@@ -86,19 +86,27 @@ priv struct De_x { sin: i64, por_traer: i64, agotadas: i64 }
 /// Cómo están las publicaciones por las que se guardó un enlace; nada, si no vino de X.
 priv fn detalle_de_x(b: library.Bookmark) -> Option<Captura> needs { sql.Db } fails { sql.Error } {
     if sql"SELECT count(*) FROM x_vistos WHERE marcador = ${b.id}".scalar<i64>()? == 0 { return .None }
-    let d = sql"SELECT coalesce(sum(p.tuit IS NULL), 0) AS sin, coalesce(sum(p.falta = 1), 0) AS por_traer, coalesce(sum(p.falta = 0 AND p.intentos >= 4), 0) AS agotadas FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = ${b.id}".query_one<De_x>()?
+    let d = sql"SELECT coalesce(sum(p.tuit IS NULL), 0) AS sin, coalesce(sum(p.falta = 1), 0) AS por_traer, coalesce(sum(p.falta = 0 AND p.intentos >= 4), 0) AS agotadas FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = ${b.id} AND v.tuit NOT IN (SELECT post FROM tossed)".query_one<De_x>()?
     if d.sin > 0 { return .Some(Captura { quedo: .AMedias, motivo: if !es_tuit(b.url) { QUIEN_LO_CONTO.clone() } else if b.cover.is_empty() { SOLO_EL_TEXTO.clone() } else { TEXTO_Y_FOTO.clone() }, insiste: true }) }
     // Su autor las numeró: se sabe que no están todas aunque X no las haya dado.
     let p = leer_publicacion(b.id)?
     if p is .Some(p) && p.faltan_del_hilo(false) is .Some(_) { return .Some(Captura { quedo: .AMedias, motivo: if p.hilo.is_empty() { SOLO_EL_PRIMERO.clone() } else { HILO_A_MEDIAS.clone() } }) }
     // Sin fotos ni enlaces no hay nada que esperar.
     let trae = if p is .Some(p) { !p.imagenes().is_empty() || !p.lleva_a().is_empty() } else { false }
-    .Some(if d.por_traer > 0 && trae { Captura { quedo: .EnCamino } } else if d.agotadas > 0 { Captura { quedo: .AMedias, motivo: SIN_SUS_FOTOS.clone() } } else { Captura { quedo: .Entero } })
+    .Some(if d.por_traer > 0 && trae { Captura { quedo: .EnCamino } } else if d.agotadas > 0 { Captura { quedo: .AMedias, motivo: SIN_SUS_FOTOS.clone() } } else { Captura { quedo: .Entero, sin_video: videos_fuera(b.id)? } })
+}
+
+/// Cuántos vídeos de sus publicaciones siguen solo en X: de ellos aquí no hay más que un fotograma.
+priv fn videos_fuera(id: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let copias = library.copies_of(id)?
+    let n: u64 = 0
+    for p in publicaciones_de(id)? { for t in p.seguido() { for m in t.medios { if m.video && !copias.any({ c => c.file.ends_with(marca_video(m.url)) }) { n += 1 } } } }
+    n
 }
 
 /// Si es una publicación de X que sigue en otras y aún no se ha ido a por ellas.
 priv fn hilo_por_leer(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND p.mirado = 1 AND p.hilo = ''".scalar<i64>()? > 0
+    sql"SELECT count(*) FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND p.mirado = 1 AND p.hilo = '' AND v.tuit NOT IN (SELECT post FROM tossed)".scalar<i64>()? > 0
 }
 
 /// Vuelve a intentar lo que no se guardó: la página, el hilo, la copia o lo de dentro de un archivo. Lo que se decía sigue dicho hasta conseguirlo.
@@ -149,8 +157,8 @@ fn ver_captura(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View
     if c.quedo == .SinMirar { return }
     if c.quedo == .Entero || c.quedo == .EnCamino {
         v.row("quedo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            icono(mut v, p, "icono", if c.quedo == .Entero { .Visto } else { .Reloj }, 16.0)
-            v.text("texto", di(t, if c.quedo == .EnCamino { "Guardándolo…" } else if !b.file.is_empty() || s.copias_web.is_empty() { "Guardado entero" } else { "Guardado entero, con su copia" }), v.style(t.texto(12.5, 0u8, t.suave)))
+            icono(mut v, p, "icono", if c.quedo == .EnCamino { .Reloj } else if c.sin_video > 0 { .Video } else { .Visto }, 16.0)
+            v.text("texto", di(t, if c.quedo == .EnCamino { "Guardándolo…" } else if c.sin_video == 1 { "Guardada, menos el vídeo" } else if c.sin_video > 1 { "Guardada, menos sus ${c.sin_video} vídeos" } else if !b.file.is_empty() || s.copias_web.is_empty() { "Guardado entero" } else { "Guardado entero, con su copia" }), v.style(t.texto(12.5, 0u8, t.suave)))
         }
         return
     }

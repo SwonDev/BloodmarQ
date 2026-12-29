@@ -2,7 +2,7 @@
 namespace bloodmarq
 
 priv const PAGINA: u64 = 200
-priv const VIDA_AVISO: i64 = 8
+pub const VIDA_AVISO: i64 = 8
 /// Lo que cabe de un texto pegado en la barra.
 priv const MAX_PEGADO: u64 = 12_000
 
@@ -128,24 +128,35 @@ priv fn traer_trozos(mut s: Estado, hasta: u64) needs { sql.Db } fails { sql.Err
     s.con_trozo = fin
 }
 
+/// Una página de lo que se ve desde ese sitio: enlaces y, en X y en la papelera, también publicaciones, cada una en su fila.
+priv struct Pagina_lista { filas: Vec<library.Bookmark>, sigue: u64, mas: bool, total: Option<i64> }
+priv fn pagina_de(alcance: library.Scope, consulta: str, orden: library.Sort, cuantos: u64, desde: u64) -> Pagina_lista needs { sql.Db } fails { sql.Error } {
+    if alcance is .Posts { let p = library.list_posts(consulta, orden, cuantos, desde)?; return Pagina_lista { filas: p.rows.clone(), sigue: p.next, mas: p.more, total: .None } }
+    // Se pide una de más para saber si quedan.
+    let (filas, total) = library.list_counted(alcance, consulta, orden, true, cuantos + 1, desde)?
+    let mas = filas.len() > cuantos
+    if mas { let _ = filas.pop() ?? filas[0].clone() }
+    let sigue = desde + filas.len()
+    Pagina_lista { filas: if alcance is .Trash { library.trash_rows(filas)? } else { filas }, sigue, mas, total }
+}
+
 /// Solo la lista, al cambiar de sitio, de orden o de búsqueda.
 priv fn relistar(mut s: Estado) needs { sql.Db } {
     vestir_alcance(mut s)
     try {
-        // Se pide una de más para saber si quedan.
         let busca = s.consulta.clone()
-        let (filas, total) = library.list_counted(s.alcance, busca, s.orden, true, s.tope + 1, 0)?
+        let p = pagina_de(s.alcance, busca, s.orden, s.tope, 0)?
         s.corregida = false
         // Si no hay nada y parece una errata, se enseña ya lo que se quería escribir, y se dice.
-        if filas.is_empty() && !s.quiso.is_empty() && s.afines_de == s.consulta && s.tal_cual != s.consulta {
-            let (otras, cuantas) = library.list_counted(s.alcance, s.quiso, s.orden, true, s.tope + 1, 0)?
-            if !otras.is_empty() { busca = s.quiso.clone(); filas = otras; total = cuantas; s.corregida = true }
+        if p.filas.is_empty() && !s.quiso.is_empty() && s.afines_de == s.consulta && s.tal_cual != s.consulta {
+            let q = pagina_de(s.alcance, s.quiso, s.orden, s.tope, 0)?
+            if !q.filas.is_empty() { busca = s.quiso.clone(); p = move q; s.corregida = true }
         }
         s.fuera = 0
-        s.filas = filas
-        s.hay_mas = s.filas.len() > s.tope
-        s.total = if !s.hay_mas { s.filas.len().to_i64() } else if total is .Some(n) { n } else { library.count_matching(s.alcance, busca, true)? }
-        if s.hay_mas { let _ = s.filas.pop() ?? s.filas[0].clone() }
+        s.hay_mas = p.mas
+        s.sigue_en = p.sigue
+        s.total = if !s.hay_mas { p.filas.len().to_i64() } else if p.total is .Some(n) { n } else if s.alcance is .Posts { library.count_posts(busca)? } else { library.count_matching(s.alcance, busca, true)? }
+        s.filas = p.filas
         let mezcla = es_frase(s.consulta) && s.afines_de == s.consulta && !s.hay_mas && s.orden is .Relevance
         if mezcla && !s.sobran.is_empty() {
             let antes = s.filas.len()
@@ -205,13 +216,8 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
             s.frases = 0
             if s.hay_mas && s.consulta.is_empty() { s.frases = s.subrayadas } else { for hs in s.pasajes { s.frases += hs.len().to_i64() } }
         }
-        s.enlaces_x = s.filas.len()
-        if !(s.alcance is .Posts) { s.firmas = firmas([b.id for b in s.filas])? }
-        else {
-            // Aquí cada publicación es la suya, aunque dos lleven al mismo enlace.
-            s.filas = library.one_per_post(busca, s.filas)?
-            s.total = if s.hay_mas { library.count_posts(busca)? } else { s.filas.len().to_i64() }
-            traer_publicadas(mut s, s.filas)?; s.contenidos_x = library.post_contents(sin_filtro(s.consulta, "has"))?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
+        if !(s.alcance is .Posts) { s.firmas = firmas([b.id for b in s.filas])?; if s.alcance is .Trash { let suyas = s.filas.clone(); s.filas = vestir_tiradas(mut s, suyas)? } }
+        else { let eran = s.senaladas(); traer_publicadas(mut s, s.filas)?; volver_a_senalar(mut s, eran); s.contenidos_x = library.post_contents(sin_filtro(s.consulta, "has"))?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
         traer_publicacion(mut s)
         if s.elegido != 0 { s.etiquetas_elegido = library.tags_of(s.elegido)?; s.colecciones_elegido = library.collections_of(s.elegido)?; s.suelto = library.get_localized(s.elegido, s.idioma)?; s.habla = habla_de(s.elegido)?; s.motivo = motivo_de(s.elegido)? }
         // Lo que se lee puede no ser lo elegido: sus partes y cómo quedó guardado son los del que se tiene delante.
@@ -226,17 +232,17 @@ priv fn alargar(mut s: Estado) needs { sql.Db } {
     s.tope += pide
     if s.corregida || s.alcance is .WithHighlights { relistar(mut s); return }
     try {
-        let (nuevas, _) = library.list_counted(s.alcance, s.consulta, s.orden, true, pide + 1, if s.alcance is .Posts { s.enlaces_x } else { s.filas.len() })?
+        let p = pagina_de(s.alcance, s.consulta, s.orden, pide, s.sigue_en)?
+        let nuevas = p.filas.clone()
         let estaban: Set<i64> = Set.new()
-        for b in s.filas { estaban.insert(b.id) }
+        for b in s.filas { estaban.insert(b.row()) }
         // Si ha entrado o salido alguno, las páginas ya no casan: se lee todo otra vez.
-        if nuevas.is_empty() || nuevas.any({ b => estaban.contains(b.id) }) { relistar(mut s); return }
-        s.hay_mas = nuevas.len() > pide
-        if s.hay_mas { let _ = nuevas.pop() ?? nuevas[0].clone() }
+        if nuevas.is_empty() || nuevas.any({ b => estaban.contains(b.row()) }) { relistar(mut s); return }
+        s.hay_mas = p.mas
+        s.sigue_en = p.sigue
         en_su_idioma(mut nuevas, s.idioma, s.alcance is .Posts)?
         for (id, x) in library.media_matches(nuevas, s.consulta)?.entries() { s.en_media.insert(id, x.clone()) }
-        s.enlaces_x += nuevas.len()
-        if s.alcance is .Posts { nuevas = library.one_per_post(s.consulta, nuevas)?; traer_publicadas(mut s, nuevas)? }
+        if s.alcance is .Posts { traer_publicadas(mut s, nuevas)? } else if s.alcance is .Trash { nuevas = vestir_tiradas(mut s, nuevas)? }
         if s.ve(.Etiquetas) || s.vista == .Seguida { for (id, x) in library.tags_by_id([b.id for b in nuevas])?.entries() { s.etiquetas_de.insert(id, x.clone()) } }
         if !(s.alcance is .Posts) { for (id, x) in firmas([b.id for b in nuevas])?.entries() { s.firmas.insert(id, x.clone()) } }
         for b in nuevas { s.literales.insert(b.id); if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) } }
@@ -391,8 +397,8 @@ pub fn en_pantalla(s: Estado) -> str {
     let abierto = if s.leyendo != 0 { s.leyendo } else { s.elegido }
     if s.fila(abierto) is .Some(b) { l.push("${if s.leyendo != 0 { "Leyendo" } else { "Enlace abierto" }}: id ${b.id}, «${recortar(titulo_de(b), 120)}», ${b.site}") }
     if !s.marcados.is_empty() {
-        let primeros: Vec<str> = ["$x" for x in s.marcados.slice(0, std.num.min<u64>(200, s.marcados.len()))]
-        l.push("Enlaces marcados (${s.marcados.len()}): ids ${std.text.join(primeros, ", ")}")
+        let primeros: Vec<str> = ["$x" for x in enlaces_de(s.marcados.slice(0, std.num.min<u64>(200, s.marcados.len())))]
+        l.push("Enlaces marcados (${enlaces_de(s.marcados).len()}): ids ${std.text.join(primeros, ", ")}")
     }
     "${std.text.join(l, "\n")}$al_lado"
 }
@@ -449,7 +455,8 @@ priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sq
         return
     }
     let x: Lote = match d.alcance { .Collection(c) => if a.suma { .Anadir(c) } else { .Mover(c, s.desde_aqui()) }, .Inbox => .Mover(0, 0), .Favorites => .Favorito(true), .Tag(e) => .Poner([e.clone()]), .Trash => .Tirar, _ => return }
-    if cambiar(mut s, mut cmds, try aplicar_lote(a.ids, concretar(s, x), ahora())) { palpar(s, false); hacer_sonar(s, if x is .Tirar { .Tira } else { .Encaja }); desmarcar(mut s); avisar(mut s, if x is .Anadir(_) { dicho_lote(x, n_enlaces(a.ids.len()), s.colecciones) } else { "${n_enlaces(a.ids.len())} en «${d.nombre}»" }, mut cmds) }
+    let (ids, y) = s.por_filas(a.filas, concretar(s, x))
+    if cambiar(mut s, mut cmds, try aplicar_lote(ids, y, ahora())) { palpar(s, false); hacer_sonar(s, if x is .Tirar { .Tira } else { .Encaja }); desmarcar(mut s); avisar(mut s, if x is .Anadir(_) { dicho_lote(x, n_enlaces(ids.len()), s.colecciones) } else { "${cuenta_de(ids, y)} en «${d.nombre}»" }, mut cmds) }
 }
 
 priv fn colocar_enlaces(mut s: Estado, ids: Vec<i64>, antes: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
@@ -621,7 +628,7 @@ priv fn titulo_lote(x: Lote, n: str) -> str {
     match x {
         .Favorito(_) => "Cambiar favoritos: $n", .Leido(_) => "Cambiar lo leído: $n", .Mover(_, _) | .MoverANueva(_, _) => "Mover $n", .Anadir(_) | .AnadirANueva(_) => "Añadir $n a otra colección", .Sacar(_, _) => "Sacar $n de una colección", .Etiquetar | .Poner(_) => "Etiquetar $n"
         .QuitarEtiquetas(es) => if es.len() == 1 { "Borrar la etiqueta «${es[0]}»" } else { "Borrar ${es.len()} etiquetas" }, .CambiarEtiquetas(es, por) => if es.len() == 1 { "Cambiar el nombre de «${es[0]}»" } else { "Juntar ${es.len()} etiquetas en «$por»" }
-        .QuitarEtiqueta(e) => "Quitar «$e»: $n", .CambiarEtiqueta(e, _) => "Cambiar «$e»: $n", .Tirar | .TirarRepetidos(_) => "Tirar $n", .Restaurar => "Restaurar $n"
+        .QuitarEtiqueta(e) => "Quitar «$e»: $n", .CambiarEtiqueta(e, _) => "Cambiar «$e»: $n", .Tirar | .TirarRepetidos(_) => "Tirar $n", .Restaurar => "Restaurar $n", .Sueltas { tira, .. } => if tira { "Tirar $n" } else { "Restaurar $n" }
         .Fusionar(_, _) => "Fusionar dos colecciones", .TirarColeccion(_) => "Tirar una colección", .QuitarColeccion(_) => "Quitar una colección"
     }
 }
@@ -631,12 +638,11 @@ priv fn que_tira(s: Estado, x: Lote) -> Que_cambia { if x is .TirarRepetidos(_) 
 
 priv fn cambio_previsto(s: Estado, msg: Msg) -> Option<Cambio_previsto> needs { sql.Db } {
     let abierto = if s.leyendo != 0 { s.leyendo } else { s.elegido }
-    let n = if s.marcados.len() == 1 { "1 enlace" } else { "${cifra(s.marcados.len().to_i64())} enlaces" }
     .Some(match msg {
         .Favorito(id) => Cambio_previsto { titulo: "Cambiar un favorito", ids: [id] }
         .Leido(id) | .Acabar(id) => Cambio_previsto { titulo: "Cambiar lo leído", ids: [id] }
-        .Tirar(id) => Cambio_previsto { titulo: "Tirar 1 enlace", ids: [id], que: que_tira(s, .Tirar) }
-        .Restaurar(ids) => Cambio_previsto { titulo: "Restaurar", ids: ids.clone() }
+        .Tirar(f) => { let (ids, x) = s.por_filas([f], .Tirar); Cambio_previsto { titulo: titulo_lote(x, cuenta_de(ids, x)), ids, que: que_tira(s, .Tirar) } }
+        .Restaurar(filas) => Cambio_previsto { titulo: "Restaurar", ids: enlaces_de(filas) }
         .Nota(_) | .LineaNota(_) | .PartirLinea | .JuntarLinea => Cambio_previsto { titulo: "Escribir la nota", ids: [s.elegido], seguido: "nota-${s.elegido}" }
         .CasillaNota(_) => Cambio_previsto { titulo: "Marcar una casilla", ids: [s.elegido] }
         .PonerDireccion => Cambio_previsto { titulo: "Cambiar la dirección", ids: [s.elegido] }
@@ -645,12 +651,12 @@ priv fn cambio_previsto(s: Estado, msg: Msg) -> Option<Cambio_previsto> needs { 
         .PonerEtiqueta => Cambio_previsto { titulo: "Etiquetar", ids: [s.elegido] }
         .QuitarEtiqueta(e) => Cambio_previsto { titulo: "Quitar «$e»", ids: [s.elegido] }
         .Mover(_) | .CrearColeccion => Cambio_previsto { titulo: "Mover 1 enlace", ids: [s.elegido] }
-        .Lote(x) => Cambio_previsto { titulo: titulo_lote(x, n), ids: s.marcados.clone(), que: que_tira(s, x) }
-        .LoteDe(ids, x) => Cambio_previsto { titulo: titulo_lote(x, n_enlaces(ids.len())), ids: ids.clone(), que: que_tira(s, x) }
-        .AnadirANueva(ids, _) => Cambio_previsto { titulo: titulo_lote(.Anadir(0), n_enlaces(ids.len())), ids: ids.clone() }
+        .Lote(x) => { let (ids, y) = s.por_filas(s.marcados, x); Cambio_previsto { titulo: titulo_lote(y, cuenta_de(ids, y)), ids, que: que_tira(s, x) } }
+        .LoteDe(filas, x) => { let (ids, y) = s.por_filas(filas, x); Cambio_previsto { titulo: titulo_lote(y, cuenta_de(ids, y)), ids, que: que_tira(s, x) } }
+        .AnadirANueva(filas, _) => { let ids = enlaces_de(filas); Cambio_previsto { titulo: titulo_lote(.Anadir(0), n_enlaces(ids.len())), ids } }
         .PonerOpcion(_) => Cambio_previsto { titulo: "Cambiar la portada", ids: [s.elegido] }
         .PortadaSuya(id, _) => Cambio_previsto { titulo: "Cambiar la portada", ids: [id] }
-        .MoverANueva(ids, _, _) => Cambio_previsto { titulo: "Mover ${n_enlaces(ids.len())}", ids: ids.clone() }
+        .MoverANueva(filas, _, _) => { let ids = enlaces_de(filas); Cambio_previsto { titulo: "Mover ${n_enlaces(ids.len())}", ids } }
         .Colocar(ids, _) => Cambio_previsto { titulo: "Colocar ${n_enlaces(ids.len())}", ids: ids.clone(), que: .Orden }
         .Desplazar(_) => Cambio_previsto { titulo: "Colocar 1 enlace", ids: [s.elegido], que: .Orden }
         .MoverColeccion(_, _, _) | .DesplazarColeccion(_, _) => Cambio_previsto { titulo: "Mover una colección", ids: [] }
@@ -745,12 +751,12 @@ priv fn apuntar_y_atender(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, 
 /// Un cambio grande va al taller por partes. Lo que se estaba viendo se deja como quedaría tras hacerlo aquí.
 priv fn encargar_lote(mut s: Estado, ids: [i64], x: Lote, trabajos: std.sync.Channel<Trabajo>) {
     if x is .Poner(es) { if es.is_empty() { return } }
-    let n = n_enlaces(ids.len())
+    let n = cuenta_de(ids, x)
     let titulo = titulo_lote(x, n)
     s.arrastre = .None
     s.etiqueta_lote = ""
     s.editando_coleccion = false
-    if x is .Tirar | .TirarRepetidos(_) | .Restaurar | .TirarColeccion(_) { desmarcar(mut s) }
+    if x is .Tirar | .TirarRepetidos(_) | .Restaurar | .TirarColeccion(_) | .Sueltas { .. } { desmarcar(mut s) }
     if x is .CambiarEtiqueta(e, por) { if s.alcance is .Tag(y) { if y == e { s.alcance = .Tag(library.tag_name(por)) } } }
     dejar_etiquetas(mut s, x)
     if x is .Fusionar(id, en) { if s.alcance is .Collection(c) { if c == id { s.alcance = .Collection(en) } } }
@@ -794,6 +800,12 @@ priv fn contar_vuelta(mut s: Estado, r: Option<library.Undone>, atras: bool, tra
         // Quien se ha equivocado de archivo quiere ver su biblioteca, no lo que acaba de tirar.
         desmarcar(mut s)
         if atras && s.alcance is .Trash { s.alcance = .All; relistar(mut s) }
+    } else if !d.posts.is_empty() {
+        // Se va a verlas donde están ahora: en X las que han vuelto, y en la papelera las que se han vuelto a tirar.
+        let en: library.Scope = if atras == d.title.starts_with("Tirar ") { .Posts } else { .Trash }
+        if !((s.alcance is .Posts && en is .Posts) || (s.alcance is .Trash && en is .Trash)) { s.alcance = en; s.consulta = ""; s.desplazado = 0.0; s.pases += 1; desmarcar(mut s); relistar(mut s) }
+        let suyas: Vec<i64> = [b.row() for b in s.filas if s.publicadas.get_view(b.row()) is .Some(q) && d.posts.contains(q.x.id)]
+        if suyas.len() == 1 && s.leyendo == 0 { elegir(mut s, suyas[0]) } else { s.elegido = 0; if s.lateral == .Ficha { s.lateral = .Nada }; s.marcados = suyas }
     } else if !d.ids.is_empty() && !d.ids.any({ i => a_la_vista.contains(i) }) && (library.get(d.ids[0]) ?? .None) is .Some(b) {
         s.alcance = if b.deleted_ms != 0 { .Trash } else if b.collection != 0 { .Collection(b.collection) } else { .All }
         s.consulta = ""
@@ -803,7 +815,7 @@ priv fn contar_vuelta(mut s: Estado, r: Option<library.Undone>, atras: bool, tra
         a_la_vista = Set.new()
         for x in s.filas { a_la_vista.insert(x.id) }
     }
-    if importacion { s.elegido = 0; if s.lateral == .Ficha { s.lateral = .Nada } } else if d.ids.len() == 1 && s.leyendo == 0 && s.fila(d.ids[0]) is .Some(_) { elegir(mut s, d.ids[0]) } else if d.ids.len() > 1 { s.marcados = [i for i in d.ids if a_la_vista.contains(i)]; s.elegido = 0; if s.lateral == .Ficha { s.lateral = .Nada } }
+    if !d.posts.is_empty() {} else if importacion { s.elegido = 0; if s.lateral == .Ficha { s.lateral = .Nada } } else if d.ids.len() == 1 && s.leyendo == 0 && s.fila(d.ids[0]) is .Some(_) { elegir(mut s, d.ids[0]) } else if d.ids.len() > 1 { s.marcados = [b.row() for b in s.filas if d.ids.contains(b.id)]; s.elegido = 0; if s.lateral == .Ficha { s.lateral = .Nada } }
     if s.leyendo != 0 { traer_subrayados(mut s, s.leyendo) }
     let que = if d.steps > 1 { "${d.steps} cambios del asistente" } else { d.title.clone() }
     avisar(mut s, "${contar_paso(que, atras)}${if d.skipped == 0 { "" } else { ". Lo que has cambiado después sigue igual" }}", mut cmds)
@@ -812,7 +824,7 @@ priv fn contar_vuelta(mut s: Estado, r: Option<library.Undone>, atras: bool, tra
 
 /// Lo que ha pasado, dicho por lo que se ve: deshacer que se ha tirado algo es recuperarlo.
 pub fn contar_paso(que: str, atras: bool) -> str {
-    if que.starts_with("Tirar ") && que.contains(" enlace") { let n = que[6..que.len()].clone(); return if !atras { "Otra vez en la papelera: $n" } else if n.starts_with("1 ") { "Recuperado $n" } else { "Recuperados $n" } }
+    if que.starts_with("Tirar ") && (que.contains(" enlace") || que.contains(" publicaci")) { let n = que[6..que.len()].clone(); let el = if n.contains(" publicaci") { "Recuperada" } else { "Recuperado" }; return if !atras { "Otra vez en la papelera: $n" } else if n.starts_with("1 ") { "$el $n" } else { "${el}s $n" } }
     "${if atras { "Deshecho" } else { "Rehecho" }}: $que"
 }
 
@@ -897,7 +909,7 @@ priv fn Estado.a_la_vista(s: Estado) -> A_la_vista {
         cuentas: [s.fichas, s.cuenta_x, s.subrayadas, s.fuera, if s.corregida { 1 } else { 0 }, s.ordenando, s.total, s.frases, s.filas.len().to_i64(), s.por_sentido.to_i64()]
         colecciones: s.colecciones.clone(), etiquetas: s.etiquetas.clone(), resumen: s.resumen, filas
         ficha: if s.suelto is .Some(b) { [library.Bookmark { updated_ms: 0, ..b.clone() }] } else { [] }
-        etiquetas_ficha: s.etiquetas_elegido.clone(), motivo: "${s.captura.quedo}|${s.captura.motivo}|${s.captura.insiste}|${std.text.join([x.clone() for (_, x) in s.faltas.entries()], "|")}|${s.sin_copia.clone() ?? ""}|${s.turno_copia}|${s.pesa}|${s.lectura_dentro}", error: s.error.clone() ?? "", publicacion: s.publicacion.clone(), habla: s.habla.clone(), guardado: s.guardado, marcha: s.marcha_copias, copias: s.copias_web.clone()
+        etiquetas_ficha: s.etiquetas_elegido.clone(), motivo: "${s.captura.quedo}|${s.captura.motivo}|${s.captura.insiste}|${s.captura.sin_video}|${std.text.join([x.clone() for (_, x) in s.faltas.entries()], "|")}|${s.sin_copia.clone() ?? ""}|${s.turno_copia}|${s.pesa}|${s.lectura_dentro}", error: s.error.clone() ?? "", publicacion: s.publicacion.clone(), habla: s.habla.clone(), guardado: s.guardado, marcha: s.marcha_copias, copias: s.copias_web.clone()
     }
 }
 
@@ -1360,13 +1372,13 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .Favorito(id) => if s.fila(id) is .Some(b) { if !b.favorite { hacer_sonar(s, .Encaja); verter(mut s, id, "favoritos") }; let _ = cambiar(mut s, mut cmds, try library.set_favorite(id, !b.favorite, ahora())) }
         .Leido(id) => if s.fila(id) is .Some(b) { if !b.read { gotear(mut s, id) }; let _ = cambiar(mut s, mut cmds, try library.set_read(id, !b.read, ahora())) }
-        .Tirar(id) => { hacer_sonar(s, .Tira); let cual = if s.fila(id) is .Some(b) { una_linea(titulo_de(b), 48) } else { "" }; verter(mut s, id, "papelera"); if cambiar(mut s, mut cmds, try aplicar_lote([id], concretar(s, .Tirar), ahora())) {
+        .Tirar(f) => { let id = library.bookmark_of(f); let (ids, x) = s.por_filas([f], concretar(s, .Tirar)); hacer_sonar(s, .Tira); let cual = if x is .Sueltas { .. } && s.publicadas.get_view(f) is .Some(q) { una_linea(titulo_tuit(q.x), 48) } else if s.fila(id) is .Some(b) { una_linea(titulo_de(b), 48) } else { "" }; verter(mut s, id, "papelera"); if cambiar(mut s, mut cmds, try aplicar_lote(ids, x, ahora())) {
             if s.elegido == id { s.elegido = 0; s.lateral = .Nada }
             avisar(mut s, if cual.is_empty() { "En la papelera" } else { "A la papelera: $cual" }, mut cmds)
         } }
         .Deshacer => if !descancelar(mut s, ahora()) { volver_atras(mut s, true, trabajos, mut cmds) }
         .Rehacer => volver_atras(mut s, false, trabajos, mut cmds)
-        .Restaurar(ids) => if cambiar(mut s, mut cmds, try library.restore_many(ids, ahora())) { s.aviso = .None }
+        .Restaurar(filas) => { let (ids, x) = s.por_filas(filas, .Restaurar); if cambiar(mut s, mut cmds, try aplicar_lote(ids, x, ahora())) { s.aviso = .None } }
         .EditarTitulo(si) => { s.editando_titulo = si; s.linea_nota = -1; cmds.focus(if si { id_titulo() } else { ui.Id.none() }) }
         .AbrirCampo(que) => {
             if !s.abiertos.contains(que) { s.abiertos.push(que.clone()) }
@@ -1467,14 +1479,15 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .RodarNav(dy) => s.nav_rodada = std.f32.clamp(s.nav_rodada + dy, 0.0, fondo_nav(s))
         .Arrastrar(id, x, y) => {
             if s.sacando { return }
-            let ids: Vec<i64> = if s.marcados.contains(id) { s.marcados.clone() } else { [id] }
+            let filas: Vec<i64> = if s.marcados.contains(id) { s.marcados.clone() } else { [id] }
+            let ids = enlaces_de(filas)
             // Al salir de la ventana, los archivos se los lleva macOS a donde se suelten.
             if x < 0.0 || y < 0.0 || x > s.ancho || y > s.alto {
                 let rutas = rutas_de(s, ids)
                 if !rutas.is_empty() && macos.sacar(rutas, x.to_f64(), y.to_f64(), s.alto.to_f64(), s.ensayando) { s.arrastre = .None; s.sacando = true; return }
             }
             let suma = if s.arrastre is .Some(a) { a.suma } else { false }
-            s.arrastre = .Some(Arrastre { ids, coleccion: 0, x, y, suma })
+            s.arrastre = .Some(Arrastre { ids, filas, coleccion: 0, x, y, suma })
         }
         .ArrastrarColeccion(id, x, y) => s.arrastre = .Some(Arrastre { ids: [], coleccion: id, x, y })
         .NoSoltar => { s.sacando = false; s.arrastre = .None; s.tramo = .None }
@@ -1515,23 +1528,23 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Marcar(id) => {
             if s.marcados.contains(id) { s.marcados = [x for x in s.marcados if x != id] } else {
                 // El primero se suma al que ya estaba elegido, como en el Finder.
-                if s.marcados.is_empty() && s.elegido != 0 && s.elegido != id { s.marcados.push(s.elegido) }
+                if s.marcados.is_empty() && s.elegido != 0 && s.fila_puesta() != id { s.marcados.push(s.fila_puesta()) }
                 s.marcados.push(id)
             }
             if !s.marcados.is_empty() { s.elegido = 0; s.lateral = .Nada }
         }
         .MarcarHasta(id) => {
-            let desde = if s.marcados.is_empty() { s.elegido } else { s.marcados[s.marcados.len() - 1] }
+            let desde = if s.marcados.is_empty() { s.fila_puesta() } else { s.marcados[s.marcados.len() - 1] }
             let (a, b): (u64, u64) = (0, 0)
-            for i in 0..s.filas.len() { if s.filas[i].id == desde { a = i }; if s.filas[i].id == id { b = i } }
-            for i in std.num.min<u64>(a, b)..std.num.max<u64>(a, b) + 1 { if !s.marcados.contains(s.filas[i].id) { s.marcados.push(s.filas[i].id) } }
+            for i in 0..s.filas.len() { if s.filas[i].row() == desde { a = i }; if s.filas[i].row() == id { b = i } }
+            for i in std.num.min<u64>(a, b)..std.num.max<u64>(a, b) + 1 { if !s.marcados.contains(s.filas[i].row()) { s.marcados.push(s.filas[i].row()) } }
             s.elegido = 0
             s.lateral = .Nada
         }
         .MarcarTodo => {
             // Todo es todo: también lo que aún no se ha cargado.
             if s.hay_mas { s.tope = s.total.to_u64() + 1; relistar(mut s) }
-            s.marcados = sin_repetir([b.id for b in s.filas])
+            s.marcados = [b.row() for b in s.filas]
             s.elegido = 0
             s.lateral = .Nada
         }
@@ -1541,16 +1554,16 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .QuedarseCon(id) => if cambiar(mut s, mut cmds, try library.choose_keeper(id)) { avisar(mut s, "Te quedas con este. Los demás le darán lo suyo al tirarlos", mut cmds) }
         .Desmarcar => desmarcar(mut s)
-        .VerDestinos => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 110.0, y: s.alto - 78.0, sube: true } }; let m0 = s.marcados[0]; elegir_destino(mut s, m0, .Mover, mut cmds) }
+        .VerDestinos => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 110.0, y: s.alto - 78.0, sube: true } }; let m0 = library.bookmark_of(s.marcados[0]); elegir_destino(mut s, m0, .Mover, mut cmds) }
         .EtiquetaLote(x) => s.etiqueta_lote = move x
         .Lote(x) => { let ids = s.marcados.clone(); lote(mut s, ids, x, mut cmds) }
         .LoteDe(ids, x) => lote(mut s, ids, x, mut cmds)
-        .MoverANueva(ids, nombre, de) => match try library.ensure_collection(nombre, 0) {
-            .Ok(c) => lote(mut s, ids, .Mover(c, de), mut cmds)
+        .MoverANueva(filas, nombre, de) => match try library.ensure_collection(nombre, 0) {
+            .Ok(c) => lote(mut s, filas, .Mover(c, de), mut cmds)
             .Err(_) => fallar(mut s, "No se ha podido crear la colección", mut cmds)
         }
-        .AnadirANueva(ids, nombre) => match try library.ensure_collection(nombre, 0) {
-            .Ok(c) => lote(mut s, ids, .Anadir(c), mut cmds)
+        .AnadirANueva(filas, nombre) => match try library.ensure_collection(nombre, 0) {
+            .Ok(c) => lote(mut s, filas, .Anadir(c), mut cmds)
             .Err(_) => fallar(mut s, "No se ha podido crear la colección", mut cmds)
         }
         .Avisar(local) => recordar_enlace(mut s, s.elegido, local, mut cmds)
@@ -1588,7 +1601,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             avisar(mut s, "Volviendo a visitar ${n_enlaces(ids.len())}", mut cmds)
             encargar(mut s, trabajos, .Despertar)
         }
-        .VerExportar => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 150.0, y: s.alto - 78.0, sube: true } }; let m0 = s.marcados[0]; elegir_destino(mut s, m0, .Exportar, mut cmds) }
+        .VerExportar => if !s.marcados.is_empty() { if s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 150.0, y: s.alto - 78.0, sube: true } }; let m0 = library.bookmark_of(s.marcados[0]); elegir_destino(mut s, m0, .Exportar, mut cmds) }
         .VerFallidas => { s.ajustes = false; cmds.send(.Ir(.Incomplete)) }
         .AvisarFalta(id, x) => { fallar(mut s, x, mut cmds); ofrecer(mut s, "Ver la ficha", .VerFicha(id), mut cmds) }
         .Reintentar(ids) => {
@@ -1724,7 +1737,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             s.suelto = .None
             s.lateral = .Nada
             encargar(mut s, trabajos, .Limpiar)
-            avisar(mut s, if n == 1 { "1 enlace borrado para siempre" } else { "$n enlaces borrados para siempre" }, mut cmds)
+            avisar(mut s, if s.alcance is .Trash && s.filas.any({ b => b.turn != 0 }) { "La papelera está vacía" } else if n == 1 { "1 enlace borrado para siempre" } else { "$n enlaces borrados para siempre" }, mut cmds)
             recargar(mut s)
         }
         .Quiso(de, x) => if de == s.consulta { s.quiso = move x; s.afines = []; s.sobran = []; s.afines_de = move de; s.buscando = false; relistar(mut s) }
@@ -1797,7 +1810,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             llenar_menu(mut s, ahora())
         }
         .VerAnadir => {
-            let e = if s.marcados.is_empty() { s.elegido } else { s.marcados[0] }
+            let e = if s.marcados.is_empty() { s.elegido } else { library.bookmark_of(s.marcados[0]) }
             if e != 0 {
                 if !s.marcados.is_empty() && s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 78.0, y: s.alto - 78.0, sube: true } }
                 elegir_destino(mut s, e, .Anadir, mut cmds)
@@ -1831,7 +1844,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .PortadaDe(de) => if s.elegido != 0 { let e = s.elegido; encargar(mut s, trabajos, .PonerPropia { id: e, de: de.clone() }) }
         .NoEsImagen => fallar(mut s, "Eso no es una imagen que se pueda poner de portada", mut cmds)
         .VerEtiquetas => {
-            let e = if s.marcados.is_empty() { s.elegido } else { s.marcados[0] }
+            let e = if s.marcados.is_empty() { s.elegido } else { library.bookmark_of(s.marcados[0]) }
             if !s.marcados.is_empty() && s.ancla.x == 0.0 { s.ancla = Ancla { x: s.ancho - s.hueco_lateral() - 230.0, y: s.alto - 78.0, sube: true } }
             if e != 0 { elegir_destino(mut s, e, .Etiquetar, mut cmds) }
         }
@@ -1864,6 +1877,17 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .Plegar(id) => for c in s.colecciones { if c.id == id { let _ = cambiar(mut s, mut cmds, try library.set_expanded(id, !c.expanded)); break } }
         .BorrarColeccion(id) => if cambiar(mut s, mut cmds, try library.delete_collection(id)) { avisar(mut s, "Colección quitada. Lo que no está en otra va a la Bandeja", mut cmds) }
+        .BorrarUna(f) => {
+            let id = library.bookmark_of(f)
+            let bien = try { if f != id && s.publicadas.get_view(f) is .Some(q) { library.purge_posts([id], [q.x.id.clone()])? } else { library.erase(id)? }; limpiar_restos()? }
+            if bien is .Err(_) { fallar(mut s, "No se ha podido borrar", mut cmds); return }
+            s.elegido = 0
+            s.suelto = .None
+            s.lateral = .Nada
+            encargar(mut s, trabajos, .Limpiar)
+            recargar(mut s)
+            avisar(mut s, "Borrado para siempre", mut cmds)
+        }
         .Vaciar => { s.vaciando = !s.vaciando && s.cuenta_papelera > 0; cmds.focus(if s.vaciando { id_cancelar() } else { ui.Id.none() }) }
         .ConfirmarVaciar => {
             s.vaciando = false
@@ -2008,12 +2032,12 @@ pub fn sin_repetir(ids: [i64]) -> Vec<i64> { let ya: Set<i64> = Set.new(); let o
 priv fn desmarcar(mut s: Estado) { s.marcados = []; s.etiqueta_lote = "" }
 
 /// Aplica algo a varios y dice a cuántos.
-priv fn lote(mut s: Estado, ids: Vec<i64>, x: Lote, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
-    if ids.is_empty() { return }
-    let y = concretar(s, x)
+priv fn lote(mut s: Estado, filas: Vec<i64>, x: Lote, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if filas.is_empty() { return }
+    let (ids, y) = s.por_filas(filas, concretar(s, x))
     if y is .Poner(es) { if es.is_empty() { return } }
     if !cambiar(mut s, mut cmds, try aplicar_lote(ids, y, ahora())) { return }
-    avisar(mut s, if y is .TirarRepetidos(true) { dicho_repetidos(ids) } else { dicho_lote(y, n_enlaces(ids.len()), s.colecciones) }, mut cmds)
+    avisar(mut s, if y is .TirarRepetidos(true) { dicho_repetidos(ids) } else { dicho_lote(y, cuenta_de(ids, y), s.colecciones) }, mut cmds)
     // Etiquetar o mover suele ser el primero de varios cambios: la selección se queda. Tras tirarlos ya no están.
     if x is .Tirar | .TirarRepetidos(_) | .Restaurar { desmarcar(mut s) } else { s.etiqueta_lote = "" }
 }

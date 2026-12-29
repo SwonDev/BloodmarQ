@@ -24,11 +24,11 @@ pub fn guardar_publicacion(t: x.Tuit) -> bool needs { sql.Db } fails { sql.Error
     sql"INSERT INTO x_posts(tuit, usuario, nombre, foto, medios, dura_ms, mirado, datos) VALUES(${t.id}, ${t.usuario}, ${t.nombre}, ${t.foto}, ${t.medios.len().to_i64()}, $dura, ${if t.parece_hilo() { 1i64 } else { 0 }}, ${std.json.encode(t)}) ON CONFLICT(tuit) DO NOTHING".exec()? > 0
 }
 
-pub fn tuit_de_marcador(id: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT tuit FROM x_vistos WHERE marcador = $id ORDER BY length(tuit) DESC, tuit DESC LIMIT 1".scalar_opt<str>()? ?? "" }
+pub fn tuit_de_marcador(id: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT v.tuit FROM x_vistos v WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY length(v.tuit) DESC, v.tuit DESC LIMIT 1".scalar_opt<str>()? ?? "" }
 
 /// La publicación por la que se guardó un enlace, si aún no se tiene su detalle ni se sabe por qué falta.
 pub fn sin_detalle(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT v.tuit FROM x_vistos v WHERE v.marcador = $id AND v.tuit NOT IN (SELECT tuit FROM x_posts) AND v.tuit NOT IN (SELECT tuit FROM x_ausentes WHERE motivo NOT IN ('falta', 'rara', 'fuera') OR luego > 0) LIMIT 1".scalar_opt<str>()?
+    sql"SELECT v.tuit FROM x_vistos v WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) AND v.tuit NOT IN (SELECT tuit FROM x_posts) AND v.tuit NOT IN (SELECT tuit FROM x_ausentes WHERE motivo NOT IN ('falta', 'rara', 'fuera') OR luego > 0) LIMIT 1".scalar_opt<str>()?
 }
 
 /// Si la nota es la que apuntó la app al traer la publicación, sin que la persona haya escrito en ella.
@@ -49,16 +49,16 @@ priv fn FilaPost.leer(f: FilaPost) -> Option<Publicacion> {
     .Some(Publicacion { marcador: f.marcador, post, hilo, mirada: f.mirado == 2 })
 }
 
-/// Todas las que llevaron a guardar un enlace, la última primero.
-priv fn publicaciones_de(marcador: i64) -> Vec<Publicacion> needs { sql.Db } fails { sql.Error } {
+/// Todas las que llevaron a guardar un enlace, la última primero. Las que se han tirado sueltas ya no cuentan, salvo `cual`, que es la que se está mirando.
+priv fn publicaciones_de(marcador: i64, cual: str = "") -> Vec<Publicacion> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Publicacion> = []
-    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $marcador ORDER BY length(p.tuit) DESC, p.tuit DESC LIMIT 12".query_as<FilaPost>()? { if f.leer() is .Some(p) { out.push(p.clone()) } }
+    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $marcador AND (v.tuit = $cual OR v.tuit NOT IN (SELECT post FROM tossed)) ORDER BY length(p.tuit) DESC, p.tuit DESC LIMIT 12".query_as<FilaPost>()? { if f.leer() is .Some(p) { out.push(p.clone()) } }
     out
 }
 
 /// La publicación por la que se guardó un enlace: la más nueva o, si llevan varias a él, `cual`.
 pub fn leer_publicacion(marcador: i64, cual: str = "") -> Option<Publicacion> needs { sql.Db } fails { sql.Error } {
-    let todas = publicaciones_de(marcador)?
+    let todas = publicaciones_de(marcador, cual)?
     if todas.is_empty() { return .None }
     let p = todas[0].clone()
     for x in todas { if x.post.id == cual { p = x.clone() } }
@@ -111,7 +111,7 @@ pub fn firmas(ids: [i64]) -> Map<i64, Firma> needs { sql.Db } fails { sql.Error 
     let out: Map<i64, Firma> = Map.new()
     if ids.is_empty() { return out }
     let lista = std.text.join(["$i" for i in ids], ",")
-    for f in sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.nombre AS nombre, p.foto AS foto, p.medios AS medios, p.dura_ms AS dura_ms FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador IN (${sql.frag(lista)}) ORDER BY length(p.tuit), p.tuit".query_as<Firma>()? { out.insert(f.marcador, f.clone()) }
+    for f in sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.nombre AS nombre, p.foto AS foto, p.medios AS medios, p.dura_ms AS dura_ms FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador IN (${sql.frag(lista)}) AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY length(p.tuit), p.tuit".query_as<Firma>()? { out.insert(f.marcador, f.clone()) }
     // De las que aún no han llegado enteras se sabe al menos quién las firma.
     for p in library.posts_of([i for i in ids if !out.contains(i)])? { if !p.author.is_empty() && !out.contains(p.bookmark) { out.insert(p.bookmark, Firma { marcador: p.bookmark, usuario: p.author.clone(), nombre: p.name.clone(), foto: p.face.clone(), medios: 0, dura_ms: 0 }) } }
     out
@@ -248,7 +248,7 @@ pub fn guardar_hilo(ts: [x.Tuit], foco: str) -> bool needs { sql.Db, std.sys.Clo
 
 /// El siguiente hilo que hay que ir a leer, y su dirección.
 pub fn siguiente_hilo(ahora_ms: i64) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
-    let f = sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.tuit AS nombre, '' AS foto, 0 AS medios, 0 AS dura_ms FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.mirado = 1 AND p.luego <= $ahora_ms AND b.deleted_ms = 0 ORDER BY p.veces, b.created_ms DESC LIMIT 1".query_opt<Firma>()? ?? return .None
+    let f = sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.tuit AS nombre, '' AS foto, 0 AS medios, 0 AS dura_ms FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.mirado = 1 AND p.luego <= $ahora_ms AND b.deleted_ms = 0 AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY p.veces, b.created_ms DESC LIMIT 1".query_opt<Firma>()? ?? return .None
     .Some((f.nombre.clone(), x.Tuit { id: f.nombre.clone(), usuario: f.usuario.clone() }.url()))
 }
 
@@ -276,7 +276,7 @@ pub fn aclarar_cortos(mut ts: Vec<x.Tuit>) needs { sql.Db, std.sys.Clock, http.H
 /// ella en la mano, no lo repite sin fin.
 priv fn tomar_incompleta(ahora_ms: i64) -> Option<FilaPost> needs { sql.Db } fails { sql.Error } {
     let foco = std.num.parse_i64(ajuste("foco")?) ?? 0
-    let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 1 AND p.despues <= $ahora_ms AND b.deleted_ms = 0 ORDER BY v.marcador = $foco DESC, p.intentos, b.created_ms DESC LIMIT 1".query_opt<FilaPost>()? ?? return .None
+    let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 1 AND p.despues <= $ahora_ms AND b.deleted_ms = 0 AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY v.marcador = $foco DESC, p.intentos, b.created_ms DESC LIMIT 1".query_opt<FilaPost>()? ?? return .None
     let _ = sql"UPDATE x_posts SET intentos = intentos + 1, despues = ${ahora_ms + 600_000 * (f.intentos + 1)}, falta = CASE WHEN intentos >= 3 THEN 0 ELSE 1 END WHERE tuit = ${f.tuit}".exec()?
     .Some(f)
 }

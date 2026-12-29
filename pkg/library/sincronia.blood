@@ -416,8 +416,26 @@ priv fn sellar_ente(mut tx: sql.Tx, mut o: Obra, filas: [Sucio]) needs { sql.Db 
         if (if previa is .Some(p) { se_lee(p) } else { de_fabrica(campo) }) == valor && !(campo == "estado" && (dicho || nace)) { continue }
         o.turno += 1
         puesto = true
-        escribir(mut tx, mut o, uid, if campo == "nota" || campo == "estado" { version_nueva(campo, valor, uid, previa, o) } else { Celda { campo: campo.clone(), valor, hora: o.turno, autor: o.autor.clone(), base: if campo == "archivo" { de_donde_viene(previa, dice) } else { "" } } })?
+        escribir(mut tx, mut o, uid, if campo == "nota" || campo == "estado" { version_nueva(campo, valor, uid, previa, o) } else { Celda { campo: campo.clone(), valor, hora: o.turno, autor: o.autor.clone(), base: if campo == "archivo" { de_donde_viene(previa, dice) } else if campo == "titulo" { titulo_que_quita(previa, dice) } else { "" } } })?
     }
+}
+
+/// El título que escribió la persona no lo pisa uno puesto por la app sin saberlo. El de la app lleva a cuál sustituye, «turno.autor», y solo gana a ese y a los
+/// de antes.
+priv fn titulo_que_quita(previa: Option<Celda>, dice: str) -> str {
+    let .Some(p) = previa else { return "" }
+    if !dice.starts_with("0") { "" } else if p.valor.starts_with("0") { p.base.clone() } else { "${p.hora}.${p.autor}" }
+}
+priv fn es_quitado(b: str) -> bool { let i = b.find(".") ?? return b.is_empty(); let h = std.num.parse_i64(b[0..i]) ?? 0; h > 0 && "$h" == b[0..i] && es_hex(b[i + 1..b.len()].clone(), 16) }
+/// Con qué se comparan dos títulos: el turno del último que escribió la persona, quién, y si es ese mismo o el que lo quitó.
+priv fn peso_de_titulo(c: Celda) -> (i64, str, bool) {
+    if !c.valor.starts_with("0") { return (c.hora, c.autor.clone(), false) }
+    let i = c.base.find(".") ?? return (0, "", true)
+    (std.num.parse_i64(c.base[0..i]) ?? 0, c.base[i + 1..c.base.len()].clone(), true)
+}
+priv fn gana_titulo(x: Celda, y: Celda) -> bool {
+    let ((hx, ax, qx), (hy, ay, qy)) = (peso_de_titulo(x), peso_de_titulo(y))
+    if hx != hy { hx > hy } else if ax != ay { ax > ay } else if qx != qy { qx } else { gana(x, y) }
 }
 
 /// La suma de un archivo en su celda, «5|suma/nombre».
@@ -541,7 +559,8 @@ priv fn copia_libre(mut tx: sql.Tx, id: i64, uid: str = "") -> i64 needs { sql.D
     n
 }
 
-// El orden puesto a mano: una sola lista, que se cambia entera
+// El orden puesto a mano: una sola lista, que se cambia entera, y otra de cada colección que se ha colocado, «enlaces|colección». Así, colocar una en un Mac
+// y otra en el otro a la vez no deshace ninguna.
 
 priv const ORDEN: str = "orden"
 
@@ -563,8 +582,72 @@ priv fn orden_actual(mut tx: sql.Tx, cual: str) -> str needs { sql.Db } fails { 
 priv fn sellar_orden(mut tx: sql.Tx, mut o: Obra, cual: str) needs { sql.Db } fails { sql.Error } {
     let valor = orden_actual(mut tx, cual)?
     if valor == (if celdas_de(mut tx, ORDEN)?.lookup(cual) is .Some(p) { p.valor } else { "" }) { return }
+    if cual == "enlaces" { sellar_colocadas(mut tx, mut o)? }
     o.turno += 1
     escribir(mut tx, mut o, ORDEN, Celda { campo: cual.clone(), valor, hora: o.turno, autor: o.autor.clone(), base: "" })?
+}
+
+/// Las colecciones cuyo orden ya no es el que sale de las celdas.
+priv fn sellar_colocadas(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { sql.Error } {
+    let era: Map<(i64, i64), i64> = Map.new()
+    for x in orden_dicho(mut tx, celdas_de(mut tx, ORDEN)?)? { era.insert(x, era.len().to_i64() + 1) }
+    let uids = uids_por_id(mut tx)?
+    let madre: Map<i64, i64> = Map.new()
+    for p in tx.query_as<Plaza>(sql"SELECT id, collection AS en, position FROM bookmarks WHERE collection <> 0")? { madre.insert(p.id, p.en) }
+    // Sin colocar van delante y por fecha, que es como vienen aquí las que no tienen puesto.
+    let fecha: Map<i64, i64> = Map.new()
+    for x in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY created_ms DESC, id DESC")? { fecha.insert(x.id, fecha.len().to_i64()) }
+    let en: Map<i64, Vec<Plaza>> = Map.new()
+    for p in plazas(mut tx)? {
+        let c = if p.en != 0 { p.en } else { madre.lookup(p.id) ?? continue }
+        let l = en.remove(c) ?? []
+        l.push(p)
+        en.insert(c, l)
+    }
+    for (c, l) in en.entries() {
+        let suya = uids.lookup(("c", c)) ?? continue
+        let antes: Vec<(i64, i64, u64)> = [(era.lookup((l[i].id, l[i].en)) ?? 0, fecha.lookup(l[i].id) ?? 0, i) for i in 0..l.len()]
+        antes.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        if [a.2 for a in antes] == [i for i in 0..l.len()] { continue }
+        let dice: Vec<str> = []
+        for p in l { if p.position != 0 && uids.lookup(("b", p.id)) is .Some(b) { dice.push(if p.en == 0 { b.clone() } else { "$b:$suya" }) } }
+        o.turno += 1
+        escribir(mut tx, mut o, ORDEN, Celda { campo: "enlaces|$suya", valor: std.text.join(dice, " "), hora: o.turno, autor: o.autor.clone(), base: "" })?
+    }
+}
+
+/// Los puestos, por el orden que dicen las celdas: el de la lista entera y, dentro de los huecos de cada colección colocada aparte, el suyo.
+priv fn orden_dicho(mut tx: sql.Tx, m: Map<str, Celda>) -> Vec<(i64, i64)> needs { sql.Db } fails { sql.Error } {
+    let ids: Map<str, i64> = Map.new()
+    for e in tx.query_as<Ente>(sql"SELECT uid, tipo, id, muerto FROM sinc_entes WHERE tipo <> 'h'")? { ids.insert(e.uid.clone(), e.id) }
+    let alias: Map<str, str> = Map.new()
+    for a in tx.query_as<Cell>(sql"SELECT uid AS u, campo AS c, valor AS v, hora AS h, autor AS a, base AS b FROM sinc_celdas WHERE campo = 'alias'")? { alias.insert(a.u.clone(), a.v.clone()) }
+    let out = plazas_dichas(valor_en(m, "enlaces"), ids, alias)
+    let aparte: Vec<Celda> = [c.clone() for (k, c) in m.entries() if k.starts_with("enlaces|")]
+    // Un enlace que ha cambiado de colección puede salir en dos: manda la última.
+    aparte.sort_by { a, b => if gana(b, a) { .Less } else { .Greater } }
+    for c in aparte {
+        let suyos = plazas_dichas(c.valor, ids, alias)
+        let hay: Set<(i64, i64)> = Set.new()
+        for x in suyos { hay.insert(x) }
+        let huecos: Vec<u64> = [i for i in 0..out.len() if hay.contains(out[i])]
+        let puestas: Set<(i64, i64)> = Set.new()
+        for i in huecos { puestas.insert(out[i]) }
+        for x in suyos { if !puestas.contains(x) { huecos.push(out.len()); out.push(x) } }
+        for i in 0..suyos.len() { out[huecos[i]] = suyos[i] }
+    }
+    out
+}
+priv fn plazas_dichas(valor: str, ids: Map<str, i64>, alias: Map<str, str>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let ya: Set<(i64, i64)> = Set.new()
+    for x in valor.split(" ") {
+        if x.len() < 25 { continue }
+        let b = x[0..25].clone()
+        let plaza = (ids.lookup(alias.lookup(b) ?? b) ?? continue, if x.len() == 51 { let c = x[26..51].clone(); ids.lookup(alias.lookup(c) ?? c) ?? continue } else { 0 })
+        if ya.insert(plaza) { out.push(plaza) }
+    }
+    out
 }
 
 // Las notas y los estados recuerdan lo que habían visto

@@ -291,6 +291,16 @@ priv fn oidor() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env 
     .None
 }
 
+/// El audio que se trajo para transcribir y ya no hace falta: el de un enlace borrado o el de uno que no se va a volver a intentar.
+pub fn limpiar_habla(datos: str) needs { sql.Db, std.sys.Fs } {
+    let carpeta = std.path.join(datos, "habla")
+    for x in std.sys.Fs.list(carpeta) ?? [] {
+        let id = std.num.parse_i64(x.name[0..x.name.find(".") ?? x.name.len()].clone()) ?? 0
+        if (habla_de(id) catch { _ => return }) is .Some(h) { if h.estado == "falta" { continue } }
+        std.sys.Fs.remove(std.path.join(carpeta, x.name)) ?? ()
+    }
+}
+
 pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, http.HostLookup, macos.Sys } {
     let .Some(programa) = oidor() else { return }
     let puede = (correr(programa, ["puede"], 20) ?? "").trim() == "si"
@@ -302,11 +312,7 @@ pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: st
     let _ = sql"UPDATE hablas SET despues = 0 WHERE estado = 'falta' AND pesa > 0".exec() ?? 0
     let _ = sql"UPDATE hablas SET estado = 'falta', intentos = 0, despues = 0 WHERE estado = 'nada' AND motivo = $NO_LLEGA".exec() ?? 0
     if puede { let _ = sql"UPDATE hablas SET estado = 'falta', intentos = 0, despues = 0 WHERE estado = 'nada' AND motivo = $SIN_VOZ".exec() ?? 0 }
-    for x in std.sys.Fs.list(carpeta) ?? [] {
-        let id = std.num.parse_i64(x.name[0..x.name.find(".") ?? x.name.len()].clone()) ?? 0
-        if (habla_de(id) ?? .None) is .Some(h) { if h.estado == "falta" { continue } }
-        std.sys.Fs.remove(std.path.join(carpeta, x.name)) ?? ()
-    }
+    limpiar_habla(datos)
     let quieto = false
     while true {
         if macos.apurado(datos) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
@@ -318,6 +324,8 @@ pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: st
         quieto = false
         let como = transcribir(h, programa, puede, datos, carpeta, canal) catch { _ => .Luego }
         anotar_habla(h.id, como, ahora()) ?? ()
+        // Tras el último intento, o si se ha borrado mientras se escuchaba, lo que se trajo no se queda.
+        limpiar_habla(datos)
         if como is .Hecha | .Nada(_) { let _ = canal.try_send(.Biblioteca) }
     }
 }
@@ -329,7 +337,7 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
         if !puede { return .Nada(SIN_VOZ.clone()) }
         let va = if habla_de(h.id)? is .Some(x) { x.hecho_ms } else { 0 }
         if va == 0 { library.begin_transcript(h.id, "", "")? }
-        return escuchar(h.id, programa, ["archivo", ruta_archivo(datos, b.file), "${va.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", "-"], "${h.title}. ${h.description}", canal)?
+        return escuchar(h.id, programa, ["archivo", "${va.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", "-"], ruta_archivo(datos, b.file), "${h.title}. ${h.description}", canal)?
     } }
     let p = visitar(h.url) catch { Fallo.Estado(n) => return if n >= 500 || n == 429 { .Luego } else { .Nada("El sitio no deja ver esa página.") }, Fallo.Privada => return .Nada("El sitio no deja ver esa página."), Fallo.SinConexion => return .Espera, _ => return .Luego }
     let v = video_youtube(h.url)
@@ -337,7 +345,7 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
         // Solo si la página dice que los tiene: sin ellos, abrirla sería perder el tiempo.
         if !p.fuente.contains("\"captionTracks\"") { return .Nada("Este vídeo no trae subtítulos.") }
         library.begin_transcript(h.id, "", "")?
-        return escuchar(h.id, programa, ["youtube", "https://www.youtube.com/watch?v=$v"], "", canal)?
+        return escuchar(h.id, programa, ["youtube"], "https://www.youtube.com/watch?v=$v", "", canal)?
     }
     let m = if p.fuente.is_empty() { Medios { audios: if (p.tipo.starts_with("audio/") || p.tipo.starts_with("video/")) && !extension_de(p.url).is_empty() { [h.url.clone()] } else { [] } } } else { medios_de(p.url, p.fuente) }
     let escritas = m.subtitulos.clone()
@@ -379,7 +387,7 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
         antes.hecho_ms = 0
     }
     if traer_medio(h.id, medio, ruta)? is .Some(mal) { if mal is .Nada(_) { std.sys.Fs.remove(ruta) ?? () }; return mal }
-    let como = escuchar(h.id, programa, ["archivo", ruta.clone(), "${antes.hecho_ms.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", if m.idioma.is_empty() { "-" } else { m.idioma.clone() }], "${h.title}. ${h.description}", canal)?
+    let como = escuchar(h.id, programa, ["archivo", "${antes.hecho_ms.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", if m.idioma.is_empty() { "-" } else { m.idioma.clone() }], ruta, "${h.title}. ${h.description}", canal)?
     if como is .Hecha | .Nada(_) { std.sys.Fs.remove(ruta) ?? () }
     como
 }
@@ -423,15 +431,15 @@ priv fn anadir(ruta: str, bytes: [u8], entero: bool) -> bool needs { std.sys.Fs 
     bien
 }
 
-/// Pone el programa a escuchar y guarda lo que va diciendo: si se corta, la próxima vez sigue desde la última frase guardada.
-priv fn escuchar(id: i64, programa: str, args: [str], pista: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+/// Pone el programa a escuchar `que`, una ruta o una dirección, y guarda lo que va diciendo: si se corta, la próxima vez sigue desde la última frase guardada.
+priv fn escuchar(id: i64, programa: str, args: [str], que: str, pista: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Process } fails { sql.Error } {
     let cmd = std.sys.command(programa)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     cmd.stderr = .Null
     let hijo = std.sys.spawn_stdin(cmd) catch { _ => return .Luego }
     defer std.sys.PipeChild.abort(move hijo)
-    std.sys.PipeChild.write_all(mut hijo, std.bytes.of_str(pista)) ?? ()
+    std.sys.PipeChild.write_all(mut hijo, std.bytes.of_str("$que\n$pista")) ?? ()
     std.sys.PipeChild.close_stdin(mut hijo)
     let bufer = std.bytes.Bytes.new()
     let ultima = ahora()

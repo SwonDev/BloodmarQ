@@ -90,7 +90,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
     limpiar_videos(datos, ahora())
     for b in library.unopened_files() ?? [] { abrir_por_dentro(datos, b.id) }
     completar_interiores(datos)
-    if olvidar_deshecho(ahora()) ?? false { limpiar_portadas(imagenes) }
+    if (olvidar_deshecho(ahora()) ?? false) || (ajuste("por_limpiar") ?? "") == "si" { limpiar_borrado(datos, imagenes) }
     let historia: Vec<agent.Message> = [agent.Message { role: .System, content: "" }]
     for t in recuerdo {
         if t.voz == .Persona { historia.push(agent.Message { role: .User, content: t.texto.clone() }) }
@@ -252,7 +252,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
             }
             .Decir(x) => { let _ = canal.try_send(.Nota(x)); continue }
             .Cruzar(archivos) => { let quedan = cruzar_archivos(archivos); if !quedan.is_empty() { let _ = canal.try_send(.Nota("Sigue igual, porque ha cambiado después: ${std.text.join(quedan, ", ")}")) } }
-            .Limpiar => { let _ = prestar_archivos(imagenes); limpiar_portadas(imagenes); limpiar_guardado(datos, ahora()); limpiar_videos(datos, ahora()) }
+            .Limpiar => limpiar_borrado(datos, imagenes)
             .GuardarArchivos { rutas, en } => guardar_archivos(datos, rutas, en, canal)
             .Hablar(texto) => {
                 if localizar_modelo() is .Some(cfg) {
@@ -276,18 +276,45 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
     }
 }
 
-/// Solo toca los archivos que la app nombra así: `e<número>.jpg`, `a<número>.json`, con `-<capítulo>` si es un libro, y `x-<número>.jpg`.
+/// Quita del disco todo lo de los enlaces que ya no existen. Si la app se cierra antes de acabar, se hace al abrirla.
+pub fn limpiar_borrado(datos: str, imagenes: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let _ = prestar_archivos(imagenes)
+    limpiar_portadas(imagenes)
+    limpiar_guardado(datos, ahora())
+    limpiar_videos(datos, ahora())
+    limpiar_habla(datos)
+    ajustar("por_limpiar", "") ?? ()
+}
+
+/// Solo toca los archivos que la app nombra así: `e<número>.jpg`, `a<número>.json`, con `-<capítulo>` si es un libro, `x-<número>.jpg`, `s-<sitio>.png` y,
+/// de los artículos que se van, los dibujos de sus tablas que no lleve ningún otro.
 priv fn limpiar_portadas(dir: str) needs { sql.Db, std.sys.Fs } {
     let quedan: Set<i64> = Set.new()
     for b in library.ids() catch { _ => return } { quedan.insert(b) }
     let de_x = medios_en_uso() catch { _ => return }
+    let sitios: Set<str> = Set.new()
+    for x in sql"SELECT DISTINCT site AS sitio FROM breves".query_as<Un_sitio>() catch { _ => return } { sitios.insert(x.sitio.clone()) }
+    let dibujos: Set<str> = Set.new()
+    let articulos: Vec<str> = []
     for x in std.sys.Fs.list(dir) catch { _ => return } {
         if x.name.starts_with("x-") && x.name.ends_with(".jpg") { if !de_x.contains(x.name) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }; continue }
+        if x.name.starts_with("s-") && x.name.ends_with(".png") { if !sitios.contains(x.name[2..x.name.len() - 4].clone()) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }; continue }
         let fin: u64 = if x.name.starts_with("e") && x.name.ends_with(".jpg") { 4 } else if x.name.starts_with("a") && x.name.ends_with(".json") { 5 } else { continue }
         let suyo = x.name[1..x.name.len() - fin]
         let id = std.num.parse_i64(suyo[0..suyo.find("-") ?? suyo.len()]) catch { _ => continue }
-        if !quedan.contains(id) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }
+        let ruta = std.path.join(dir, x.name)
+        if quedan.contains(id) { if fin == 5 { articulos.push(ruta) }; continue }
+        if fin == 5 { if (try std.json.decode<reader.Article>(std.sys.Fs.read_text(ruta) ?? "")) is .Ok(a) { for u in dibujos_de(a) { dibujos.insert(u.clone()) } } }
+        std.sys.Fs.remove(ruta) ?? ()
     }
+    for x in std.sys.Fs.list(carpeta_opciones(dir)) ?? [] { if !quedan.contains(std.num.parse_i64(x.name[0..x.name.find("-") ?? 0]) ?? 0) { std.sys.Fs.remove(std.path.join(carpeta_opciones(dir), x.name)) ?? () } }
+    // Casi nunca hay: solo entonces se miran los demás artículos.
+    for ruta in articulos {
+        if dibujos.is_empty() { break }
+        let t = std.sys.Fs.read_text(ruta) ?? ""
+        for u in [u.clone() for u in dibujos.items_view()] { if t.contains(std.json.encode<str>(u)) { let _ = dibujos.remove(u) } }
+    }
+    for u in dibujos.items_view() { std.sys.Fs.remove(archivo_dibujo(dir, u)) ?? () }
 }
 
 /// Lo que se lleva a un ZIP. Va en su propio hilo: escribir muchos gigas en un disco lento no puede parar lo demás.
@@ -350,7 +377,7 @@ priv fn leer_documento(imagenes: str, id: i64, mut p: Pagina) needs { sql.Db, st
     let paso = archivo_por_leer(imagenes, id)
     if !es_pdf(r.cuerpo) { return }
     std.sys.Fs.write(paso, r.cuerpo) catch { _ => return }
-    let a = std.json.decode<Abierto>(aparte(std.path.join(imagenes, "abridor"), ["abrir", paso, "$id", imagenes.clone()], false)) catch { _ => return }
+    let a = std.json.decode<Abierto>(aparte(std.path.join(imagenes, "abridor"), "abrir", [paso, "$id", imagenes.clone()], false)) catch { _ => return }
     p.titulo = if a.titulo.is_empty() { a.titular.clone() } else { a.titulo.clone() }
     p.texto = a.cuerpo.clone()
     if a.w > 0 { anotar_portada(id, a.w.to_u64(), a.h.to_u64()) ?? (); quitar_retrato(id) ?? () }

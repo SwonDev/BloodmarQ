@@ -37,6 +37,14 @@ priv struct IdArgs { id: i64 }
 @std.Json(deny_unknown_fields)
 priv struct ReadArgs { id: i64, @std.Json(default: true) offset: Option<u64> }
 
+/// Un enlace, si lo puede ver otro agente. Lo que se guardó en privado no existe para él: no sabe en qué manos acaba lo que le cuente.
+priv fn a_la_vista(id: i64) -> Option<library.Bookmark> needs { sql.Db } fails { sql.Error } { if library.get(id)? is .Some(b) && b.source != "tor" { .Some(b.clone()) } else { .None } }
+
+/// Si una etiqueta, o una colección dicha como «c12», solo la lleva algo guardado en privado: su nombre también lo contaría.
+priv fn solo_de_privados(cual: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(min(b.source = 'tor'), 0) FROM (SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $cual UNION ALL SELECT id FROM bookmarks WHERE 'c' || collection = $cual UNION ALL SELECT bookmark AS id FROM bookmark_collections WHERE 'c' || collection = $cual) x JOIN bookmarks b ON b.id = x.id".scalar<i64>()? == 1
+}
+
 /// Como se llama en la ventana: lo que no tiene título lleva el nombre que dice su dirección.
 priv fn titulo_visto(b: library.Bookmark) -> str { if b.title.is_empty() { library.name_without_title(b.url, b.site, b.source, b.note) } else { b.title.clone() } }
 
@@ -372,7 +380,7 @@ priv fn comprobar_enlaces(ids: [i64]) -> Vec<library.Bookmark> needs { sql.Db } 
     let out: Vec<library.Bookmark> = []
     for id in ids {
         if id <= 0 { fail ErrorValidacion.IdentificadorInvalido }
-        match library.get(id)? {
+        match a_la_vista(id)? {
             .Some(b) => out.push(b),
             .None => fail ErrorValidacion.EnlaceInexistente,
         }
@@ -620,8 +628,8 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let duda = library.not_understood(consulta)
             if !duda.is_empty() { return fallo("No entiendo el filtro «$duda».") }
             let orden = match orden_valido(a.order.clone() ?? (if consulta.trim().is_empty() { "newest" } else { "relevance" })) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let total = library.count_matching(ambito, consulta, false)?
-            let filas = library.list_sorted(ambito, consulta, orden, false, limite, desplazamiento)?
+            let total = library.count_matching(ambito, consulta, false, false)?
+            let filas = library.list_sorted(ambito, consulta, orden, false, limite, desplazamiento, false)?
             if ambito is .Trash { filas = library.trash_rows(filas)? }
             let colecciones = library.collections()?
             let items: Vec<BookmarkJson> = []
@@ -631,7 +639,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         "get_bookmark" => {
             let a = match decodificar<IdArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if a.id <= 0 { return fallo("id debe ser positivo.") }
-            let b = match library.get(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
+            let b = match a_la_vista(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
             let colecciones = library.collections()?
             let subrayados: Vec<HighlightJson> = []
             for h in library.highlights_of(a.id)? { subrayados.push(highlight_json(h)) }
@@ -640,7 +648,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         "read_bookmark" => {
             let a = match decodificar<ReadArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if a.id <= 0 { return fallo("id debe ser positivo.") }
-            let b = match library.get(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
+            let b = match a_la_vista(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
             let texto = texto_guardado(b)?
             if texto.is_empty() { return fallo("De ese enlace no hay texto guardado: puede ser una imagen sin letras o una página que aún no se ha visitado.") }
             let desde = texto.floor_char_boundary(std.num.min<u64>(a.offset ?? 0, texto.len()))
@@ -678,7 +686,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             if a.url is .None && a.title is .None && a.description is .None && a.note is .None && a.body is .None {
                 return fallo("No se indicó ningún campo para actualizar.")
             }
-            let b = match library.get(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
+            let b = match a_la_vista(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
             let url = match a.url.clone() {
                 .Some(u) => match url_valida(u) { .Ok(v) => v, .Err(m) => return fallo(m) },
                 .None => b.url.clone(),
@@ -772,7 +780,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         }
         "list_collections" => {
             let _ = match decodificar<EmptyArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let items: Vec<CollectionJson> = [coleccion_json(c) for c in library.collections()?]
+            let items: Vec<CollectionJson> = [coleccion_json(c) for c in library.collections()? if !solo_de_privados("c${c.id}")?]
             exito(std.json.encode(CollectionsResultJson { collections: items }))
         }
         "create_collection" => {
@@ -835,7 +843,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         }
         "list_tags" => {
             let _ = match decodificar<EmptyArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let items: Vec<TagJson> = [tag_json(t) for t in library.all_tags()?]
+            let items: Vec<TagJson> = [tag_json(t) for t in library.all_tags()? if !solo_de_privados(t.name)?]
             exito(std.json.encode(TagsResultJson { tags: items }))
         }
         "rename_tag" => {
@@ -875,13 +883,13 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         "list_highlights" => {
             let a = match decodificar<ListHighlightsArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if a.bookmark_id <= 0 { return fallo("bookmark_id debe ser positivo.") }
-            if library.get(a.bookmark_id)? is .None { return fallo("No existe el enlace indicado.") }
+            if a_la_vista(a.bookmark_id)? is .None { return fallo("No existe el enlace indicado.") }
             let items: Vec<HighlightJson> = [highlight_json(h) for h in library.highlights_of(a.bookmark_id)?]
             exito(std.json.encode(HighlightsResultJson { bookmark_id: a.bookmark_id, highlights: items }))
         }
         "add_highlight" => {
             let a = match decodificar<AddHighlightArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            if a.bookmark_id <= 0 || library.get(a.bookmark_id)? is .None { return fallo("No existe el enlace indicado.") }
+            if a.bookmark_id <= 0 || a_la_vista(a.bookmark_id)? is .None { return fallo("No existe el enlace indicado.") }
             if a.text.trim().is_empty() { return fallo("text no puede estar vacío.") }
             match validar_texto(a.text, MAX_TEXTO, "text") { .Ok(_) => (), .Err(m) => return fallo(m) }
             let nota = a.note.clone() ?? ""
@@ -909,8 +917,8 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let consulta = a.query.clone() ?? ""
             match validar_texto(consulta, MAX_CONSULTA, "query") { .Ok(_) => (), .Err(m) => return fallo(m) }
             let ambito = alcance(a.scope.clone() ?? "all", a.collection_id, a.tag)?
-            let total = library.count_matching(ambito, consulta, false)?
-            let f = library.facets(ambito, consulta)?
+            let total = library.count_matching(ambito, consulta, false, false)?
+            let f = library.facets(ambito, consulta, false)?
             exito(std.json.encode(SummaryJson {
                 total: total.to_u64()
                 kinds: [tag_json(t) for t in f.kinds]

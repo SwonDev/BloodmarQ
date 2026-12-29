@@ -43,11 +43,27 @@ pub struct Tuit {
 
 pub struct Carpeta { pub id: str, pub nombre: str }
 
+/// Un puesto de la lista. `indice` es el número con que X la ordena: el de un guardado no cambia mientras no se quite y se vuelva a guardar.
+@derive(Eq)
+pub struct Puesto { pub id: str, pub indice: str = "" }
+
+/// Por qué X enseña el hueco de una publicación y no la publicación.
+@derive(Copy, Eq, Show)
+pub enum Falta { Borrada, Privada, Suscriptores, Suspendida, NoLaDa, Rara }
+
 pub struct Pagina {
     pub tuits: Vec<Tuit> = []
     pub carpetas: Vec<Carpeta> = []
     /// Cuántas publicaciones venían sin que se hayan entendido: si son todas, X ha cambiado de forma.
     pub raros: u64 = 0
+    /// Todas las de la lista, de arriba abajo, también las que no se han podido leer.
+    pub orden: Vec<Puesto> = []
+    /// Las que vienen en la lista sin su contenido.
+    pub faltas: Vec<(str, Falta)> = []
+    /// Con qué se pide la página siguiente.
+    pub sigue: str = ""
+    /// X ha contestado con un error en vez de con una lista.
+    pub error: bool = false
 }
 
 /// Más hondo que esto no llega ninguna respuesta real.
@@ -58,10 +74,34 @@ pub fn Tuit.url(t: Tuit) -> str { "https://x.com/${if t.usuario.is_empty() { "i"
 
 pub fn leer(json: str) -> Pagina {
     let p = Pagina {}
-    recorrer(std.json.Cursor.new(std.bytes.of_str(json)), "", 0, mut p)
+    recorrer(std.json.Cursor.new(std.bytes.of_str(json)), 0, mut p)
     // Si X cambia también el nombre del envoltorio, un tuit se sigue reconociendo por lo que lleva dentro.
     if p.tuits.is_empty() { rebuscar(std.json.Cursor.new(std.bytes.of_str(json)), 0, mut p) }
+    p.faltas = [f.clone() for f in p.faltas if !p.tuits.any({ t => t.id == f.0 })]
+    if p.orden.is_empty() { p.orden = [Puesto { id: t.id.clone() } for t in p.tuits] }
+    p.error = p.orden.is_empty() && p.raros == 0 && p.sigue.is_empty() && dentro(std.json.Cursor.new(std.bytes.of_str(json)), ["errors"]) is .Some(_)
     p
+}
+
+/// Una entrada de la lista: qué publicación es, aunque X no la dé.
+priv fn entrada(c: std.json.Cursor, nombre: str, hondo: u64, mut p: Pagina) {
+    let (antes, raros) = (p.tuits.len(), p.raros)
+    campos(c, hondo, mut p)
+    let id = nombre[6..nombre.len()].clone()
+    if p.orden.any({ o => o.id == id }) { return }
+    let hay = p.tuits.any({ t => t.id == id })
+    // De una publicación corregida, X da la última versión, que lleva otro número.
+    if !hay && p.tuits.len() == antes + 1 { id = p.tuits[antes].id.clone(); hay = true }
+    p.orden.push(Puesto { id: id.clone(), indice: dato(c, ["sortIndex"]) })
+    if !hay { p.faltas.push((id, if p.raros > raros { .Rara } else { por_que_falta(c) })) }
+}
+
+/// Lo que dice X en el hueco de una publicación que no enseña.
+priv fn por_que_falta(c: std.json.Cursor) -> Falta {
+    let r = dentro(c, ["content", "itemContent", "tweet_results", "result"]) ?? return .NoLaDa
+    let x = std.text.lower("${dato(r, ["reason"])} ${dato(r, ["tombstone", "text", "text"])}")
+    for (pista, f) in [("subscri", Falta.Suscriptores), ("exclusive", .Suscriptores), ("suspend", .Suspendida), ("protected", .Privada), ("limits who", .Privada), ("delet", .Borrada), ("no longer exists", .Borrada)] { if x.contains(pista) { return f } }
+    .NoLaDa
 }
 
 /// Un tuit sin nada dentro no es un tuit vacío: es uno que no se ha entendido.
@@ -82,19 +122,29 @@ priv fn rebuscar(c: std.json.Cursor, hondo: u64, mut p: Pagina) {
     }
 }
 
-priv fn recorrer(c: std.json.Cursor, clave: str, hondo: u64, mut p: Pagina) {
+priv fn recorrer(c: std.json.Cursor, hondo: u64, mut p: Pagina) {
     if hondo > HONDO || p.tuits.len() >= MAX_TUITS { return }
     let it = c
     match c.kind() catch { _ => return } {
-        .Object => while (std.json.Cursor.next_field(mut it) ?? .None) is .Some(f) {
-            let k = std.text.from_utf8_slice(f.key_raw) ?? ""
-            if k == "tweet_results" {
-                if (f.value.get_field("result") ?? .None) is .Some(r) { if con_algo(tuit(r, true)) is .Some(t) { sumar(t, mut p) } else if dato(r, ["__typename"]) != "TweetTombstone" && dato(r, ["__typename"]) != "TweetUnavailable" { p.raros += 1 } }
-            } else if k == "bookmark_collections_slice" { carpetas(f.value, mut p) }
-            else { recorrer(f.value, k, hondo + 1, mut p) }
+        .Object => {
+            let nombre = dato(c, ["entryId"])
+            if nombre.starts_with("tweet-") && solo_cifras(nombre[6..nombre.len()]) { entrada(c, nombre, hondo, mut p); return }
+            if dato(c, ["cursorType"]) == "Bottom" { p.sigue = dato(c, ["value"]) }
+            campos(c, hondo, mut p)
         }
-        .Array => while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) { recorrer(e, clave, hondo + 1, mut p) }
+        .Array => while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) { recorrer(e, hondo + 1, mut p) }
         _ => {}
+    }
+}
+
+priv fn campos(c: std.json.Cursor, hondo: u64, mut p: Pagina) {
+    let it = c
+    while (std.json.Cursor.next_field(mut it) ?? .None) is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if k == "tweet_results" {
+            if (f.value.get_field("result") ?? .None) is .Some(r) { if con_algo(tuit(r, true)) is .Some(t) { sumar(t, mut p) } else if dato(r, ["__typename"]) != "TweetTombstone" && dato(r, ["__typename"]) != "TweetUnavailable" { p.raros += 1 } }
+        } else if k == "bookmark_collections_slice" { carpetas(f.value, mut p) }
+        else { recorrer(f.value, hondo + 1, mut p) }
     }
 }
 

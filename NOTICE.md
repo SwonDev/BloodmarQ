@@ -20,6 +20,7 @@ No viaja dentro de la app: cada Mac lo trae de su sitio, y solo si hace falta.
 
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).
+El navegador retiene lo que se teclea pegado a un atajo (`pkg/macos/pestana.blood`) como lo hace [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
 La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/oido`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) (MIT, © 2026 Navendu Pottekkat).
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
 

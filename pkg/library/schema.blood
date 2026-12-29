@@ -117,20 +117,53 @@ priv const BOOKMARKS_V1: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQU
 priv const BOOKMARKS_V2: str = "(id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', site TEXT NOT NULL DEFAULT '', cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', collection INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, deleted_ms INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'link', file TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, reminder_ms INTEGER NOT NULL DEFAULT 0, health TEXT NOT NULL DEFAULT '', archive TEXT NOT NULL DEFAULT '', reminded INTEGER NOT NULL DEFAULT 0)"
 priv const HEREDADAS: str = "id, url, title, description, site, cover, body, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms"
 
-/// Cuánto trabajo da poner al día una biblioteca de otra versión. `Entera` reescribe la búsqueda y las direcciones: hace falta sitio para ello.
+/// Cuánto trabajo da poner al día una biblioteca de otra versión. `Entera` reescribe la búsqueda y las direcciones: hace falta sitio para ello. `Nueva` es de
+/// una versión posterior a esta, que no sabe qué hay en ella: no se toca.
 @derive(Copy, Eq, Show)
-pub enum Upgrade { Nada, Ligera, Entera }
+pub enum Upgrade { Nada, Ligera, Entera, Nueva }
 
 /// Lo que haría `migrate` con esta biblioteca, sin tocarla. Una por estrenar no tiene nada que perder.
 pub fn upgrade_pending() -> Upgrade needs { sql.Db } fails { sql.Error } {
     let columnas: Vec<str> = [c.name.clone() for c in sql"PRAGMA table_info(bookmarks)".query_as<ColInfo>()?]
     if columnas.is_empty() { return .Nada }
-    if sql"PRAGMA user_version".scalar<i64>()? < VERSION || !columnas.contains("clave") { return .Entera }
+    let version = sql"PRAGMA user_version".scalar<i64>()?
+    if version > VERSION { return .Nueva }
+    if version < VERSION || !columnas.contains("clave") { return .Entera }
     let faltan = sql"SELECT 4 - count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('bookmark_collections', 'breves', 'por_indexar', 'bookmark_urls')".scalar<i64>()?
     if faltan > 0 || ["published_ms", "own_title", "own_cover"].any({ c => !columnas.contains(c) }) { .Ligera } else { .Nada }
 }
 
-/// Crea la biblioteca o la pone al día. Todo ocurre en una transacción: un corte a mitad la deja como estaba.
+/// Deja que los guiones de varias órdenes entren en la transacción de quien los llama: va dentro de `sql.InTx`, que no los admite. Se parten por el «;» que
+/// acaba cada orden; las de un disparador siguen juntas hasta su END.
+pub layer Scripts: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { for o in ordenes(s) { let _ = sql.Db.run(.Auto, .Exec, o, [], 0)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+priv fn ordenes(guion: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (desde, i): (u64, u64) = (0, 0)
+    let entre: u8 = 0
+    while i < guion.len() {
+        let c = guion.byte(i)
+        i += 1
+        if entre != 0 { if c == entre { entre = 0 }; continue }
+        if c == '\'' || c == '"' { entre = c; continue }
+        if c != ';' && i < guion.len() { continue }
+        let o = guion[desde..i].trim().clone()
+        if o.starts_with("CREATE TRIGGER") && !o.ends_with("END;") && i < guion.len() { continue }
+        desde = i
+        if !o.is_empty() && o != ";" { out.push(o) }
+    }
+    out
+}
+
+/// Crea la biblioteca o la pone al día. Son muchos pasos: quien no quiera quedarse a medias los hace dentro de una transacción, con `Scripts`.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     prepare_enrichment()?
     prepare_transcripts()?
@@ -153,12 +186,11 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     if version < VERSION { rehacer_indice()? }
     apuntar_titulos()?
     sync_refresh()?
-    encoger()
 }
 
 /// Devuelve al disco lo que sobra en el archivo cuando es más de una sexta parte, como tras rehacer el índice o leer muchas imágenes. Sin esperas: si otro
 /// proceso la tiene abierta se deja para la próxima vez, porque insistir los bloquearía a los dos.
-priv fn encoger() needs { sql.Db } {
+pub fn shrink() needs { sql.Db } {
     let libres = sql"PRAGMA freelist_count".scalar<i64>() ?? 0
     if libres >= 256 && libres * 6 >= (sql"PRAGMA page_count".scalar<i64>() ?? 0) { let _ = compact() }
 }

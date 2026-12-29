@@ -14,6 +14,15 @@ pub fn copiar_antes(datos: str, siempre: bool) -> bool needs { sql.Db, std.sys.F
     (try backup.make_before(datos, ahora())) is .Ok(_)
 }
 
+/// Lo que se dice cuando no se ha podido guardar antes una copia.
+fn sin_copia_no() -> Resultado { .Haz([.Terminado("No he podido guardar antes una copia de tu biblioteca, y no se ha cambiado nada. Mira si queda sitio en el disco", false)]) }
+
+/// La copia diaria. Primero los archivos y las páginas, y luego la biblioteca que habla de ellos: si se corta en medio, a ninguna copia le falta lo suyo.
+pub fn copia_del_dia(datos: str, ahora_ms: i64) -> backup.Copy needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } fails { backup.Error } {
+    copiar_guardado(datos, ahora_ms)
+    backup.make(datos, ahora_ms)?
+}
+
 /// La de antes de juntarla con la de otro Mac es la única vuelta atrás si algo sale mal meses después: las demás no la echan.
 pub fn copiar_antes_de_emparejar(datos: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } { (library.count(.All) ?? 1) == 0 || (try backup.make_pairing(datos, ahora())) is .Ok(_) }
 
@@ -23,7 +32,7 @@ pub fn copias_de(datos: str) -> Vec<Copia> needs { std.sys.Fs, std.sys.Clock } {
     for c in backup.list_pairings(datos) { out.push(Copia { de: c.clone(), pareja: true }) }
     for c in backup.list_upgrades(datos) { out.push(Copia { de: c.clone(), version: true }) }
     // Las que se hicieron antes de guardar nada no sirven para volver.
-    for c in backup.list(datos) { if c.bookmarks != 0 { out.push(Copia { de: c.clone() }) } }
+    for c in backup.list(datos) { if !c.empty() { out.push(Copia { de: c.clone() }) } }
     out.sort_by { a, b => if a.de.made_ms > b.de.made_ms { .Less } else if a.de.made_ms < b.de.made_ms { .Greater } else { .Equal } }
     out
 }
@@ -62,14 +71,26 @@ priv fn filas_de(copia: str, ahora_: [(str, Vec<str>)]) -> Vec<str> needs { std.
     out
 }
 
+/// Las filas de una copia. A una de otra versión se le pone antes al día un ejemplar aparte: lo que entonces no se apuntaba, como de quién es cada título, se
+/// sabe por lo que hay en ella, y con las filas ya en la biblioteca de ahora no se distinguiría.
+priv fn filas_al_dia(datos: str, copia: backup.Copy, tablas: [(str, Vec<str>)]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { sql.Error, backup.Error } {
+    let falta = provide { sql.sqlite.Open(copia.path, .{}) } { library.upgrade_pending()? != .Nada }
+    if !falta { return filas_de(copia.path, tablas)? }
+    let aparte_ = backup.stage(datos, copia)?
+    defer for cola in ["", "-wal", "-shm"] { std.sys.Fs.remove("$aparte_$cola") ?? () }
+    provide { sql.sqlite.Open(aparte_, .{}) } { let _ = poner_biblioteca_al_dia(true, false)? }
+    filas_de(aparte_, tablas)?
+}
+
 /// Lo que cambiaría al volver a una copia, contado antes de hacerlo. Con `igual` no cambia nada: ya se está en ella.
 @derive(Eq, Show)
-pub struct Comparada { pub de: str = "", pub vuelven: i64 = 0, pub se_van: i64 = 0, pub cambian: i64 = 0, pub igual: bool = false, pub nombres_vuelven: Vec<str> = [], pub nombres_van: Vec<str> = [], pub se_lee: bool = true }
+pub struct Comparada { pub de: str = "", pub vuelven: i64 = 0, pub se_van: i64 = 0, pub cambian: i64 = 0, pub igual: bool = false, pub nombres_vuelven: Vec<str> = [], pub nombres_van: Vec<str> = [], pub se_lee: bool = true, pub mas_nueva: bool = false }
 
 /// Lo que la persona ve de un enlace. Lo que la app averigua sola, como la portada o el texto de la página, no es un cambio suyo.
 priv const SE_NOTA: [str; 9] = ["url", "title", "description", "note", "favorite", "read", "collection", "reminder_ms", "own_cover"]
 /// Lo demás que es de la persona. Cómo mira sus colecciones no cuenta.
-priv const TAMBIEN: [str; 11] = ["tossed", "collections", "bookmark_collections", "bookmark_urls", "highlights", "preferencias", "recuerdos", "conversaciones", "turnos", "rutinas", "chapters"]
+/// Las páginas guardadas y lo transcrito entran porque la persona los puede borrar.
+priv const TAMBIEN: [str; 14] = ["page_copies", "transcripts", "transcript_lines", "tossed", "collections", "bookmark_collections", "bookmark_urls", "highlights", "preferencias", "recuerdos", "conversaciones", "turnos", "rutinas", "chapters"]
 priv const NO_SE_NOTA: [str; 10] = ["expanded", "view", "sort", "hide", "position", "v", "veces", "visto_ms", "revisar_ms", "creado_ms"]
 /// Cuántos títulos se dicen de los que vuelven y de los que se van.
 priv const EJEMPLOS: u64 = 3
@@ -99,6 +120,7 @@ priv fn vista_de(columnas: [(str, Vec<str>)]) -> Vista_de needs { sql.Db } fails
 /// Compara la biblioteca de ahora con una copia, por las columnas que tengan las dos.
 pub fn comparar_copia(copia: backup.Copy) -> Comparada needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let r = Comparada { de: copia.path.clone() }
+    if es_mas_nueva(copia.path) { r.se_lee = false; r.mas_nueva = true; return r }
     try {
         let mias: Vec<(str, Vec<str>)> = [("bookmarks", [c.clone() for c in SE_NOTA])]
         for t in tablas_propias()? { if TAMBIEN.any({ x => x == t }) { mias.push((t.clone(), [c.clone() for c in columnas_de(t)? if !NO_SE_NOTA.any({ n => n == c })])) } }
@@ -133,13 +155,14 @@ priv fn como_se_llama(e: Enlace_en) -> str { recortar(if e.titulo.is_empty() { l
 
 /// Lo que se dice en la pregunta, de más a menos importante.
 pub fn decir_comparada(c: Comparada, l: Idioma) -> Vec<str> {
+    if c.mas_nueva { return [decir_en(l, "Esta copia es de una versión más nueva de BloodmarQ: actualízala para volver a ella")] }
     if !c.se_lee { return [decir_en(l, "Esta copia no se deja leer")] }
     if c.igual { return [decir_en(l, "Ya estás en esta copia: no cambiaría nada")] }
     let partes: Vec<str> = []
     if c.vuelven > 0 { partes.push(decir_en(l, if c.vuelven == 1 { "vuelve 1 enlace" } else { "vuelven ${cifra(c.vuelven)} enlaces" })) }
     if c.se_van > 0 { partes.push(decir_en(l, if c.se_van == 1 { "se va 1 enlace" } else { "se van ${cifra(c.se_van)} enlaces" })) }
     if c.cambian > 0 { partes.push(decir_en(l, if c.cambian == 1 { "cambia 1 enlace" } else { "cambian ${cifra(c.cambian)} enlaces" })) }
-    let out: Vec<str> = [if partes.is_empty() { decir_en(l, "Tus enlaces siguen igual. Cambian colecciones, subrayados o conversaciones") } else { mayuscula(enumerar_en(l, partes)) }]
+    let out: Vec<str> = [if partes.is_empty() { decir_en(l, "Tus enlaces siguen igual. Cambian colecciones, subrayados, páginas guardadas o conversaciones") } else { mayuscula(enumerar_en(l, partes)) }]
     for (nombres, n, dice) in [(c.nombres_van.clone(), c.se_van, "Se van"), (c.nombres_vuelven.clone(), c.vuelven, "Vuelven")] {
         if nombres.is_empty() { continue }
         let ls: Vec<str> = [if l == .Es { "«$x»" } else { "“$x”" } for x in nombres]
@@ -151,33 +174,37 @@ pub fn decir_comparada(c: Comparada, l: Idioma) -> Vec<str> {
 
 /// Deja la biblioteca como en esa copia. La de ahora se guarda antes; si algo falla no cambia nada, y si ya se estaba en ella, tampoco.
 pub fn volver_a_copia(datos: str, imagenes: str, copia: backup.Copy, ahora_ms: i64) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
-    if !backup.verify(copia.path) { return false }
+    if !backup.verify(copia.path) || es_mas_nueva(copia.path) { return false }
     // Volver dos veces deja lo mismo que volver una, y no llena la lista de copias iguales.
     if comparar_copia(copia).igual { return true }
     if (try backup.keep_current(datos, ahora_ms)) is .Err(_) { return false }
     let eran: Map<i64, str> = Map.new()
-    let bien = try {
+    let bien: Option<()> = try {
         for b in sql"SELECT id, clave AS texto FROM bookmarks".query_as<Con_direccion>()? { eran.insert(b.id, b.texto.clone()) }
         let tablas: Vec<(str, Vec<str>)> = [(t.clone(), columnas_de(t)?) for t in tablas_propias()?]
-        let filas = filas_de(copia.path, tablas)?
+        let filas = filas_al_dia(datos, copia, tablas)?
+        // De una vez: hasta que acaba, la biblioteca es la de antes, también si la app se cierra.
         sql.tx_write(|mut tx: sql.Tx| -> () {
             library.empty_lines_index(mut tx)?
             library.sync_pause(mut tx)?
             for (t, _) in tablas { let _ = tx.exec(sql.frag("DELETE FROM $t"))? }
             for f in filas { let _ = tx.exec(sql.frag(f))? }
             library.fill_lines_index(mut tx)?
-            // El índice de búsqueda no viaja en la copia. Con esta versión `migrate` lo rehace, aunque la app se cierre justo ahora.
+            // El índice de búsqueda no viaja en la copia: con esta versión `migrate` lo rehace.
             let _ = tx.exec(sql"PRAGMA user_version = 2")?
             for k in DE_LO_GUARDADO { let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = $k")? }
+            provide { sql.InTx(tx.id()) } { provide { library.Scripts } {
+                library.migrate()?
+                // Una copia de antes de apuntar lo visto de X sigue por donde iba, sin recorrerlo todo de nuevo.
+                tanda_migrar()?
+                // Lo que recuerda vuelve con la copia, menos lo que se haya olvidado después.
+                respetar_olvidos()?
+            } }
         })?
-        // Una copia vieja puede no traer tampoco las claves de las direcciones.
-        library.migrate()?
-        // Una copia de antes de apuntar lo visto de X sigue por donde iba, sin recorrerlo todo de nuevo.
-        tanda_migrar()?
-        // Lo que recuerda vuelve con la copia, menos lo que se haya olvidado después.
-        respetar_olvidos()?
     }
-    if bien is .Err(_) { return false }
+    // Con el disco lleno, el motor puede quejarse después de haberlo hecho: se mira qué hay de verdad antes de decir que no ha cambiado nada.
+    if bien is .None && !comparar_copia(copia).igual { return false }
+    library.shrink()
     // Las portadas van por el número del enlace: si ahora es de otro, o ya no está su imagen, se vuelve a traer.
     for b in sql"SELECT id, clave AS texto FROM bookmarks WHERE id IN (SELECT id FROM portadas WHERE w > 0)".query_as<Con_direccion>() ?? [] {
         let suya = archivo_portada(imagenes, b.id)

@@ -489,7 +489,8 @@ priv fn tag_json(t: library.TagCount) -> TagJson { TagJson { name: t.name.clone(
 
 priv fn crear_en_tx(b: library.NewBookmark, nota: Option<str>, ahora: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
     let (id, nuevo) = library.add(b, ahora)?
-    if nota is .Some(n) { library.set_note(id, n, ahora)? }
+    // La que ya tuviera la ha escrito la persona.
+    if nota is .Some(n) { if nuevo || (library.get(id)? is .Some(x) && x.note.is_empty()) { library.set_note(id, n, ahora)? } }
     (id, nuevo)
 }
 
@@ -576,17 +577,28 @@ priv fn alcance_del_cambio(nombre: str, a: Nombrado) -> Option<(str, Vec<i64>)> 
     })
 }
 
-/// Ejecuta una herramienta y, si cambia algo, lo deja apuntado con el nombre de quien la pidió: la persona lo deshace desde la app.
+/// Ejecuta una herramienta y, si cambia algo, lo deja apuntado con el nombre de quien la pidió: la persona lo deshace desde la app. El cambio y su apunte van
+/// juntos: sin el uno no se hace el otro.
 pub fn ejecutar(nombre: str, json: str, cliente: str = "MCP") -> Salida needs { sql.Db, std.sys.Clock } {
-    let cambio: Option<(str, Vec<i64>)> = if (try std.json.decode<Nombrado>(json)) is .Ok(a) { alcance_del_cambio(nombre, a) ?? .None } else { .None }
-    let .Some((titulo, ids)) = cambio else { return responder(nombre, json) }
-    let foto = if nombre == "trash_bookmarks" { try library.photo_repeats(ids) } else { try library.photo(ids) }
-    let salida = responder(nombre, json)
-    if salida.error { return salida }
-    let nuevos: Vec<i64> = if nombre == "create_bookmark" && ids.is_empty() { if (try std.json.decode<CreateJson>(salida.texto)) is .Ok(c) { [c.id] } else { [] } } else { [] }
-    if foto is .Ok(f) { let _ = library.record_many("$titulo ($cliente)", library.Photo { ..f }, nuevos, 0, std.num.max<i64>(1, std.sys.Clock.wall().ns / 1_000_000)) ?? false }
-    salida
+    let .Ok(a) = try std.json.decode<Nombrado>(json) else { return responder(nombre, json) }
+    if !cambia_algo(nombre) { return responder(nombre, json) }
+    let fallida: Option<Salida> = .None
+    let r = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<Salida, sql.Error> { provide { sql.InTx(tx.id()) } { try {
+        let (titulo, ids) = alcance_del_cambio(nombre, a)? ?? fail sql.Error.Usage
+        let foto = if nombre == "trash_bookmarks" { library.photo_repeats(ids)? } else if nombre == "update_bookmark" || nombre == "create_bookmark" { library.photo_texts(ids)? } else { library.photo(ids)? }
+        let salida = responder(nombre, json)
+        if salida.error { fallida = .Some(salida); fail sql.Error.Usage }
+        let nuevos: Vec<i64> = if nombre == "create_bookmark" && ids.is_empty() { if (try std.json.decode<CreateJson>(salida.texto)) is .Ok(c) { [c.id] } else { [] } } else { [] }
+        let _ = library.record_many("$titulo ($cliente)", foto, nuevos, 0, std.num.max<i64>(1, std.sys.Clock.wall().ns / 1_000_000))?
+        salida
+    } } })
+    match move r { .Ok(s) => s, .Err(e) => fallida ?? por_que_no(e) }
 }
+
+/// Las que solo leen no se apuntan, ni esperan a quien esté escribiendo.
+priv fn cambia_algo(nombre: str) -> bool { !["search_bookmarks", "get_bookmark", "read_bookmark", "library_summary"].any({ x => x == nombre }) && !nombre.starts_with("list_") }
+
+priv fn por_que_no(e: sql.Error) -> Salida { fallo(if e is .Busy || e is .Timeout { "La biblioteca está ocupada; inténtalo de nuevo." } else { "La biblioteca no pudo completar la acción." }) }
 
 priv fn responder(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock } {
     try { ejecutar_interno(nombre, json)? } catch {

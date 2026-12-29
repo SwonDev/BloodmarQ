@@ -1,0 +1,56 @@
+/// Deshacer un cambio que se lleva los textos de un enlace: el de su página, lo que se dice en su vídeo y lo que pone en sus imágenes. Cambiar su dirección quita los
+/// dos últimos. Se miran solo cuando se va a hacer algo así, porque son largos.
+namespace library
+
+/// Una frase con su momento o una hoja con su número.
+@derive(std.Json)
+priv struct Parte_dicha { n: i64, x: str }
+/// Lo que se dice en un enlace, para volver a ponerlo.
+@derive(std.Json)
+priv struct Dicho { medio: str, lengua: str, frases: Vec<Parte_dicha> }
+
+priv const DE_TEXTO: [str; 4] = ["cuerpo", "hojas", "dicho", "source"]
+priv fn es_de_texto(clave: str) -> bool { DE_TEXTO.any({ x => clave.ends_with("|$x") }) }
+
+/// Cómo están estos enlaces, con sus textos y de dónde vinieron.
+pub fn photo_texts(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Photo { let f = foto_en(mut tx, ids)?; f.textos = true; foto_textos(mut tx, mut f)?; f })?
+}
+
+@derive(sql.Row)
+priv struct Cuerpo_de { pub body: str, pub source: str }
+@derive(sql.Row)
+priv struct Medio_de { pub media: str, pub lang: str }
+
+priv fn foto_textos(mut tx: sql.Tx, mut f: Photo) needs { sql.Db } fails { sql.Error } {
+    for id in f.ids.clone() {
+        let b = tx.query_opt<Cuerpo_de>(sql"SELECT body, source FROM bookmarks WHERE id = $id")? ?? continue
+        f.cells.insert("b|$id|cuerpo", b.body.clone())
+        f.cells.insert("b|$id|source", b.source.clone())
+        let hojas: Vec<Parte_dicha> = [Parte_dicha { n: h.page, x: h.text.clone() } for h in tx.query_as<MediaPage>(sql"SELECT page, text FROM media_text WHERE bookmark = $id ORDER BY page")?]
+        f.cells.insert("b|$id|hojas", if hojas.is_empty() { "" } else { std.json.encode(hojas) })
+        let m = tx.query_opt<Medio_de>(sql"SELECT media, lang FROM transcripts WHERE bookmark = $id")?
+        f.cells.insert("b|$id|dicho", if m is .Some(x) { std.json.encode(Dicho { medio: x.media.clone(), lengua: x.lang.clone(), frases: [Parte_dicha { n: l.start_ms, x: l.text.clone() } for l in tx.query_as<Line>(sql"SELECT start_ms, text FROM transcript_lines WHERE bookmark = $id ORDER BY id")?] }) } else { "" })
+    }
+}
+
+/// Devuelve a su sitio uno de esos textos. Dice si era uno.
+priv fn poner_texto(mut tx: sql.Tx, id: i64, clave: str, v: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !es_de_texto(clave) { return false }
+    if clave.ends_with("|cuerpo") { let _ = tx.exec(sql"UPDATE bookmarks SET body = $v, updated_ms = $now_ms WHERE id = $id")? }
+    else if clave.ends_with("|source") { let _ = tx.exec(sql"UPDATE bookmarks SET source = $v WHERE id = $id")? }
+    else if clave.ends_with("|hojas") {
+        let _ = tx.exec(sql"DELETE FROM media_text WHERE bookmark = $id")?
+        let hojas: Vec<Parte_dicha> = std.json.decode<Vec<Parte_dicha>>(v) catch { _ => [] }
+        for h in hojas { let _ = tx.exec(sql"INSERT INTO media_text(bookmark, page, text) VALUES($id, ${h.n}, ${h.x})")? }
+    } else {
+        borrar_dicho(mut tx, id)?
+        let d = std.json.decode<Dicho>(v) catch { _ => return true }
+        let _ = tx.exec(sql"INSERT INTO transcripts(bookmark, media, lang) VALUES($id, ${d.medio}, ${d.lengua})")?
+        for f in d.frases {
+            let n = tx.returning_one<Id>(sql"INSERT INTO transcript_lines(bookmark, start_ms, text) VALUES($id, ${f.n}, ${f.x}) RETURNING id")?.id
+            let _ = tx.exec(sql"INSERT INTO transcript_fts(rowid, text) VALUES($n, ${separar(f.x)})")?
+        }
+    }
+    true
+}

@@ -1,0 +1,187 @@
+/// Lo que se exporta entero vuelve entero, y lo que llega dañado se dice.
+namespace bloodmarq
+
+/// Un ZIP como los que escribe la app, con estos renglones en su lista.
+priv fn zip_con(ruta: str, renglones: [str], cola: str = "", otros: [(str, str)] = []) needs { std.sys.Fs } fails { Mal_zip } {
+    let z = Cremallera.nueva(ruta)?
+    let r = try {
+        let h = z.abrir(LISTA, GRANDE)?
+        for x in renglones { z.echar(mut h, std.bytes.of_str("$x\n"))? }
+        z.echar(mut h, std.bytes.of_str(cola))?
+        z.cerrar(h)?
+        for (n, x) in otros { let o = z.abrir(n, 10)?; z.echar(mut o, std.bytes.of_str(x))?; z.cerrar(o)? }
+    }
+    if r is .Err(e) { z.dejar(); fail e }
+    z.acabar()?
+}
+priv fn renglon_de(url: str) -> str { std.json.encode(Bulto { e: exchange.Item { url: url.clone(), folder: ["Mía"] } }) }
+priv fn primer_renglon(e: Equipaje) -> str { std.json.encode(e) }
+
+test "exportar la papelera y traerla deja en la papelera lo tirado, con sus archivos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-papelera")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let (a, b) = ("$raiz/a", "$raiz/b")
+        for d in [a.clone(), b.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$a/biblioteca.sqlite", .{}) } {
+            let (x, f) = sembrar(a)?
+            library.trash(x, 9)?
+            library.trash(f, 9)?
+            assert exportar_equipaje(a, "$raiz/p.zip", Que_exportar { alcance: .Trash }, canal) is .Exportado(t, _) && t.contains("1 archivo") && t.contains("1 copia de página") && t.contains("1 portada")
+        }
+        provide { sql.sqlite.Open("$b/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            assert importar_equipaje(b, "$raiz/p.zip", [], canal) is .Importado(_, _, _)
+            assert library.count(.All)? == 0 && library.count(.Trash)? == 3
+            let x = library.id_of("https://a.es/pan")?.get()?
+            assert library.copies_of(x)?.len() == 1 && library.get(x)? is .Some(v) && v.note == "# Ojo\n- [ ] probar"
+            // Lo que aquí está a la vista no se tira por venir tirado.
+            library.restore(x, 10)?
+            assert importar_equipaje(b, "$raiz/p.zip", [], canal) is .Importado(_, _, _) && library.count(.All)? == 1
+        }
+    }
+}
+
+test "una lista dañada se dice, y si no entra ningún enlace no deja colecciones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-lista")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let cs: Vec<Caja_coleccion> = [Caja_coleccion { camino: ["Mía"] }]
+        provide { sql.sqlite.Open("$raiz/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            // Ningún renglón vale: no ha pasado nada.
+            zip_con("$raiz/nada.zip", [primer_renglon(Equipaje { enlaces: 2, colecciones: cs.clone() }), "{roto", "{roto"])?
+            assert importar_equipaje(raiz, "$raiz/nada.zip", [], canal) is .Terminado(_, false)
+            assert library.collections()?.is_empty() && library.pending(true)? is .None
+            // Uno entra y del otro solo hay la mitad: se cuenta.
+            zip_con("$raiz/medio.zip", [primer_renglon(Equipaje { enlaces: 2, colecciones: cs.clone() }), renglon_de("https://a.es/1")], "{\"e\":{\"url\":\"https://a.es/2\"")?
+            assert importar_equipaje(raiz, "$raiz/medio.zip", [], canal) is .Importado(t, _, _) && t.starts_with("1 enlace importado") && t.contains("No han entrado: 1")
+            // Un byte cambiado en un título: entra lo que se lee, y se avisa de que el archivo está mal.
+            zip_con("$raiz/bien.zip", [primer_renglon(Equipaje { enlaces: 1, colecciones: cs.clone() }), renglon_de("https://a.es/3")])?
+            let bs = std.sys.Fs.read("$raiz/bien.zip")?
+            for i in 0..bs.len() - 6 { if bs[i] == 'e' && bs[i + 1] == 's' && bs[i + 2] == '/' && bs[i + 3] == '3' { bs[i + 3] = '4' } }
+            std.sys.Fs.write("$raiz/mal.zip", bs)?
+            assert importar_equipaje(raiz, "$raiz/mal.zip", [], canal) is .Importado(t, _, _) && t.contains("dañado")
+        }
+    }
+}
+
+test "un ZIP de una versión más nueva no se importa a medias" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-nuevo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$raiz/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            zip_con("$raiz/x.zip", [primer_renglon(Equipaje { version: 99, enlaces: 1 }), renglon_de("https://a.es/1")])?
+            assert importar_equipaje(raiz, "$raiz/x.zip", [], canal) is .Terminado(t, false) && t.contains("versión más nueva")
+            assert library.count(.All)? == 0 && library.collections()?.is_empty()
+        }
+    }
+}
+
+test "un ZIP que dice medir poco y no cabe no llena el disco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-bomba")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$raiz/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            zip_con("$raiz/x.zip", [primer_renglon(Equipaje { enlaces: 1 }), renglon_de("https://a.es/1")], "", [("videos/${"a"}.mp4", "corto")])?
+            // Su índice dice que dentro hay ocho teras.
+            let bs = std.sys.Fs.read("$raiz/x.zip")?
+            for i in 0..bs.len() - 4 { if bs[i] == 0x50 && bs[i + 1] == 0x4b && bs[i + 2] == 1 && bs[i + 3] == 2 && bs[i + 46] == 'v' {
+                // Lo que mide pasa a 64 bits, detrás de su nombre: aquí basta con el mayor que cabe en 32.
+                for j in 24..28u64 { bs[i + j] = if j == 24 { 0xfe } else { 0xff } }
+            } }
+            std.sys.Fs.write("$raiz/y.zip", bs)?
+            let fd = std.sys.Fs.open("$raiz/y.zip", .Read)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let i = indice_zip(fd) ?? Map.new()
+            let e = i.lookup("videos/a.mp4").get()?
+            assert e.mide == 0xffff_fffe
+            // Sin comprimir, lo que ocupa y lo que mide es lo mismo: si no, miente.
+            assert (try volcar_zip(fd, e, |_b: [u8]| -> Result<(), Mal_zip> { .Err(.Disco) })) is .Err(.Roto)
+            assert pesa_de_verdad(i, "") >= 0xffff_fffe
+        }
+    }
+}
+
+test "lo que se leyó de las fotos, lo que no se pudo copiar y lo roto también viajan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-medios")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let (a, b) = ("$raiz/a", "$raiz/b")
+        for d in [a.clone(), b.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$a/biblioteca.sqlite", .{}) } {
+            let (x, _) = sembrar(a)?
+            library.set_media_text(x, [library.MediaPage { page: 2, text: "escrito en la foto" }])?
+            library.set_archive(x, "failed")?
+            library.set_health(x, "rota")?
+            // La 124 se tiró suelta y la 123 estaba en una carpeta de X.
+            let _ = sql"UPDATE x_vistos SET carpeta = 'Recetas', cuando = 777 WHERE tuit = '123'".exec()?
+            let _ = guardar_publicacion(x.Tuit { id: "124", usuario: "ana", nombre: "Ana", foto: "", texto: "la otra" })?
+            library.toss_posts([x], ["124"], 50)?
+            assert exportar_equipaje(a, "$raiz/t.zip", Que_exportar {}, canal) is .Exportado(_, _)
+        }
+        provide { sql.sqlite.Open("$b/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            // Esa publicación ya se conocía aquí, sin su hilo ni su enlace.
+            let _ = guardar_publicacion(x.Tuit { id: "123", usuario: "ana", nombre: "Ana", foto: "", texto: "hola" })?
+            let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES('123', 0, 5)".exec()?
+            assert importar_equipaje(b, "$raiz/t.zip", [], canal) is .Importado(_, _, _)
+            let x = library.id_of("https://a.es/pan")?.get()?
+            assert library.media_text(x)?.len() == 1 && library.media_text(x)?[0].page == 2 && library.list(.All, "escrito", 5, 0)?.len() == 1
+            assert library.get(x)? is .Some(v) && v.health == "rota" && v.archive == "failed"
+            assert sql"SELECT marcador FROM x_vistos WHERE tuit = '123'".scalar<i64>()? == x && sql"SELECT carpeta FROM x_vistos WHERE tuit = '123'".scalar<str>()? == "Recetas"
+            assert library.tossed_at("124")? == 50 && sql"SELECT marcador FROM x_vistos WHERE tuit = '124'".scalar<i64>()? == x
+        }
+    }
+}
+
+test "un enlace cuyo archivo ya no estaba llega sin él, y se dice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("equipaje-falta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let (a, b) = ("$raiz/a", "$raiz/b")
+        for d in [a.clone(), b.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$a/biblioteca.sqlite", .{}) } {
+            let (_, f) = sembrar(a)?
+            library.set_note(f, "mi nota", 9)?
+            assert exportar_equipaje(a, "$raiz/entero.zip", Que_exportar {}, canal) is .Exportado(_, _)
+            std.sys.Fs.remove(ruta_archivo(a, library.get(f)?.get()?.file))?
+            assert exportar_equipaje(a, "$raiz/t.zip", Que_exportar {}, canal) is .Exportado(_, _)
+        }
+        provide { sql.sqlite.Open("$b/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            assert importar_equipaje(b, "$raiz/t.zip", [], canal) is .Importado(t, _, _) && t.starts_with("2 enlaces importados") && t.contains("No venían en el ZIP: 1")
+            let f = library.list(.Files, "", 5, 0)?[0]
+            assert f.note == "mi nota" && !std.sys.Fs.exists(ruta_archivo(b, f.file))?
+            // Con el archivo, el mismo enlace se completa.
+            assert importar_equipaje(b, "$raiz/entero.zip", [], canal) is .Importado(_, _, _)
+            assert library.count(.Files)? == 1 && std.sys.Fs.read_text(ruta_archivo(b, f.file))? == "uno dos tres"
+        }
+    }
+}

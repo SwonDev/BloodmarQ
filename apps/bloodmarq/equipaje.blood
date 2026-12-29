@@ -10,6 +10,9 @@ priv const POR_PARTE: u64 = 100
 /// Un enlace con todo su texto no llega a esto ni de lejos: lo que pase no lo ha escrito la app.
 priv const MAX_RENGLON: u64 = 64_000_000
 
+/// La forma de la lista. Sube solo si una versión anterior no la entendería: lo que se añada con un valor por defecto no la cambia.
+priv const FORMA: i64 = 1
+
 /// El primer renglón de la lista: qué hay dentro.
 @derive(std.Json, Eq, Show)
 pub struct Equipaje { pub version: i64 = 1, pub enlaces: i64 = 0, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub videos: i64 = 0, pub pesa: i64 = 0, pub colecciones: Vec<Caja_coleccion> = [], pub ruta: str = "" }
@@ -24,7 +27,9 @@ pub struct Video_llevado { pub tuit: str, pub archivo: str, pub pesa: i64, pub m
 @derive(std.Json)
 pub struct Dicho_llevado { pub ms: i64, pub texto: str }
 @derive(std.Json, sql.Row)
-pub struct Post_llevado { pub tuit: str, pub datos: str = "", pub hilo: str = "" }
+pub struct Post_llevado { pub tuit: str, pub datos: str = "", pub hilo: str = "", pub carpeta: str = "", pub cuando: i64 = 0, pub tirada: i64 = 0 }
+@derive(std.Json)
+pub struct Hoja_llevada { pub n: i64, pub texto: str }
 
 /// Lo que el modelo ha escrito de un enlace en un idioma: rehacerlo en una biblioteca grande cuesta horas.
 @derive(std.Json)
@@ -40,6 +45,8 @@ pub struct Bulto {
     pub archivo: str = "", pub pesa: i64 = 0, pub capitulo: i64 = 0, pub portada: str = "", pub copias: Vec<Copia_llevada> = []
     pub medio: str = "", pub dicho: Vec<Dicho_llevado> = [], pub posts: Vec<Post_llevado> = [], pub videos: Vec<Video_llevado> = [], pub fichas: Vec<Ficha_llevada> = []
     pub direcciones: Vec<Direccion_llevada> = []
+    // `hojas`, lo que pone dentro de su imagen o su PDF; `salud`, si está roto; `copiado`, si no se pudo copiar su página, y `tirado`, cuándo fue a la papelera.
+    pub hojas: Vec<Hoja_llevada> = [], pub salud: str = "", pub copiado: str = "", pub tirado: i64 = 0
 }
 
 // La señal de parar
@@ -108,7 +115,7 @@ priv fn hacer_lista(datos: str, ids: [i64], entera: bool) -> (Equipaje, Vec<str>
         let c = cs[k]
         if entera || usadas.contains(c.id) || usadas.items_view().any({ u => cuelga_de(cs, u, c.id) }) { e.colecciones.push(Caja_coleccion { camino: camino(cs, c.id), icono: c.icon.clone(), vista: c.view.clone(), orden: c.sort.clone(), esconde: c.hide.clone(), abierta: c.expanded }) }
     }
-    for (i, clase, nombre) in library.belongings()? {
+    for (i, clase, nombre) in library.belongings(true)? {
         if !caben.contains(i) { continue }
         let suyo = if clase == "portadas" { archivo_elegido(nombre) } else { nombre.clone() }
         if suyo.is_empty() { continue }
@@ -235,9 +242,10 @@ priv fn hacer_bulto(id: i64, cs: [library.Collection]) -> Option<Bulto> needs { 
         copias: [Copia_llevada { ms: c.ms, archivo: c.archivo.clone(), pesa: c.pesa, partida: c.partida != 0, texto: c.texto.clone() } for c in sql"SELECT made_ms AS ms, file AS archivo, bytes AS pesa, partial AS partida, text AS texto FROM page_copies WHERE bookmark = $id ORDER BY id".query_as<Fila_copia>()?]
         direcciones: [Direccion_llevada { url: d.url.clone(), nombre: d.name.clone() } for d in library.addresses_of(id)?]
         medio: library.transcript_media(id)?, dicho: [Dicho_llevado { ms: l.start_ms, texto: l.text.clone() } for l in library.transcript_of(id)?]
-        posts: sql"SELECT v.tuit AS tuit, coalesce(p.datos, '') AS datos, coalesce(p.hilo, '') AS hilo FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed)".query_as<Post_llevado>()?
+        posts: sql"SELECT v.tuit AS tuit, coalesce(p.datos, '') AS datos, coalesce(p.hilo, '') AS hilo, v.carpeta AS carpeta, v.cuando AS cuando, coalesce(t.at_ms, 0) AS tirada FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit LEFT JOIN tossed t ON t.post = v.tuit WHERE v.marcador = $id AND coalesce(t.at_ms, 0) >= 0".query_as<Post_llevado>()?
         videos: [Video_llevado { tuit: w.tuit.clone(), archivo: w.archivo.clone(), pesa: w.pesa, ms: w.ms } for w in videos_de_enlace(id)?]
         fichas: [Ficha_llevada { lengua: l.clone(), titulo: x.title.clone(), resumen: x.summary.clone(), usos: x.uses.clone() } for l in ["es", "en", "zh"] if library.enrichment_of(id, l)? is .Some(x)]
+        hojas: [Hoja_llevada { n: h.page, texto: h.text.clone() } for h in library.media_text(id)?], salud: b.health.clone(), copiado: b.archive.clone(), tirado: std.num.max<i64>(b.deleted_ms, 0)
     })
 }
 
@@ -251,15 +259,26 @@ pub fn mirar_equipaje(ruta: str) -> Option<Equipaje> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(ruta, .Read) catch { _ => return .None }
     defer std.sys.Fs.close(move fd) ?? ()
     let indice = indice_zip(fd) ?? return .None
-    let (_, lista) = la_lista(indice) ?? return .None
+    let (raiz, lista) = la_lista(indice) ?? return .None
     let primero: Vec<u8> = []
     let _ = try volcar_zip(fd, lista, |b: [u8]| -> Result<(), Mal_zip> {
         for x in b { if x == '\n' { return .Err(.Parado) }; primero.push(x) }
         if primero.len() > MAX_RENGLON { .Err(.Roto) } else { .Ok(()) }
     })
     let e = std.json.decode<Equipaje>(std.text.from_utf8_slice(primero) ?? "") catch { _ => return .None }
-    .Some(Equipaje { ruta: ruta.clone(), ..e })
+    // Lo que dice que pesa lo ha escrito quien lo hizo; lo que ocupará lo dice su índice.
+    .Some(Equipaje { ruta: ruta.clone(), pesa: std.num.max<i64>(e.pesa, pesa_de_verdad(indice, raiz).to_i64()), ..e })
 }
+
+/// Lo que ocupan, ya abiertos, los archivos que trae.
+fn pesa_de_verdad(indice: Map<str, Entrada>, raiz: str) -> u64 {
+    let n: u64 = 0
+    for (nombre, e) in indice.entries() { if ["archivos/", "paginas/", "portadas/", "videos/"].any({ d => nombre.starts_with("$raiz$d") }) { n = std.num.min<u64>(n + e.mide, MAX_DENTRO) } }
+    n
+}
+
+pub const DE_MAS_NUEVA: str = "Este ZIP es de una versión más nueva de BloodmarQ: actualízala para importarlo. No se ha cambiado nada"
+pub fn Equipaje.se_entiende(e: Equipaje) -> bool { e.version <= FORMA }
 
 /// La lista y la carpeta en que está: quien lo vuelve a comprimir suele meterlo todo en una.
 priv fn la_lista(indice: Map<str, Entrada>) -> Option<(str, Entrada)> {
@@ -269,11 +288,12 @@ priv fn la_lista(indice: Map<str, Entrada>) -> Option<(str, Entrada)> {
 
 /// Lo que ha entrado de un ZIP.
 @derive(Copy, Eq, Show)
-pub struct Desempacado { pub n: Importados = Importados {}, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub videos: i64 = 0, pub faltan: i64 = 0, pub parado: bool = false, pub sin_sitio: bool = false }
+pub struct Desempacado { pub n: Importados = Importados {}, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub videos: i64 = 0, pub faltan: i64 = 0, pub parado: bool = false, pub sin_sitio: bool = false, pub roto: bool = false }
 
 pub fn importar_equipaje(datos: str, ruta: str, dentro: [str], canal: std.sync.Channel<Resultado>) -> Msg needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
     pedir_parada(false)
     let e = mirar_equipaje(ruta) ?? return .Terminado("El archivo está incompleto o dañado. Expórtalo otra vez", false)
+    if !e.se_entiende() { return .Terminado(DE_MAS_NUEVA.clone(), false) }
     let hace_falta_sitio = e.pesa + e.enlaces * 8000 + macos.HOLGURA
     if (macos.libre(datos) ?? std.i64.MAX) < hace_falta_sitio { return .Terminado("No cabe: hacen falta ${decir_bytes(hace_falta_sitio)} y quedan ${decir_bytes(macos.libre(datos) ?? 0)}. No se ha cambiado nada", false) }
     let r = desempacar(datos, e, dentro, canal) catch { _ => { ajustar("a_medias", "") ?? (); return .Terminado("El archivo está incompleto o dañado. Expórtalo otra vez", false) } }
@@ -281,6 +301,7 @@ pub fn importar_equipaje(datos: str, ruta: str, dentro: [str], canal: std.sync.C
     let suyo = con_lo_suyo(Equipaje { archivos: r.archivos, paginas: r.paginas, portadas: r.portadas, videos: r.videos }, Idioma.de(idioma_en_uso()))
     let dicho = "${contar_importados(r.n)}$suyo"
     if r.parado { dicho = "Importación parada: $dicho" } else if r.sin_sitio { dicho = "$dicho. No queda sitio en el disco: haz sitio e importa otra vez el archivo, que seguirá sin repetir nada" } else if r.faltan > 0 { dicho = "$dicho. No venían en el ZIP: ${cifra(r.faltan)}" }
+    if r.roto { dicho = "$dicho. El archivo está dañado: ha entrado lo que se podía leer" }
     let vuelve = if (library.pending(true) ?? .None) is .Some(p) { p.batch < 0 && p.title.starts_with(IMPORTAR) } else { false }
     .Importado(dicho, vuelve, false)
 }
@@ -295,12 +316,11 @@ pub fn desempacar(datos: str, e: Equipaje, dentro: [str], canal: std.sync.Channe
     let m = Marcha_equipaje { titulo: IMPORTAR.clone(), total: e.pesa.to_u64() + lista.mide }
     let r = Desempacado {}
     let carpetas: Map<str, i64> = Map.new()
-    preparar_colecciones(e.colecciones, dentro, titulo, t, mut carpetas) catch { _ => fail .Disco }
     for d in ["archivos", "paginas", "portadas", "videos"] { std.sys.Fs.make_dir_all("$datos/$d") ?? () }
     // Los renglones se juntan de cien en cien; el último puede quedar partido entre dos trozos.
     let resto: Vec<u8> = []
     let parte: Vec<Bulto> = []
-    let primero = true
+    let (primero, con_colecciones, junto) = (true, false, 0u64)
     let leido = try volcar_zip(fd, lista, |b: [u8]| -> Result<(), Mal_zip> {
         let desde: u64 = 0
         for k in 0..b.len() {
@@ -308,24 +328,42 @@ pub fn desempacar(datos: str, e: Equipaje, dentro: [str], canal: std.sync.Channe
             for x in b[desde..k] { resto.push(x) }
             desde = k + 1
             if primero { primero = false } else if (try std.json.decode<Bulto>(std.text.from_utf8_slice(resto) ?? "")) is .Ok(x) { parte.push(x) } else { r.n.fuera += 1 }
+            junto += resto.len()
             resto.clear()
-            if parte.len() < POR_PARTE { continue }
+            // Más que no se entienden que los que dice traer: no es una lista.
+            if r.n.fuera > e.enlaces.to_u64() + POR_PARTE { return .Err(.Roto) }
+            if parte.is_empty() || (parte.len() < POR_PARTE && junto < MAX_RENGLON) { continue }
+            if !con_colecciones { con_colecciones = true; if (try preparar_colecciones(e.colecciones, dentro, titulo, t, mut carpetas)) is .Err(_) { return .Err(.Disco) } }
             meter_parte(datos, fd, indice, raiz, dentro, parte, titulo, t, mut carpetas, mut r, mut m, canal)
             parte.clear()
+            junto = 0
             m.sumar(0, canal)
             if r.parado || r.sin_sitio { return .Err(.Parado) }
         }
         for x in b[desde..b.len()] { resto.push(x) }
         m.sumar(b.len(), canal)
+        if parado() { r.parado = true; return .Err(.Parado) }
         if resto.len() > MAX_RENGLON { .Err(.Roto) } else { .Ok(()) }
     })
-    if !parte.is_empty() && !r.parado && !r.sin_sitio { meter_parte(datos, fd, indice, raiz, dentro, parte, titulo, t, mut carpetas, mut r, mut m, canal) }
-    // Un ZIP cortado a la mitad entra hasta donde se deja leer.
-    if leido is .Err(x) && !(x is .Parado) && r.n.nuevos + r.n.estaban == 0 { fail x }
+    if !parte.is_empty() && !r.parado && !r.sin_sitio {
+        if !con_colecciones { con_colecciones = true; preparar_colecciones(e.colecciones, dentro, titulo, t, mut carpetas) catch { _ => fail .Disco } }
+        meter_parte(datos, fd, indice, raiz, dentro, parte, titulo, t, mut carpetas, mut r, mut m, canal)
+    }
+    if r.parado || r.sin_sitio { return r }
+    // Un ZIP cortado a la mitad entra hasta donde se deja leer, y se dice cuánto ha faltado.
+    r.roto = leido is .Err(_)
+    if !resto.is_empty() { r.n.fuera += 1 }
+    if r.roto { r.n.fuera += (e.enlaces.to_u64()).saturating_sub(r.n.nuevos + r.n.estaban + r.n.fuera) }
+    if r.n.nuevos + r.n.estaban == 0 {
+        // No ha entrado ninguno: las colecciones que se hubieran hecho para ellos se van también.
+        if con_colecciones { if (library.pending(true) ?? .None) is .Some(p) { if p.batch == 0 - t { let _ = library.undo(ahora()) ?? .None } } }
+        // Si se entendían y no se han podido guardar, la culpa no es del archivo.
+        if r.roto || !con_colecciones { fail .Roto }
+    }
     r
 }
 
-/// Las colecciones, por su orden y con su aspecto. A la que ya había no se le cambia nada.
+/// Las colecciones, por su orden y con su aspecto. Se hacen con el primer enlace que se entienda: un archivo del que no se saca nada no deja nada. A la que ya había no se le cambia nada.
 priv fn preparar_colecciones(cs: [Caja_coleccion], dentro: [str], titulo: str, t: i64, mut carpetas: Map<str, i64>) needs { sql.Db } fails { sql.Error } {
     let foto = library.photo([])?
     let estaban: Set<i64> = Set.new()
@@ -343,6 +381,7 @@ priv fn en_camino(dentro: [str], suyo: [str]) -> Vec<str> { let out: Vec<str> = 
 
 /// Cien enlaces: primero sus archivos, luego ellos, y al final lo que lleva su número en el nombre.
 priv fn meter_parte(datos: str, fd: std.os.Fd, indice: Map<str, Entrada>, raiz: str, dentro: [str], bultos: [Bulto], titulo: str, t: i64, mut carpetas: Map<str, i64>, mut r: Desempacado, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    // `sin`, lo que no puede ser el nombre de un archivo: ese enlace no entra. El que solo ha perdido el suyo llega sin él, con todo lo demás.
     let sin: Set<str> = Set.new()
     for b in bultos {
         if b.archivo.is_empty() { continue }
@@ -352,10 +391,10 @@ priv fn meter_parte(datos: str, fd: std.os.Fd, indice: Map<str, Entrada>, raiz: 
         std.sys.Fs.make_dir_all(ruta_madre(a)) ?? ()
         match sacar_uno(fd, indice, "${raiz}archivos/${b.archivo}", a, mut m, canal) {
             // El nombre de su carpeta es su suma: si no coincide, no es el que era.
-            .Ok(_) => if (suma_de(a) ?? "") == b.archivo[0..64] { r.archivos += 1 } else { std.sys.Fs.remove(a) ?? (); sin.insert(b.archivo.clone()); r.faltan += 1 }
+            .Ok(_) => if (suma_de(a) ?? "") == b.archivo[0..64] { r.archivos += 1 } else { std.sys.Fs.remove(a) ?? (); r.faltan += 1 }
             .Err(.Parado) => { r.parado = true; return }
-            .Err(.Disco) => { r.sin_sitio = macos.apurado(datos); if r.sin_sitio { return }; sin.insert(b.archivo.clone()); r.faltan += 1 }
-            .Err(.Roto) => { sin.insert(b.archivo.clone()); r.faltan += 1 }
+            .Err(.Disco) => { r.sin_sitio = macos.apurado(datos); if r.sin_sitio { return }; r.faltan += 1 }
+            .Err(.Roto) => r.faltan += 1
         }
     }
     let previas = carpetas.clone()
@@ -405,8 +444,10 @@ priv fn meter_parte(datos: str, fd: std.os.Fd, indice: Map<str, Entrada>, raiz: 
 
 priv fn con_portada_propia(id: i64) -> bool needs { sql.Db } { if (library.get(id) ?? .None) is .Some(b) { !b.own_cover.is_empty() } else { true } }
 
-priv fn sacar_uno(fd: std.os.Fd, indice: Map<str, Entrada>, nombre: str, a: str, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) -> Result<(), Mal_zip> needs { sql.Db, std.sys.Fs } {
+priv fn sacar_uno(fd: std.os.Fd, indice: Map<str, Entrada>, nombre: str, a: str, mut m: Marcha_equipaje, canal: std.sync.Channel<Resultado>) -> Result<(), Mal_zip> needs { sql.Db, std.sys.Fs, macos.Sys } {
     let .Some(e) = indice.lookup(nombre) else { return .Err(.Roto) }
+    // Muchos enlaces pueden pedir el mismo: se mira cada vez si cabe.
+    if (macos.libre(ruta_madre(a)) ?? std.i64.MAX) < e.mide.to_i64() + macos.APURO { return .Err(.Disco) }
     try sacar_zip(fd, e, a, |n: u64| -> bool { m.sumar(n, canal); !parado() })
 }
 
@@ -453,11 +494,24 @@ priv fn meter_enlaces(bultos: [Bulto], sin: Set<str>, dentro: [str], titulo: str
     let n = Importados {}
     let ids: Vec<(i64, bool)> = []
     let nuevos: Vec<i64> = []
+    let tirados: Vec<(i64, i64)> = []
     for b in bultos {
+        let aqui: Option<library.Bookmark> = if b.tirado == 0 { .None } else if !b.archivo.is_empty() && !sin.contains(b.archivo) { library.file_with(b.archivo[0..64])? } else if library.id_of(b.e.url)? is .Some(i) { library.get(i)? } else { .None }
+        let estaba_tirado = aqui is .Some(x) && x.deleted_ms > 0
         if sin.contains(b.archivo) { ids.push((0, false)); n.fuera += 1; continue }
-        ids.push(meter_uno(b, dentro, t, mut carpetas, mut n, mut nuevos) catch { _ => { n.fuera += 1; (0, false) } })
+        // Cada enlace entra con todo lo suyo o no entra. Las carpetas que se hubieran hecho para él se van con él: se vuelven a buscar por su nombre.
+        let (antes, cuantos) = (n, nuevos.len())
+        ids.push(sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) { provide { sql.InTx(tx.id()) } { meter_uno(b, dentro, t, mut carpetas, mut n, mut nuevos)? } }) catch { _ => { n = Importados { fuera: antes.fuera + 1, ..antes }; nuevos = [nuevos[i] for i in 0..cuantos]; carpetas = Map.new(); (0, false) } })
+        let (id, nuevo) = ids[ids.len() - 1]
+        if id != 0 && b.tirado > 0 && (nuevo || estaba_tirado) { tirados.push((id, b.tirado)) }
     }
     let _ = library.record_many(titulo, foto, nuevos, 0 - t, t, true)?
+    if !tirados.is_empty() {
+        // Lo que venía de la papelera vuelve a ella. Va en otro apunte: al deshacer, primero sale de ella y luego se quita.
+        let antes = library.photo([x.0 for x in tirados])?
+        for (id, ms) in tirados { library.trash(id, ms)? }
+        let _ = library.record_many(titulo, antes, [], 0 - t, t, true)?
+    }
     (n, ids)
 }
 
@@ -474,18 +528,29 @@ priv fn meter_uno(b: Bulto, dentro: [str], t: i64, mut carpetas: Map<str, i64>, 
         library.unpack(id, b.clase, b.titulo_de, x.description, b.puesto)?
         for k in 0..x.also.len() { if k < b.puestos.len() { library.set_place(id, asegurar_carpeta(en_camino(dentro, x.also[k]), mut carpetas)?, b.puestos[k])? } }
         if b.capitulo > 0 { library.set_chapter(id, b.capitulo)? }
-        if b.archivo.is_empty() && !un_solo_uso(x.url) { apuntar_visita(id)? }
+        if b.archivo.is_empty() && b.tirado == 0 && !un_solo_uso(x.url) { apuntar_visita(id)? }
+        // Su archivo lo volverá a decir cuando se abra; si no ha venido, esto es lo que queda de él.
+        if !b.archivo.is_empty() && !b.cuerpo.is_empty() { library.set_details(id, x.title, x.description, "", b.cuerpo, cuando)? }
+        if !b.salud.is_empty() { library.set_health(id, b.salud)? }
+        if !b.copiado.is_empty() { library.set_archive(id, b.copiado)? }
     } else { n.estaban += 1 }
+    if !b.hojas.is_empty() && library.media_text(id)?.is_empty() { library.set_media_text(id, [library.MediaPage { page: h.n, text: h.texto.clone() } for h in b.hojas])? }
     // La que aquí ya sea de otro enlace se queda con él.
     for d in b.direcciones { library.add_address(id, d.url, d.nombre, t) catch { _ => {} } }
     for f in b.fichas { if library.enrichment_of(id, f.lengua)? is .None { library.set_enrichment(id, f.lengua, library.Enrichment { title: f.titulo.clone(), summary: f.resumen.clone(), uses: f.usos.clone() }, t)? } }
     // Lo que ya se trajo de X no vuelve a entrar al sincronizar.
     for p in b.posts {
         if version_x(p.tuit)? != p.tuit { continue }
-        let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES(${p.tuit}, $id, $t) ON CONFLICT(tuit) DO NOTHING".exec()?
-        let post = std.json.decode<x.Tuit>(p.datos) catch { _ => continue }
-        let nueva = guardar_publicacion(post)?
-        if nueva && !p.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${p.hilo}, mirado = 2 WHERE tuit = ${p.tuit}".exec()? }
+        // La que aquí ya es de otro enlace se queda con él; la que no era de ninguno pasa a ser de este.
+        let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote, carpeta, cuando) VALUES(${p.tuit}, $id, $t, ${p.carpeta}, ${p.cuando}) ON CONFLICT(tuit) DO NOTHING".exec()?
+        let _ = sql"UPDATE x_vistos SET marcador = $id WHERE tuit = ${p.tuit} AND marcador NOT IN (SELECT id FROM bookmarks)".exec()?
+        if !p.carpeta.is_empty() { let _ = sql"UPDATE x_vistos SET carpeta = ${p.carpeta} WHERE tuit = ${p.tuit} AND carpeta = ''".exec()? }
+        if p.cuando != 0 { let _ = sql"UPDATE x_vistos SET cuando = ${p.cuando} WHERE tuit = ${p.tuit} AND cuando = 0".exec()? }
+        if (try std.json.decode<x.Tuit>(p.datos)) is .Ok(post) {
+            let _ = guardar_publicacion(post)?
+            if !p.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${p.hilo}, mirado = 2 WHERE tuit = ${p.tuit} AND hilo = ''".exec()? }
+        }
+        if nuevo && p.tirada > 0 && library.tossed_at(p.tuit)? == 0 { library.toss_posts([id], [p.tuit.clone()], p.tirada)? }
     }
     if !b.dicho.is_empty() && library.transcript_of(id)?.is_empty() {
         library.begin_transcript(id, b.medio, "")?

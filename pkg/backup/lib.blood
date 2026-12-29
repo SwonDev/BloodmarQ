@@ -9,7 +9,11 @@ pub struct Copy {
     pub made_ms: i64,
     pub bytes: u64,
     pub bookmarks: i64,
+    /// Los que tiene en la papelera: con ellos no está vacía.
+    pub trashed: i64 = 0,
 }
+
+pub fn Copy.empty(c: Copy) -> bool { c.bookmarks == 0 && c.trashed == 0 }
 
 @derive(Eq, Show)
 pub enum Error {
@@ -101,6 +105,8 @@ priv fn conteo_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
         .Err(_) => -1,
     }
 }
+
+priv fn tirados_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } { (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT count(*) FROM bookmarks WHERE deleted_ms > 0".scalar<i64>()? } }).ok() ?? 0 }
 
 /// El día de `now_ms` en hora local; si el reloj no da zona, UTC.
 priv fn dia_de(now_ms: i64) -> str needs { std.sys.Clock } {
@@ -239,7 +245,7 @@ pub fn list(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } {
                 .Ok(s) => (s.modified.ns / 1_000_000, s.len),
                 .Err(_) => (0i64, 0u64),
             }
-            out.push(Copy { path: ruta, day: dia, made_ms, bytes, bookmarks: conteo_de(ruta) })
+            out.push(Copy { path: ruta, day: dia, made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta) })
         }
     }
     out.sort_by { a, b => {
@@ -315,7 +321,7 @@ priv fn las_de(carpeta: str, empieza: str) -> Vec<Copy> needs { std.sys.Fs, std.
         let made_ms = std.num.parse_i64(e.name[empieza.len()..e.name.len() - 7]) catch { _ => continue }
         let ruta = std.path.join(ruta_copias(carpeta), e.name)
         let bytes = if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len } else { 0 }
-        out.push(Copy { path: ruta, day: dia_de(made_ms), made_ms, bytes, bookmarks: conteo_de(ruta) })
+        out.push(Copy { path: ruta, day: dia_de(made_ms), made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta) })
     }
     out.sort_by { a, b => if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal } }
     out
@@ -342,25 +348,60 @@ pub fn rotate(carpeta: str, keep: u64) -> u64 needs { std.sys.Fs, std.sys.Clock 
     borradas
 }
 
-/// Verifica la copia primero: si falla no se toca nada. Luego guarda la actual
-/// como `antes-de-restaurar-<ms>.sqlite`, quita su WAL y renombra la etapa
-/// verificada sobre la biblioteca; un corte deja la antigua o la nueva, ambas buenas.
+/// Verifica la copia primero: si falla no se toca nada. Luego guarda la actual como `antes-de-restaurar-<ms>.sqlite` y pone la otra en su sitio.
 pub fn restore(carpeta: str, copy: Copy, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
-    let ruta_copia = copy.path.clone()
-    if !verify(ruta_copia) { fail .Damaged(ruta_copia) }
+    if !verify(copy.path) { fail .Damaged(copy.path.clone()) }
+    if existe(ruta_fuente(carpeta)) { keep_current(carpeta, now_ms)? }
+    let _ = stage(carpeta, copy)?
+    enter(carpeta)?
+}
+
+// Cambiar la biblioteca por otra es cruzar tres archivos, y eso no se puede hacer de una vez. La que entra se prepara aparte y, cuando está entera, recibe el
+// nombre de `ENTRA`: desde ese momento está decidido, y si la app se cierra antes de acabar lo acaba al abrirse. Hasta entonces no se ha tocado nada.
+priv const ENTRA: str = "biblioteca.entra"
+
+priv fn ruta_paso(carpeta: str) -> str { std.path.join(carpeta, ".restaurar.tmp") }
+
+/// Deja preparada la biblioteca que va a entrar y devuelve dónde está, por si hay que retocarla antes.
+pub fn stage(carpeta: str, copy: Copy) -> str needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+    limpiar_temporales(carpeta)
+    let paso = ruta_paso(carpeta)
+    let _ = copiar_coherente(copy.path, std.path.join(carpeta, ".trayendo.tmp"), paso)?
+    paso
+}
+
+/// Pone en su sitio la preparada con `stage`. Quien llama ya ha guardado la que hay.
+pub fn enter(carpeta: str) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+    let paso = ruta_paso(carpeta)
+    let entra = std.path.join(carpeta, ENTRA)
+    if !volcar(paso) || !verify(paso) { let e = a_medias(paso); quitar_copia(paso); fail e }
+    for cola in ["-wal", "-shm"] { quitar_quiet("$paso$cola") }
+    sincronizar_a(paso)?
+    try { std.sys.Fs.rename(paso, entra)? } catch { e => { quitar_copia(paso); fail io_a(e, entra) } }
+    asentar(carpeta)
+    if !finish(carpeta) { quitar_quiet(entra); fail .Denied }
+}
+
+/// Acaba de poner la que estaba entrando, si la había. Se llama antes de abrir la biblioteca. Falso si ha hecho falta y no se ha podido.
+pub fn finish(carpeta: str) -> bool needs { std.sys.Fs } {
+    let entra = std.path.join(carpeta, ENTRA)
+    if !existe(entra) { return true }
+    let fuente = ruta_fuente(carpeta)
+    // El diario de la que se va, junto a la que entra, la estropearía.
+    for cola in ["-wal", "-shm"] { quitar_quiet("$fuente$cola"); if existe("$fuente$cola") { return false } }
+    asentar(carpeta)
+    if (try std.sys.Fs.rename(entra, fuente)) is .Err(_) { return false }
+    asentar(carpeta)
+    true
+}
+
+/// Los nombres que se acaban de cambiar en una carpeta, en el disco.
+priv fn asentar(carpeta: str) needs { std.sys.Fs } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(carpeta)) ?? () }
+
+/// Guarda la biblioteca dañada tal como está, con su diario, sin moverla de su sitio.
+pub fn set_aside(carpeta: str, now_ms: i64) needs { std.sys.Fs, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
-    limpiar_temporales(copias)
-    limpiar_temporales(carpeta)
     let fuente = ruta_fuente(carpeta)
-    if existe(fuente) {
-        let antes = std.path.join(copias, "antes-de-restaurar-$now_ms.sqlite")
-        let _ = copiar_coherente(fuente, std.path.join(copias, "antes-de-restaurar-$now_ms.tmp"), antes)?
-    }
-    quitar_quiet("$fuente-wal")
-    quitar_quiet("$fuente-shm")
-    let _ = copiar_coherente(copy.path, std.path.join(carpeta, ".restaurar-$now_ms.tmp"), fuente)?
-    quitar_quiet("$fuente-wal")
-    quitar_quiet("$fuente-shm")
-    if !verify(fuente) { fail .Damaged(fuente) }
+    for cola in ["", "-wal", "-shm"] { if existe("$fuente$cola") { llevar("$fuente$cola", std.path.join(copias, "danada-$now_ms.sqlite$cola"), true)? } }
 }

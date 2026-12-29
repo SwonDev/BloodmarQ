@@ -86,7 +86,7 @@
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
 3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. Solo hace falta la primera vez.
 
-Al abrirla descarga el modelo que mejor va en tu Mac. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
+Al abrirla eliges con qué modelo empezar, con un toque: el que mejor va en tu Mac o uno de 3,4 GB, que está listo antes y gasta menos, pero falla más. Con el primero, el pequeño se descarga también y te contesta mientras llega el otro. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
 
 | Memoria de tu Mac | Con chip M3 o posterior y macOS 26.4 | Con otro chip u otro macOS |
 |---|---|---|
@@ -96,9 +96,11 @@ Al abrirla descarga el modelo que mejor va en tu Mac. Si parte de él ya está e
 | 32 GB | 45 GB | 30 GB |
 | 36 GB o más | 45 GB | 45 GB |
 
-Los grandes dejan siempre 25 GB libres en el disco: si no caben, elige uno más pequeño.
+Los grandes dejan siempre 25 GB libres en el disco: si no caben, se ofrece uno más pequeño.
 
-La tabla es el modelo principal. Si no es el de 3,4 GB, baja antes uno de 3,4 GB para que empieces, y en todos los Mac, uno de 0,3 GB para buscar. La app instalada ocupa 409 MB.
+La tabla es el modelo recomendado. En todos los Mac se descarga además uno de 0,3 GB para buscar.
+
+Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 409 MB.
 
 <b>Antes de usar el asistente.</b> Los modelos son sin censura. El asistente actúa sin preguntar: puede ejecutar órdenes y leer o cambiar tus archivos. Una caja de macOS le cierra el Llavero, 1Password, Bitwarden, <code>pass</code>, las claves SSH, de GitHub, npm, AWS, Google Cloud y Azure, el historial de la terminal, las sesiones de los navegadores más usados y las copias de seguridad de tu biblioteca, y no le deja usar Docker ni tmux. El resto del disco sí está a su alcance. Vaciar la papelera, que no tiene vuelta atrás, solo lo hace si se lo pides y con una copia guardada antes. En <b>Ajustes › Asistente</b> puedes hacer que pregunte; «Proteger mis claves» viene activado.
 

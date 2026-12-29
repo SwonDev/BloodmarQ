@@ -22,8 +22,12 @@ pub enum Orden {
     Mirar
     /// La persona empieza a escribir: que el modelo vaya leyendo sus instrucciones.
     Calentar
-    /// La persona elige modelo; vacío es que lo elija la aplicación.
-    Usar(str)
+    /// La persona elige modelo y motor; vacío es que lo elija la aplicación.
+    Usar(str, Con_motor)
+    /// Un archivo suyo como modelo.
+    UsarSuyo(str)
+    /// Quitar del disco uno que bajó la aplicación.
+    Quitar(str)
     /// Que suelte ya la memoria.
     Soltar
 }
@@ -57,8 +61,8 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Decir { texto, contexto } => {
                 let hecho = false
                 if (ajuste("motor") ?? "") != "propio" {
-                    let mensaje_ = mensaje(texto, contexto, de_hoy(lo_que_sabe(texto)))
-                    let (ms, llega) = esperar_modelo(datos, ordenes, canal)
+                    let (ms, llega, juntas) = esperar_modelo(datos, texto, ordenes, canal)
+                    let mensaje_ = mensaje(juntas, contexto, de_hoy(lo_que_sabe(juntas)))
                     if llega is .Some(x) { siguiente = .Some(x.clone()); continue }
                     if ms.is_empty() && hace_falta() { let _ = canal.try_send(.Acabado); continue }
                     for i in 0..ms.len() {
@@ -66,7 +70,7 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
                         let culpa_del_modelo = false
                         // El que haya elegido la persona; si no arranca, los demás.
                         for con in programas(datos, ms[i]) {
-                            match conversar(con, datos, texto, mensaje_, ordenes, trabajos, canal, mandos) {
+                            match conversar(con, datos, juntas, mensaje_, ordenes, trabajos, canal, mandos) {
                                 .Sigue(x) => { siguiente = x.clone(); hecho = true }
                                 .NoArranca => continue
                                 .Falla { motivo, pedido } => {
@@ -94,12 +98,38 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Parar => { let _ = canal.try_send(.Acabado) }
             .Cambiar(sesion, charla) => { ajustar("sesion", sesion) ?? (); ajustar("charla_sesion", "$charla") ?? (); borrar_sesiones(datos) }
             .Olvidar => borrar_sesiones(datos)
-            .Usar(id) => { ajustar("modelo", id) ?? (); let _ = mirar_modelos(datos, canal) }
+            .Usar(_, _) | .UsarSuyo(_) => poner_elegido(o, datos, canal)
+            .Quitar(id) => {
+                quitar_elegido(id, datos, canal)
+            }
             .Mirar => { let _ = mirar_modelos(datos, canal) }
             .Soltar => soltar_modelo()
             .Calentar => if ahora() - caliente > 60_000 && calentar_uno(mirar_modelos(datos, canal), datos, avisos) { caliente = ahora(); ajustar("hablado", "$caliente") ?? () }
         }
     }
+}
+
+/// Quita del disco uno que bajó la app. El que se está usando no se quita, ni aquel al que habría que volver: se elige otro antes.
+priv fn quitar_elegido(id: str, datos: str, canal: std.sync.Channel<Resultado>) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let dir = carpeta_modelos(datos)
+    if hace_de_reserva(dir, id) { let _ = canal.try_send(.Nota("Espera a que arranque el que has elegido")) }
+    else if receta(id) is .Some(r) && id != (ajuste("motor_meta") ?? "") && id != (ajuste("motor_sano") ?? "") { quitar_modelo(dir, r) }
+    let _ = mirar_modelos(datos, canal)
+}
+
+/// Pone el modelo que ha elegido la persona. Lo que hubiera preguntado sigue en pie: lo contesta el nuevo.
+priv fn poner_elegido(o: Orden, datos: str, canal: std.sync.Channel<Resultado>) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    match o {
+        // El motor que tenía puesto puede no ir con este: entonces elige la app.
+        .Usar(id, con) => cambiar_modelo(id, if receta(id) is .Some(r) && !puede_con(con, este_equipo(carpeta_modelos(datos)), r) { .Auto } else { con })
+        .UsarSuyo(ruta) => {
+            let dir = carpeta_modelos(datos)
+            let (id, no) = poner_suyo(dir, ruta, sitios_de_modelos(datos), este_equipo(dir))
+            if no.is_empty() { cambiar_modelo(id, .Auto) } else { let _ = canal.try_send(.Nota(no)); return }
+        }
+        _ => return
+    }
+    let _ = mirar_modelos(datos, canal)
 }
 
 /// Dice si ha podido. El motor de la app, mientras se despierta, aún no tiene a quién leérselas: se vuelve a pedir en cuanto está.
@@ -180,6 +210,8 @@ struct Charla {
     /// Si el modelo ya ha visto texto que escribieron otros.
     ha_leido: bool = false
     ocupado: bool = false
+    /// El modelo que ha elegido la persona mientras se le contestaba.
+    luego: Option<Orden> = .None
     pendiente: Option<agent.ToolCall> = .None
     /// El modelo puede pedir varias cosas a la vez: las que esperan a que la persona decida sobre la primera.
     espera: Vec<agent.ToolCall> = []
@@ -310,25 +342,37 @@ pub fn quiere_omp() -> bool needs { sql.Db } { (ajuste("motor") ?? "") == "omp" 
 
 /// Los modelos listos para usar. Con motor propio puede que aún se esté descargando o despertando: se espera, y lo que diga la persona
 /// mientras tanto se atiende.
-priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.sync.Channel<Resultado>) -> (Vec<Modelo>, Option<Orden>) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
-    let dicho = false
+/// Lo mismo, preguntado otra vez porque tarda, no se contesta dos veces.
+pub fn sumar_pregunta(mut juntas: Vec<str>, otra: str) { let o = std.text.lower(otra.trim()); if !o.is_empty() && !juntas.any({ x => std.text.lower(x.trim()) == o }) { juntas.push(otra.trim().clone()) } }
+
+priv fn esperar_modelo(datos: str, texto: str, ordenes: std.sync.Channel<Orden>, canal: std.sync.Channel<Resultado>) -> (Vec<Modelo>, Option<Orden>, str) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    // Lo que se pregunte mientras tanto se contesta de una vez, y lo repetido, una sola.
+    let juntas: Vec<str> = [texto.clone()]
     let ms = mirar_modelos(datos, canal)
     let mirado = ahora()
+    let otro_desde: i64 = 0
     while hace_falta() {
         pedir_modelo()
         let sano = ajuste("motor_sano") ?? ""
         // Puede haber despertado después de mirar la última vez: sin volver a mirar, parecería que no hay ninguno y lo pedido se perdería.
         if !sano.is_empty() && !ms.any({ m => m.id == sano }) { ms = mirar_modelos(datos, canal) }
-        if !sano.is_empty() { return ([m.clone() for m in ms if m.id == sano || m.base != "http://127.0.0.1:$PUERTO_PROPIO"], .None) }
+        if sano.is_empty() { otro_desde = 0 } else {
+            let suyos: Vec<Modelo> = [m.clone() for m in ms if m.id == sano || m.base != "http://127.0.0.1:$PUERTO_PROPIO"]
+            // El que contesta no es el que ha elegido. O está a punto de cambiar, y se le espera, o el elegido no puede ahora, y contesta el que hay.
+            if suyos.is_empty() {
+                if otro_desde == 0 { otro_desde = ahora() }
+                if ahora() - otro_desde > 20_000 { suyos = [m.clone() for m in detectar_modelos(datos) if m.id == sano] }
+            }
+            if !suyos.is_empty() { return (suyos, .None, std.text.join(juntas, "\n\n")) }
+        }
         // En pausa no va a llegar solo: prometer una respuesta sería mentir.
-        if ms.is_empty() && en_pausa() { let _ = canal.try_send(.Fallo("El asistente está en pausa. Pulsa «Seguir» para que acabe de descargarse y te contesto")); return ([], .None) }
-        if ms.is_empty() && !dicho { dicho = true; let _ = canal.try_send(.Hecho("Me estoy preparando. Te contesto en cuanto acabe la descarga")) }
-        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None) }, .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return ([], .None) }, .Mirar | .Calentar => {}, .Olvidar => borrar_sesiones(datos), _ => return ([], .Some(o.clone())) } }
+        if ms.is_empty() && en_pausa() { let _ = canal.try_send(.Fallo("El asistente está en pausa. Pulsa «Seguir» para que acabe de descargarse y te contesto")); return ([], .None, std.text.join(juntas, "\n\n")) }
+        while ordenes.try_recv() is .Ok(o) { match o { .Parar => { let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Mirar | .Calentar => {}, .Olvidar => borrar_sesiones(datos), .Usar(_, _) | .UsarSuyo(_) => { poner_elegido(o, datos, canal); ms = mirar_modelos(datos, canal) }, .Quitar(id) => quitar_elegido(id, datos, canal), .Decir { texto: otra, .. } => sumar_pregunta(mut juntas, otra), _ => return ([], .Some(o.clone()), std.text.join(juntas, "\n\n")) } }
         std.sys.Clock.sleep(std.time.millis(150))
         // Mirar qué modelos hay cuesta más que saber si el nuestro ya contesta.
         if ahora() - mirado > 3_000 || !(ajuste("motor_sano") ?? "").is_empty() { mirado = ahora(); ms = mirar_modelos(datos, canal) }
     }
-    (ms, .None)
+    (ms, .None, std.text.join(juntas, "\n\n"))
 }
 
 priv fn conversar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
@@ -352,6 +396,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
     let ultima = desde
     let latido: i64 = 0
     while true {
+        if !c.ocupado && c.fallo.is_empty() { if std.mem.take(mut c.luego) is .Some(o) { return .Sigue(.Some(o.clone())) } }
         // Mientras habla se espera a lo que diga él; callado, a lo que diga la persona, que es lo único que puede pasar.
         let llega: Option<Orden> = if c.ocupado { .None } else { match ordenes.recv_timeout(2_000_000_000) { .Ok(o) => .Some(o.clone()), .Err(_) => .None } }
         let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, if c.ocupado { 25_000_000 } else { 1_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
@@ -415,7 +460,10 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                 .Mirar => { let _ = mirar_modelos(datos, canal) }
                 .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return .Sigue(.None) }
                 .Olvidar => borrar_sesiones(datos)
-                .Cambiar(_, _) | .Usar(_) => return .Sigue(.Some(o.clone()))
+                .Quitar(id) => quitar_elegido(id, datos, canal)
+                // Lo que está contestando lo acaba el de ahora; después entra el nuevo.
+                .Usar(_, _) | .UsarSuyo(_) => if c.ocupado { c.luego = .Some(o.clone()) } else { return .Sigue(.Some(o.clone())) }
+                .Cambiar(_, _) => return .Sigue(.Some(o.clone()))
             }
         }
         if !c.ocupado && ahora() - ultima > DESCANSO { return .Sigue(.None) }

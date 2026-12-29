@@ -1,0 +1,233 @@
+/// Lo que elige la persona: con qué modelo empezar, y después cuál usar y con qué motor. La app recomienda uno; lo elegido manda hasta que se vuelva a
+/// «Automático», y se prueba antes de dar por perdido el anterior.
+namespace bloodmarq
+
+/// Con qué motor quiere la persona que vaya el modelo.
+@derive(Copy, Eq, Show)
+pub enum Con_motor { Auto, Splash, Llama }
+
+pub fn Con_motor.de(x: str) -> Con_motor { match x { "splash" => .Splash, "llama" => .Llama, _ => .Auto } }
+pub fn Con_motor.clave(m: Con_motor) -> str { match m { .Auto => "", .Splash => "splash", .Llama => "llama" } }
+
+/// La receta del archivo que ha elegido la persona: lo que sea, mientras llama.cpp lo entienda.
+pub const TUYO: str = "archivo-tuyo"
+
+pub fn receta_tuya() -> Receta { Receta { id: TUYO, nombre: "Tu archivo", archivos: "mac@x:pesos.gguf=$DEL_MAC|mac@x:ojos.gguf=$DEL_MAC", gb: 100.0, desde: 0 } }
+
+// Al empezar
+
+/// Si falta que la persona diga con cuál empezar: solo quien no tiene ninguno, ni a medias, ni ha dicho nada todavía.
+pub fn por_elegir(dir: str) -> bool needs { sql.Db, std.sys.Fs } {
+    (ajuste("eleccion") ?? "").is_empty() && (ajuste("modelo") ?? "").is_empty() && !tiene_suyo(dir)
+}
+
+/// Si ya hay con qué: un Qwen4, lo haya puesto quien lo haya puesto, o uno que bajó la app. Que otro programa tuviera el pequeño no dice que se quiera bajar el grande.
+pub fn tiene_suyo(dir: str) -> bool needs { std.sys.Fs } { todas().any({ r => a_medio_bajar(dir, r) || (receta_lista(dir, r) && (r.id.starts_with("qwen4") || r.es_del_mac() || ocupa_de_la_app(dir, r) > 0)) }) }
+
+pub fn dar_por_elegido() needs { sql.Db } { if (ajuste("eleccion") ?? "").is_empty() { ajustar("eleccion", "si") ?? () } }
+
+/// Lo que se ofrece. `gb` es lo que se bajaría con el grande, con el pequeño dentro porque llega antes; `luego`, lo que es el pequeño. Sin grande que valga, `luego` es 0
+/// y `gb`, lo del único que hay.
+pub fn ofrecer_modelos(meta: Receta, falta: u64, chica: Receta, falta_chica: u64, porque: Porque = .Mejor) -> Bajada {
+    let c = falta_chica.to_f64() / 1.0e9
+    if meta.id == chica.id { Bajada { de: chica.id.clone(), nombre: chica.nombre.clone(), gb: c, como: .Elige, porque } }
+    else { Bajada { de: meta.id.clone(), nombre: meta.nombre.clone(), gb: falta.to_f64() / 1.0e9 + c, luego: std.f64.max(c, 0.001), como: .Elige } }
+}
+
+// El motor
+
+/// Qué motores pueden con un modelo en este Mac y, si alguno no, por qué.
+pub fn motores_para(e: Equipo, r: Receta) -> (bool, bool, str) {
+    let libre = Equipo { manda: .Auto, ..e }
+    let splash = r.splash && libre.con_splash()
+    let llama = va_en(Equipo { manda: .Llama, ..e }, r) is .Some(_)
+    (splash, llama, if !r.splash { "Splash no puede con este modelo" } else if !e.m3 { "Splash pide un chip M3 o posterior" } else if !splash { "Splash pide macOS 26.4 o posterior" } else if !llama { "Con llama.cpp este modelo no cabe en la memoria de este Mac" } else { "" })
+}
+
+pub fn puede_con(m: Con_motor, e: Equipo, r: Receta) -> bool { let (splash, llama, _) = motores_para(e, r); m == .Auto || (m == .Splash && splash) || (m == .Llama && llama) }
+
+/// Por qué una receta no va en este Mac; vacío si va.
+pub fn por_que_no(e: Equipo, r: Receta) -> str {
+    if e.gb < r.desde { "Pide ${r.desde} GB de memoria" } else if va_en(Equipo { manda: .Auto, ..e }, r) is .None { if e.m3 && r.splash { "Pide macOS 26.4 o posterior" } else { "No cabe en la memoria de este Mac" } } else { "" }
+}
+
+/// Cómo se distingue una receta nuestra de las demás, en llano: respecto a la que le toca a este Mac. Vacío si no es de las nuestras.
+pub fn apodo_de(id: str, toca: Option<Toca>) -> str {
+    let suya: u64 = RECETAS.len()
+    let esta: u64 = RECETAS.len()
+    let ideal = if toca is .Some(x) { plan(Equipo { libre: 1 << 60, manda: .Auto, ..x.equipo }, [0 for _ in 0..RECETAS.len()]).receta.id } else { "" }
+    for i in 0..RECETAS.len() { if RECETAS[i].id == ideal { suya = i }; if RECETAS[i].id == id { esta = i } }
+    if esta == RECETAS.len() { return "" }
+    if esta == suya { return "El recomendado para este Mac" }
+    if esta + 1 == RECETAS.len() { return "El pequeño" }
+    // Los tres Qwen4 son el mismo modelo, más o menos comprimido.
+    if !RECETAS[esta].id.starts_with("qwen4") { return "Otro grande, distinto" }
+    if esta == 0 { "El de más calidad" } else if esta == 2 { "El más ligero de los grandes" } else if suya == 0 { "Más ligero" } else { "De calidad intermedia" }
+}
+
+// Un archivo suyo
+
+/// Lo que se saca de un GGUF que ha elegido la persona.
+@derive(Eq, Show)
+pub enum Suyo { Modelo { familia: str, tensores: u64 }, Vista, Trozo, NoVale }
+
+/// Un archivo de fuera no es de fiar: se mira solo su principio, y lo que no cuadra no vale.
+pub fn mirar_suyo(ruta: str) -> Suyo needs { std.sys.Fs } {
+    let (familia, tensores) = cabecera_del_gguf(ruta) ?? return .NoVale
+    if familia == "clip" { return .Vista }
+    // Un trozo que no es el primero no dice de qué familia es.
+    if familia.is_empty() { return if trozo_de(ruta).0 > 1 { .Trozo } else { .NoVale } }
+    if tensores == 0 || tensores > 100_000 { return .NoVale }
+    for b in std.bytes.of_str(familia) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return .NoVale } }
+    .Modelo { familia, tensores }
+}
+
+/// «x-00002-of-00003.gguf» es el 2 de 3; lo que no va por partes, 1 de 1.
+pub fn trozo_de(ruta: str) -> (u64, u64) {
+    // Solo cuenta lo del final: «-of-» puede estar en cualquier carpeta. Con las cifras comprobadas, ningún corte cae dentro de una letra.
+    let (b, n) = (std.bytes.of_str(ruta), ruta.len())
+    if n < 21 || !ruta.ends_with(".gguf") { return (1, 1) }
+    let i = n - 14
+    if b[i - 6] != '-' || b[i] != '-' || b[i + 1] != 'o' || b[i + 2] != 'f' || b[i + 3] != '-' { return (1, 1) }
+    for k in 0..5u64 { if b[i - 5 + k] < '0' || b[i - 5 + k] > '9' || b[i + 4 + k] < '0' || b[i + 4 + k] > '9' { return (1, 1) } }
+    (std.num.parse_u64(ruta[i - 5..i]) ?? 1, std.num.parse_u64(ruta[i + 4..i + 9]) ?? 1)
+}
+
+/// Pone el archivo de la persona como modelo y dice con qué receta va; si no se puede, por qué. Se lee donde está: ni se copia, ni se mueve, ni se borra.
+pub fn poner_suyo(dir: str, ruta: str, sitios: [str], e: Equipo) -> (str, str) needs { sql.Db, std.sys.Fs } {
+    let de = std.sys.Fs.resolve(ruta) ?? return ("", "No se ha podido leer ese archivo")
+    let x = std.sys.Fs.stat(de) ?? return ("", "No se ha podido leer ese archivo")
+    // Si el que había era otro archivo suyo, se recuerda cuál por si este no puede arrancar.
+    let eran: Vec<(str, str)> = [(id.clone(), lleva_a(dir, id)) for id in [TUYO, EN_UNO, EN_DOS]]
+    match mirar_suyo(de) {
+        .NoVale => return ("", "Ese archivo no es un modelo GGUF, o está dañado")
+        .Vista => return ("", "Ese archivo es solo la vista de un modelo. Elige el del modelo")
+        .Trozo => return ("", "Ese archivo es solo un trozo. Elige el primero, el que acaba en 00001")
+        .Modelo { familia, tensores } => {
+            let suya = std.path.parent(de) ?? "/"
+            let vecinos = parecidas([suya], [], 50_000_000, 1)
+            // Un Qwen4 35B A3B entero va con Splash, como el nuestro.
+            if familia == "qwen4exp" && (tensores == 912 || tensores == 911) {
+                let hay = [h.clone() for h in vecinos if h.ruta != de]
+                for h in parecidas(sitios, [], 800_000_000) { hay.push(h.clone()) }
+                // De los que hay alrededor solo interesan la tabla y los ojos.
+                hay = [h.clone() for h in hay if if cabecera_del_gguf(h.ruta) is .Some((f, _)) { f != "qwen4exp" } else { false }]
+                hay.push(Hallada { ruta: de.clone(), bytes: x.len })
+                if qwen4_entero(hay, std.u64.MAX, "") is .Some((pesos, ojos)) { if unir_qwen4(dir, pesos, ojos) is .Some(r) { apuntar_suyo(dir, r.id, eran); return (r.id.clone(), "") } }
+            }
+            if pesa_entero(de) + DE_TRABAJO > e.grafica { return ("", "Ese modelo no cabe en la memoria de este Mac") }
+            let r = receta_tuya()
+            desunir("$dir/$TUYO/ojos.gguf")
+            unir("$dir/$TUYO/pesos.gguf", Hallada { ruta: de.clone(), bytes: x.len }, DEL_MAC)
+            if los_ojos_de(de, vecinos) is .Some(h) { unir("$dir/$TUYO/ojos.gguf", h, DEL_MAC) }
+            ajustar("modelo_tuyo", nombre_de_suyo(de)) ?? ()
+            if receta_lista(dir, r) { apuntar_suyo(dir, r.id, eran); (r.id.clone(), "") } else { ("", "No se ha podido leer ese archivo") }
+        }
+    }
+}
+
+/// Los ojos que van con un modelo suyo. En una carpeta con varios modelos solo valen los que se llaman como él: los de otro no le sirven.
+fn los_ojos_de(de: str, vecinos: [Hallada]) -> Option<Hallada> needs { std.sys.Fs } {
+    let ojos: Vec<Hallada> = []
+    let solo = true
+    for h in vecinos { if h.ruta == de { continue }; match mirar_suyo(h.ruta) { .Vista => ojos.push(h.clone()), .Modelo { .. } => if trozo_de(h.ruta).0 == 1 { solo = false }, _ => {} } }
+    let suyo = std.text.lower(nombre_de_suyo(de)).replace("-", " ").replace("_", " ").clone()
+    let pide: Vec<str> = [p.clone() for p in suyo.split(" ") if !p.is_empty()]
+    for h in ojos {
+        let n = std.text.lower(h.ruta.split("/")[h.ruta.split("/").len() - 1]).replace("-", " ").replace("_", " ").clone()
+        if pide.len() > 0 && n.contains(pide[0]) && (pide.len() < 2 || n.contains(pide[1])) { return .Some(h.clone()) }
+    }
+    if solo && ojos.len() == 1 { .Some(ojos[0].clone()) } else { .None }
+}
+
+/// A qué archivo del Mac lleva una receta de las que no baja la app.
+fn lleva_a(dir: str, id: str) -> str needs { std.sys.Fs } { if receta(id) is .Some(r) { std.sys.Fs.read_link("$dir/$id/${r.partes()[0].nombre}") ?? "" } else { "" } }
+
+priv fn apuntar_suyo(dir: str, id: str, eran: [(str, str)]) needs { sql.Db, std.sys.Fs } {
+    let va = lleva_a(dir, id)
+    for x in eran { if x.0 == id && !x.1.is_empty() && x.1 != va && (ajuste("tuyo_era") ?? "").is_empty() { ajustar("tuyo_era", x.1) ?? () } }
+    ajustar("tuyo_de", va) ?? ()
+}
+
+/// Lo que pesa un modelo con todas sus partes.
+pub fn pesa_entero(ruta: str) -> u64 needs { std.sys.Fs } {
+    let (_, de) = trozo_de(ruta)
+    let n: u64 = 0
+    if de < 2 || de > 999 { return if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len } else { 0 } }
+    for i in 1..de + 1 { let k = "${100_000 + i}"[1..6]; if (try std.sys.Fs.stat("${ruta[0..ruta.len() - 19]}$k${ruta[ruta.len() - 14..ruta.len()]}")) is .Ok(x) { n += x.len } }
+    n
+}
+
+/// «Mistral-7B-Q4_K_M.gguf» es «Mistral 7B Q4_K_M».
+pub fn nombre_de_suyo(ruta: str) -> str {
+    let n = (std.text.from_utf8_slice(std.bytes.of_str(ruta)) ?? "").clone()
+    while (try n.find("/")) is .Ok(i) { n = n[i + 1..n.len()].clone() }
+    if n.ends_with(".gguf") { n = n[0..n.len() - 5].clone() }
+    if (try n.find("-00001-of-")) is .Ok(i) { n = n[0..i].clone() }
+    recortar(nombre_corto(n), 60)
+}
+
+// Cambiar y, si no va, volver
+
+/// Apunta el cambio y despierta el motor para probarlo. Lo que había antes se guarda hasta que el nuevo haya contestado; si se cambia dos veces seguidas, sigue
+/// valiendo lo último que se sabe que iba.
+pub fn cambiar_modelo(modelo: str, motor: Con_motor) needs { sql.Db, std.sys.Clock } {
+    let (era, con) = (ajuste("modelo") ?? "", ajuste("motor_modelo") ?? "")
+    if era == modelo && con == motor.clave() && (ajuste("tuyo_era") ?? "").is_empty() { return }
+    if (ajuste("en_prueba") ?? "").is_empty() { ajustar("en_prueba", "$era|$con|${ajuste("eleccion") ?? ""}") ?? () }
+    ajustar("modelo", modelo) ?? ()
+    ajustar("motor_modelo", motor.clave()) ?? ()
+    dar_por_elegido()
+    // Lo que el anterior no supo o no quiso resumir se vuelve a intentar con este.
+    library.retry_enrichment() ?? ()
+    ajustar("fondo_prueba", "${ahora() + 600_000}") ?? ()
+}
+
+pub fn en_prueba() -> bool needs { sql.Db } { !(ajuste("en_prueba") ?? "").is_empty() }
+
+/// Ha contestado: se queda.
+pub fn dar_por_bueno() needs { sql.Db } { for k in ["en_prueba", "tuyo_era"] { ajustar(k, "") ?? () }; ajustar("fondo_prueba", "") ?? () }
+
+/// No ha podido: vuelve el de antes.
+pub fn volver_al_de_antes(dir: str, sitios: [str], e: Equipo) needs { sql.Db, std.sys.Fs } {
+    let eran = ajuste("en_prueba") ?? ""
+    let partes = eran.split("|")
+    if partes.len() < 2 { return }
+    let (malo, con) = (ajuste("modelo") ?? "", ajuste("motor_modelo") ?? "")
+    let suyo = ajuste("tuyo_era") ?? ""
+    if !suyo.is_empty() { let _ = poner_suyo(dir, suyo, sitios, e) } else if malo == TUYO { quitar_modelo(dir, receta_tuya()) }
+    // Buscar el de antes lleva un momento: si entretanto ha elegido otro, manda ese.
+    if (ajuste("en_prueba") ?? "") != eran || (ajuste("modelo") ?? "") != malo || (ajuste("motor_modelo") ?? "") != con { return }
+    ajustar("modelo", partes[0]) ?? ()
+    ajustar("motor_modelo", partes[1]) ?? ()
+    // Quien no tenía ninguno vuelve a la pregunta del principio, y no se le baja nada sin que lo diga.
+    ajustar("eleccion", if partes.len() > 2 { partes[2].clone() } else { "si" }) ?? ()
+    dar_por_bueno()
+}
+
+/// Si es al que habría que volver mientras se prueba otro: ese no se quita.
+pub fn hace_de_reserva(dir: str, id: str) -> bool needs { sql.Db, std.sys.Fs } {
+    if !en_prueba() { return false }
+    let de_antes = (ajuste("en_prueba") ?? "").split("|")[0].clone()
+    (de_antes.is_empty() || de_antes == id) && (receta(ajuste("modelo") ?? "") is .Some(r) && receta_lista(dir, r))
+}
+
+/// Lo que ocupa en el disco lo que ha bajado la app de una receta. Lo que pone otro no cuenta.
+pub fn ocupa_de_la_app(dir: str, r: Receta) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for p in r.partes() { for f in ["$dir/${r.id}/${p.nombre}", "$dir/${r.id}/${p.nombre}.parte"] { if (try std.sys.Fs.stat(f)) is .Ok(x) { if x.kind == .File { n += x.len } } } }
+    n
+}
+
+/// Quita del disco lo que bajó la app de una receta. De lo ajeno quita solo el enlace.
+pub fn quitar_modelo(dir: str, r: Receta) needs { std.sys.Fs } {
+    for p in r.partes() { let ruta = "$dir/${r.id}/${p.nombre}"; desunir(ruta); for f in [ruta.clone(), "$ruta.sha256", "$ruta.parte"] { std.sys.Fs.remove(f) ?? () } }
+    std.sys.Fs.remove("$dir/${r.id}/dflash2") ?? ()
+    std.sys.Fs.remove("$dir/${r.id}") ?? ()
+}
+
+/// Si lo que ha contestado un modelo en lugar de un resumen es que no quiere hacerlo.
+pub fn se_niega(texto: str) -> bool {
+    let t = std.text.lower(texto.trim())
+    ["no puedo ayudar", "lo siento, pero no", "lo siento, no puedo", "no puedo resumir", "no puedo proporcionar", "no puedo generar", "no me es posible", "i can't help", "i can’t help", "i cannot", "i can't assist", "i can’t assist", "i'm sorry, but", "i’m sorry, but", "i'm unable", "i’m unable", "我无法", "抱歉，我", "对不起，我", "很抱歉"].any({ x => t.starts_with(x) })
+}

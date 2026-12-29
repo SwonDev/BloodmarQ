@@ -86,7 +86,7 @@
 2. Open it. macOS will block it, because Apple hasn’t notarized it yet. Close the warning.
 3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. You only do this once.
 
-On first launch it downloads the model that suits your Mac best. If part of it is already on your Mac, even if LM Studio or Ollama put it there, it only downloads the rest. And if you already have Splash running Qwen4, it uses that.
+On first launch you pick a model to start with, in one click: the one that suits your Mac best, or a 3.4 GB one that’s ready sooner and uses less, but makes more mistakes. If you pick the first, the small one downloads too and answers you while the other arrives. If part of it is already on your Mac, even if LM Studio or Ollama put it there, it only downloads the rest. And if you already have Splash running Qwen4, it uses that.
 
 | Your Mac’s memory | With an M3 chip or later and macOS 26.4 | With another chip or macOS |
 |---|---|---|
@@ -96,9 +96,11 @@ On first launch it downloads the model that suits your Mac best. If part of it i
 | 32 GB | 45 GB | 30 GB |
 | 36 GB or more | 45 GB | 45 GB |
 
-The large ones always leave 25 GB free on your disk: if they don’t fit, it picks a smaller one.
+The large ones always leave 25 GB free on your disk: if they don’t fit, you’re offered a smaller one.
 
-That’s the main model. Unless it’s the 3.4 GB one, that one comes first so you can get started, and every Mac gets a 0.3 GB one for search. The app itself takes 409 MB.
+That’s the recommended model. Every Mac also gets a 0.3 GB one for search.
+
+Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 409 MB.
 
 <b>Before you use the assistant.</b> The models are uncensored. The assistant acts without asking: it can run commands and read or change your files. A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and your library’s backups, and keeps it off Docker and tmux. The rest of the disk is within its reach. Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first. In <b>Settings › Assistant</b> you can make it ask first; “Protect my secrets” is on by default.
 

@@ -1,0 +1,515 @@
+/// Dos y tres Mac que cambian lo suyo por separado y luego se juntan. Cada uno es una biblioteca en su archivo, con su propio reloj.
+namespace library
+
+/// Un Mac de prueba: su archivo, su nombre para los demás y la hora que cree que es.
+priv struct Banco { ruta: str, autor: str, hora: i64 }
+
+priv const HOY: i64 = 1_798_500_000_000
+
+priv struct Saludo { epoca: str, sabe: i64 }
+
+/// La ruta de su biblioteca, con el reloj ya puesto en su hora. Cada vez que se mira ha pasado un milisegundo, y hasta lo siguiente que haga, dos minutos.
+priv fn en(mut m: Banco) -> str needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(m.hora))
+    std.sys.Clock.Test.set_step(std.time.millis(1))
+    m.hora += 120_000
+    m.ruta.clone()
+}
+
+priv fn son() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn nuevo_mac(dir: str, letra: str, hora: i64) -> Banco needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let autor = ""
+    for _ in 0..16u64 { autor.push(letra) }
+    let m = Banco { ruta: "$dir/$letra.sqlite", autor, hora }
+    provide { sql.sqlite.Open(en(mut m), .{}) } { migrate()? }
+    m
+}
+
+priv fn saludo(mut m: Banco, otro: str) -> Saludo needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let yo = m.autor.clone()
+    provide { sql.sqlite.Open(en(mut m), .{}) } {
+        sync_start(yo)?
+        if !sync_macs()?.any({ x => x.mac == otro }) { sync_add_mac(otro, otro, "")? }
+        let me = sync_me()?
+        let sabe: i64 = 0
+        for x in sync_macs()? { if x.mac == otro { sabe = x.recibido } }
+        Saludo { epoca: me.autor.clone(), sabe }
+    }
+}
+
+/// Lleva a `b` todo lo de `a`. Devuelve cuántas cosas han cambiado. Con `repite`, cada trozo se entrega dos veces.
+priv fn llevar(mut a: Banco, mut b: Banco, repite: bool, trozo: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let cambios: u64 = 0
+    let (de, para) = (a.autor.clone(), b.autor.clone())
+    provide { sql.sqlite.Open(en(mut a), .{}) } { let bien = try { while sync_seal(200)? {} }
+        assert bien is .Ok(_) }
+    let pedido: Vec<str> = []
+    while true {
+        let desde: i64 = 0
+        provide { sql.sqlite.Open(en(mut b), .{}) } { for x in sync_macs()? { if x.mac == de { desde = x.recibido } } }
+        let p = provide { sql.sqlite.Open(en(mut a), .{}) } { let x = try sync_page(para, desde, trozo)
+            assert x is .Ok(_)
+            x? }
+        let contestado: Vec<str> = if p.more { [] } else { pedido.clone() }
+        let r = provide { sql.sqlite.Open(en(mut b), .{}) } { let x = try sync_merge(de, desde, p.cells, p.until, !p.more, contestado)
+            assert x is .Ok(_)
+            x? }
+        assert r.ok
+        cambios += r.changed
+        if repite {
+            // El mismo trozo otra vez no pasa, y a la fuerza deja todo como estaba.
+            let antes = retrato(mut b)?
+            let otra = provide { sql.sqlite.Open(en(mut b), .{}) } { let _ = sql"UPDATE sinc_macs SET recibido = $desde WHERE mac = $de".exec()?; sync_merge(de, desde, p.cells, p.until, !p.more, contestado)? }
+            assert otra.ok && retrato(mut b)? == antes
+        }
+        if p.more { continue }
+        pedido = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_wanted()? }
+        if pedido.is_empty() { break }
+        cambios += 1
+        provide { sql.sqlite.Open(en(mut a), .{}) } { sync_repeat(pedido)? }
+    }
+    cambios
+}
+
+/// Lo que pasa cuando dos coinciden en la red: hasta que ninguno tiene nada que contar.
+priv fn coincidir(mut a: Banco, mut b: Banco, repite: bool = false, trozo: u64 = 100_000) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    saludarse(mut a, mut b)?
+    for vuelta in 0..12u64 {
+        let n = llevar(mut a, mut b, repite, trozo)? + llevar(mut b, mut a, repite, trozo)?
+        if n == 0 { return }
+        assert vuelta < 11
+    }
+}
+
+priv fn saludarse(mut a: Banco, mut b: Banco) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let (na, nb) = (a.autor.clone(), b.autor.clone())
+    let _ = saludo(mut a, nb)?
+    // Quien descubre que su biblioteca es de antes cambia de época, y se presenta otra vez.
+    for _ in 0..2u64 {
+        let sb = saludo(mut b, na)?
+        let otro_a = "a00${a.hora}"
+        provide { sql.sqlite.Open(en(mut a), .{}) } { let _ = sync_meet(nb, sb.epoca, sb.sabe, otro_a)? }
+        let sa = saludo(mut a, nb)?
+        let otro_b = "b00${b.hora}"
+        provide { sql.sqlite.Open(en(mut b), .{}) } { let _ = sync_meet(na, sa.epoca, sa.sabe, otro_b)? }
+    }
+}
+
+priv fn sabido(mut m: Banco, otro: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    provide { sql.sqlite.Open(en(mut m), .{}) } { for x in sync_macs()? { if x.mac == otro { return x.recibido } } }
+    0
+}
+priv fn siguiente(mut m: Banco, para: str, desde: i64, trozo: u64) -> Page needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    provide { sql.sqlite.Open(en(mut m), .{}) } { while sync_seal(200)? {}; sync_page(para, desde, trozo)? }
+}
+priv fn una_tanda(mut m: Banco, de: str, desde: i64, p: Page, mut va: u64, tanda: u64, contestado: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let j = std.num.min<u64>(va + tanda, p.cells.len())
+    let fin = j == p.cells.len()
+    let dichos: Vec<str> = if fin && !p.more { [x.clone() for x in contestado] } else { [] }
+    let r = provide { sql.sqlite.Open(en(mut m), .{}) } { sync_merge(de, desde, p.cells[va..j], if fin { p.until } else { desde }, fin && !p.more, dichos)? }
+    assert r.ok
+    va = if fin { p.cells.len() + 1 } else { j }
+}
+
+/// Como de verdad por la red: los dos hablan a la vez, lo que llega se escribió antes de saber lo del otro, y se junta en tandas que parten las cosas.
+priv fn hablar_a_la_vez(mut a: Banco, mut b: Banco, trozo: u64, tanda: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let (na, nb) = (a.autor.clone(), b.autor.clone())
+    saludarse(mut a, mut b)?
+    let (de_a, de_b): (Vec<str>, Vec<str>) = ([], [])
+    for vuelta in 0..4000u64 {
+        let (sb, sa) = (sabido(mut b, na)?, sabido(mut a, nb)?)
+        let pa = siguiente(mut a, nb, sb, trozo)?
+        let pb = siguiente(mut b, na, sa, trozo)?
+        let (ia, ib): (u64, u64) = (0, 0)
+        while ia <= pa.cells.len() || ib <= pb.cells.len() {
+            if ia <= pa.cells.len() { una_tanda(mut b, na, sb, pa, mut ia, tanda, de_a)? }
+            if ib <= pb.cells.len() { una_tanda(mut a, nb, sa, pb, mut ib, tanda, de_b)? }
+        }
+        if pa.more || pb.more { continue }
+        de_a = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_wanted()? }
+        de_b = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_wanted()? }
+        if de_a.is_empty() && de_b.is_empty() && pa.cells.is_empty() && pb.cells.is_empty() { return }
+        if !de_a.is_empty() { provide { sql.sqlite.Open(en(mut a), .{}) } { sync_repeat(de_a)? } }
+        if !de_b.is_empty() { provide { sql.sqlite.Open(en(mut b), .{}) } { sync_repeat(de_b)? } }
+        assert vuelta < 3999
+    }
+}
+
+@derive(sql.Row)
+priv struct Linea_foto { pub t: str }
+
+/// Todo lo que ve la persona, sin los números de cada Mac.
+priv fn retrato(mut m: Banco) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    provide { sql.sqlite.Open(en(mut m), .{}) } {
+        let out: Vec<str> = []
+        for x in sql"SELECT 'c ' || e.uid || ' ' || c.name || ' ' || coalesce((SELECT uid FROM sinc_entes WHERE tipo = 'c' AND id = c.parent), '-') || ' ' || c.position || c.icon || c.view || c.sort || c.hide AS t FROM collections c JOIN sinc_entes e ON e.tipo = 'c' AND e.id = c.id ORDER BY e.uid".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        for x in sql"SELECT 'b ' || e.uid || ' ' || b.url || '|' || b.clave || '|' || b.site || '|' || b.title || '|' || b.own_title || '|' || b.description || '|' || b.cover || '|' || b.own_cover || '|' || b.note || '|' || b.favorite || b.read || '|' || b.reminder_ms || b.reminded || b.kind || b.source || b.created_ms || '|' || b.published_ms || '|' || b.file || '|' || b.position || '|' || b.deleted_ms || '|' || b.body || '|' || coalesce((SELECT uid FROM sinc_entes WHERE tipo = 'c' AND id = b.collection), '-') AS t FROM bookmarks b JOIN sinc_entes e ON e.tipo = 'b' AND e.id = b.id ORDER BY e.uid".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        for x in sql"SELECT 'e ' || e.uid || ' ' || t.name AS t FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id JOIN sinc_entes e ON e.tipo = 'b' AND e.id = bt.bookmark_id ORDER BY 1".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        for x in sql"SELECT 'n ' || e.uid || ' ' || c.uid || ' ' || n.position AS t FROM bookmark_collections n JOIN sinc_entes e ON e.tipo = 'b' AND e.id = n.bookmark JOIN sinc_entes c ON c.tipo = 'c' AND c.id = n.collection ORDER BY 1".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        for x in sql"SELECT 'h ' || e.uid || ' ' || b.uid || ' ' || h.text || '|' || h.note || '|' || h.color || h.created_ms AS t FROM highlights h JOIN sinc_entes e ON e.tipo = 'h' AND e.id = h.id JOIN sinc_entes b ON b.tipo = 'b' AND b.id = h.bookmark ORDER BY 1".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        for x in sql"SELECT 'u ' || e.uid || ' ' || u.clave || ' ' || u.url || ' ' || u.site || ' ' || u.name AS t FROM bookmark_urls u JOIN sinc_entes e ON e.tipo = 'b' AND e.id = u.bookmark ORDER BY 1".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        // Las celdas también tienen que ser las mismas: si no, el próximo cambio las separaría.
+        for x in sql"SELECT 'z ' || uid || ' ' || campo || ' ' || valor || ' ' || hora || ' ' || autor || ' ' || base AS t FROM sinc_celdas ORDER BY uid, campo".query_as<Linea_foto>()? { out.push(x.t.clone()) }
+        std.text.join(out, "\n")
+    }
+}
+
+/// Los textos que no son los que dicen sus celdas.
+priv fn textos_mal() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [x.c.clone() for x in sql"SELECT b.body AS v, c.valor AS u, e.uid AS c, b.id AS h, '' AS a, '' AS b FROM sinc_celdas c JOIN sinc_entes e ON e.uid = c.uid JOIN bookmarks b ON b.id = e.id WHERE c.campo = 'texto'".query_as<Cell>()? if sena(x.v) != x.u]
+}
+
+/// La biblioteca se sostiene: nada apunta a lo que no hay, y la búsqueda está al día.
+priv fn sana(mut m: Banco) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    provide { sql.sqlite.Open(en(mut m), .{}) } {
+        assert sql"SELECT count(*) FROM bookmarks WHERE collection <> 0 AND collection NOT IN (SELECT id FROM collections)".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM bookmark_collections WHERE collection NOT IN (SELECT id FROM collections) OR bookmark NOT IN (SELECT id FROM bookmarks)".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM collections WHERE parent <> 0 AND parent NOT IN (SELECT id FROM collections)".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM highlights WHERE bookmark NOT IN (SELECT id FROM bookmarks)".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM (SELECT clave FROM breves) a".scalar<i64>()? == sql"SELECT count(*) FROM bookmarks_fts_docsize".scalar<i64>()?
+        assert sql"SELECT count(*) FROM bookmarks WHERE id NOT IN (SELECT id FROM sinc_entes WHERE tipo = 'b') AND deleted_ms >= 0".scalar<i64>()? == 0
+        assert textos_mal()?.is_empty()
+        for c in collections()? { let va = c.parent; let n: u64 = 0; while va != 0 { n += 1; assert n < 100; va = sql"SELECT parent FROM collections WHERE id = $va".scalar<i64>()? } }
+    }
+}
+
+/// En qué se distinguen; vacío si son la misma.
+priv fn distintos(mut a: Banco, mut b: Banco) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let (x, y) = (retrato(mut a)?, retrato(mut b)?)
+    sana(mut a)?
+    sana(mut b)?
+    if x == y { return "" }
+    let (lx, ly) = (x.split("\n"), y.split("\n"))
+    let out: Vec<str> = []
+    separarse(a.autor[0..1], lx, ly, mut out)
+    separarse(b.autor[0..1], ly, lx, mut out)
+    std.text.join(out, " # ")
+}
+
+/// De cada línea que no coincide, el sitio donde se separan.
+priv fn separarse(de: str, unas: [str], otras: [str], mut out: Vec<str>) {
+    for l in unas {
+        if otras.any({ z => z == l }) || out.len() >= 4 { continue }
+        let k: u64 = 0
+        for z in otras { let n: u64 = 0; while n < z.len() && n < l.len() && z.byte(n) == l.byte(n) { n += 1 }; k = std.num.max<u64>(k, n) }
+        out.push("$de ${l[0..l.floor_char_boundary(std.num.min<u64>(l.len(), 40))]}…$k:${l[l.floor_char_boundary(k)..l.floor_char_boundary(std.num.min<u64>(l.len(), k + 40))]}")
+    }
+}
+
+priv fn guarda(url: str, titulo: str = "") -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } { add(NewBookmark { url: url.clone(), title: titulo.clone() }, son())?.0 }
+/// El que tiene esa dirección; si no está, uno sin nada, y lo que se compruebe de él dirá qué falta.
+priv fn donde_esta(url: str) -> Bookmark needs { sql.Db } fails { sql.Error } { get(id_of(url)? ?? -1)? ?? Bookmark { id: 0, url: "no está", title: "", description: "", site: "", cover: "", collection: 0, favorite: false, read: false, source: "", note: "", created_ms: 0, updated_ms: 0, deleted_ms: 0, kind: "", file: "", position: 0, reminder_ms: 0, health: "", archive: "" } }
+
+test "el mismo enlace en los dos queda en uno, con lo de cada uno" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY + 5000)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            let c = ensure_collection("Cocina", 0)?
+            let x = add(NewBookmark { url: "https://pan.es/masa", title: "Masa", collection: c, tags: ["horno"], body: "harina y agua" }, son())?.0
+            set_favorite(x, true, son())?
+            let _ = add_highlight(x, "reposar una hora", "importante", "rojo", son())?
+            let _ = guarda("https://solo-a.es/1")?
+        }
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            let c = ensure_collection("cocina", 0)?
+            let x = add(NewBookmark { url: "http://www.pan.es/masa?utm_source=x", title: "Masa madre", collection: c, tags: ["pan"] }, son())?.0
+            set_note(x, "la de la abuela", son())?
+            let _ = add_highlight(x, "reposar una hora", "", "rojo", son())?
+            let _ = guarda("https://solo-b.es/1")?
+        }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        let los_dos: Vec<Banco> = [a.clone_banco(), b.clone_banco()]
+        for m in mut los_dos { provide { sql.sqlite.Open(en(mut m), .{}) } {
+            assert count(.All)? == 3 && collections()?.len() == 1 && collections()?[0].count == 1
+            let x = donde_esta("https://pan.es/masa")?
+            // A lo que se escribió a la vez le toca un ganador cualquiera, pero el mismo en los dos.
+            assert (x.title == "Masa madre" || x.title == "Masa") && x.favorite && x.note == "la de la abuela" && tags_of(x.id)? == ["horno", "pan"]
+            assert highlights_of(x.id)?.len() == 1 && highlights_of(x.id)?[0].note == "importante"
+            assert list(.All, "harina", 5, 0)?.len() == 1 && list(.All, "abuela", 5, 0)?.len() == 1
+        } }
+        // Ya iguales, no hay nada que contar.
+        let sec = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_me()?.sec }
+        assert !provide { sql.sqlite.Open(en(mut a), .{}) } { sync_pending(sec)? }
+        // Sin red en los dos: cada uno toca una cosa del mismo enlace.
+        provide { sql.sqlite.Open(en(mut a), .{}) } { set_note(donde_esta("https://pan.es/masa")?.id, "la de mi madre", son())?; rename_collection(1, "Panes")? }
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_read(donde_esta("https://pan.es/masa")?.id, true, son())?; tag_many([donde_esta("https://pan.es/masa")?.id], [], ["horno"], son())? }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut b), .{}) } { let x = donde_esta("https://pan.es/masa")?; assert x.note == "la de mi madre" && x.read && tags_of(x.id)? == ["pan"] && collections()?[0].name == "Panes" }
+    }
+}
+
+priv fn Banco.clone_banco(m: Banco) -> Banco { Banco { ruta: m.ruta.clone(), autor: m.autor.clone(), hora: m.hora } }
+
+test "una nota cambiada en los dos conserva las dos, y corregirla deja una" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { let x = guarda("https://n.es/1", "N")?; set_note(x, "base", son())? }
+        coincidir(mut a, mut b)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { set_note(1, "base, y lo de A", son())? }
+        b.hora = a.hora + 60_000
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_note(1, "lo de B", son())? }
+        coincidir(mut a, mut b, true)?
+        assert distintos(mut a, mut b)? == ""
+        // Cuál va antes depende de quién es quién, pero están las dos y se ven igual en los dos.
+        let nota = provide { sql.sqlite.Open(en(mut a), .{}) } { donde_esta("https://n.es/1")? }.note
+        assert nota == "base, y lo de A\n\n---\n\nlo de B" || nota == "lo de B\n\n---\n\nbase, y lo de A"
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_note(1, "ya juntas", son())? }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        assert provide { sql.sqlite.Open(en(mut a), .{}) } { get(1)? ?? fail sql.Error.NotFound }.note == "ya juntas"
+    }
+}
+
+test "un borrado no resucita ni se lleva un cambio posterior" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            for i in 1..7u64 { let x = guarda("https://d.es/$i", "D$i")?; set_note(x, "nota $i", son())?; tag_many([x], ["t$i"], [], son())?; let _ = add_highlight(x, "frase $i", "", "", son())? }
+            let _ = ensure_collection("Vacía", 0)?
+        }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        // Sin saber uno del otro: en B se cambian el 1, el 3 y el 5; en A se tira el 1 y se borran el 3 y el 2. Lo que se ha tocado se queda.
+        provide { sql.sqlite.Open(en(mut b), .{}) } { for i in [1i64, 3, 5] { set_favorite(donde_esta("https://d.es/$i")?.id, true, son())? } }
+        a.hora = b.hora + 60_000
+        provide { sql.sqlite.Open(en(mut a), .{}) } { trash_many([1, 2, 3], son())?; erase(3)?; erase(2)? }
+        // A borra también el 4, el 6 y la colección; B le pone una nota al 4 y mete el 6 en ella.
+        provide { sql.sqlite.Open(en(mut a), .{}) } { trash_many([4, 6], son())?; erase(4)?; erase(6)?; delete_collection(1)? }
+        b.hora = a.hora + 60_000
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_note(donde_esta("https://d.es/4")?.id, "sigue viva", son())?; add_to_collection([donde_esta("https://d.es/6")?.id], collections()?[0].id, son())? }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            assert count(.Trash)? == 0 && count(.All)? == 5 && id_of("https://d.es/2")? is .None
+            for i in [1i64, 3, 5] { assert donde_esta("https://d.es/$i")?.favorite && donde_esta("https://d.es/$i")?.note == "nota $i" }
+            let x = donde_esta("https://d.es/4")?
+            assert x.note == "sigue viva" && x.title == "D4" && tags_of(x.id)? == ["t4"] && highlights_of(x.id)?.len() == 1
+            assert collections()?.len() == 1 && collections()?[0].name == "Vacía" && collections_of(donde_esta("https://d.es/6")?.id)?.len() == 1
+            // Sabiendo que B lo tiene, borrarlo es borrarlo; y guardarlo otra vez, guardarlo de nuevo.
+            trash(donde_esta("https://d.es/3")?.id, son())?
+            erase(donde_esta("https://d.es/3")?.id)?
+            let _ = guarda("https://d.es/2", "otra vez")?
+        }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut b), .{}) } { assert donde_esta("https://d.es/2")?.title == "otra vez" && id_of("https://d.es/3")? is .None }
+    }
+}
+
+test "con un reloj mal puesto no se pierde nada, y lo cambiado sabiendo lo del otro va después" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ano: i64 = 31_536_000_000
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY + ano)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { let _ = guarda("https://r.es/1", "Uno")?; let _ = guarda("https://r.es/2", "Dos")? }
+        coincidir(mut a, mut b)?
+        // Lo cambia el que va un año adelantado, y al saberlo, el que va bien: su hora es menor, pero va después.
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_title(1, "de B", son())?; set_title(2, "de B", son())? }
+        coincidir(mut a, mut b)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { set_title(1, "de A", son())? }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut b), .{}) } { assert donde_esta("https://r.es/1")?.title == "de A" && donde_esta("https://r.es/2")?.title == "de B" }
+        // Se corrige su reloj y lo que cambia desde entonces sigue valiendo.
+        b.hora -= ano
+        provide { sql.sqlite.Open(en(mut b), .{}) } { set_title(1, "ya en hora", son())? }
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        assert provide { sql.sqlite.Open(en(mut a), .{}) } { get(1)? ?? fail sql.Error.NotFound }.title == "ya en hora"
+    }
+}
+
+test "volver a una copia cuenta como cambiarlo ahora, y perder la biblioteca no borra nada en el otro" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { for i in 1..5u64 { let _ = guarda("https://v.es/$i", "V$i")? } }
+        coincidir(mut a, mut b)?
+        let vieja = std.sys.Fs.read(a.ruta)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { set_title(1, "después", son())?; trash(2, son())?; erase(2)?; let _ = guarda("https://v.es/9")? }
+        coincidir(mut a, mut b)?
+        // Lo que hace `volver_a_copia`: las filas de entonces, con los disparadores quitados.
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                sync_pause(mut tx)?
+                let _ = tx.exec(sql"UPDATE bookmarks SET title = 'V1' WHERE id = 1")?
+                let _ = tx.exec(sql"DELETE FROM bookmarks WHERE url LIKE '%/9'")?
+                let _ = tx.exec(sql"INSERT INTO bookmarks(id, url, clave, title, created_ms, updated_ms) VALUES(2, 'https://v.es/2', 'v.es/2', 'V2', $HOY, $HOY)")?
+            })?
+            sync_resume()?
+        }
+        coincidir(mut a, mut b)?
+        provide { sql.sqlite.Open(en(mut b), .{}) } { assert donde_esta("https://v.es/1")?.title == "V1" && donde_esta("https://v.es/2")?.title == "V2" && id_of("https://v.es/9")? is .None && count(.All)? == 4 }
+        // El archivo entero de otro día: lo que falta vuelve del otro Mac.
+        provide { sql.sqlite.Open(en(mut a), .{}) } { set_title(3, "tercero", son())? }
+        coincidir(mut a, mut b)?
+        for cola in ["-wal", "-shm"] { std.sys.Fs.remove("${a.ruta}$cola") ?? () }
+        std.sys.Fs.write(a.ruta, vieja)?
+        coincidir(mut a, mut b)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut a), .{}) } { assert donde_esta("https://v.es/3")?.title == "tercero" && donde_esta("https://v.es/2")?.title == "V2" && count(.All)? == 4 }
+    }
+}
+
+// Al azar
+
+priv fn f(c: str, v: str) -> Cell { Cell { u: "b0123456789abcdef01234567", c: c.clone(), v: v.clone(), h: HOY, a: "bbbbbbbbbbbbbbbb", b: "" } }
+
+priv struct Azar { n: u64 }
+priv fn Azar.de(mut r: Azar, tope: u64) -> u64 { r.n = (r.n ^ (r.n << 13)); r.n = r.n ^ (r.n >> 7); r.n = r.n ^ (r.n << 17); (r.n >> 11) % tope }
+priv fn uno_de(mut r: Azar, l: [i64]) -> i64 { if l.is_empty() { 0 } else { l[r.de(l.len())] } }
+
+/// Cualquier cosa que se pueda hacer en la app, con pocas direcciones y nombres para que choquen.
+priv fn trastear(mut r: Azar, veces: u64, quien: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for k in 0..veces {
+        let todos = ids()?
+        let (x, y) = (uno_de(mut r, todos), uno_de(mut r, todos))
+        let cs: Vec<i64> = [c.id for c in collections()?]
+        let c = uno_de(mut r, cs)
+        let t = "t${r.de(8)}"
+        let que = r.de(37)
+        let bien = try { match que {
+            0 | 1 | 2 | 3 => { let _ = add(NewBookmark { url: "https://z.es/${r.de(60)}", title: "T$quien$k", tags: [t], collection: c, body: "texto $quien $k" }, son())? }
+            4 => { let _ = add_copy(NewBookmark { url: "https://z.es/${r.de(60)}", title: "copia $quien$k", collection: c }, son())? }
+            5 | 6 | 7 => set_note(x, "$quien$k", son())?
+            8 => { let u = "https://z.es/${r.de(60)}"; edit(x, u, "E$quien$k", "d$k", "", son()) catch { UrlError.Repeated => {}, e => { let _ = e } } }
+            9 => set_title(x, "S$quien$k", son())?
+            10 => favorite_many([x, y], r.de(2) == 0, son())?
+            11 => set_read(x, r.de(2) == 0, son())?
+            12 | 13 => trash_many([x, y], son())?
+            14 => restore_many([x], son())?
+            15 => erase(x)?
+            16 => { if r.de(6) == 0 { let _ = empty_trash()? } }
+            17 | 18 => tag_many([x, y], [t], ["t${r.de(8)}"], son())?
+            19 => rename_tag(t, "t${r.de(8)}")?
+            20 => delete_tag(t)?
+            21 => { let _ = ensure_collection("C${r.de(9)}", if r.de(2) == 0 { 0 } else { c })? }
+            22 => rename_collection(c, "C${r.de(9)}") catch { _ => {} }
+            23 => { if r.de(4) == 0 { delete_collection(c)? } }
+            24 => { if r.de(6) == 0 { trash_collection(c, son())? } }
+            25 => move_collection(c, uno_de(mut r, cs), 0) catch { _ => {} }
+            26 => { if r.de(4) == 0 && c != 0 { merge_collections([uno_de(mut r, cs)], c, son())? } }
+            27 => move_many([x, y], c, son())?
+            28 => add_to_collection([x, y], c, son())?
+            29 => remove_from_collection([x], c, son())?
+            30 => reorder_many([x], y)?
+            31 => { if x != 0 { let _ = add_highlight(x, "frase ${r.de(5)}", "h$quien$k", "rojo", son())? } }
+            32 => { let hs = highlights_of(x)?; if !hs.is_empty() { if r.de(3) == 0 { delete_highlight(hs[0].id)? } else { edit_highlight(hs[0].id, "h$quien$k", "azul")? } } }
+            33 | 34 => add_address(x, "https://z.es/otra/${r.de(12)}", "N$quien$k", son()) catch { _ => {} }
+            35 => { let l = addresses_of(x)?; if !l.is_empty() { drop_address(x, l[0].url, son())? } }
+            _ => { set_reminder(x, son() + 1000, son())?; if r.de(2) == 0 { mark_reminded(x)? }; set_own_cover(x, if r.de(2) == 0 { "no" } else { "" }, son())?; set_enrichment(x, "es", Enrichment { title: "F$k", summary: "s", uses: "u" }, son())? }
+        } }
+        assert if bien is .Err(e) { "orden $que: $e" } else { "" } == ""
+    }
+}
+
+priv fn azaroso(semilla: u64, cuantos: u64, rondas: u64, pasos: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("azar")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let r = Azar { n: semilla * 2_654_435_761 + 88_172_645_463_325_252 }
+    let ms: Vec<Banco> = []
+    for i in 0..cuantos { ms.push(nuevo_mac(std.r#test.TempDir.path(tmp), ["a", "b", "c"][i], HOY + (r.de(200_000_000)).to_i64())?) }
+    for ronda in 0..rondas {
+        for i in 0..cuantos { let q = ["a", "b", "c"][i].clone(); provide { sql.sqlite.Open(en(mut ms[i]), .{}) } { trastear(mut r, pasos, "$q$ronda-")? }; ms[i].hora += r.de(5_000_000).to_i64() }
+        // Se encuentran de dos en dos, en cualquier orden, con trozos pequeños y a veces repetidos.
+        let (i, j) = (r.de(cuantos), r.de(cuantos))
+        if i != j { encontrar(mut ms, i, j, r.de(3) == 0, 2000 + r.de(20_000))? }
+    }
+    for _ in 0..3u64 { for i in 0..cuantos { for j in 0..i { encontrar(mut ms, i, j, false, 50_000)? } } }
+    for i in 1..cuantos { let a = ms[0].clone_banco(); let b = ms[i].clone_banco(); let d = distintos(mut a, mut b)?; if !d.is_empty() { return "semilla $semilla\n$d" } }
+    ""
+}
+priv fn encontrar(mut ms: Vec<Banco>, i: u64, j: u64, repite: bool, trozo: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error } {
+    let (a, b) = (ms[i].clone_banco(), ms[j].clone_banco())
+    if trozo % 3 == 0 { coincidir(mut a, mut b, repite, trozo)? } else { hablar_a_la_vez(mut a, mut b, trozo, 5 + trozo % 40)? }
+    ms[i].hora = a.hora
+    ms[j].hora = b.hora
+}
+
+test "al azar en dos Mac, acaban idénticos (1)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(1, 2, 4, 60)? == "" } }
+test "al azar en dos Mac, acaban idénticos (2)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(2, 2, 4, 60)? == "" } }
+test "al azar en dos Mac, acaban idénticos (3)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(3, 2, 4, 60)? == "" } }
+test "al azar en tres Mac que se cruzan, acaban idénticos (20)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(20, 3, 3, 40)? == "" } }
+test "al azar en tres Mac que se cruzan, acaban idénticos (21)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(21, 3, 3, 40)? == "" } }
+test "al azar en tres Mac que se cruzan, acaban idénticos (22)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(22, 3, 3, 40)? == "" } }
+test "al azar en tres Mac que se cruzan, acaban idénticos (23)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(23, 3, 3, 40)? == "" } }
+test "al azar en tres Mac que se cruzan, acaban idénticos (24)" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(24, 3, 3, 40)? == "" } }
+test "miles de cambios al azar en los dos lados" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } { assert azaroso(77, 2, 1, 1200)? == "" } }
+
+test "dos bibliotecas que se estrenan en el mismo instante no se confunden" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // El mismo reloj, el mismo número de cosas y ninguna en común: cada una tiene que seguir siendo ella.
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } { for i in 0..40u64 { let _ = guarda("https://a.es/$i", "A$i")? } }
+        provide { sql.sqlite.Open(en(mut b), .{}) } { for i in 0..40u64 { let _ = guarda("https://b.es/$i", "B$i")? } }
+        hablar_a_la_vez(mut a, mut b, 3000, 7)?
+        assert distintos(mut a, mut b)? == ""
+        provide { sql.sqlite.Open(en(mut b), .{}) } { assert count(.All)? == 80; for i in 0..40u64 { assert donde_esta("https://a.es/$i")?.title == "A$i" && donde_esta("https://b.es/$i")?.title == "B$i" } }
+    }
+}
+
+test "lo repetido a propósito sigue repetido, y dos colecciones de igual nombre en sitios distintos no se juntan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        for tanda in [1u64, 2, 3, 100] {
+            let tmp = std.r#test.TempDir.with_prefix("sinc")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+            let b = nuevo_mac(std.r#test.TempDir.path(tmp), "b", HOY)?
+            provide { sql.sqlite.Open(en(mut a), .{}) } {
+                for i in 0..6u64 { let _ = guarda("https://z.es/$i", "Uno $i")?; let _ = add_copy(NewBookmark { url: "http://www.z.es/$i", title: "Otra $i" }, son())? }
+                // La de dentro tiene un número menor que la que la contiene.
+                let postres = ensure_collection("Postres", 0)?
+                move_collection(postres, ensure_collection("Recetas", 0)?, 0)?
+                let _ = add(NewBookmark { url: "https://z.es/flan", collection: postres }, son())?
+            }
+            provide { sql.sqlite.Open(en(mut b), .{}) } { let c = ensure_collection("Postres", 0)?; let _ = add(NewBookmark { url: "https://z.es/tarta", collection: c }, son())?; let _ = guarda("https://z.es/0", "Uno")? }
+            hablar_a_la_vez(mut a, mut b, 2000, tanda)?
+            assert distintos(mut a, mut b)? == ""
+            provide { sql.sqlite.Open(en(mut b), .{}) } {
+                assert count(.All)? == 14 && count(.Duplicates)? == 6
+                assert collections()?.len() == 3 && [c.count for c in collections()? if c.name == "Postres"] == [1, 1]
+            }
+        }
+    }
+}
+
+test "lo que llega mal formado se queda fuera y no estropea lo demás" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sinc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = nuevo_mac(std.r#test.TempDir.path(tmp), "a", HOY)?
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sync_start("aaaaaaaaaaaaaaaa")?
+            sync_add_mac("bbbbbbbbbbbbbbbb", "B", "")?
+            let b = "b0123456789abcdef01234567"
+                        let malas = [f("url", "javascript:alert(1)"), f("url", "file:///etc/passwd"), f("archivo", "5|../../../x"), f("archivo", "5|${b}/../x.pdf"), f("suya", "../../x.jpg"), f("suya", "1-2-3x4.jpg|file:///x"), f("k|../x.html", "1|2|0"), f("k|17.sh", "1|2|0"), f("portada", "file:///x"), f("creado", "1; DROP TABLE bookmarks"), f("estado", "99999999999999999"), f("estado", "0"), Cell { b: "bbbbbbbbbbbbbbbb.b0123456789abcdef01234567=5;bbbbbbbbbbbbbbbb.b0123456789abcdef01234567=5=x", ..f("estado", "0") }, f("loquesea", "1"), f("e|#MAL ", "1"), f("titulo", "9|x"), f("nota", "suelta"), Cell { h: 0, ..f("url", "https://x.es/") }, Cell { a: "' OR 1=1", ..f("url", "https://x.es/") }, Cell { u: "b' OR 1=1 --", ..f("url", "https://x.es/") }]
+            for m in malas { assert !vale(m) }
+            let todas: Vec<Cell> = [m.clone() for m in malas]
+            for x in [Cell { b: "bbbbbbbbbbbbbbbb.b0123456789abcdef01234567=5;bbbbbbbbbbbbbbbb.b0123456789abcdef01234567=5=0", ..f("estado", "0") }, f("url", "https://x.es/bueno"), f("titulo", "2|Bien"), f("e|pan", "1")] { todas.push(x.clone()) }
+            assert sync_merge("bbbbbbbbbbbbbbbb", 0, todas, 9, true, [])?.ok
+            assert count(.All)? == 1 && donde_esta("https://x.es/bueno")?.title == "Bien" && tags_of(1)? == ["pan"]
+            // Ni de quien no está emparejado, ni saltándose un trozo.
+            assert !sync_merge("cccccccccccccccc", 0, todas, 9, true, [])?.ok && !sync_merge("bbbbbbbbbbbbbbbb", 4, todas, 12, true, [])?.ok
+        }
+    }
+}

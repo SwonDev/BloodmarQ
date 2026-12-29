@@ -21,6 +21,9 @@ codesign --sign - --force "$A/Contents/Helpers/pi-blood"
 # El que escucha los vídeos y pódcast. Se compila con las herramientas de Xcode; en macOS 15 funciona, pero solo para leer transcripciones.
 swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/habla/main.swift -o "$A/Contents/Helpers/bloodmarq-habla"
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-habla"
+# El que habla con los demás Mac de la persona por la red local.
+swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/enlace/main.swift -o "$A/Contents/Helpers/bloodmarq-enlace"
+codesign --sign - --force "$A/Contents/Helpers/bloodmarq-enlace"
 # «Compartir › BloodmarQ». Una extensión va siempre en su caja; con la firma local macOS la admite, y la app la enciende si la persona quiere.
 E="$A/Contents/PlugIns/Compartir.appex"; mkdir -p "$E/Contents/MacOS"
 swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name Compartir -target arm64-apple-macosx15.0 herramientas/compartir/main.swift -Xlinker -e -Xlinker _NSExtensionMain -o "$E/Contents/MacOS/Compartir"
@@ -54,10 +57,10 @@ cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Cont
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
   mkdir -p "$A/Contents/Resources/${x%%:*}.lproj"; printf '"Guardar en BloodmarQ" = "%s";\n' "${x#*:}" > "$A/Contents/Resources/${x%%:*}.lproj/ServicesMenu.strings"
 done
-# Para qué pide permiso al leer las pestañas; en español ya lo dice Info.plist.
-for x in "en:To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "zh-Hans:仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。"; do
-  for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/${x%%:*}.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n' "${x#*:}" > "$d/Contents/Resources/${x%%:*}.lproj/InfoPlist.strings"; done
-done
+# Para qué pide permiso al leer las pestañas y al buscar tus otros Mac; en español ya lo dice Info.plist.
+permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n' "$2" "$3" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
+permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network."
+permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。"
 codesign --sign - --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT

@@ -1,0 +1,634 @@
+/// Los Mac de una misma persona se ponen al día entre ellos cuando coinciden en la red local, sin nube ni cuenta. Cómo se juntan los cambios es cosa de
+/// `pkg/library/sincronia.blood`, y de encontrarse, reconocerse y cifrarlo se ocupa un programa aparte (`herramientas/enlace`). Aquí se decide qué se
+/// cuenta y se pide, se comprueban los archivos que llegan y se pinta «Tus Mac». Sin ningún Mac emparejado, este hilo duerme y no hay programa.
+namespace bloodmarq
+
+/// Lo que se le pide al hilo desde la ventana. `EnTodos` y `SoloAqui` contestan si la copia a la que se ha vuelto vale para los demás Mac.
+pub enum Pide_macs { Ensenar, Probar(str), Dejar, Quitar(str), EnTodos, SoloAqui, Mirar }
+
+@derive(Copy, Eq, Show)
+pub enum Trato { Lejos, Poniendose, AlDia, Viejo, ViejoAqui }
+
+/// Otro Mac, como se enseña. `por_contar`: aquí hay cambios que aún no sabe; `archivos`, los que faltan por traer.
+@derive(Eq)
+pub struct Otro_mac { pub mac: str, pub nombre: str, pub trato: Trato = .Lejos, pub visto_ms: i64 = 0, pub cambios: u64 = 0, pub por_contar: bool = false, pub archivos: i64 = 0 }
+
+@derive(Eq)
+pub struct Tus_macs {
+    pub macs: Vec<Otro_mac> = []
+    /// El código que se está enseñando y cuándo caduca.
+    pub codigo: str = ""
+    pub caduca_ms: i64 = 0
+    pub probando: bool = false
+    pub fallo: str = ""
+    /// macOS no deja mirar la red local.
+    pub vetado: bool = false
+    /// Se ha vuelto a una copia y falta decir si vale para todos.
+    pub pregunta: bool = false
+}
+
+// Lo que se dicen
+
+@derive(std.Json)
+priv struct Suceso {
+    @std.Json(default: true) yo: str, @std.Json(default: true) huella: str, @std.Json(default: true) codigo: str, @std.Json(default: true) segundos: i64
+    @std.Json(default: true) emparejado: str, @std.Json(default: true) nombre: str, @std.Json(default: true) sin_pareja: str
+    @std.Json(default: true) conectado: str, @std.Json(default: true) desconectado: str, @std.Json(default: true) dice: str, @std.Json(default: true) texto: str
+    @std.Json(default: true) llegado: i64, @std.Json(default: true) roto: i64, @std.Json(default: true) suma: str, @std.Json(default: true) bytes: i64, @std.Json(default: true) no: bool
+    @std.Json(default: true) permiso: str, @std.Json(default: true) fallo: str
+}
+
+/// Un mensaje entre dos Mac. `t` dice cuál: «hola» (con la versión de lo que se cuentan), «dame», «celdas», «faltan», «pide», «toma» o «nohay».
+@derive(std.Json)
+pub struct Recado {
+    pub t: str
+    @std.Json(default: true) pub v: i64, @std.Json(default: true) pub nombre: str, @std.Json(default: true) pub epoca: str, @std.Json(default: true) pub tuya: str, @std.Json(default: true) pub sabe: i64
+    @std.Json(default: true) pub desde: i64, @std.Json(default: true) pub hasta: i64, @std.Json(default: true) pub mas: bool, @std.Json(default: true) pub c: Vec<library.Cell>, @std.Json(default: true) pub u: Vec<str>
+    @std.Json(default: true) pub id: i64, @std.Json(default: true) pub b: str, @std.Json(default: true) pub que: str, @std.Json(default: true) pub n: str, @std.Json(default: true) pub texto: str
+}
+priv fn recado(t: str) -> Recado { Recado { t: t.clone(), v: 0, nombre: "", epoca: "", tuya: "", sabe: 0, desde: 0, hasta: 0, mas: false, c: [], u: [], id: 0, b: "", que: "", n: "", texto: "" } }
+
+/// Cómo va la conversación con uno de ellos.
+priv struct Trance {
+    mac: str
+    entiende: bool = false
+    viejo: Trato = .Lejos
+    /// Hasta dónde ha dicho que sabe lo de aquí, y si espera más; `dicho`, que ya se le ha dicho que no hay más.
+    sabe: i64 = 0
+    espera: bool = false
+    dicho: bool = false
+    contesta: Vec<str> = []
+    /// Ya ha contado todo lo suyo.
+    contado: bool = false
+    cambios: u64 = 0
+    /// Lo que contó no se pudo juntar —había una pausa, o el disco estaba lleno—: cuándo volver a pedírselo, que si no espera callado.
+    repide_ms: i64 = 0
+}
+
+/// Un archivo que se ha pedido y aún no ha llegado.
+priv struct Encargo_mac { id: i64, mac: str, que: library.Missing, ruta: str, desde_ms: i64 }
+
+priv struct Cable {
+    hijo: std.sys.PipeChild
+    bufer: std.bytes.Bytes
+    tratos: Vec<Trance> = []
+    pedido: Option<Encargo_mac> = .None
+    numero: i64 = 0
+    /// Con quién se está emparejando, si se está.
+    emparejando: bool = false
+    guardado_ms: i64 = 0
+}
+
+/// Lo que se junta de una vez: con la ventana delante, nadie espera más que por guardar un par de enlaces.
+priv const CELDAS_DE_UNA: u64 = 40
+priv const SELLAR: i64 = 6
+priv const POR_RECADO: u64 = 120_000
+
+priv fn enlazador() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let yo = std.sys.Process.self_path() catch { _ => "" }
+    for x in [yo.replace("/MacOS/BloodmarQ", "/Helpers/bloodmarq-enlace").clone(), "${std.sys.Env.var("BLOODMARQ_PIEZAS") ?? ""}/bloodmarq-enlace"] { if x != yo && (std.sys.Fs.exists(x) ?? false) { return .Some(x.clone()) } }
+    .None
+}
+
+pub fn sincronizar_siempre(datos: str, imagenes: str, pedidos: std.sync.Channel<Pide_macs>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, macos.Sys } {
+    let t = Tus_macs {}
+    let dicho = Tus_macs {}
+    let primero: Option<Pide_macs> = .None
+    while true {
+        t = Tus_macs { fallo: t.fallo.clone(), pregunta: macs_en_pausa(), macs: macs_lejos() }
+        contar_macs(t, mut dicho, canal)
+        // Sin nadie con quien hablar, o a falta de una respuesta, aquí se espera sin gastar nada.
+        if primero is .None && (t.macs.is_empty() || t.pregunta) { primero = .Some(pedidos.recv() catch { _ => return }) }
+        if primero is .Some(x) { if atender_sin_cable(x) { t.fallo = ""; primero = .None; continue } }
+        let programa = enlazador() ?? { t.fallo = "Esta copia de BloodmarQ no trae lo que hace falta para hablar con otros Mac"; primero = .None; if t.macs.is_empty() { continue }; std.sys.Clock.sleep(std.time.seconds(600)); continue }
+        let va = std.mem.take(mut primero)
+        enlazar(programa, datos, imagenes, move va, mut t, mut dicho, pedidos, canal)
+        // Si se ha caído, vuelve dentro de un momento; sin su clave, cuando la persona haga algo.
+        if t.fallo == SIN_CLAVE { contar_macs(t, mut dicho, canal); primero = .Some(pedidos.recv() catch { _ => return }) }
+        else if !t.macs.is_empty() && !macs_en_pausa() { std.sys.Clock.sleep(std.time.seconds(5)) }
+    }
+}
+
+priv fn macs_en_pausa() -> bool needs { sql.Db } { library.sync_on() && (if (try library.sync_me()) is .Ok(y) { y.pausa } else { false }) }
+priv fn macs_lejos() -> Vec<Otro_mac> needs { sql.Db } { [Otro_mac { mac: m.mac.clone(), nombre: m.nombre.clone(), visto_ms: m.visto_ms, por_contar: m.visto_ms > 0 && (library.sync_pending(m.sabe) ?? false) } for m in library.sync_macs() ?? []] }
+
+/// Lo que no necesita hablar con nadie. Falso si hay que poner el programa en marcha.
+priv fn atender_sin_cable(x: Pide_macs) -> bool needs { sql.Db } {
+    match x {
+        .EnTodos => library.sync_resume() ?? ()
+        .SoloAqui => library.sync_stop() ?? ()
+        .Quitar(m) => quitar_mac(m)
+        .Dejar | .Mirar => {}
+        .Ensenar | .Probar(_) => return false
+    }
+    true
+}
+
+/// Sin ninguno más, deja de apuntar cambios: la biblioteca vuelve a ser como si nunca los hubiera tenido.
+priv fn quitar_mac(m: str) needs { sql.Db } {
+    library.sync_drop_mac(m) ?? ()
+    if (library.sync_macs() ?? []).is_empty() { library.sync_stop() ?? () }
+}
+
+priv fn contar_macs(t: Tus_macs, mut dicho: Tus_macs, canal: std.sync.Channel<Resultado>) {
+    if t == dicho { return }
+    dicho = t.clone()
+    let _ = canal.try_send(.Haz([.Macs(t.clone())]))
+}
+
+// Con el programa en marcha
+
+/// Lo que se le manda es una línea JSON. Los textos largos van dentro, ya escapados.
+priv fn mandar(mut c: Cable, linea: str) needs { std.sys.Process } { std.sys.PipeChild.write_all(mut c.hijo, std.bytes.of_str("$linea\n")) ?? () }
+priv fn escribirle(mut c: Cable, mac: str, r: Recado) needs { std.sys.Process } { mandar(mut c, "{\"orden\":\"di\",\"mac\":\"$mac\",\"texto\":${std.json.encode<str>(std.json.encode(r))}}") }
+priv fn presentar(mut c: Cable) needs { sql.Db, std.sys.Process } { mandar(mut c, "{\"orden\":\"macs\",\"huellas\":[${std.text.join(["\"${m.huella}\"" for m in library.sync_macs() ?? []], ",")}]}") }
+
+priv fn enlazar(programa: str, datos: str, imagenes: str, move primero: Option<Pide_macs>, mut t: Tus_macs, mut dicho: Tus_macs, pedidos: std.sync.Channel<Pide_macs>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    std.sys.Fs.make_dir_all(carpeta_recibidos(datos)) catch { _ => return }
+    let cmd = std.sys.command(programa)
+    std.sys.arg(mut cmd, nombre_de_este_mac())
+    // Solo cuando la persona vuelve a emparejar: con otra clave, los demás dejan de reconocer a este Mac.
+    if t.fallo == SIN_CLAVE && primero is .Some(_) { std.sys.arg(mut cmd, "clave-nueva") }
+    t.fallo = ""
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let hijo = std.sys.spawn_stdin(cmd) catch { _ => return }
+    let c = Cable { hijo: move hijo, bufer: std.bytes.Bytes.new() }
+    defer soltar_cable(move c)
+    presentar(mut c)
+    if primero is .Some(x) { pedir_al_cable(x, mut c, mut t) }
+    let contado: i64 = 0
+    while true {
+        // Si hay algo a medias se sigue enseguida; si no, se escucha sin prisa.
+        let sigue = !macs_en_pausa() && avanzar(mut c, mut t, datos, imagenes, canal)
+        let n = std.sys.PipeChild.read_within(mut c.hijo, mut c.bufer, if sigue { 2_000_000 } else { 1_000_000_000 }) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+        while primera_linea(mut c.bufer) is .Some(l) { atender_suceso(l, mut c, mut t, datos, imagenes, canal) }
+        if n == 0 { t.probando = false; t.codigo = ""; return }
+        while pedidos.try_recv() is .Ok(x) {
+            match x {
+                .Quitar(m) => { mandar(mut c, "{\"orden\":\"corta\",\"mac\":\"$m\"}"); quitar_mac(m); c.tratos = [y.clone() for y in c.tratos if y.mac != m]; presentar(mut c) }
+                .EnTodos => { library.sync_resume() ?? (); for y in mut c.tratos { saludar_a(mut c.hijo, y.mac) } }
+                .SoloAqui => { library.sync_stop() ?? (); c.tratos = []; presentar(mut c) }
+                _ => pedir_al_cable(x, mut c, mut t)
+            }
+        }
+        // Contarlo pregunta a la biblioteca: con dos veces por segundo sobra.
+        if sigue && ahora() - contado < 500 { continue }
+        contado = ahora()
+        t.pregunta = macs_en_pausa()
+        t.macs = como_van(c)
+        contar_macs(t, mut dicho, canal)
+        if t.macs.is_empty() && !c.emparejando { return }
+    }
+}
+
+priv fn soltar_cable(move c: Cable) needs { std.sys.Process } { let Cable { hijo, .. } = move c; std.sys.PipeChild.abort(move hijo) }
+
+priv fn nombre_de_este_mac() -> str needs { std.sys.Process } {
+    let n = (correr("/usr/sbin/scutil", ["--get", "ComputerName"], 5) ?? "").trim().clone()
+    if n.is_empty() { "Mac" } else { n }
+}
+
+priv fn pedir_al_cable(x: Pide_macs, mut c: Cable, mut t: Tus_macs) needs { std.sys.Process } {
+    match x {
+        .Ensenar => { c.emparejando = true; t.fallo = ""; t.probando = false; mandar(mut c, "{\"orden\":\"ensenar\"}") }
+        .Probar(codigo) => { c.emparejando = true; t.fallo = ""; t.codigo = ""; t.probando = true; mandar(mut c, "{\"orden\":\"escribir\",\"codigo\":${std.json.encode<str>(codigo)}}") }
+        .Dejar => { c.emparejando = false; t.fallo = ""; t.codigo = ""; t.probando = false; mandar(mut c, "{\"orden\":\"dejar\"}") }
+        _ => {}
+    }
+}
+
+/// Cómo está cada uno. «Al día» es que los dos se han contado todo; la hora es la de la última vez que lo estuvieron.
+priv fn como_van(c: Cable) -> Vec<Otro_mac> needs { sql.Db } {
+    let out = macs_lejos()
+    let faltan = if out.is_empty() { 0 } else { library.sync_missing_count() ?? 0 }
+    for o in mut out {
+        o.archivos = faltan
+        let suyo: Option<u64> = .None
+        for i in 0..c.tratos.len() { if c.tratos[i].mac == o.mac { suyo = .Some(i) } }
+        if suyo is .Some(i) {
+            let y = c.tratos[i]
+            o.cambios = y.cambios
+            o.trato = if y.viejo != .Lejos { y.viejo } else if al_dia(y) { .AlDia } else { .Poniendose }
+        }
+    }
+    out
+}
+priv fn al_dia(y: Trance) -> bool needs { sql.Db } { y.contado && y.espera && y.dicho && !(library.sync_pending(y.sabe) ?? true) }
+
+const SIN_CLAVE: str = "macOS ya no deja leer la clave de este Mac, como puede pasar al actualizar BloodmarQ. Vuelve a añadir tus otros Mac: lo guardado no se toca"
+const QUE_FALLA: [(str, str); 6] = [("caducado", "El código ha caducado: enseña otro"), ("intentos", "Se ha escrito mal demasiadas veces: enseña otro código"), ("codigo", "Ese código no es el que enseña el otro Mac"), ("nadie", "No encuentro ningún Mac enseñando ese código. Los dos tienen que estar en la misma red, y el código dura dos minutos"), ("mal escrito", "El código son tres grupos de cuatro letras o cifras"), ("llavero", SIN_CLAVE)]
+
+priv fn atender_suceso(l: str, mut c: Cable, mut t: Tus_macs, datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    let e = std.json.decode<Suceso>(l) catch { _ => return }
+    if !e.permiso.is_empty() { t.vetado = e.permiso == "no" }
+    if !e.fallo.is_empty() { e.sin_pareja = e.fallo.clone() }
+    if !e.codigo.is_empty() { t.codigo = e.codigo.clone(); t.caduca_ms = ahora() + e.segundos * 1000 }
+    if !e.sin_pareja.is_empty() {
+        t.codigo = ""
+        t.probando = false
+        for (que, dice) in QUE_FALLA { if que == e.sin_pareja { t.fallo = dice.clone() } }
+    }
+    if !e.emparejado.is_empty() && e.huella.len() == 64 {
+        t.codigo = ""
+        t.probando = false
+        t.fallo = ""
+        c.emparejando = false
+        // Antes de juntar dos bibliotecas por primera vez se guarda cómo estaba esta.
+        copiar_antes(datos, true)
+        let yo = nombre_nuevo() ?? return
+        let bien = try { library.sync_start(yo)?; library.sync_add_mac(e.emparejado, e.nombre, e.huella)? }
+        if bien is .Err(_) { let _ = canal.try_send(.Nota("No se ha podido apuntar el otro Mac")); return }
+        presentar(mut c)
+        let _ = canal.try_send(.Nota("Este Mac y ${e.nombre} ya se conocen"))
+    }
+    if !e.conectado.is_empty() {
+        c.tratos = [y.clone() for y in c.tratos if y.mac != e.conectado]
+        c.tratos.push(Trance { mac: e.conectado.clone() })
+        saludar_a(mut c.hijo, e.conectado)
+    }
+    if !e.desconectado.is_empty() {
+        for y in c.tratos { if y.mac == e.desconectado && al_dia(y) { library.sync_seen(y.mac, y.sabe, ahora()) ?? () } }
+        c.tratos = [y.clone() for y in c.tratos if y.mac != e.desconectado]
+        if c.pedido is .Some(p) { if p.mac == e.desconectado { c.pedido = .None } }
+    }
+    if !e.dice.is_empty() { if (try std.json.decode<Recado>(e.texto)) is .Ok(r) { atender_recado(e.dice, r, mut c, datos, imagenes, canal) } }
+    if e.llegado != 0 || e.roto != 0 {
+        let p = std.mem.take(mut c.pedido) ?? return
+        if p.id != e.llegado && p.id != e.roto { c.pedido = .Some(p); return }
+        if e.llegado != 0 { if poner_archivo(p, e.suma, e.bytes, datos, imagenes, canal) { library.sync_got(p.que) ?? () } else { no_ha_llegado(p.que) }; std.sys.Fs.remove(p.ruta) ?? () }
+        else if e.no { no_ha_llegado(p.que) }
+    }
+}
+
+/// Un nombre que no puede tener nadie más: del azar del sistema.
+pub fn nombre_nuevo() -> Option<str> needs { std.sys.Random } { let b = std.sys.Random.bytes(8) catch { _ => return .None }; .Some(std.enc.hex_str(b)) }
+
+/// La primera palabra: qué versión de esto habla, qué biblioteca es y hasta dónde sabe de la otra.
+priv fn saludar_a(mut hijo: std.sys.PipeChild, mac: str) needs { sql.Db, std.sys.Process } {
+    let y = library.sync_me() catch { _ => return }
+    if y.pausa { return }
+    let r = Recado { v: library.SYNC_VERSION, epoca: y.autor.clone(), ..recado("hola") }
+    for m in library.sync_macs() ?? [] { if m.mac == mac { r.tuya = m.epoca.clone(); r.sabe = m.recibido } }
+    std.sys.PipeChild.write_all(mut hijo, std.bytes.of_str("{\"orden\":\"di\",\"mac\":\"$mac\",\"texto\":${std.json.encode<str>(std.json.encode(r))}}\n")) ?? ()
+}
+
+priv fn atender_recado(mac: str, r: Recado, mut c: Cable, datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    let k: u64 = c.tratos.len()
+    for i in 0..c.tratos.len() { if c.tratos[i].mac == mac { k = i } }
+    if k == c.tratos.len() { return }
+    let pausa = macs_en_pausa()
+    if r.t == "hola" {
+        // Con versiones distintas no se cruza nada: uno podría dar por recibido algo que no entiende.
+        if r.v != library.SYNC_VERSION { c.tratos[k].viejo = if r.v < library.SYNC_VERSION { .Viejo } else { .ViejoAqui }; return }
+        let era = library.sync_me() catch { _ => return }
+        let desde = library.sync_meet(mac, r.epoca, if r.tuya == era.autor { r.sabe } else { 0 }, nombre_nuevo() ?? return) catch { _ => return }
+        c.tratos[k].entiende = true
+        c.tratos[k].contado = false
+        // Esta biblioteca es de antes de lo que el otro recuerda: hay que presentarse otra vez.
+        if (library.sync_me() catch { _ => return }).autor != era.autor { saludar_a(mut c.hijo, mac) }
+        if pausa { c.tratos[k].repide_ms = 1 } else { escribirle(mut c, mac, Recado { desde, ..recado("dame") }) }
+        return
+    }
+    if !c.tratos[k].entiende { return }
+    match r.t {
+        "dame" => { c.tratos[k].sabe = r.desde; c.tratos[k].espera = true }
+        "faltan" => if r.u.len() <= 500 { library.sync_repeat(r.u) ?? (); c.tratos[k].contesta = r.u.clone(); c.tratos[k].dicho = false }
+        "celdas" => {
+            let recibido: i64 = -1
+            for m in library.sync_macs() ?? [] { if m.mac == mac { recibido = m.recibido } }
+            if pausa { c.tratos[k].repide_ms = 1; return }
+            if recibido == r.desde && r.c.len() <= 5000 { if juntar_por_tandas(mac, r, mut c.tratos[k], datos, imagenes, canal) { recibido = r.hasta } else { c.tratos[k].repide_ms = ahora() + 10_000; return } }
+            c.tratos[k].contado = !r.mas
+            if !r.mas { let pide = library.sync_wanted() ?? []; if !pide.is_empty() { c.tratos[k].contado = false; escribirle(mut c, mac, Recado { u: pide, ..recado("faltan") }) } }
+            escribirle(mut c, mac, Recado { desde: recibido, ..recado("dame") })
+        }
+        "pide" => dar_pieza(mac, r, mut c, datos, imagenes)
+        "toma" | "nohay" => {
+            let p = std.mem.take(mut c.pedido) ?? return
+            if p.id != r.id || p.mac != mac { c.pedido = .Some(p); return }
+            if r.t == "toma" && poner_texto(p.que, r.texto, imagenes, canal) { library.sync_got(p.que) ?? () } else { no_ha_llegado(p.que) }
+        }
+        _ => {}
+    }
+}
+
+/// Descansa lo que ha tardado: la ventana usa la misma biblioteca, y así le toca la mitad del tiempo.
+priv fn respirar(desde_ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(std.sys.Clock.now() - desde_ns, 60_000_000))) }
+
+/// De poco en poco y dejando sitio entre medias: la ventana usa la misma biblioteca. Hasta la última tanda no se da por recibido, así que si se corta se
+/// pide otra vez, y repetir lo ya puesto no cambia nada.
+priv fn juntar_por_tandas(mac: str, r: Recado, mut y: Trance, datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+    if macos.apurado(datos) { return false }
+    // Lo de aquí tiene que estar sellado antes de juntar. La primera vez es la biblioteca entera: también a pasos cortos.
+    while true { let t0 = std.sys.Clock.now(); if !(library.sync_seal(SELLAR) catch { _ => return false }) { break }; respirar(t0) }
+    let borra: u64 = 0
+    for x in r.c { if x.c == "estado" && x.v == "x" { borra += 1 } }
+    if borra > 20 { copiar_antes(datos, false) }
+    let i: u64 = 0
+    let ha_cambiado = false
+    while true {
+        let j = std.num.min<u64>(i + CELDAS_DE_UNA, r.c.len())
+        let ultima = j == r.c.len()
+        let t0 = std.sys.Clock.now()
+        let m = library.sync_merge(mac, r.desde, r.c[i..j], if ultima { r.hasta } else { r.desde }, ultima && !r.mas, if ultima && !r.mas { r.u.clone() } else { Vec.new<str>() }) catch { _ => return false }
+        if !m.ok { return false }
+        olvidar_idos(m, datos, imagenes)
+        y.cambios += m.changed
+        if m.changed > 0 { ha_cambiado = true }
+        if ultima { break }
+        i = j
+        respirar(t0)
+    }
+    if ha_cambiado { let _ = canal.try_send(.Biblioteca) }
+    true
+}
+
+/// Lo que la app sabía de los que se han ido. Sus números pueden ser ya de otros, y no pueden heredar su portada.
+priv fn olvidar_idos(m: library.Merged, datos: str, imagenes: str) needs { sql.Db, std.sys.Fs } {
+    for (va, queda) in m.joined {
+        let _ = sql"UPDATE x_vistos SET marcador = $queda WHERE marcador = $va".exec() ?? 0
+        // El nombre de una copia empieza por el número de su enlace.
+        for c in library.copies_of(queda) ?? [] {
+            if !c.file.starts_with("$va-") { continue }
+            let nuevo = "$queda${c.file[c.file.find("-") ?? 0..c.file.len()]}"
+            if (try std.sys.Fs.rename(std.path.join(carpeta_paginas(datos), c.file), std.path.join(carpeta_paginas(datos), nuevo))) is .Ok(_) { let _ = sql"UPDATE page_copies SET file = $nuevo WHERE id = ${c.id}".exec() ?? 0 }
+        }
+    }
+    for id in m.gone {
+        for tabla in ["portadas", "visitas", "fallidas", "por_copiar", "por_mirar", "leidas", "hablas", "retratos", "interior", "por_ordenar", "vectores"] { let _ = sql"DELETE FROM ${sql.frag(tabla)} WHERE id = $id".exec() ?? 0 }
+        std.sys.Fs.remove(archivo_portada(imagenes, id)) ?? ()
+        std.sys.Fs.remove(archivo_lectura(imagenes, id)) ?? ()
+    }
+}
+
+/// Da un paso con cada uno: sellar un poco, mandar un trozo o pedir un archivo. Dice si queda algo que hacer ya.
+priv fn avanzar(mut c: Cable, mut t: Tus_macs, datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    let queda = false
+    let todos = true
+    for k in 0..c.tratos.len() {
+        if c.tratos[k].repide_ms != 0 && ahora() > c.tratos[k].repide_ms {
+            c.tratos[k].repide_ms = 0
+            let mac = c.tratos[k].mac.clone()
+            for m in library.sync_macs() ?? [] { if m.mac == mac { escribirle(mut c, mac.clone(), Recado { desde: m.recibido, ..recado("dame") }) } }
+        }
+        if !c.tratos[k].entiende || !c.tratos[k].espera { todos = false; continue }
+        let hay = library.sync_pending(c.tratos[k].sabe) ?? false
+        if !hay && c.tratos[k].dicho {
+            if !c.tratos[k].contado { todos = false }
+            else if ahora() - c.guardado_ms > 600_000 { c.guardado_ms = ahora(); library.sync_seen(c.tratos[k].mac, c.tratos[k].sabe, ahora()) ?? () }
+            continue
+        }
+        todos = false
+        let t0 = std.sys.Clock.now()
+        if library.sync_seal(SELLAR) ?? false { respirar(t0); queda = true; continue }
+        let p = library.sync_page(c.tratos[k].mac, c.tratos[k].sabe, POR_RECADO) catch { _ => continue }
+        let r = Recado { desde: c.tratos[k].sabe, hasta: p.until, mas: p.more, u: if p.more { [] } else { std.mem.take(mut c.tratos[k].contesta) }, ..recado("celdas") }
+        r.c = p.cells
+        c.tratos[k].espera = false
+        c.tratos[k].dicho = !p.more
+        c.guardado_ms = 0
+        escribirle(mut c, c.tratos[k].mac.clone(), r)
+    }
+    // Los archivos, cuando ya se han contado todo lo demás.
+    if todos && !c.tratos.is_empty() { pedir_pieza(mut c, datos) || queda } else { queda }
+}
+
+// Los archivos: los de la persona, las copias de las páginas y lo que se ve de cada enlace
+
+pub fn carpeta_recibidos(datos: str) -> str { std.path.join(datos, "recibidos") }
+
+/// Pide lo siguiente que falta. De uno en uno: así un vídeo grande no deja parado lo demás más de lo que tarda en pasar.
+priv fn pedir_pieza(mut c: Cable, datos: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    if c.pedido is .Some(p) {
+        // Lo que no contesta en un rato se deja para luego. Un archivo grande avanza, y su tamaño lo dice.
+        if ahora() - p.desde_ms < 60_000 { return false }
+        let crece = (try std.sys.Fs.stat(p.ruta)) is .Ok(x) && ahora() - x.modified.ns / 1_000_000 < 60_000
+        if crece { return false }
+        library.sync_later(p.que, ahora()) ?? 0
+        c.pedido = .None
+    }
+    let faltan = library.sync_missing(1, ahora()) ?? []
+    if faltan.is_empty() || macos.apurado(datos) { return false }
+    let m = faltan[0].clone()
+    let bytes = if m.what == "archivo" { std.num.parse_i64(m.name) ?? 0 } else { 0 }
+    if (m.what == "archivo" || m.what == "copia") && (!cabe_guardar(bytes) || (macos.libre(datos) ?? 0) < bytes + macos.HOLGURA) { library.sync_later(m, ahora()) ?? 0; return true }
+    c.numero += 1
+    let mac = c.tratos[c.numero.to_u64() % c.tratos.len()].mac.clone()
+    let ruta = std.path.join(carpeta_recibidos(datos), "${m.uid}-${m.what}-${library.duplicate_key(m.name).replace("/", "_")}.parte")
+    let va: i64 = if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len.to_i64() } else { 0 }
+    mandar(mut c, "{\"orden\":\"espera\",\"id\":${c.numero},\"mac\":\"$mac\",\"bytes\":$bytes,\"ruta\":${std.json.encode<str>(ruta)}}")
+    escribirle(mut c, mac, Recado { id: c.numero, b: m.uid.clone(), que: m.what.clone(), n: m.name.clone(), desde: va, ..recado("pide") })
+    c.pedido = .Some(Encargo_mac { id: c.numero, mac, que: m, ruta, desde_ms: ahora() })
+    false
+}
+
+/// Lo que se ve de un enlace se puede volver a sacar de su página; lo que guardó la persona, no: eso se vuelve a pedir más tarde.
+priv fn no_ha_llegado(m: library.Missing) needs { sql.Db, std.sys.Clock } {
+    if m.what == "archivo" || m.what == "copia" || m.what == "suya" { library.sync_later(m, ahora()) ?? 0; return }
+    library.sync_got(m) ?? ()
+    if m.what == "portada" && (medida_portada(m.bookmark) is .None) { if (library.get(m.bookmark) ?? .None) is .Some(b) && b.file.is_empty() && !es_tuit(b.url) { apuntar_visita(m.bookmark) ?? () } }
+}
+
+/// Lo que pide el otro. La ruta sale siempre de lo que dice esta biblioteca, nunca de lo que diga él.
+priv fn dar_pieza(mac: str, r: Recado, mut c: Cable, datos: str, imagenes: str) needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    let ruta = ""
+    let texto = ""
+    let id = library.sync_bookmark(r.b) ?? 0
+    if (library.get(id) ?? .None) is .Some(b) {
+        match r.que {
+            "archivo" => if !b.file.is_empty() { ruta = ruta_archivo(datos, b.file) }
+            "copia" => for x in library.copies_of(id) ?? [] { if library.is_copy_name(r.n) && x.file.ends_with("-${r.n}") { ruta = std.path.join(carpeta_paginas(datos), x.file) } }
+            "suya" => if library.is_cover_name(r.n) && archivo_elegido(b.own_cover) == r.n { ruta = std.path.join(carpeta_portadas(datos), r.n) }
+            "portada" => ruta = archivo_portada(imagenes, id)
+            "lectura" => texto = std.sys.Fs.read_text(archivo_lectura(imagenes, id)) ?? ""
+            "equis" => texto = std.json.encode<Vec<Post_viajero>>(posts_de(id) ?? [])
+            _ => {}
+        }
+    }
+    if !ruta.is_empty() && (std.sys.Fs.exists(ruta) ?? false) { mandar(mut c, "{\"orden\":\"manda\",\"mac\":\"$mac\",\"id\":${r.id},\"desde\":${std.num.max<i64>(0, r.desde)},\"ruta\":${std.json.encode<str>(ruta)}}") }
+    else if !texto.is_empty() && texto.len() < 16_000_000 { escribirle(mut c, mac, Recado { id: r.id, texto, ..recado("toma") }) }
+    else { escribirle(mut c, mac, Recado { id: r.id, ..recado("nohay") }) }
+}
+
+/// Un archivo entero, ya comprobado contra su suma, ocupa su sitio. Falso si no es lo que se había pedido.
+priv fn poner_archivo(p: Encargo_mac, suma: str, bytes: i64, datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } {
+    let id = p.que.bookmark
+    let .Some(b) = library.get(id) ?? .None else { return true }
+    match p.que.what {
+        "archivo" => {
+            // La dirección de un archivo es su suma: si no es la misma, no es ese archivo.
+            let i = b.file.find("/") ?? return true
+            if b.file[0..i] != suma || !library.is_safe_name(b.file[i + 1..b.file.len()].clone()) { return false }
+            let dir = std.path.join(carpeta_archivos(datos), suma)
+            let bien = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.rename(p.ruta, ruta_archivo(datos, b.file))? }
+            if bien is .Err(_) { return false }
+            library.sync_file_here(id, bytes) ?? ()
+            abrir_por_dentro(datos, id)
+            if b.kind == "audio" || b.kind == "video" { apuntar_habla(id, true) ?? () }
+        }
+        "copia" => {
+            if !library.is_copy_name(p.que.name) { return true }
+            let nombre = "$id-${p.que.name}"
+            let bien = try { std.sys.Fs.make_dir_all(carpeta_paginas(datos))?; std.sys.Fs.rename(p.ruta, std.path.join(carpeta_paginas(datos), nombre))? }
+            if bien is .Err(_) { return false }
+            library.sync_copy_here(id, p.que.name, nombre, "") ?? ()
+            let _ = canal.try_send(.Guardado(id))
+            return true
+        }
+        "suya" => {
+            if !library.is_cover_name(p.que.name) || !es_jpeg(p.ruta) { return true }
+            let bien = try { std.sys.Fs.make_dir_all(carpeta_portadas(datos))?; std.sys.Fs.rename(p.ruta, std.path.join(carpeta_portadas(datos), p.que.name))? }
+            if bien is .Err(_) { return false }
+        }
+        "portada" => {
+            // Se vuelve a hacer aquí: lo que se guarda es una imagen de esta app, venga lo que venga.
+            let (jpeg, w, h) = macos.miniatura(std.sys.Fs.read(p.ruta) ?? [], 960, 1600, false) ?? return true
+            if medida_portada(id) is .Some((x, _)) && x > 0 { return true }
+            std.sys.Fs.write(archivo_portada(imagenes, id), jpeg) catch { _ => return false }
+            anotar_portada(id, w, h) ?? ()
+        }
+        _ => {}
+    }
+    let _ = canal.try_send(.Portada(id))
+    true
+}
+
+priv fn es_jpeg(ruta: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(ruta, .Read) catch { _ => return false }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, 3, mut b) catch { _ => return false }
+    let v = b.view_of()
+    n == 3 && v[0] == 0xff && v[1] == 0xd8 && v[2] == 0xff
+}
+
+/// Una publicación de X tal como se guardó, para que en el otro Mac se lea sin entrar en X.
+@derive(std.Json, sql.Row)
+priv struct Post_viajero { pub carpeta: str, pub datos: str, pub hilo: str }
+priv fn posts_de(id: i64) -> Vec<Post_viajero> needs { sql.Db } fails { sql.Error } { sql"SELECT v.carpeta AS carpeta, p.datos AS datos, p.hilo AS hilo FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id LIMIT 20".query_as<Post_viajero>()? }
+
+priv fn poner_texto(m: library.Missing, texto: str, imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Fs } {
+    if m.what == "lectura" {
+        // Solo vale si es un artículo como los que escribe la app.
+        let a = std.json.decode<reader.Article>(texto) catch { _ => return false }
+        let bytes: Vec<u8> = [b for b in std.bytes.of_str(std.json.encode<reader.Article>(a))]
+        std.sys.Fs.write(archivo_lectura(imagenes, m.bookmark), bytes) catch { _ => return false }
+        return true
+    }
+    if m.what != "equis" { return false }
+    let ps = std.json.decode<Vec<Post_viajero>>(texto) catch { _ => return false }
+    for p in ps {
+        let post = std.json.decode<x.Tuit>(p.datos) catch { _ => continue }
+        if post.id.is_empty() || !std.bytes.of_str(post.id).all({ b => b >= '0' && b <= '9' }) { continue }
+        let hilo = p.hilo.is_empty() || (try std.json.decode<Vec<x.Tuit>>(p.hilo)) is .Ok(_)
+        let bien = try {
+            let _ = guardar_publicacion(post)?
+            if hilo && !p.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${p.hilo}, mirado = 2 WHERE tuit = ${post.id} AND hilo = ''".exec()? }
+            let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote, carpeta) VALUES(${post.id}, ${m.bookmark}, 0, ${p.carpeta}) ON CONFLICT(tuit) DO NOTHING".exec()?
+        }
+        if bien is .Err(_) { return false }
+    }
+    let _ = canal.try_send(.Biblioteca)
+    true
+}
+
+// Lo que se ve
+
+/// Lo que se va escribiendo del código, en grupos de cuatro y en mayúsculas, se pegue como se pegue.
+pub fn agrupar_codigo(x: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for b in std.bytes.of_str(std.text.upper(x)) {
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) || n == 12 { continue }
+        if n == 4 || n == 8 { out.push_byte('-') }
+        out.push_byte(b)
+        n += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Con quién y desde cuándo. Nunca «sincronizado» a secas: eso solo se puede decir de uno en concreto y de un momento.
+pub fn como_esta(o: Otro_mac, ahora_ms: i64) -> (str, str) {
+    match o.trato {
+        .Viejo => (o.nombre.clone(), "Actualiza BloodmarQ en ${o.nombre}: hasta entonces no se cruza nada")
+        .ViejoAqui => (o.nombre.clone(), "Actualiza BloodmarQ en este Mac: hasta entonces no se cruza nada")
+        .Poniendose => ("Poniéndose al día con ${o.nombre}", if o.cambios == 0 { "Mirando qué ha cambiado en cada uno" } else if o.cambios == 1 { "Va 1 cambio" } else { "Van ${cifra(o.cambios.to_i64())} cambios" })
+        .AlDia => ("Al día con ${o.nombre}, ahora", if o.archivos == 0 { "Los dos tienen lo mismo" } else if o.archivos == 1 { "Trayendo 1 archivo" } else { "Trayendo ${cifra(o.archivos)} archivos" })
+        .Lejos => if o.visto_ms == 0 { (o.nombre.clone(), "Aún no han coincidido en la red con BloodmarQ abierto") } else { ("Al día con ${o.nombre}, ${hace(ahora_ms, o.visto_ms)}", if o.por_contar { "Hay cambios aquí que aún no sabe" } else { "Se pondrán al día al coincidir en la red" }) }
+    }
+}
+
+/// Lo que queda de un código: «1:45».
+priv fn queda_de(ms: i64) -> str { let s = std.num.max<i64>(0, ms / 1000); "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}" }
+
+fn ver_macs(s: Estado, t: Tema, p: Pulso, ahora_ms: i64, mut v: ui.View<Msg>) {
+    epigrafe_ajuste(mut v, t, "macs", "Tus Mac")
+    let m = s.macs.clone()
+    if m.pregunta {
+        renglon_ajuste(mut v, t, p, "pregunta", .Restaurar, "Has vuelto a una copia", "Falta saber si vale para tus otros Mac. Hasta entonces no se cruza nada") { mut _v => }
+        v.row("respuestas", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 36.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            boton(mut v, t, p, "todos", .Portatil, di(t, "En todos mis Mac"), .CopiaEnTodos(true))
+            boton(mut v, t, p, "aqui", .Escudo, di(t, "Solo en este Mac"), .CopiaEnTodos(false))
+        }
+    }
+    for o in m.macs {
+        let (titulo, detalle) = como_esta(o, ahora_ms)
+        renglon_ajuste(mut v, t, p, "mac-${o.mac}", .Portatil, titulo, if m.vetado && o.trato == .Lejos { "macOS no deja a BloodmarQ mirar la red local" } else { detalle }) { mut v => enlace_texto(mut v, t, "quitar", di(t, "Quitar"), t.media, .QuitarMac(o.mac.clone())) }
+    }
+    if m.vetado {
+        v.row("vetado", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 36.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("dice", di(t, "Actívalo en Ajustes del Sistema › Privacidad y seguridad › Red local. Sin eso no puede encontrar tus otros Mac."), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.acento_texto)))
+            enlace_texto(mut v, t, "abrir", di(t, "Abrir ese ajuste"), t.acento_texto, .AbrirRedLocal)
+        }
+    }
+    if !s.anadiendo_mac {
+        if !m.fallo.is_empty() && !m.macs.is_empty() { v.text_box("fallo-macs", di(t, m.fallo), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.acento_texto))) }
+        if m.macs.is_empty() { v.text_box("explica-macs", di(t, "La misma biblioteca en todos tus Mac. Se ponen al día solos cuando coinciden en la red de casa: de uno a otro, sin nube y sin cuenta."), .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave))) }
+        v.row("anadir-mac", ui.Box {}) { mut v => boton(mut v, t, p, "anadir", .Mas, di(t, "Añadir otro Mac"), .AnadirMac(true)) }
+        return
+    }
+    v.col("anadiendo", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(t.velo(0.05)), radius: 14.0, squircle: true }) }) { mut v =>
+        v.text_box("como", di(t, "Abre BloodmarQ en los dos, en la misma red. En uno enseña un código y en el otro escríbelo."), .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.media)))
+        v.text_box("permiso", di(t, "macOS te preguntará si BloodmarQ puede buscar dispositivos en tu red local. Di que sí: solo lo usa para encontrar tus Mac."), .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave)))
+        if m.codigo.is_empty() {
+            v.row("ensena", ui.Box { gap: 10.0, align: .Center }) { mut v => boton(mut v, t, p, "ensenar", .Candado, di(t, "Enseñar un código"), .EnsenarCodigo) }
+        } else {
+            v.col("codigo", ui.Box { gap: 4.0 }) { mut v =>
+                v.row("cifras", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                    v.text("letras", m.codigo, v.style(t.texto(27.0, ui.FACE_BOLD, t.tinta)))
+                    enlace_texto(mut v, t, "copiar", di(t, "Copiar"), t.acento_texto, .Copiar(m.codigo.clone()))
+                }
+                v.text_box("caduca", di(t, "Escríbelo en el otro Mac. Vale una vez y caduca en ${queda_de(m.caduca_ms - ahora_ms)}"), .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave)))
+            }
+        }
+        v.row("escribe", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.row("campo", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fixed { pt: 38.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: .Some(t.fondo.with_alpha(0.55)), border_w: 1.0, border: .Some(t.velo(0.16)), radius: 11.0, squircle: true }) }) { mut v =>
+                v.field("texto", pista(di(t, "O el código del otro Mac")), s.codigo_mac, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(campo(t, 14.0, s.codigo_mac.is_empty())) }) { move x => .CodigoMac(move x) }
+                v.key(.Enter, ui.Mods {}, .ProbarCodigo)
+            }
+            if m.probando { v.text("probando", di(t, "Buscándolo en la red"), v.style(t.texto(13.0, 0u8, t.media))) }
+            else if s.codigo_mac.len() == 14 { boton(mut v, t, p, "probar", .Eslabon, di(t, "Emparejar"), .ProbarCodigo) }
+        }
+        if !m.fallo.is_empty() { v.text_box("fallo", di(t, m.fallo), .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.acento_texto))) }
+        enlace_texto(mut v, t, "dejar", di(t, "Cancelar"), t.media, .AnadirMac(false))
+    }
+}
+
+/// Tras volver a una copia, con otros Mac emparejados. Escape lo deja para luego, y Ajustes lo recuerda.
+fn preguntar_por_los_macs(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    v.col("dialogo", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, bg: .Some(t.fondo.with_alpha(0.72)), animate: true, fade_enter: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .PreguntaLuego)
+        v.col("hoja", ui.Box { w: .Fixed { pt: 430.0 }, gap: 10.0, align: .Center, pad: ui.Insets.all(28.0), style: v.style(ui.Style { radius: 20.0, ..hoja_flotante(t) }) }) { mut v =>
+            icono(mut v, p, "icono", .Portatil, 84.0, 0.6)
+            v.text_box("titulo", di(t, "¿Esta copia vale para todos tus Mac?"), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(20.0, ui.FACE_BOLD, t.tinta) }))
+            v.describe_heading()
+            v.text_box("todos-explica", di(t, "En todos: los demás también vuelven a ella, y lo guardado después se quita de todos. Cada uno guarda antes cómo estaba."), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(13.5, 0u8, t.media) }))
+            v.text_box("aqui-explica", di(t, "Solo en este: se queda así y deja de ponerse al día con los demás. Puedes volver a añadirlos cuando quieras."), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(13.5, 0u8, t.media) }))
+            v.spacer("aire", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+            boton_sangre(mut v, t, p, "si", di(t, "En todos mis Mac"), 190.0, .CopiaEnTodos(true))
+            enlace_texto(mut v, t, "aqui", di(t, "Solo en este Mac"), t.acento_texto, .CopiaEnTodos(false))
+            enlace_texto(mut v, t, "luego", di(t, "Decidirlo luego"), t.media, .PreguntaLuego)
+        }
+    }
+}

@@ -1,0 +1,98 @@
+/// Los archivos se abren con su programa y se guardan encima. Cuando uno cambia, lo que hay es una versión nueva: se le da su carpeta, se vuelve a leer y a
+/// buscar, y va a los demás Mac como cualquier otro cambio. La anterior queda en las copias.
+///
+/// El archivo que alguien puede tener abierto no se mueve ni se toca. De él se saca una copia instantánea, y se sigue mirando un tiempo, por si se guarda
+/// otra vez en el mismo sitio.
+namespace bloodmarq
+
+/// Hasta que no pasa esto sin cambiar, se está guardando.
+priv const REPOSO_ARCHIVO: i64 = 4000
+/// Lo que se sigue mirando una versión vieja después de la última vez que se guardó en ella.
+priv const DIA_DE_PUERTA: i64 = 86_400_000
+
+enum Como_esta { Igual, Luego, Otra { file: str, bytes: i64, ms: i64 } }
+
+/// Mira si alguno ha cambiado. Dice si queda alguno a medio guardar, que hay que volver a mirar enseguida.
+pub fn mirar_archivos(datos: str, ahora_ms: i64, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys } {
+    let queda = false
+    let suyas: Vec<str> = []
+    let cambiados: Vec<str> = []
+    let partidos: Vec<str> = []
+    let vistos = library.watched_files() catch { _ => return false }
+    for w in vistos { suyas.push(w.file.clone()) }
+    // Una puerta que es ahora la versión de algún enlace ya se mira como suya.
+    for p in library.file_doors() ?? [] { if suyas.contains(p.file) { library.close_door(p.file) ?? () } else { vistos.push(p.clone()) } }
+    for i in 0..vistos.len() {
+        let w = vistos[i].clone()
+        let puerta = i >= suyas.len()
+        match como_esta_archivo(datos, w, ahora_ms, puerta) {
+            .Igual => { if puerta && ahora_ms - w.since_ms > DIA_DE_PUERTA { cerrar_puerta(datos, w.file, suyas) } }
+            .Luego => queda = true
+            .Otra { file, bytes, ms } => {
+                let (id, partido) = library.new_version(w, file, bytes, ms, ahora_ms) catch { _ => continue }
+                guardar_version(datos, file)
+                let b = (library.get(id) ?? .None) ?? continue
+                if partido { library.set_title(id, "${titulo_de(b)} (${nombre_de_este_mac()})", ahora_ms) ?? () }
+                let _ = sql"DELETE FROM vectores WHERE id = $id".exec() ?? 0
+                library.set_health(id, "") ?? ()
+                abrir_por_dentro(datos, id)
+                if b.kind == "audio" || b.kind == "video" { apuntar_habla(id, true) ?? () }
+                if partido { partidos.push(titulo_de(b)) } else { cambiados.push(titulo_de(b)) }
+            }
+        }
+    }
+    if !cambiados.is_empty() || !partidos.is_empty() { let _ = canal.try_send(.Biblioteca); let _ = canal.try_send(.Laminas([])) }
+    if !partidos.is_empty() { let _ = canal.try_send(.Nota(dicho_partido(partidos[0]))) }
+    else if cambiados.len() == 1 { let _ = canal.try_send(.Nota("Guardada la versión nueva de «${recortar(cambiados[0], 60)}»")) }
+    else if cambiados.len() > 1 { let _ = canal.try_send(.Nota("Guardadas las versiones nuevas de ${cambiados.len()} archivos")) }
+    queda
+}
+
+/// Se cambió en dos sitios a la vez y se han quedado las dos.
+fn dicho_partido(titulo: str) -> str { "«${recortar(titulo, 60)}» se ha cambiado en dos Mac a la vez: tienes las dos versiones" }
+
+priv fn como_esta_archivo(datos: str, w: library.Watched, ahora_ms: i64, puerta: bool) -> Como_esta needs { sql.Db, std.sys.Fs, std.sys.Process, macos.Sys } {
+    let ruta = ruta_archivo(datos, w.file)
+    // Muchos programas guardan borrando y creando: si ahora no está, puede ser justo ese momento.
+    let hay = std.sys.Fs.stat(ruta) catch { _ => return .Igual }
+    let (bytes, ms) = (hay.len.to_i64(), hay.modified.ns / 1_000_000)
+    if !(hay.kind is .File) || (bytes == w.bytes && ms == w.ms) { return .Igual }
+    // La primera vez que se mira, uno que no se ha escrito desde que se guardó es el que era.
+    if w.ms == 0 && bytes == w.bytes && ms < w.since_ms + 5000 { library.set_file_ms(w.bookmark, ms) ?? (); return .Igual }
+    if bytes == 0 || (ahora_ms - ms).abs() < REPOSO_ARCHIVO { return .Luego }
+    let dir = carpeta_archivos(datos)
+    let paso = std.path.join(dir, ".cambia-$ahora_ms-${w.bookmark}")
+    // En un disco que no sabe clonar, se copia.
+    if !macos.clonar(ruta, paso) && correr("/bin/cp", ["-p", ruta.clone(), paso.clone()], 600) is .None { std.sys.Fs.remove(paso) ?? (); return .Luego }
+    // Si se ha seguido escribiendo mientras tanto, lo copiado puede ser mitad de una y mitad de otra.
+    let quieto = (try std.sys.Fs.stat(ruta)) is .Ok(x) && x.len.to_i64() == bytes && x.modified.ns / 1_000_000 == ms
+    let sha = if quieto { suma_de(paso) ?? "" } else { "" }
+    if sha.is_empty() { std.sys.Fs.remove(paso) ?? (); return .Luego }
+    if sha == w.sha {
+        std.sys.Fs.remove(paso) ?? ()
+        if !puerta { library.set_file_ms(w.bookmark, ms) ?? () }
+        return .Igual
+    }
+    let nombre = w.file[65..w.file.len()].clone()
+    let bien = try { std.sys.Fs.make_dir_all("$dir/$sha")?; std.sys.Fs.rename(paso, "$dir/$sha/$nombre")? }
+    if bien is .Err(_) { std.sys.Fs.remove(paso) ?? (); return .Luego }
+    .Otra { file: "$sha/$nombre", bytes, ms }
+}
+
+/// Deja una versión en las copias desde el principio: después ya puede haber cambiado. Comparte lo que ocupa con el original mientras sean iguales.
+pub fn guardar_version(datos: str, file: str) needs { std.sys.Fs, macos.Sys } {
+    let a = "$datos/copias/archivos/$file"
+    if std.sys.Fs.exists(a) ?? true { return }
+    std.sys.Fs.make_dir_all(a[0..a.len() - (file.len() - 64)]) catch { _ => return }
+    let _ = macos.clonar(ruta_archivo(datos, file), a)
+}
+
+/// Ya no la tiene abierta nadie ni es de nadie.
+priv fn cerrar_puerta(datos: str, file: str, suyas: [str]) needs { sql.Db, std.sys.Fs, std.sys.Process, macos.Sys } {
+    let ruta = ruta_archivo(datos, file)
+    if std.sys.Fs.exists(ruta) ?? false { if correr("/usr/sbin/lsof", ["-t", "--", ruta.clone()], 20) is .Some(_) { return } }
+    library.close_door(file) ?? ()
+    if suyas.any({ x => x.starts_with(file[0..65]) }) { return }
+    std.sys.Fs.remove(ruta) ?? ()
+    quitar_carpeta_vacia(ruta)
+}

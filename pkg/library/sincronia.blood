@@ -12,7 +12,7 @@
 ///               «f|idioma» (su ficha), «k|copia de la página» y texto
 ///   colección   estado, nombre, madre, icono, vista, orden, oculta
 ///   subrayado   estado, enlace, frase, nota, color, creado
-///   descarte    no (`descartes.blood`)
+///   y lo de X, que está en `sincronia_x.blood`
 /// `estado` es «0» si está, cuándo se tiró, o «x» si se borró para siempre, y esa marca no caduca. Tocar algo que no está en la papelera vuelve a decir que
 /// está. El estado y las notas recuerdan lo que ya habían visto: un borrado solo quita lo que quien borró conocía, y de dos notas escritas sin saberlo
 /// se quedan las dos.
@@ -26,15 +26,16 @@ pub struct Cell { pub u: str, pub c: str, pub v: str, pub h: i64, pub a: str, pu
 pub struct Page { pub cells: Vec<Cell>, pub until: i64, pub more: bool }
 
 /// Lo que ha pasado al juntar un trozo. `joined`: enlaces que eran el mismo, el que se quita y el que se queda; `gone`, los números que ya no son de nadie;
-/// `renamed`, los archivos que aquí se llamaban de otra manera, con el nombre de antes y el de ahora. `odd`: trae cuentas imposibles y no se ha tocado nada.
-pub struct Merged { pub ok: bool = false, pub changed: u64 = 0, pub joined: Vec<(i64, i64)> = [], pub gone: Vec<i64> = [], pub renamed: Vec<(str, str)> = [], pub odd: bool = false }
+/// `renamed`, los archivos que aquí se llamaban de otra manera, con el nombre de antes y el de ahora. `split`, los archivos que se cambiaron en dos Mac a la vez: el
+/// enlace que se ha hecho con la versión de aquí y el que se queda con la otra. `odd`: trae cuentas imposibles y no se ha tocado nada.
+pub struct Merged { pub ok: bool = false, pub changed: u64 = 0, pub joined: Vec<(i64, i64)> = [], pub gone: Vec<i64> = [], pub renamed: Vec<(str, str)> = [], pub split: Vec<(i64, i64)> = [], pub odd: bool = false }
 
-/// Un archivo que otro Mac tiene y aquí falta. `what`: archivo, copia, suya, portada, lectura o equis.
+/// Un archivo que otro Mac tiene y aquí falta. `what`: archivo, copia, suya, portada, lectura o medio, una imagen de X.
 @derive(sql.Row, Eq, Show)
 pub struct Missing { pub bookmark: i64, pub uid: str, pub what: str, pub name: str }
 
 /// Lo que cambia cuando cambia la forma de las celdas. Dos Mac con distinto número no se cuentan nada.
-pub const SYNC_VERSION: i64 = 1
+pub const SYNC_VERSION: i64 = 2
 
 /// Lo que hace un disparador: apuntar que se ha tocado algo. Solo añade, aunque ya estuviera apuntado: dentro de un disparador manda la política de
 /// conflictos de la orden que lo ha despertado, y un «OR IGNORE» no valdría con todas. Los repetidos se quitan al sellar.
@@ -92,8 +93,16 @@ priv fn disparadores() -> Vec<(str, str)> {
     out
 }
 
-priv fn poner_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, que) in disparadores() { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? }; atender_descartes(mut tx)? }
-priv fn quitar_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, _) in disparadores() { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? }; desatender_descartes(mut tx)? }
+priv fn poner_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    for (nombre, que) in disparadores() { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? }
+    atender_descartes(mut tx)?
+    if hay_x(mut tx)? { for (nombre, que) in DE_X { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? } }
+}
+priv fn quitar_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    for (nombre, _) in disparadores() { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? }
+    desatender_descartes(mut tx)?
+    for (nombre, _) in DE_X { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? }
+}
 
 /// Si esta biblioteca ya apunta sus cambios para otros Mac.
 pub fn sync_on() -> bool needs { sql.Db } { (sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_yo'".scalar<i64>() ?? 0) > 0 }
@@ -136,7 +145,8 @@ priv fn apuntar_todo(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'b', id, '*' FROM bookmarks WHERE deleted_ms >= 0")?
     let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'c', id, '*' FROM collections")?
     let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'h', id, '*' FROM highlights")?
-    let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', id, 'no' FROM descartes")?
+    let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', id, 'descarte' FROM descartes")?
+    apuntar_x(mut tx)?
     let _ = tx.exec(sql"UPDATE sinc_yo SET des_enlaces = 1, des_colecciones = 1")?
 }
 
@@ -194,7 +204,7 @@ pub fn sync_meet(mac: str, theirs: str, knows: i64, me: str) -> i64 needs { sql.
 
 // Sellar: de lo que se ha tocado a celdas con su hora
 
-priv struct Obra { autor: str, turno: i64, sec: i64, de: str = "", tocados: Vec<str> = [], textos: Map<str, str> = Map.new(), fundidos: Vec<(i64, i64)> = [], borrados: Vec<i64> = [], renombrados: Vec<(str, str)> = [], cambios: u64 = 0, ordena: bool = false, movidas: Vec<str> = [], como_sea: bool = false }
+priv struct Obra { autor: str, turno: i64, sec: i64, de: str = "", tocados: Vec<str> = [], textos: Map<str, str> = Map.new(), fundidos: Vec<(i64, i64)> = [], borrados: Vec<i64> = [], renombrados: Vec<(str, str)> = [], chocan: Vec<str> = [], partidos: Vec<(i64, i64)> = [], cambios: u64 = 0, ordena: bool = false, movidas: Vec<str> = [], como_sea: bool = false }
 
 @derive(sql.Row)
 priv struct Celda { pub campo: str, pub valor: str, pub hora: i64, pub autor: str, pub base: str }
@@ -246,9 +256,9 @@ pub fn sync_seal(howmany: i64) -> bool needs { sql.Db } fails { sql.Error } {
 
 priv fn sellar(mut tx: sql.Tx, mut o: Obra, cuantos: i64) -> bool needs { sql.Db } fails { sql.Error } {
     enterrar(mut tx, mut o)?
-    // Las colecciones primero, que los enlaces hablan de ellas; el orden, al final.
+    // Las colecciones primero, que los enlaces hablan de ellas, y las publicaciones de X hablan de los enlaces; el orden, al final.
     let filas: Vec<Sucio> = []
-    for t in ["c", "b", "h", "x"] {
+    for t in ["c", "b", "h", "l", "x"] {
         filas = tx.query_as<Sucio>(sql"SELECT tipo, id, campo FROM sinc_sucios WHERE tipo = $t ORDER BY id, campo LIMIT $cuantos")?
         if !filas.is_empty() { break }
     }
@@ -262,7 +272,7 @@ priv fn sellar(mut tx: sql.Tx, mut o: Obra, cuantos: i64) -> bool needs { sql.Db
     while i < filas.len() {
         let j = i
         while j < filas.len() && filas[j].tipo == filas[i].tipo && filas[j].id == filas[i].id { j += 1 }
-        if filas[i].tipo == "x" { sellar_descarte(mut tx, mut o, filas[i].id)? } else { sellar_ente(mut tx, mut o, filas[i..j])? }
+        if filas[i].tipo == "x" || filas[i].tipo == "l" { for f in filas[i..j] { sellar_x(mut tx, mut o, f)? } } else { sellar_ente(mut tx, mut o, filas[i..j])? }
         for f in filas[i..j] { let _ = tx.exec(sql"DELETE FROM sinc_sucios WHERE tipo = ${f.tipo} AND id = ${f.id} AND campo = ${f.campo}")? }
         i = j
     }
@@ -330,8 +340,20 @@ priv fn sellar_ente(mut tx: sql.Tx, mut o: Obra, filas: [Sucio]) needs { sql.Db 
         if (if previa is .Some(p) { se_lee(p) } else { de_fabrica(campo) }) == valor && !(campo == "estado" && (dicho || nace)) { continue }
         o.turno += 1
         puesto = true
-        escribir(mut tx, mut o, uid, if campo == "nota" || campo == "estado" { version_nueva(campo, valor, uid, previa, o) } else { Celda { campo: campo.clone(), valor, hora: o.turno, autor: o.autor.clone(), base: "" } })?
+        escribir(mut tx, mut o, uid, if campo == "nota" || campo == "estado" { version_nueva(campo, valor, uid, previa, o) } else { Celda { campo: campo.clone(), valor, hora: o.turno, autor: o.autor.clone(), base: if campo == "archivo" { de_donde_viene(previa, dice) } else { "" } } })?
     }
+}
+
+/// La suma de un archivo en su celda, «5|suma/nombre».
+priv fn suma_en(v: str) -> str { let i = v.find("|") ?? return ""; if v.len() > i + 65 { v[i + 1..i + 65].clone() } else { "" } }
+/// Las sumas por las que ha pasado un archivo que se ha ido cambiando. Con ellas se distingue la versión siguiente de otra hecha sin conocer esta.
+priv fn de_donde_viene(previa: Option<Celda>, ahora_es: str) -> str {
+    let .Some(p) = previa else { return "" }
+    let antes = suma_en(p.valor)
+    if antes.is_empty() || antes == suma_en(ahora_es) { return p.base.clone() }
+    let l = [x.clone() for x in p.base.split(" ") if !x.is_empty()]
+    l.push(antes)
+    std.text.join([l[i].clone() for i in l.len().saturating_sub(60)..l.len()], " ")
 }
 
 @derive(sql.Row)
@@ -344,8 +366,7 @@ priv struct Ficha { pub lang: str, pub title: str, pub summary: str, pub uses: s
 /// Lo que hay ahora de un enlace, celda a celda, con el estado el primero. Nada si no está o si se quitó antes de contárselo a nadie.
 priv fn valores_enlace(mut tx: sql.Tx, id: i64) -> Option<Vec<(str, str)>> needs { sql.Db } fails { sql.Error } {
     let b = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $id")? ?? return .None
-    // Lo guardado desde una pestaña privada no sale de este Mac: otro iría a visitarlo.
-    if b.source == "tor" { return .None }
+    if es_privado(mut tx, id)? { return .None }
     if b.deleted_ms < 0 && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id")? is .None { return .None }
     let mas = tx.query_one<Dos>(sql"SELECT reminded, body FROM bookmarks WHERE id = $id")?
     let out: Vec<(str, str)> = [("estado", "${b.deleted_ms}"), ("url", b.url.clone()), ("titulo", "${b.own_title}|${b.title}"), ("descripcion", b.description.clone()), ("portada", b.cover.clone()), ("suya", b.own_cover.clone()), ("nota", b.note.clone()), ("favorito", if b.favorite { "1" } else { "0" }), ("leido", if b.read { "1" } else { "0" }), ("aviso", "${b.reminder_ms}"), ("avisado", if mas.reminded != 0 { "${b.reminder_ms}" } else { "0" }), ("clase", b.kind.clone()), ("origen", b.source.clone()), ("creado", "${b.created_ms}"), ("publicado", "${b.published_ms}"), ("archivo", ""), ("texto", sena(mas.body))]
@@ -381,17 +402,24 @@ priv fn valores_coleccion(mut tx: sql.Tx, id: i64) -> Option<Vec<(str, str)>> ne
     .Some([("estado", "0"), ("madre", madre), ("nombre", c.name.clone()), ("icono", c.icon.clone()), ("vista", c.view.clone()), ("orden", c.sort.clone()), ("oculta", c.hide.clone())])
 }
 
+/// Lo guardado desde una pestaña privada no sale de este Mac, ni lo que se subraye en ello: otro iría a visitarlo.
+priv fn es_privado(mut tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND source = 'tor'")? is .Some(_) }
+
 priv fn valores_subrayado(mut tx: sql.Tx, id: i64) -> Option<Vec<(str, str)>> needs { sql.Db } fails { sql.Error } {
     let h = tx.query_opt<FilaSubrayado>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE id = $id")? ?? return .None
-    if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = ${h.bookmark}")? is .None { return .None }
+    if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = ${h.bookmark}")? is .None || es_privado(mut tx, h.bookmark)? { return .None }
     .Some([("estado", "0"), ("enlace", nombre_de(mut tx, "b", h.bookmark)?.0), ("frase", h.text.clone()), ("nota", h.note.clone()), ("color", h.color.clone()), ("creado", "${h.created_ms}")])
 }
 
 /// Una dirección puede estar repetida a propósito. Cada repetida lleva su número, y con otro Mac se junta solo la que tiene el mismo: la primera con la
 /// primera. Con `uid`, el número que ya tiene; -1 si le sigue valiendo.
 priv fn copia_libre(mut tx: sql.Tx, id: i64, uid: str = "") -> i64 needs { sql.Db } fails { sql.Error } {
-    if tx.scalar<i64>(sql"SELECT count(*) FROM bookmarks WHERE clave = (SELECT clave FROM bookmarks WHERE id = $id)")? < 2 { return if uid.is_empty() { 0 } else { -1 } }
-    let usados: Vec<i64> = [std.num.parse_i64(x.uid) ?? 0 for x in tx.query_as<Uid>(sql"SELECT coalesce((SELECT valor FROM sinc_celdas WHERE uid = e.uid AND campo = 'copia'), '0') AS uid FROM bookmarks b JOIN sinc_entes e ON e.tipo = 'b' AND e.id = b.id WHERE b.clave = (SELECT clave FROM bookmarks WHERE id = $id) AND b.id <> $id AND EXISTS (SELECT 1 FROM sinc_celdas WHERE uid = e.uid AND campo = 'estado')")?]
+    // La clave, aparte: metida en la misma pregunta, no se usa el índice y se recorre la biblioteca entera por cada enlace.
+    let clave = tx.query_opt<Nombre>(sql"SELECT clave AS name FROM bookmarks WHERE id = $id")?.map({ move x => x.name.clone() }) ?? ""
+    let otros = tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE clave = $clave AND id <> $id")?
+    if otros.is_empty() { return if uid.is_empty() { 0 } else { -1 } }
+    let usados: Vec<i64> = []
+    for x in otros { if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = ${x.id}")? is .Some(e) { let m = celdas_de(mut tx, e.uid)?; if m.contains("estado") { usados.push(std.num.parse_i64(valor_en(m, "copia")) ?? 0) } } }
     if !uid.is_empty() {
         let mia = if celdas_de(mut tx, uid)?.lookup("copia") is .Some(c) { std.num.parse_i64(c.valor) ?? 0 } else { 0 }
         if !usados.contains(mia) { return -1 }
@@ -505,7 +533,7 @@ priv fn gana(x: Celda, y: Celda) -> bool {
 @derive(sql.Row)
 priv struct Suelta { pub u: str, pub c: str, pub v: str, pub h: i64, pub a: str, pub b: str, pub sec: i64 }
 /// Cuántas celdas van de una vez: leerlas no puede hacer esperar a la ventana.
-priv const POR_TROZO: i64 = 200
+priv const POR_TROZO: i64 = 400
 priv const VIAJA: str = "uid AS u, campo AS c, valor AS v, hora AS h, autor AS a, base AS b, sec"
 
 /// Lo siguiente que hay que contarle a `mac`, desde `since`, sin pasar mucho de `max_bytes`. Antes hay que haber sellado.
@@ -518,11 +546,11 @@ pub fn sync_page(mac: str, since: i64, max_bytes: u64) -> Page needs { sql.Db } 
         for f in filas {
             if bytes > max_bytes { p.more = true; break }
             // Delante de cada cosa va siempre si está o no: sin eso, a quien la borró no le sirve lo demás.
-            if f.c != "estado" && f.c != "alias" && f.u != ORDEN && !vistos.contains(f.u) {
+            if f.c != "estado" && f.c != "alias" && f.u != ORDEN && !es_de_x(f.u) && !vistos.contains(f.u) {
                 if tx.query_opt<Suelta>(sql"SELECT ${sql.frag(VIAJA)} FROM sinc_celdas WHERE uid = ${f.u} AND campo = 'estado'")? is .Some(e) { p.cells.push(Cell { u: e.u.clone(), c: e.c.clone(), v: e.v.clone(), h: e.h, a: e.a.clone(), b: e.b.clone() }) }
             }
             vistos.insert(f.u.clone())
-            let v = if f.c == "texto" { tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = ${id_de(mut tx, f.u)?}")?.map({ move x => x.name.clone() }) ?? "" } else { f.v.clone() }
+            let v = if f.c == "texto" { tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = ${id_de(mut tx, f.u)?}")?.map({ move x => x.name.clone() }) ?? f.b.clone() } else if es_de_x(f.u) && (f.c == "dice" || f.c == "hilo") { cuerpo_de_x(mut tx, f.u, f.c)? } else { f.v.clone() }
             bytes += v.len() + f.b.len() + 120
             p.cells.push(Cell { u: f.u.clone(), c: f.c.clone(), v, h: f.h, a: f.a.clone(), b: if f.c == "texto" { "" } else { f.b.clone() } })
             p.until = f.sec
@@ -532,6 +560,9 @@ pub fn sync_page(mac: str, since: i64, max_bytes: u64) -> Page needs { sql.Db } 
         p
     })?
 }
+
+/// Cuántas celdas le quedan por saber a ese Mac después de `since`, más o menos: lo que aún no se ha sellado se calcula a bulto.
+pub fn sync_left(mac: str, since: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT (SELECT count(*) FROM sinc_celdas WHERE sec > $since AND de <> $mac) + 17 * (SELECT count(*) FROM sinc_sucios WHERE tipo = 'b') + 4 * (SELECT count(*) FROM sinc_sucios WHERE tipo <> 'b')".scalar<i64>()? }
 
 /// Lo que se había borrado aquí y en otro Mac se ha seguido usando. De lo suyo ya no queda nada: hay que pedirlo entero.
 pub fn sync_wanted() -> Vec<str> needs { sql.Db } fails { sql.Error } { [x.uid.clone() for x in sql"SELECT uid FROM sinc_espera WHERE pide = 1 LIMIT 500".query_as<Uid>()?] }

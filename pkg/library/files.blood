@@ -19,7 +19,8 @@ pub struct Usage { pub files: i64, pub file_bytes: i64, pub copies: i64, pub cop
 priv const MAX_COPIAS: i64 = 5
 
 priv fn prepare_files() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n)); CREATE TABLE IF NOT EXISTS fallidas(id INTEGER PRIMARY KEY, motivo TEXT NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n)); CREATE TABLE IF NOT EXISTS file_doors(file TEXT PRIMARY KEY, bookmark INTEGER NOT NULL, sha TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL, since_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS fallidas(id INTEGER PRIMARY KEY, motivo TEXT NOT NULL);")?
+    if !sql"PRAGMA table_info(stored_files)".query_as<ColInfo>()?.any({ c => c.name == "ms" }) { sql.exec_script("ALTER TABLE stored_files ADD COLUMN ms INTEGER NOT NULL DEFAULT 0;")? }
     if !sql"PRAGMA table_info(fallidas)".query_as<ColInfo>()?.any({ c => c.name == "parcial" }) { sql.exec_script("ALTER TABLE fallidas ADD COLUMN parcial INTEGER NOT NULL DEFAULT 0;")? }
 }
 
@@ -91,6 +92,49 @@ pub fn add_file(f: NewFile, now_ms: i64) -> (i64, bool) needs { sql.Db } fails {
         reindexar(mut tx, id)?
         (id, previo is .None)
     })?
+}
+
+// Los que cambian después de guardarse
+//
+// Se abren con su programa y se guardan encima, así que un archivo puede dejar de ser el que dice su suma. Entonces es una versión nueva, en su carpeta. La
+// vieja se queda un tiempo de «puerta»: el programa sigue teniéndola abierta, y lo que guarde en ella también cuenta.
+
+/// `ms` es cuándo se escribió por última vez lo que hay ahí, la última vez que se miró; 0 si no se ha mirado.
+@derive(sql.Row, Eq, Show)
+pub struct Watched { pub bookmark: i64, pub file: str, pub sha: str, pub bytes: i64, pub ms: i64, pub since_ms: i64 }
+
+pub fn watched_files() -> Vec<Watched> needs { sql.Db } fails { sql.Error } { sql"SELECT s.bookmark AS bookmark, b.file AS file, substr(b.file, 1, 64) AS sha, s.bytes AS bytes, s.ms AS ms, b.created_ms AS since_ms FROM stored_files s JOIN bookmarks b ON b.id = s.bookmark WHERE b.deleted_ms = 0 AND length(b.file) > 65".query_as<Watched>()? }
+pub fn file_doors() -> Vec<Watched> needs { sql.Db } fails { sql.Error } { sql"SELECT bookmark, file, sha, bytes, ms, since_ms FROM file_doors".query_as<Watched>()? }
+pub fn set_file_ms(id: i64, ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE stored_files SET ms = $ms WHERE bookmark = $id".exec()? }
+pub fn close_door(file: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM file_doors WHERE file = $file".exec()? }
+
+/// Lo guardado en `seen` ha cambiado y ahora es `file`. Si el enlace sigue siendo el que se abrió, pasa a ser esto; si entretanto es ya otra cosa —llegó una
+/// versión de otro Mac—, se quedan los dos. Devuelve de quién es ahora y si se ha partido.
+pub fn new_version(seen: Watched, file: str, bytes: i64, ms: i64, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
+        let b = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = ${seen.bookmark}")?
+        let sigue = b is .Some(x) && x.deleted_ms == 0 && x.file.starts_with(seen.sha)
+        // La que tenía el enlace puede estar abierta también.
+        if b is .Some(x) && sigue && x.file != seen.file { let _ = tx.exec(sql"INSERT INTO file_doors(file, bookmark, sha, bytes, ms, since_ms) SELECT ${x.file}, bookmark, ${x.file[0..64].clone()}, bytes, ms, $now_ms FROM stored_files WHERE bookmark = ${x.id} ON CONFLICT(file) DO NOTHING")? }
+        let id = if sigue { seen.bookmark } else { partir_archivo(mut tx, b, file, now_ms)? }
+        let url = "$DE_ARCHIVO${file[0..64]}.${extension(file)}"
+        let _ = tx.exec(sql"UPDATE bookmarks SET url = $url, clave = ${duplicate_key(url)}, file = $file, updated_ms = $now_ms WHERE id = $id")?
+        let _ = tx.exec(sql"INSERT INTO stored_files(bookmark, bytes, ms) VALUES($id, $bytes, $ms) ON CONFLICT(bookmark) DO UPDATE SET bytes = excluded.bytes, ms = excluded.ms, opened = 0")?
+        let _ = tx.exec(sql"DELETE FROM chapters WHERE bookmark = $id")?
+        let _ = tx.exec(sql"UPDATE enrichments SET had_body = 0 WHERE bookmark = $id")?
+        let _ = tx.exec(sql"INSERT INTO file_doors(file, bookmark, sha, bytes, ms, since_ms) VALUES(${seen.file}, $id, ${file[0..64].clone()}, $bytes, $ms, $now_ms) ON CONFLICT(file) DO UPDATE SET bookmark = excluded.bookmark, sha = excluded.sha, bytes = excluded.bytes, ms = excluded.ms, since_ms = excluded.since_ms")?
+        reindexar(mut tx, id)?
+        (id, !sigue)
+    })?
+}
+
+/// Otro enlace para una versión que no cabe en el suyo, con sus etiquetas y en su sitio.
+priv fn partir_archivo(mut tx: sql.Tx, de: Option<Bookmark>, file: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let url = "$DE_ARCHIVO${file[0..64]}.${extension(file)}"
+    let (titulo, clase, origen, sitio, cuerpo) = if de is .Some(b) { (b.title.clone(), b.kind.clone(), b.source.clone(), b.collection, tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = ${b.id}")?.map({ move x => x.name.clone() }) ?? "") } else { (file[65..file.len()].clone(), "document", "archivo", 0i64, "") }
+    let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, own_title, site, collection, source, kind, file, body, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, $titulo, 2, ${site_of(url)}, $sitio, $origen, $clase, $file, $cuerpo, $now_ms, $now_ms) RETURNING id")?.id
+    if de is .Some(b) { let suyas = etiquetas_en(mut tx, b.id)?; poner_etiquetas(mut tx, id, suyas)? }
+    id
 }
 
 /// El que tiene ese mismo contenido, aunque esté en la papelera.

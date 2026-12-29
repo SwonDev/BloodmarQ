@@ -8,7 +8,7 @@ pub struct Discard { pub id: i64, pub data: str, pub at_ms: i64 }
 
 const TABLA_DESCARTES: str = "CREATE TABLE IF NOT EXISTS descartes(id INTEGER PRIMARY KEY, data TEXT NOT NULL, at_ms INTEGER NOT NULL)"
 /// Lo que se apunta para los demás Mac; va aparte de los otros disparadores porque la tabla puede llegar con la sincronización ya en marcha.
-priv const AL_DESCARTAR: [(str, str); 3] = [("d_alta", "AFTER INSERT ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', NEW.id, 'no'); END"), ("d_cambio", "AFTER UPDATE ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', NEW.id, 'no'); END"), ("d_baja", "AFTER DELETE ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', OLD.id, 'no'); END")]
+priv const AL_DESCARTAR: [(str, str); 3] = [("d_alta", "AFTER INSERT ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', NEW.id, 'descarte'); END"), ("d_cambio", "AFTER UPDATE ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', NEW.id, 'descarte'); END"), ("d_baja", "AFTER DELETE ON descartes BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('x', OLD.id, 'descarte'); END")]
 
 pub fn discards_migrate() needs { sql.Db } fails { sql.Error } {
     let hay = sync_on()
@@ -35,48 +35,49 @@ priv fn numero_de(t: str) -> i64 {
     std.num.parse_i64(n[0..fin]) ?? 0
 }
 
-// En los demás Mac: una sola celda por publicación, con la hora y lo que decía, o vacía si se ha recuperado. Su nombre sale de su número, que es el
-// mismo en todos.
+// En los demás Mac es una celda más de su publicación («descarte», en `sincronia_x.blood`): la hora y lo que decía, o vacía si se ha recuperado.
 
-/// Más que esto no lo ocupa una publicación.
-priv const MAX_DESCARTE: u64 = 200_000
-
-fn uid_descarte(id: i64) -> str { let h = std.enc.hex_str([((id >> (56 - 8 * k)) & 255).to_u8() for k in 0..8i64]); "x00000000$h" }
-fn id_descarte(uid: str) -> i64 {
-    let n: i64 = 0
-    for b in std.bytes.of_str(uid)[9..25] { n = n * 16 + (if b <= '9' { b - '0' } else { b - 'a' + 10 }).to_i64() }
-    n
-}
-fn vale_descarte(c: Cell) -> bool {
-    if c.c != "no" || !c.b.is_empty() || !hex_en(c.u, 1, 24) || !c.u.starts_with("x00000000") || c.u.byte(9) > '7' || c.v.len() > MAX_DESCARTE { return false }
-    if c.v.is_empty() { return true }
-    es_numero(c.v[0..c.v.find("\n") ?? return false].clone())
-}
+fn vale_descarte(v: str) -> bool { v.is_empty() || v.len() <= 200_000 && es_numero(v[0..v.find("\n") ?? return false].clone()) }
 
 fn sellar_descarte(mut tx: sql.Tx, mut o: Obra, id: i64) needs { sql.Db } fails { sql.Error } {
     let valor = if tx.query_opt<Discard>(sql"SELECT id, data, at_ms FROM descartes WHERE id = $id")? is .Some(d) { "${d.at_ms}\n${d.data}" } else { "" }
-    let uid = uid_descarte(id)
-    if valor_en(celdas_de(mut tx, uid)?, "no") == valor { return }
+    let uid = uid_de_tuit(id)
+    if valor_en(celdas_de(mut tx, uid)?, "descarte") == valor { return }
     o.turno += 1
-    escribir(mut tx, mut o, uid, Celda { campo: "no", valor, hora: o.turno, autor: o.autor.clone(), base: "" })?
+    escribir(mut tx, mut o, uid, Celda { campo: "descarte", valor, hora: o.turno, autor: o.autor.clone(), base: "" })?
 }
 
-/// Lleva a la tabla lo que diga su celda. Lo que otro Mac ya había traído solo, sin que nadie lo haya tocado, se va: la persona no lo quiere en ninguno.
-fn plasmar_descarte(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } fails { sql.Error } {
-    let v = valor_en(celdas_de(mut tx, uid)?, "no")
-    let id = id_descarte(uid)
-    if v.is_empty() { let _ = tx.exec(sql"DELETE FROM descartes WHERE id = $id")?; return }
-    let i = v.find("\n") ?? return
-    let _ = tx.exec(sql"INSERT OR REPLACE INTO descartes(id, data, at_ms) VALUES($id, ${v[i + 1..v.len()].clone()}, ${std.num.parse_i64(v[0..i]) ?? 0})")?
+/// Lleva a la tabla lo que otro Mac dice de una publicación. Lo que aquí ya se había traído solo, sin que nadie lo haya tocado, se va: la persona no lo
+/// quiere en ninguno. Y si al final sí la quiere, entra el enlace que el otro tuviera.
+fn recibir_descarte(mut tx: sql.Tx, mut o: Obra, c: Cell) needs { sql.Db } fails { sql.Error } {
+    o.turno = std.num.max<i64>(o.turno, c.h)
+    let hay = celdas_de(mut tx, c.u)?
+    let z = elegir(hay.lookup("descarte"), Celda { campo: "descarte", valor: c.v.clone(), hora: c.h, autor: c.a.clone(), base: "" }) ?? return
+    escribir(mut tx, mut o, c.u, z)?
+    o.cambios += 1
+    let id = std.num.parse_i64(tuit_de(c.u)) ?? return
+    if c.v.is_empty() {
+        let _ = tx.exec(sql"DELETE FROM descartes WHERE id = $id")?
+        for (k, _) in hay.entries() {
+            if !k.starts_with("d|") { continue }
+            let u = nombre_final(mut tx, k[2..k.len()].clone())?
+            if id_de(mut tx, u)? == 0 { o.tocados.push(u) }
+        }
+        return
+    }
+    let i = c.v.find("\n") ?? return
+    let _ = tx.exec(sql"INSERT OR REPLACE INTO descartes(id, data, at_ms) VALUES($id, ${c.v[i + 1..c.v.len()].clone()}, ${std.num.parse_i64(c.v[0..i]) ?? 0})")?
     let traida = o.de.clone()
     o.de = ""
     let suya = "%/status/$id"
     for b in tx.query_as<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE source = 'x' AND (url LIKE $suya OR note LIKE $suya)")? {
-        let de_ella = b.note.is_empty() || (b.note.starts_with("@") && b.note.ends_with("/status/$id"))
-        if post_of(b.url, b.note) != id || !de_ella || b.favorite || b.read || b.reminder_ms != 0 || b.own_title == 2 || !b.own_cover.is_empty() || tx.query_opt<Id>(sql"SELECT id FROM highlights WHERE bookmark = ${b.id} LIMIT 1")? is .Some(_) { continue }
         let (suyo, _) = nombre_de(mut tx, "b", b.id)?
+        // Por sus celdas: lo que la persona le haya puesto en el otro Mac puede acabar de llegar.
+        let m = celdas_de(mut tx, suyo)?
+        let nota = valor_en(m, "nota")
+        if !viva_en(m) || post_of(b.url, nota) != id || !(nota.is_empty() || nota.ends_with("/status/$id")) || !b.own_cover.is_empty() || !sin_tocar(mut tx, suyo)? { continue }
         o.turno += 1
-        escribir(mut tx, mut o, suyo, version_nueva("estado", "x", suyo, celdas_de(mut tx, suyo)?.lookup("estado"), o))?
+        escribir(mut tx, mut o, suyo, version_nueva("estado", "x", suyo, m.lookup("estado"), o))?
         let _ = tx.exec(sql"DELETE FROM sinc_celdas WHERE uid = $suyo AND campo <> 'estado'")?
         o.tocados.push(suyo)
     }

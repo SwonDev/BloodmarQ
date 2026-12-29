@@ -29,7 +29,9 @@ codesign --sign - --force "$A/Contents/Helpers/pi-blood"
 swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/habla/main.swift -o "$A/Contents/Helpers/bloodmarq-habla"
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-habla"
 # El que habla con los demás Mac de la persona por la red local.
-swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/enlace/main.swift -o "$A/Contents/Helpers/bloodmarq-enlace"
+# Lleva dentro su versión, firmada con él: la clave de este Mac no se le pasa a una más antigua.
+V=$(mktemp); printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>es.bloodmarq.enlace</string><key>CFBundleVersion</key><string>%s</string></dict></plist>' "$(plutil -extract CFBundleShortVersionString raw empaquetado/Info.plist)" > "$V"
+swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/enlace/main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$V" -o "$A/Contents/Helpers/bloodmarq-enlace"; rm "$V"
 # «runtime» cierra la puerta a que otro programa se cuele dentro y lea la clave de este Mac.
 codesign --sign "$F" --options runtime --identifier es.bloodmarq.enlace --force "$A/Contents/Helpers/bloodmarq-enlace"
 # «Compartir › BloodmarQ». Una extensión va siempre en su caja; con la firma local macOS la admite, y la app la enciende si la persona quiere.

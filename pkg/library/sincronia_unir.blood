@@ -46,10 +46,11 @@ priv fn es_quien(q: str) -> bool { q.len() == 42 && hex_en(q, 0, 16) && q.byte(1
 
 priv fn vale(c: Cell) -> bool {
     if !es_ascii(c.u) || !es_ascii(c.a) || !es_ascii(c.b) { return false }
-    if c.c == "alias" { return c.u.len() == 25 && !c.u.starts_with("x") && es_uid(c.u, c.u[0..1].clone()) && es_uid(c.v, c.u[0..1].clone()) && c.u != c.v }
+    if c.c == "alias" { return c.u.len() == 25 && !es_de_x(c.u) && es_uid(c.u, c.u[0..1].clone()) && es_uid(c.v, c.u[0..1].clone()) && c.u != c.v }
     if c.h <= 0 || c.h >= TOPE_TURNO || !es_hex(c.a, 16) { return false }
-    if c.u.starts_with("x") { return vale_descarte(c) }
-    if c.c == "nota" || c.c == "estado" { if !es_de_versiones(c) { return false } } else if !c.b.is_empty() { return false }
+    if es_de_x(c.u) { return vale_x(c) }
+    if c.c == "nota" || c.c == "estado" { if !es_de_versiones(c) { return false } }
+    else if !c.b.is_empty() && !(c.c == "archivo" && c.b.len() < 4000 && c.b.split(" ").all({ x => es_hex(x, 64) })) { return false }
     if c.u == ORDEN { return (c.c == "enlaces" || c.c == "colecciones") && c.v.len() < 16_000_000 && es_ascii(c.v) && c.v.split(" ").all({ x => x.is_empty() || es_uid(x, "c") || es_uid(x, "b") || (x.len() == 51 && es_uid(x[0..25].clone(), "b") && x.byte(25) == ':' && es_uid(x[26..51].clone(), "c")) }) }
     if es_uid(c.u, "b") {
         if c.c.len() > 2 && c.c.byte(1) == '|' {
@@ -84,7 +85,8 @@ priv fn vale(c: Cell) -> bool {
         return match c.c {
             "estado" => c.v == "0" || c.v == "x"
             "nombre" => c.v.len() <= 2000 && !c.v.is_empty() && nombre_limpio(c.v) == c.v
-            "madre" => c.v.is_empty() || (es_uid(c.v, "c") && c.v != c.u)
+            // Puede ser ella misma, si se juntó con la que la contenía: entonces no está en ninguna.
+            "madre" => c.v.is_empty() || es_uid(c.v, "c")
             "icono" | "vista" | "orden" | "oculta" => es_llano(c.v, 400)
             _ => false
         }
@@ -130,11 +132,16 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
             suyas.push(c.clone())
             de_quien.insert(c.u.clone(), suyas)
         }
-        for u in orden { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? }
+        for u in orden { if !es_de_x(u) { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }
+        // Lo que no se quiere, antes de poner los enlaces: si no, entrarían para irse.
+        for u in orden { if u.starts_with("x") { for c in de_quien.lookup(u) ?? [] { if c.c == "descarte" { recibir_descarte(mut tx, mut o, c)? } } } }
         plasmar_todo(mut tx, mut o)?
+        if hay_x(mut tx)? { for u in orden { if es_de_x(u) { recibir_x(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }; plasmar_todo(mut tx, mut o)? }
         for u in answered { let _ = tx.exec(sql"UPDATE sinc_espera SET pide = 0 WHERE uid = $u")? }
         if last && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_espera LIMIT 1")? is .Some(_) {
             for e in tx.query_as<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid <> $ORDEN")? { o.tocados.push(e.uid.clone()) }
+            plasmar_todo(mut tx, mut o)?
+            for e in tx.query_as<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid LIKE 'x%'")? { no_esperar(mut tx, e.uid)?; plasmar_x(mut tx, mut o, e.uid, [])? }
             plasmar_todo(mut tx, mut o)?
             // Dos que dicen estar cada una dentro de la otra se esperarían siempre: ya no viene nada más, así que se ponen.
             o.como_sea = true
@@ -145,10 +152,12 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
         if !o.borrados.is_empty() { olvidar_en(mut tx, o.borrados)? }
         // Lo que han apuntado los disparadores al escribir esto ya está contado.
         let _ = tx.exec(sql"DELETE FROM sinc_sucios")?
+        // Menos los enlaces que han nacido aquí al partirse un archivo: esos no los conoce nadie.
+        for (id, _) in o.partidos { let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) VALUES('b', $id, '*')")? }
         let _ = tx.exec(sql"UPDATE sinc_yo SET des_enlaces = 0, des_colecciones = 0")?
         let _ = tx.exec(sql"UPDATE sinc_macs SET recibido = $until WHERE mac = $mac")?
         acabar(mut tx, o)?
-        Merged { ok: true, changed: o.cambios, joined: [x for x in o.fundidos], gone: [x for x in o.borrados], renamed: [(x.0.clone(), x.1.clone()) for x in o.renombrados] }
+        Merged { ok: true, changed: o.cambios, joined: [x for x in o.fundidos], gone: [x for x in o.borrados], renamed: [(x.0.clone(), x.1.clone()) for x in o.renombrados], split: [x for x in o.partidos] }
     })?
 }
 
@@ -169,11 +178,13 @@ priv fn recibir(mut tx: sql.Tx, mut o: Obra, de: str, llegan: [Cell]) needs { sq
         o.turno = std.num.max<i64>(o.turno, x.h)
         let campo = if x.c.starts_with("c|") { "c|${nombre_final(mut tx, x.c[2..x.c.len()].clone())?}" } else { x.c.clone() }
         // De lo borrado para siempre no se guarda nada, ni de lo que no se sabe si está: su estado va siempre delante.
-        if campo != "estado" && uid != ORDEN && !uid.starts_with("x") && !viva_en(hay) { continue }
+        if campo != "estado" && uid != ORDEN && !viva_en(hay) { continue }
         let c = elegir(hay.lookup(campo), Celda { campo: campo.clone(), valor: if campo == "texto" { sena(x.v) } else { x.v.clone() }, hora: x.h, autor: x.a.clone(), base: x.b.clone() }) ?? continue
         // Con dos versiones que se han juntado, ya no es la que ha mandado: hay que devolvérsela.
+        // El de aquí no es una versión anterior de la que llega: se cambió en los dos sin saberlo.
+        if campo == "archivo" && hay.lookup("archivo") is .Some(a) { let (mia, otra) = (suma_en(a.valor), suma_en(x.v)); if !mia.is_empty() && !otra.is_empty() && mia != otra && !x.b.contains(mia) { o.chocan.push(uid.clone()) } }
         let traida = o.de.clone()
-        if !x.b.is_empty() && (c.valor != x.v || c.base != x.b) { o.de = "" }
+        if campo != "archivo" && !x.b.is_empty() && (c.valor != x.v || c.base != x.b) { o.de = "" }
         escribir(mut tx, mut o, uid, c)?
         o.de = traida
         if campo == "texto" { o.textos.insert(uid.clone(), x.v.clone()) }
@@ -227,8 +238,15 @@ priv fn unir(mut tx: sql.Tx, mut o: Obra, x: str, y: str) needs { sql.Db } fails
             if k == "texto" { manda = id_va; let _ = o.textos.remove(queda); if o.textos.remove(va) is .Some(t) { o.textos.insert(queda.clone(), t.clone()) } }
         }
     } }
+    // Eran el mismo archivo y cada uno se cambió por su lado: el que no se queda aquí sigue teniendo su enlace.
+    if !muerta && hay.lookup("archivo") is .Some(a) && suyas.lookup("archivo") is .Some(b) {
+        let (x, y) = (suma_en(a.valor), suma_en(b.valor))
+        let (pierde, de) = if gana(b, a) { (x.clone(), id_queda) } else { (y.clone(), id_va) }
+        let fila: Option<Bookmark> = if x != y && !x.is_empty() && !y.is_empty() && !a.base.contains(y) && !b.base.contains(x) && de != 0 { tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $de")? } else { .None }
+        if fila is .Some(f) && f.file.starts_with(pierde) { separar_version(mut tx, mut o, f, entero_en(suyas, "tocado"))? }
+    }
     // Un enlace solo tiene una dirección principal: la que no lo es pasa a las otras, y sigue llevando a él.
-    if !muerta && hay.lookup("url") is .Some(a) && suyas.lookup("url") is .Some(b) && duplicate_key(a.valor) != duplicate_key(b.valor) {
+    if !muerta && hay.lookup("url") is .Some(a) && suyas.lookup("url") is .Some(b) && duplicate_key(a.valor) != duplicate_key(b.valor) && !is_file_url(a.valor) && !is_file_url(b.valor) {
         let c = if gana(b, a) { a } else { b }
         let campo = "u|${duplicate_key(c.valor)}"
         if elegir(celdas_de(mut tx, queda)?.lookup(campo), Celda { campo, valor: "${c.valor}\n${address_name(c.valor)}", hora: c.hora, autor: c.autor.clone(), base: "" }) is .Some(z) { escribir(mut tx, mut o, queda, z)? }
@@ -267,6 +285,7 @@ priv fn juntar_filas(mut tx: sql.Tx, mut o: Obra, tipo: str, queda: str, va: str
             borrar_en(mut tx, no)?
             o.borrados.push(no)
             o.fundidos.push((no, si))
+            if hay_x(mut tx)? { let _ = tx.exec(sql"UPDATE x_vistos SET marcador = $si WHERE marcador = $no")? }
         }
         "c" => {
             let _ = tx.exec(sql"UPDATE collections SET parent = $si WHERE parent = $no")?
@@ -285,7 +304,6 @@ priv fn plasmar_todo(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { sql.E
     while !o.tocados.is_empty() {
         let estos: Vec<str> = []
         for u in std.mem.take(mut o.tocados) { if !estos.contains(u) { estos.push(u.clone()) } }
-        for u in estos { if u.starts_with("x") { plasmar_descarte(mut tx, mut o, u)? } }
         let cs: Vec<str> = [u.clone() for u in estos if u.starts_with("c")]
         for u in cs { plasmar_coleccion(mut tx, mut o, nombre_final(mut tx, u)?)? }
         if !cs.is_empty() { colocar_colecciones(mut tx, mut o)? }
@@ -380,8 +398,14 @@ priv fn colocar_colecciones(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails 
     }
 }
 
-@derive(sql.Row)
-priv struct Gemelo { pub id: i64, pub uid: str, pub copia: str }
+/// Los que tienen esa dirección y no están en la papelera, menos `id`. En dos pasos: unidas las dos tablas en una pregunta, se recorren enteras, y al juntar
+/// miles de enlaces es casi todo el tiempo.
+priv fn con_clave(mut tx: sql.Tx, clave: str, id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for b in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE clave = $clave AND deleted_ms = 0 AND id <> $id")? { if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = ${b.id}")? is .Some(e) { out.push(e.uid.clone()) } }
+    out.sort()
+    out
+}
 
 priv fn plasmar_enlace(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } fails { sql.Error } {
     let m = celdas_de(mut tx, uid)?
@@ -396,23 +420,29 @@ priv fn plasmar_enlace(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } f
         let suyas = tx.query_as<Nombre>(sql"SELECT clave AS name FROM bookmark_urls WHERE bookmark = $id")?
         borrar_en(mut tx, id)?
         o.borrados.push(id)
+        // Sigue vista, para que no vuelva; pero ese número puede ser mañana de otro enlace.
+        if hay_x(mut tx)? { let _ = tx.exec(sql"UPDATE x_vistos SET marcador = 0 WHERE marcador = $id")? }
         for u in suyas { dar_direccion(mut tx, u.name)? }
         return
     }
+    if estado == "0" && id != 0 && solo_la_trajo_x(mut tx, m, uid)? { tirar_en(mut tx, mut o, uid)?; return }
     let url = valor_en(m, "url")
-    if url.is_empty() {
-        // Su texto puede llegar antes que su dirección: espera en la celda.
+    let no_se_quiere = id == 0 && descartado_en(mut tx, m)?
+    if url.is_empty() || no_se_quiere {
+        // Su texto puede llegar antes que su dirección, o que se recupere: espera en la celda.
         if o.textos.remove(uid) is .Some(t) { let _ = tx.exec(sql"UPDATE sinc_celdas SET base = $t WHERE uid = $uid AND campo = 'texto'")? }
-        esperar(mut tx, uid)?
+        if no_se_quiere { no_esperar(mut tx, uid)? } else { esperar(mut tx, uid)? }
         return
     }
     no_esperar(mut tx, uid)?
-    if id == 0 && descartado_en(mut tx, m)? { return }
+    // La dirección de un archivo es su suma: si cada una la ganó un Mac, manda la del archivo.
+    let suma = suma_en(valor_en(m, "archivo"))
+    if !suma.is_empty() { url = "$DE_ARCHIVO$suma.${extension(valor_en(m, "archivo"))}" }
     let clave = duplicate_key(url)
     let copia = valor_en(m, "copia")
     // El mismo enlace guardado en los dos queda en uno.
     if estado == "0" {
-        for g in tx.query_as<Gemelo>(sql"SELECT b.id AS id, e.uid AS uid, coalesce((SELECT valor FROM sinc_celdas WHERE uid = e.uid AND campo = 'copia'), '0') AS copia FROM bookmarks b JOIN sinc_entes e ON e.tipo = 'b' AND e.id = b.id WHERE b.clave = $clave AND b.deleted_ms = 0 AND b.id <> $id")? { if g.copia == copia { unir(mut tx, mut o, uid, g.uid)?; return } }
+        for g in con_clave(mut tx, clave, id)? { if valor_en(celdas_de(mut tx, g)?, "copia") == copia { unir(mut tx, mut o, uid, g)?; return } }
         if copia == "0" { if con_mi_direccion(mut tx, uid, clave, m)? is .Some(g) { unir(mut tx, mut o, uid, g)?; return } }
     }
     let titulo = valor_en(m, "titulo")
@@ -426,10 +456,11 @@ priv fn plasmar_enlace(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } f
     if nuevo {
         id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, site, created_ms, updated_ms) VALUES($url, $clave, ${site_of(url)}, ${entero_en(m, "creado")}, $tocado) RETURNING id")?.id
         let _ = tx.exec(sql"INSERT INTO sinc_entes(uid, tipo, id) VALUES($uid, 'b', $id)")?
-        // Sus subrayados pueden haber llegado antes.
+        // Sus subrayados pueden haber llegado antes, y las publicaciones de X que lo guardaron.
+        enganchar_x(mut tx, uid, id)?
         for h in tx.query_as<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid LIKE 'h%'")? { o.tocados.push(h.uid.clone()) }
         if m.lookup("suya") is .None || valor_en(m, "suya") != "no" { pieza(mut tx, id, "portada", "")? }
-        if file.is_empty() { pieza(mut tx, id, "lectura", "")?; if site_of(url) == "x.com" || valor_en(m, "origen") == "x" { pieza(mut tx, id, "equis", "")? } }
+        if file.is_empty() && !(site_of(url) == "x.com" && url.contains("/status/")) { pieza(mut tx, id, "lectura", "")? }
         pedir_orden(mut tx)?
     } else { previo = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = $id")? }
     let texto = o.textos.remove(uid)
@@ -445,7 +476,9 @@ priv fn plasmar_enlace(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } f
     let _ = tx.exec(sql"UPDATE bookmarks SET url = $url, clave = $clave, site = ${site_of(url)}, title = $suyo, own_title = $propio, description = $descripcion, cover = ${valor_en(m, "portada")}, own_cover = $suya, note = $nota, favorite = ${entero_en(m, "favorito")}, read = ${entero_en(m, "leido")}, reminder_ms = $aviso, reminded = $avisado, kind = ${valor_en(m, "clase")}, source = ${valor_en(m, "origen")}, created_ms = ${entero_en(m, "creado")}, published_ms = ${entero_en(m, "publicado")}, file = $file, deleted_ms = ${std.num.parse_i64(estado) ?? 0}, updated_ms = $tocado WHERE id = $id")?
     if texto is .Some(t) { let _ = tx.exec(sql"UPDATE bookmarks SET body = $t WHERE id = $id")? }
     // El mismo archivo, guardado en cada Mac con un nombre: el de aquí se tiene que llamar ahora como en todos.
-    if previo is .Some(p) { if p.file != file && p.file.len() > 65 && file.len() > 65 && p.file[0..65] == file[0..65] { o.renombrados.push((p.file.clone(), file.clone())) } }
+    if previo is .Some(p) { if p.file != file && p.file.len() > 65 && file.len() > 65 {
+        if p.file[0..65] == file[0..65] { o.renombrados.push((p.file.clone(), file.clone())) } else { cambiar_version(mut tx, mut o, uid, p, tocado)? }
+    } }
     if !file.is_empty() && tx.query_opt<Id>(sql"SELECT bookmark AS id FROM stored_files WHERE bookmark = $id")? is .None { pieza(mut tx, id, "archivo", "$bytes")? }
     let elegida = suya[0..suya.find("|") ?? suya.len()].clone()
     if !elegida.is_empty() && elegida != "no" && !(previo is .Some(p) && p.own_cover == suya) { pieza(mut tx, id, "suya", elegida)? }
@@ -478,13 +511,35 @@ priv fn plasmar_enlace(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } f
     if !igual { reindexar(mut tx, id)? }
 }
 
+/// Llega otra versión de un archivo. La de aquí se queda de puerta, por si alguien la tiene abierta; y si se cambió sin conocer la que llega, con su enlace.
+priv fn cambiar_version(mut tx: sql.Tx, mut o: Obra, uid: str, p: Bookmark, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let tenia = tx.query_opt<Mide>(sql"SELECT bytes, ms FROM stored_files WHERE bookmark = ${p.id}")?
+    let _ = tx.exec(sql"DELETE FROM stored_files WHERE bookmark = ${p.id}")?
+    let _ = tx.exec(sql"DELETE FROM sinc_piezas WHERE bookmark = ${p.id} AND que = 'archivo'")?
+    let .Some(t) = tenia else { return }
+    if o.chocan.contains(uid) {
+        let _ = tx.exec(sql"INSERT INTO stored_files(bookmark, bytes, ms) VALUES(${p.id}, ${t.bytes}, ${t.ms})")?
+        separar_version(mut tx, mut o, p, now_ms)?
+        let _ = tx.exec(sql"DELETE FROM stored_files WHERE bookmark = ${p.id}")?
+    } else { let _ = tx.exec(sql"INSERT INTO file_doors(file, bookmark, sha, bytes, ms, since_ms) VALUES(${p.file}, ${p.id}, ${p.file[0..64].clone()}, ${t.bytes}, ${t.ms}, $now_ms) ON CONFLICT(file) DO NOTHING")? }
+}
+/// Le da su propio enlace a la versión que tiene `p`, con el archivo que ya está aquí.
+priv fn separar_version(mut tx: sql.Tx, mut o: Obra, p: Bookmark, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let id = partir_archivo(mut tx, .Some(p.clone()), p.file, now_ms)?
+    let _ = tx.exec(sql"INSERT INTO stored_files(bookmark, bytes, ms) SELECT $id, bytes, ms FROM stored_files WHERE bookmark = ${p.id}")?
+    reindexar(mut tx, id)?
+    o.partidos.push((id, p.id))
+}
+@derive(sql.Row)
+priv struct Mide { pub bytes: i64, pub ms: i64 }
+
 /// Otro enlace que es este: la dirección principal de uno está entre las otras del otro. En un solo Mac no puede pasar, pero cada uno pudo guardarla a su
 /// manera. No cuenta lo que está en la papelera ni lo repetido a propósito.
 priv fn con_mi_direccion(mut tx: sql.Tx, uid: str, clave: str, m: Map<str, Celda>) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let otros: Vec<str> = [x.uid.clone() for x in tx.query_as<Uid>(sql"SELECT uid FROM sinc_celdas WHERE campo = ${"u|$clave"} AND valor <> '0' AND uid <> $uid ORDER BY uid")?]
     for (k, c) in m.entries() {
         if !k.starts_with("u|") || c.valor == "0" { continue }
-        for x in tx.query_as<Uid>(sql"SELECT e.uid AS uid FROM bookmarks b JOIN sinc_entes e ON e.tipo = 'b' AND e.id = b.id WHERE b.clave = ${k[2..k.len()].clone()} AND e.uid <> $uid ORDER BY e.uid")? { otros.push(x.uid.clone()) }
+        for x in con_clave(mut tx, k[2..k.len()].clone(), 0)? { if x != uid { otros.push(x.clone()) } }
     }
     for x in otros {
         let suyas = celdas_de(mut tx, x)?
@@ -608,7 +663,7 @@ pub fn sync_back_told(mac: str) needs { sql.Db } fails { sql.Error } { let _ = s
 
 /// Lo siguiente que pedir, primero lo de la persona. Lo que otro Mac no tenía se vuelve a pedir más tarde.
 pub fn sync_missing(howmany: i64, now_ms: i64) -> Vec<Missing> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name FROM sinc_piezas p JOIN sinc_entes e ON e.tipo = 'b' AND e.id = p.bookmark WHERE p.luego <= $now_ms ORDER BY CASE p.que WHEN 'suya' THEN 0 WHEN 'portada' THEN 1 WHEN 'lectura' THEN 2 WHEN 'equis' THEN 2 WHEN 'archivo' THEN 3 ELSE 4 END, p.bookmark DESC LIMIT $howmany".query_as<Missing>()?
+    sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name FROM sinc_piezas p JOIN sinc_entes e ON e.tipo = 'b' AND e.id = p.bookmark WHERE p.luego <= $now_ms ORDER BY CASE p.que WHEN 'suya' THEN 0 WHEN 'portada' THEN 1 WHEN 'lectura' THEN 2 WHEN 'archivo' THEN 3 ELSE 4 END, p.bookmark DESC LIMIT $howmany".query_as<Missing>()?
 }
 pub fn sync_got(m: Missing) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".exec()? }
 /// Se acaba de pedir: pase lo que pase con ella, no se vuelve a pedir antes de veinte segundos.
@@ -617,13 +672,18 @@ pub fn sync_asked(m: Missing, now_ms: i64) needs { sql.Db } fails { sql.Error } 
 pub fn sync_later(m: Missing, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"UPDATE sinc_piezas SET veces = veces + 1, luego = $now_ms + 20000 * (1 << (2 * min(veces, 5))) WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name} RETURNING veces AS id".returning_opt<Id>()?.map({ move x => x.id }) ?? 0
 }
-pub fn sync_missing_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sinc_piezas WHERE que IN ('archivo', 'copia', 'suya')".scalar<i64>()? }
+/// Cuánto falta por traer: con `own`, de lo que guardó la persona; si no, de lo que solo es para verlo.
+pub fn sync_missing_count(own: bool) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sinc_piezas WHERE (que IN ('archivo', 'copia', 'suya')) = $own".scalar<i64>()? }
+pub fn sync_still_missing(m: Missing) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".scalar<i64>() ?? 0) > 0 }
 
 /// De quién es ese nombre aquí; 0 si no está.
 pub fn sync_bookmark(uid: str) -> i64 needs { sql.Db } fails { sql.Error } {
     if !es_uid(uid, "b") { return 0 }
     sql.tx(|mut tx: sql.Tx| -> i64 { id_de(mut tx, nombre_final(mut tx, uid)?)? })?
 }
+
+/// Si el archivo de un enlace está por llegar de otro Mac.
+pub fn sync_coming(id: i64) -> bool needs { sql.Db } { sync_on() && (sql"SELECT count(*) FROM sinc_piezas WHERE bookmark = $id AND que = 'archivo'".scalar<i64>() ?? 0) > 0 }
 
 /// Ya está aquí el archivo de un enlace.
 pub fn sync_file_here(id: i64, bytes: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_piezas WHERE bookmark = $id AND que = 'archivo'".exec()?; let _ = sql"INSERT INTO stored_files(bookmark, bytes) SELECT id, $bytes FROM bookmarks WHERE id = $id ON CONFLICT(bookmark) DO NOTHING".exec()? }

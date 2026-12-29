@@ -1,10 +1,11 @@
 // El cable entre los Mac de una misma persona. Encuentra a los demás en la red local, se asegura de que son ellos y lleva mensajes y archivos cifrados.
 // No sabe qué dicen: de eso se ocupa la app, que lo pone en marcha solo si hay algún Mac emparejado o se está emparejando uno.
 //
-//   bloodmarq-enlace <nombre de este Mac> [clave-nueva | pasa <programa nuevo>]
+//   bloodmarq-enlace <nombre de este Mac> [clave-nueva | pasa <programa nuevo> | recibe <buzón>]
 //
-// El Llavero solo deja leer la clave al programa exacto que la guardó, así que cada versión guarda la suya: al actualizar, la que hay se la «pasa» a la
-// nueva si la firmó el mismo certificado. Si a uno nuevo no se la han pasado, lo dice; con «clave-nueva» la cambia por otra, y hay que volver a emparejar.
+// El Llavero solo deja leer la clave al programa exacto que la guardó, así que cada versión guarda la suya. La app conserva una copia del último que la leyó:
+// si llega otra versión, al actualizar o al reinstalar a mano, esa copia se la «pasa» si la firmó el mismo certificado y no es más antigua. Si a uno nuevo no
+// se la han pasado, lo dice; con «clave-nueva» la cambia por otra, y hay que volver a emparejar.
 //
 // Habla con la app por líneas JSON. Le llega:
 //   {"orden":"macs","huellas":[…]}             con quién se puede hablar; ninguno, deja de escuchar
@@ -66,63 +67,144 @@ func certificado(_ k: P256.Signing.PrivateKey) throws -> Data {
     return der(0x30, cuerpo, algoritmo, der(0x03, Data([0]), try k.signature(for: cuerpo).derRepresentation))
 }
 
-/// Este mismo programa, tal como lo ve macOS.
-let mio: SecStaticCode = {
-    var c: SecCode?, s: SecStaticCode?
-    guard SecCodeCopySelf([], &c) == errSecSuccess, let c, SecCodeCopyStaticCode(c, [], &s) == errSecSuccess, let s else { exit(1) }
-    return s
+/// Este mismo programa, tal como lo ve macOS, y su huella exacta.
+let mio: (codigo: SecStaticCode, huella: String, adhoc: Bool, version: String) = {
+    var c: SecCode?, s: SecStaticCode?, i: CFDictionary?
+    guard SecCodeCopySelf([], &c) == errSecSuccess, let c, SecCodeCopyStaticCode(c, [], &s) == errSecSuccess, let s,
+          SecCodeCopySigningInformation(s, SecCSFlags(rawValue: kSecCSSigningInformation), &i) == errSecSuccess, let i = i as? [String: Any], let h = i[kSecCodeInfoUnique as String] as? Data else { exit(1) }
+    return (s, hex(h), (i[kSecCodeInfoCertificates as String] as? [Any] ?? []).isEmpty, (i[kSecCodeInfoPList as String] as? [String: Any])?["CFBundleVersion"] as? String ?? "")
 }()
 
 let deTodas: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "es.bloodmarq.enlace"]
-let deEsta: [CFString: Any] = {
-    var i: CFDictionary?
-    SecCodeCopySigningInformation(mio, [], &i)
-    guard let h = (i as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { exit(1) }
-    return deTodas.merging([kSecAttrAccount: hex(h)]) { $1 }
-}()
+func de(_ cuenta: String) -> [CFString: Any] { deTodas.merging([kSecAttrAccount: cuenta]) { $1 } }
 
 func leer() -> (OSStatus, Data?) {
     var hay: CFTypeRef?
-    let r = SecItemCopyMatching(deEsta.merging([kSecReturnData: true]) { $1 } as CFDictionary, &hay)
+    let r = SecItemCopyMatching(de(mio.huella).merging([kSecReturnData: true]) { $1 } as CFDictionary, &hay)
     return (r, hay as? Data)
 }
 
+/// La huella del certificado va a la vista, que es pública: así se sabe si la de otra versión es la misma sin poder leerla.
 func guardar(_ clave: Data) -> OSStatus {
-    SecItemAdd(deEsta.merging([kSecValueData: clave, kSecAttrLabel: "BloodmarQ: la clave de este Mac", kSecAttrSynchronizable: false]) { $1 } as CFDictionary, nil)
+    SecItemAdd(de(mio.huella).merging([kSecValueData: clave, kSecAttrLabel: "BloodmarQ: la clave de este Mac", kSecAttrComment: huellaDe(clave), kSecAttrSynchronizable: false]) { $1 } as CFDictionary, nil)
 }
+func huellaDe(_ clave: Data) -> String { hex(SHA256.hash(data: clave.dropFirst(32))) }
 
-/// Las claves que han dejado otras versiones de este programa. Se ve que están, no lo que dicen.
-func deOtras() -> [String] {
+/// Las claves que han dejado otras versiones de este programa, y la huella que dicen tener. Se ve que están, no lo que guardan.
+func deOtras() -> [(cuenta: String, huella: String)] {
     var hay: CFTypeRef?
     SecItemCopyMatching(deTodas.merging([kSecReturnAttributes: true, kSecMatchLimit: kSecMatchLimitAll]) { $1 } as CFDictionary, &hay)
-    return ((hay as? [[String: Any]]) ?? []).compactMap { $0[kSecAttrAccount as String] as? String }.filter { $0 != deEsta[kSecAttrAccount] as? String }
+    return ((hay as? [[String: Any]]) ?? []).compactMap { x in (x[kSecAttrAccount as String] as? String).map { ($0, x[kSecAttrComment as String] as? String ?? "") } }.filter { $0.0 != mio.huella }
 }
 
-func quitar(_ cuentas: [String]) { for c in cuentas { SecItemDelete(deTodas.merging([kSecAttrAccount: c]) { $1 } as CFDictionary) } }
+func quitar(_ cuentas: [String]) { for c in cuentas { SecItemDelete(de(c) as CFDictionary) } }
 
-/// Le da la clave al programa de la versión nueva. Lo deja parado nada más nacer para mirar quién es: si no cumple lo que macOS exige a este mismo
-/// (identificador y certificado), muere sin haber visto nada.
+/// La clave y su certificado, si casan.
+func claveDe(_ g: Data) -> (P256.Signing.PrivateKey, SecCertificate)? {
+    guard g.count > 32, g.count < 2000, let k = try? P256.Signing.PrivateKey(rawRepresentation: g.prefix(32)), let c = SecCertificateCreateWithData(nil, Data(g.dropFirst(32)) as CFData),
+          let p = SecCertificateCopyKey(c), SecKeyCopyExternalRepresentation(p, nil) as Data? == k.publicKey.x963Representation else { return nil }
+    return (k, c)
+}
+
+// La entrega de la clave a la versión nueva
+//
+// Va por mensajes de Mach, como XPC, y no por una tubería ni un socket: ahí, quien abra el canal puede dejárselo a otro y convertirse después, con exec, en
+// el programa bueno, y al preguntar quién hay al otro lado macOS contesta por el bueno. En un mensaje de Mach el sistema pone quién lo mandó en ese momento,
+// y el derecho a recibir la contestación no lo hereda nadie ni sobrevive a un exec: solo la puede leer quien se ha comprobado.
+
+@_silgen_name("bootstrap_register") func bootstrap_register(_ b: mach_port_t, _ n: UnsafePointer<CChar>, _ p: mach_port_t) -> kern_return_t
+@_silgen_name("bootstrap_look_up") func bootstrap_look_up(_ b: mach_port_t, _ n: UnsafePointer<CChar>, _ p: UnsafeMutablePointer<mach_port_t>) -> kern_return_t
+
+/// Lo que cabe: la clave y su certificado no llegan a quinientos bytes.
+let cabe = 2048
+
+func buzon() -> mach_port_t? {
+    var p = mach_port_t()
+    return mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &p) == KERN_SUCCESS ? p : nil
+}
+
+/// Manda `d` a `a`. Con `contesta`, deja que respondan ahí, una sola vez.
+func echar(_ d: Data, a: mach_port_t, como: Int32, contesta: mach_port_t = 0) -> Bool {
+    let cab = MemoryLayout<mach_msg_header_t>.size, m = UnsafeMutableRawPointer.allocate(byteCount: cab + 8 + cabe, alignment: 8)
+    defer { memset_s(m, cab + 8 + cabe, 0, cab + 8 + cabe); m.deallocate() }
+    memset(m, 0, cab + 8 + cabe)
+    let h = m.assumingMemoryBound(to: mach_msg_header_t.self), largo = cab + 8 + (d.count + 3) & ~3
+    guard d.count <= cabe else { return false }
+    h.pointee.msgh_bits = UInt32(como) | (contesta == 0 ? 0 : UInt32(MACH_MSG_TYPE_MAKE_SEND_ONCE) << 8)
+    h.pointee.msgh_size = UInt32(largo)
+    h.pointee.msgh_remote_port = a
+    h.pointee.msgh_local_port = contesta
+    m.storeBytes(of: UInt32(d.count), toByteOffset: cab, as: UInt32.self)
+    d.withUnsafeBytes { if let b = $0.baseAddress { memcpy(m + cab + 8, b, d.count) } }
+    return mach_msg(h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, UInt32(largo), 0, 0, 3000, 0) == KERN_SUCCESS
+}
+
+/// Espera un mensaje de quien cumpla `exige`, y tira los de los demás. Devuelve lo que dice y dónde contestarle.
+func esperarCarta(en: mach_port_t, de exige: SecRequirement, hasta: Date) -> (Data, mach_port_t)? {
+    let cab = MemoryLayout<mach_msg_header_t>.size, todo = cab + 8 + cabe + 256, m = UnsafeMutableRawPointer.allocate(byteCount: todo, alignment: 8)
+    defer { memset_s(m, todo, 0, todo); m.deallocate() }
+    // El sistema añade detrás de cada mensaje quién lo mandó.
+    let pide = MACH_RCV_MSG | MACH_RCV_TIMEOUT | Int32(MACH_RCV_TRAILER_AUDIT) << 24
+    while hasta > Date() {
+        let h = m.assumingMemoryBound(to: mach_msg_header_t.self)
+        guard mach_msg(h, pide, 0, UInt32(todo), en, UInt32(max(1, hasta.timeIntervalSinceNow * 1000)), 0) == KERN_SUCCESS else { return nil }
+        let largo = Int(h.pointee.msgh_size), quien = (m + (largo + 3) & ~3).assumingMemoryBound(to: mach_msg_audit_trailer_t.self).pointee, contesta = h.pointee.msgh_remote_port
+        let mide = largo >= cab + 8 ? Int(m.load(fromByteOffset: cab, as: UInt32.self)) : Int.max
+        var token = quien.msgh_audit, codigo: SecCode?
+        if h.pointee.msgh_bits & MACH_MSGH_BITS_COMPLEX == 0, mide <= largo - cab - 8, quien.msgh_trailer_size >= UInt32(MemoryLayout<mach_msg_audit_trailer_t>.size),
+           SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: Data(bytes: &token, count: MemoryLayout<audit_token_t>.size)] as CFDictionary, [], &codigo) == errSecSuccess,
+           let codigo, SecCodeCheckValidity(codigo, [], exige) == errSecSuccess { return (Data(bytes: m + cab + 8, count: mide), contesta) }
+        mach_msg_destroy(h)
+    }
+    return nil
+}
+
+/// Lo que macOS exige a este programa, que es su identificador y su certificado. Uno firmado en local no puede probar de quién es: ni da ni recibe. Con
+/// `version`, además no puede ser más antiguo que este.
+func exigencia(version: Bool) -> SecRequirement? {
+    var r: SecRequirement?, t: CFString?
+    guard !mio.adhoc, !mio.version.isEmpty, mio.version.allSatisfy({ $0.isNumber || $0 == "." }), SecCodeCopyDesignatedRequirement(mio.codigo, [], &r) == errSecSuccess, let r,
+          SecRequirementCopyString(r, [], &t) == errSecSuccess, let t else { return nil }
+    if !version { return r }
+    var con: SecRequirement?
+    return SecRequirementCreateWithString("(\(t)) and info[CFBundleVersion] >= \"\(mio.version)\"" as CFString, [], &con) == errSecSuccess ? con : nil
+}
+
+/// Pone en marcha el programa de la versión nueva y le da la clave cuando la pide. Una sola vez y en diez segundos.
 func pasar(a ruta: String) -> Bool {
-    guard case let (_, clave?) = leer() else { return false }
-    var exige: SecRequirement?, atributos: posix_spawnattr_t?, archivos: posix_spawn_file_actions_t?, pid = pid_t()
-    var tubo: [Int32] = [0, 0]
-    guard SecCodeCopyDesignatedRequirement(mio, [], &exige) == errSecSuccess, let exige, pipe(&tubo) == 0 else { return false }
-    posix_spawnattr_init(&atributos)
-    posix_spawnattr_setflags(&atributos, Int16(POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT))
-    posix_spawn_file_actions_init(&archivos)
-    posix_spawn_file_actions_adddup2(&archivos, tubo[0], 0)
-    let palabras = [ruta, "", "recibe"].map { strdup($0) } + [nil]
-    let entorno = [strdup("HOME=\(ProcessInfo.processInfo.environment["HOME"] ?? "")"), nil]
-    guard posix_spawn(&pid, ruta, &archivos, &atributos, palabras, entorno) == 0 else { return false }
-    close(tubo[0])
-    var quien: SecCode?
-    let es = SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &quien) == errSecSuccess && quien.map { SecCodeCheckValidity($0, [], exige) } == errSecSuccess
-    if es { try? FileHandle(fileDescriptor: tubo[1]).write(contentsOf: clave) }
-    close(tubo[1])
-    kill(pid, es ? SIGCONT : SIGKILL)
-    var fin: Int32 = 0
-    waitpid(pid, &fin, 0)
-    return es && fin == 0
+    guard case let (_, clave?) = leer(), claveDe(clave) != nil, let exige = exigencia(version: true), let b = buzon() else { return false }
+    let nombre = "es.bloodmarq.entrega.\(UUID().uuidString)"
+    guard mach_port_insert_right(mach_task_self_, b, b, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS, bootstrap_register(bootstrap_port, nombre, b) == KERN_SUCCESS else { return false }
+    let nuevo = Process()
+    nuevo.executableURL = URL(fileURLWithPath: ruta)
+    nuevo.arguments = ["", "recibe", nombre]
+    nuevo.environment = ["HOME": ProcessInfo.processInfo.environment["HOME"] ?? ""]
+    nuevo.standardInput = FileHandle.nullDevice
+    nuevo.standardOutput = FileHandle.nullDevice
+    nuevo.standardError = FileHandle.nullDevice
+    guard (try? nuevo.run()) != nil else { return false }
+    let plazo = Date().addingTimeInterval(10)
+    var dada = false
+    while !dada, plazo > Date() {
+        let sigue = nuevo.isRunning
+        if let (_, alli) = esperarCarta(en: b, de: exige, hasta: Date().addingTimeInterval(0.2)) { dada = echar(clave, a: alli, como: MACH_MSG_TYPE_MOVE_SEND_ONCE); break }
+        if !sigue { break }
+    }
+    // Se cierra el buzón: a quien llegue después no se le contesta.
+    mach_port_mod_refs(mach_task_self_, b, MACH_PORT_RIGHT_RECEIVE, -1)
+    while nuevo.isRunning, plazo > Date() { usleep(20_000) }
+    if nuevo.isRunning { nuevo.terminate(); return false }
+    return dada && nuevo.terminationStatus == 0
+}
+
+/// Pide la clave al ayudante instalado y la guarda como suya. Solo vale si quien contesta es él, y si después se lee la misma.
+func recibir(de nombre: String) -> Bool {
+    var alli = mach_port_t()
+    guard let exige = exigencia(version: false), let b = buzon(), bootstrap_look_up(bootstrap_port, nombre, &alli) == KERN_SUCCESS, echar(Data(), a: alli, como: MACH_MSG_TYPE_COPY_SEND, contesta: b),
+          let (clave, _) = esperarCarta(en: b, de: exige, hasta: Date().addingTimeInterval(8)), claveDe(clave) != nil else { return false }
+    // Puede haber una de otra vez. Si no es esta, sobra.
+    if leer().1 != clave { quitar([mio.huella]); guard guardar(clave) == errSecSuccess else { return false } }
+    return leer().1 == clave
 }
 
 func identidad() -> Identidad {
@@ -130,26 +212,24 @@ func identidad() -> Identidad {
     SecKeychainSetUserInteractionAllowed(false)
     let pide = Array(CommandLine.arguments.dropFirst(2))
     if pide.first == "pasa", pide.count == 2 { exit(pasar(a: pide[1]) ? 0 : 1) }
-    if pide.first == "recibe" {
-        let clave = FileHandle.standardInput.readDataToEndOfFile()
-        exit(clave.count > 32 && [errSecSuccess, errSecDuplicateItem].contains(guardar(clave)) ? 0 : 1)
-    }
-    if pide.first == "clave-nueva" { quitar(deOtras() + [deEsta[kSecAttrAccount] as! String]) }
+    if pide.first == "recibe" { exit(pide.count == 2 && recibir(de: pide[1]) ? 0 : 1) }
+    let nueva = pide.first == "clave-nueva"
+    if nueva { quitar(deOtras().map(\.cuenta) + [mio.huella]) }
     var (r, guardado) = leer()
     let otras = deOtras()
-    if r == errSecItemNotFound && otras.isEmpty {
+    // La de un programa que estaba en otra carpeta no se deja borrar: con una nueva pedida, no estorba.
+    if r == errSecItemNotFound && (otras.isEmpty || nueva) {
         let k = P256.Signing.PrivateKey()
         guard let c = try? certificado(k) else { di(["fallo": "llavero"]); salida.sync {}; exit(1) }
         guardado = k.rawRepresentation + c
         r = guardar(guardado!)
         if r != errSecSuccess { guardado = nil }
     }
-    guard let g = guardado, g.count > 32, let k = try? P256.Signing.PrivateKey(rawRepresentation: g.prefix(32)), let c = SecCertificateCreateWithData(nil, Data(g.dropFirst(32)) as CFData),
-          let s = SecKeyCreateWithData(k.x963Representation as CFData, [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate] as CFDictionary, nil), let i = SecIdentityCreate(nil, c, s)
+    guard let g = guardado, let (k, c) = claveDe(g), let s = SecKeyCreateWithData(k.x963Representation as CFData, [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate] as CFDictionary, nil), let i = SecIdentityCreate(nil, c, s)
     else { di(["fallo": "llavero", "estado": Int(r)]); salida.sync {}; exit(1) }
-    // Ya en marcha con la suya, las de versiones anteriores sobran.
-    quitar(otras)
-    return Identidad(secreta: i, huella: hex(SHA256.hash(data: g.dropFirst(32))))
+    // Ya se ha visto que esta sirve: las de otras versiones que son la misma sobran.
+    quitar(otras.filter { $0.huella == huellaDe(g) }.map(\.cuenta))
+    return Identidad(secreta: i, huella: huellaDe(g))
 }
 
 let yo = identidad()
@@ -398,12 +478,13 @@ func sumar(_ ruta: String) -> String? {
 }
 func mide(_ ruta: String) -> Int { ((try? FileManager.default.attributesOfItem(atPath: ruta))?[.size] as? Int) ?? 0 }
 
-/// Lo que queda libre en el disco donde se va a dejar. Nada, si no se sabe: entonces no se escribe.
-func libre(_ ruta: String) -> Int {
+/// Si caben `bytes` en el disco donde se va a dejar. Si no se sabe, no: entonces no se escribe.
+func cabe(_ bytes: Int, _ ruta: String) -> Bool {
     let u = URL(fileURLWithPath: ruta).deletingLastPathComponent()
-    let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-    // En los discos que no son APFS la primera medida es siempre cero.
-    return max(Int(v?.volumeAvailableCapacityForImportantUsage ?? 0), v?.volumeAvailableCapacity ?? 0)
+    if let hay = (try? u.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity, hay - holgura > bytes { return true }
+    // Lo que macOS puede hacer sitio borrando lo que vuelve a traer. Calcularlo tarda: con miles de imágenes, solo si hace falta.
+    let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    return Int(v?.volumeAvailableCapacityForImportantUsage ?? 0) - holgura > bytes
 }
 /// Siempre queda esto sin tocar, para que el Mac no se resienta.
 let holgura = 1_000_000_000
@@ -418,7 +499,7 @@ func recibirArchivo(_ m: String, _ t: Tipo, _ d: Data) {
     case .archivo:
         let o = objeto(Data(resto))
         guard let desde = o["desde"] as? Int, let bytes = o["bytes"] as? Int, let suma = o["suma"] as? String, l.bytes > 0 ? bytes == l.bytes : bytes <= l.tope, desde >= 0, desde == mide(l.ruta), desde <= bytes else { return romper(true) }
-        guard libre(l.ruta) - holgura > bytes - desde else { return romper(false) }
+        guard cabe(bytes - desde, l.ruta) else { return romper(false) }
         if desde == 0 { FileManager.default.createFile(atPath: l.ruta, contents: nil) }
         guard let f = FileHandle(forWritingAtPath: l.ruta), (try? f.seekToEnd()) != nil else { return romper(false) }
         l.f = f; l.van = desde; l.suma = suma; l.total = bytes

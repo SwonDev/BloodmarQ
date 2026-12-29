@@ -70,6 +70,8 @@ cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Cont
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
   mkdir -p "$A/Contents/Resources/${x%%:*}.lproj"; printf '"Guardar en BloodmarQ" = "%s";\n' "${x#*:}" > "$A/Contents/Resources/${x%%:*}.lproj/ServicesMenu.strings"
 done
+# La app lee del Llavero la llave de las contraseñas: con «runtime», ningún otro programa se le puede colar dentro. A cambio hay que decir qué usa.
+R="--options runtime --entitlements empaquetado/permisos.plist"
 # Para qué pide cada permiso; en español ya lo dice Info.plist.
 permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n"NSCameraUsageDescription" = "%s";\n"NSMicrophoneUsageDescription" = "%s";\n"NSLocationUsageDescription" = "%s";\n' "$2" "$3" "$4" "$4" "$5" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
 permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network." "For the pages you allow in the browser. BloodmarQ uses it for nothing else." "For the pages you allow in the browser. BloodmarQ doesn't keep it."
@@ -78,14 +80,14 @@ codesign --sign "$F" --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
-  mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
+  mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" $R --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
   tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$L/ligera" BloodmarQ.app
   # Firmada con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
   (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
   /usr/bin/openssl dgst -sha256 -sign "$L/clave" -out "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"; rm "$L/clave"
   /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"
 }
-codesign --sign "$F" --force "$A"; codesign --verify --deep "$A"
+codesign --sign "$F" $R --force "$A"; codesign --verify --deep "$A"
 [ -z "$PUBLICAR" ] || {
   mkdir "$L/dmg"; cp -Rc "$A" "$L/dmg/"; ln -s /Applications "$L/dmg/Applications"
   hdiutil create -quiet -ov -fs APFS -format ULFO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"

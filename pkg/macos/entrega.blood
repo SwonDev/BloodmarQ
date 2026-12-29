@@ -1,0 +1,163 @@
+/// Un secreto pasa de una versión a la siguiente por mensajes de Mach. En una tubería o un socket, quien abre el canal puede quedarse con un extremo y convertirse
+/// después en el programa bueno; en un mensaje de Mach, el sistema pone quién lo mandó, y la contestación solo la puede leer quien se ha comprobado.
+namespace macos
+
+/// Lo que cabe: una clave con su certificado no llega a quinientos octetos.
+priv const CABE: u64 = 2048
+priv const CABECERA: u64 = 24
+priv const COLA: u64 = 52
+
+priv fn mi_tarea() -> u32 needs { Cofre } { constante32(c"mach_task_self_") }
+priv fn tablon() -> u32 needs { Cofre } { constante32(c"bootstrap_port") }
+priv fn mi_puerto() -> Option<u32> needs { Cofre } { let p: Vec<u32> = [0]; if Cofre.puerto_nuevo(mi_tarea(), 1, mut p) == 0 { .Some(p[0]) } else { .None } }
+
+priv fn poner32(mut b: Vec<u8>, en: u64, v: u32) { for i in 0..4u64 { b[en + i] = ((v >> (i.to_u32() * 8)) & 255).to_u8() } }
+priv fn leer32(b: [u8], en: u64) -> u32 { let v: u32 = 0; for i in 0..4u64 { v = v | (b[en + i].to_u32() << (i.to_u32() * 8)) }; v }
+
+/// Manda `d` a ese puerto. Con `contesta`, deja que respondan ahí una sola vez.
+priv fn mandar_carta(d: [u8], a: u32, como: u32, contesta: u32 = 0) -> bool needs { Cofre } {
+    if d.len() > CABE { return false }
+    let n = CABECERA + 8 + ((d.len() + 3) / 4) * 4
+    let m = Vec.filled<u8>(n, 0)
+    poner32(mut m, 0, como | (if contesta == 0 { 0 } else { 21 << 8 }))
+    poner32(mut m, 4, n.to_u32())
+    poner32(mut m, 8, a)
+    poner32(mut m, 12, contesta)
+    poner32(mut m, CABECERA, d.len().to_u32())
+    for i in 0..d.len() { m[CABECERA + 8 + i] = d[i] }
+    // Mandar, y no esperar más de tres segundos.
+    let r = Cofre.carta(mut m, 0x11, n.to_u32(), 0, 0, 3000, 0)
+    borrar(mut m)
+    r == 0
+}
+
+/// Espera un mensaje de quien cumpla lo exigido, y no hace caso a los demás. Devuelve lo que dice y dónde contestarle.
+priv fn esperar_carta(en: u32, exige: u64, hasta: f64) -> Option<(Vec<u8>, u32)> needs { Cofre } {
+    let todo = CABECERA + 8 + CABE + 256
+    while Cofre.hora() < hasta {
+        let m = Vec.filled<u8>(todo, 0)
+        let plazo = std.num.max<f64>(1.0, (hasta - Cofre.hora()) * 1000.0).to_u64().to_u32()
+        // Recibir, con plazo y con las señas de quien lo manda detrás.
+        if Cofre.carta(mut m, 0x0300_0102, 0, todo.to_u32(), en, plazo, 0) != 0 { return .None }
+        let largo = leer32(m, 4).to_u64()
+        let cola = ((largo + 3) / 4) * 4
+        let dice = if largo >= CABECERA + 8 { leer32(m, CABECERA).to_u64() } else { CABE + 1 }
+        let sirve = leer32(m, 0) & 0x8000_0000 == 0 && largo >= CABECERA + 8 && dice <= largo - CABECERA - 8 && cola + COLA <= todo && leer32(m, cola + 4).to_u64() >= COLA && es_de_los_mios(m[cola + 20..cola + 52], exige)
+        if sirve {
+            let d: Vec<u8> = [x for x in m[CABECERA + 8..CABECERA + 8 + dice]]
+            let alli = leer32(m, 8)
+            borrar(mut m)
+            return .Some((d, alli))
+        }
+        borrar(mut m)
+    }
+    .None
+}
+
+/// Si quien mandó eso, por las señas que puso el sistema, es un programa que cumple lo exigido.
+priv fn es_de_los_mios(senas: [u8], exige: u64) -> bool needs { Cofre } {
+    let m = mapa()
+    poner(m, c"kSecGuestAttributeAudit", cfd(senas))
+    let c: Vec<u64> = [0]
+    let r = Cofre.quien_es(0, m, 0, mut c)
+    Cofre.cf_soltar(m)
+    if r != 0 || c[0] == 0 { return false }
+    let bien = Cofre.cumple(c[0], 0, exige) == 0
+    Cofre.cf_soltar(Cosa { raw: c[0] })
+    bien
+}
+
+/// Lo que macOS exige a este mismo programa: su nombre y su certificado. Uno sin firmar no puede demostrar de quién es: ni da ni recibe. Con `version`, además no
+/// puede ser más antiguo, porque una versión vieja con un fallo sabido sería la puerta de atrás.
+priv fn exigencia(version: bool) -> Option<u64> needs { Cofre } {
+    let p = este_programa()
+    if !p.firmado || p.version.is_empty() || std.bytes.of_str(p.version).any({ b => !(b == '.' || (b >= '0' && b <= '9')) }) { return .None }
+    let c = mi_codigo() ?? return .None
+    let r: Vec<u64> = [0]
+    let e = Cofre.lo_que_exige(c.raw, 0, mut r)
+    Cofre.cf_soltar(c)
+    if e != 0 || r[0] == 0 { return .None }
+    if !version { return .Some(r[0]) }
+    let t: Vec<u64> = [0]
+    let d = Cofre.exigencia_dicha(r[0], 0, mut t)
+    Cofre.cf_soltar(Cosa { raw: r[0] })
+    if d != 0 { return .None }
+    let dicho = cf("(${de_cf(Cosa { raw: t[0] })}) and info[CFBundleVersion] >= \"${p.version}\"")
+    Cofre.cf_soltar(Cosa { raw: t[0] })
+    let s: Vec<u64> = [0]
+    let h = Cofre.exigencia_de(dicho, 0, mut s)
+    Cofre.cf_soltar(dicho)
+    if h == 0 { .Some(s[0]) } else { .None }
+}
+
+/// Pone en marcha el programa de la versión nueva, le dice dónde pedir la clave y se la da si es quien debe. Una sola vez y en diez segundos.
+pub fn Llavero.pasar(l: Llavero, programa: str, palabras: [str]) -> bool needs { Cofre } {
+    let clave = match l.leer(mi_huella()) { .Hay(b) => b, _ => return false }
+    let dada = dar(clave, programa, palabras, l.ruta)
+    borrar(mut clave)
+    dada
+}
+priv fn dar(clave: [u8], programa: str, palabras: [str], ruta: str) -> bool needs { Cofre } {
+    let exige = exigencia(true) ?? return false
+    defer { Cofre.cf_soltar(Cosa { raw: exige }) }
+    let b = mi_puerto() ?? return false
+    let nombre = "es.bloodmarq.entrega.${a_hex(al_azar(16))}"
+    if Cofre.puerto_derecho(mi_tarea(), b, b, 20) != 0 || Cofre.tablon_poner(tablon(), en_c(nombre), b) != 0 { return false }
+    let como: Vec<u64> = [0, 0]
+    let _ = Cofre.como_init(mut como)
+    // Sin heredar nada abierto, y con el entorno vacío: no se le puede colar nada dentro.
+    let _ = Cofre.como_pon(mut como, 0x4000)
+    // Todas las palabras en un solo sitio, y dónde empieza cada una.
+    let texto: Vec<u8> = []
+    let empieza: Vec<u64> = []
+    let frases: Vec<str> = [programa.clone()]
+    for p in palabras { frases.push(p.clone()) }
+    frases.push(nombre.clone())
+    if !ruta.is_empty() { frases.push(ruta.clone()) }
+    for f in frases { empieza.push(texto.len()); for x in std.bytes.of_str(f) { texto.push(x) }; texto.push(0) }
+    // `memcpy` de nada devuelve la dirección del destino.
+    let sitio = Cofre.copiar(mut texto, 8, 0)
+    let argv: Vec<u64> = [sitio + e for e in empieza]
+    argv.push(0)
+    let nada: Vec<u64> = [0]
+    let pid: Vec<i32> = [0]
+    let nacio = Cofre.nace(mut pid, en_c(programa), 0, como, argv, nada) == 0
+    let _ = Cofre.como_fin(mut como)
+    let dada = false
+    let fin: Vec<i32> = [0]
+    let acabo = !nacio
+    let plazo = Cofre.hora() + 10.0
+    while nacio && !dada && Cofre.hora() < plazo {
+        if esperar_carta(b, exige, Cofre.hora() + 0.2) is .Some((_, alli)) { dada = mandar_carta(clave, alli, 18); break }
+        if Cofre.esperar(pid[0], mut fin, 1) != 0 { acabo = true; break }
+    }
+    // Se cierra el buzón: a quien llegue después no se le contesta.
+    let _ = Cofre.puerto_menos(mi_tarea(), b, 1, -1)
+    while !acabo && Cofre.hora() < plazo { if Cofre.esperar(pid[0], mut fin, 1) != 0 { acabo = true } else { let _ = Cofre.dormir(20_000) } }
+    if !acabo { let _ = Cofre.avisar(pid[0], 9); let _ = Cofre.esperar(pid[0], mut fin, 0); return false }
+    guarda(texto)
+    dada && fin[0] == 0
+}
+
+priv fn guarda<T>(_v: T) {}
+
+/// La versión nueva pide la clave y la guarda como suya. Solo vale si quien contesta es de los suyos, y si después se lee la misma.
+pub fn Llavero.recibir(l: Llavero, nombre: str) -> bool needs { Cofre } {
+    let exige = exigencia(false) ?? return false
+    defer { Cofre.cf_soltar(Cosa { raw: exige }) }
+    let b = mi_puerto() ?? return false
+    let alli: Vec<u32> = [0]
+    if Cofre.tablon_buscar(tablon(), en_c(nombre), mut alli) != 0 || !mandar_carta([], alli[0], 19, b) { return false }
+    let (clave, _) = esperar_carta(b, exige, Cofre.hora() + 8.0) ?? return false
+    let bien = !clave.is_empty() && l.quedarse(clave)
+    borrar(mut clave)
+    bien
+}
+
+/// La guarda como de esta versión y comprueba que se lee. Si había otra, sobra.
+pub fn Llavero.quedarse(l: Llavero, clave: [u8]) -> bool needs { Cofre } {
+    let mia = mi_huella()
+    if mia.is_empty() { return false }
+    if l.leer(mia) is .Hay(x) { if iguales(x, clave) { return true }; let _ = l.quitar(mia) }
+    l.guardar(mia, clave) == 0 && (l.leer(mia) is .Hay(x) && iguales(x, clave))
+}

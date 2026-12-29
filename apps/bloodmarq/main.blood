@@ -112,6 +112,9 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
     }
     s.sin_movimiento = (ajuste("quieta") ?? "") == "si"
     s.quieto = s.sin_movimiento || macos.reducir_movimiento()
+    s.suena = (ajuste("suena") ?? "") == "si"
+    s.palpa = (ajuste("palpa") ?? "") != "no"
+    s.recuerda = (ajuste("vuelve") ?? "") != "no"
     s.atajo = ajuste("atajo") ?? ""
     s.desfase = macos.desfase(ahora())
     library.set_zone(s.desfase) ?? ()
@@ -272,6 +275,7 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
             }
             if r.window(ui.app.MAIN) is .Some(w) { redimensionar(mut s, w.w, w.h) }
             if s.lienzo == 0 && r.is_open(ui.app.MAIN) { s.lienzo = r.window_handle(ui.app.MAIN); medir_titulos(mut s) }
+            mirar_pulsado(mut s, mut r)
             // Lo que ya ha llegado a su sitio deja de seguirse.
             let t_ns = r.now_ns()
             if s.mudanza.nace_ns != 0 && !s.mudanza.en_marcha(t_ns) { s.mudanza = Mudanza { cual: s.mudanza.cual }; r.invalidate(ui.app.MAIN) }
@@ -358,9 +362,13 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
             }
             if !s.asomar.is_empty() { asomar_campo(mut s, mut r) }
             medir_charla(mut s, mut r)
+            if seguir_lectura(mut s, mut r) is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
             // Lo recién guardado se enseña en cuanto llega; lo demás, una vez por segundo.
             if ahora() - mirado > (if s.trabajos > 0 { 150 } else { 900 }) {
                 mirado = ahora()
+                // Una vez al abrir, y al cambiar de día si sigue abierta.
+                let dia = dia_local(ahora() + s.desfase * 1000)
+                if s.recuerda && s.vuelve_dia != dia { s.vuelve_dia = dia; let _ = trabajos.try_send(.Vuelve(dia)) }
                 if s.novedad(resultados) is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
             }
             // La sangre se remansa si nadie toca nada, y vuelve a correr con el primer gesto.
@@ -385,6 +393,61 @@ priv fn redimensionar(mut s: Estado, w: f32, h: f32) needs { ui.WindowHost } {
     s.ancho = w
     s.alto = h
     if s.columnas().0 != n { mudar(mut s, antes, ui.WindowHost.now_ns()) }
+}
+
+/// Mira por dónde se va en lo que se lee: lo apunta, baja hasta donde se dejó otro día y avisa al llegar al final.
+priv fn seguir_lectura(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<Msg> needs { ui.WindowHost, sql.Db, std.sys.Clock } {
+    if s.leyendo != s.lee.id || s.capitulo != s.lee.capitulo {
+        apuntar_lectura(s.lee, ahora()) ?? ()
+        // Si se ha venido a una frase, manda la frase.
+        let a_una_frase = s.sub_abierto != 0 || !s.hallado.frase.is_empty() || s.oyendo
+        s.lee = Lee { id: s.leyendo, capitulo: s.capitulo, retoma: if s.leyendo == 0 || a_una_frase { 0.0 } else { lectura_dejada(s.leyendo, s.capitulo) ?? 0.0 } }
+    }
+    if s.leyendo == 0 || s.renglones.is_empty() { return .None }
+    let ix = r.find_slot(ui.app.MAIN) ?? return .None
+    let cogida = r.take_slot(ix)
+    let sale: Option<Msg> = .None
+    if move cogida is .Some(w) {
+        let id = id_lectura(s.leyendo, s.capitulo)
+        if w.session.scene.rect_of(id) is .Some(hueco) { if w.session.scene.rect_of(id.child("marco")) is .Some(marco) {
+            let baja = marco.h + 74.0 - hueco.h
+            let ya = w.session.scene.eph.scroll_of(id)
+            s.lee.larga = baja > hueco.h * 0.4
+            s.lee.rodada = ya
+            s.lee.palabras = if s.lectura is .Some(a) { a.words } else { 0 }
+            if s.lee.larga && s.lee.retoma > 0.0 {
+                let _ = w.session.scene.eph.scroll_by(id, s.lee.retoma * baja - ya, 1.0e7, r.now_ns())
+                s.lee.parte = s.lee.retoma
+                s.lee.apuntada = s.lee.retoma
+                s.lee.retoma = 0.0
+                for k in 0..10u64 { if k.to_f32() / 10.0 <= s.lee.parte { s.lee.pasar(k.to_f32() / 10.0) } }
+                sale = .Some(.Retomada)
+            } else if s.lee.larga {
+                let parte = ui.clamp01(ya / baja)
+                if std.f32.abs(parte - s.lee.parte) >= 0.01 || (parte >= ACABADA && s.lee.parte < ACABADA) { s.lee.parte = parte; r.invalidate(ui.app.MAIN) }
+                s.lee.pasar(parte)
+                if s.lee.leido() && !s.lee.acabada && s.capitulo + 1 >= s.capitulos.len() {
+                    s.lee.acabada = true
+                    let leido = if s.fila(s.leyendo) is .Some(b) { b.read } else { true }
+                    // La última gota se descuelga del portaobjetos que hay al final del texto. Se cuenta desde abajo: la página aún puede estar llegando.
+                    if !leido && !s.quieto { s.goteo = Goteo { cual: s.goteo.cual + 1, x: hueco.x + hueco.w / 2.0, y: hueco.y + hueco.h - 144.0 } }
+                    sale = .Some(.Acabar(s.leyendo))
+                }
+            }
+        } }
+        r.restore_slot(ix, move w)
+    }
+    if std.f32.abs(s.lee.parte - s.lee.apuntada) >= 0.05 { s.lee.apuntada = s.lee.parte; apuntar_lectura(s.lee, ahora()) ?? () }
+    sale
+}
+
+/// El motor pinta el fondo de lo que se aprieta; aquí se mira qué es, para que además ceda.
+priv fn mirar_pulsado(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    let cual = s.pulsado
+    if move cogida is .Some(w) { cual = w.session.scene.pressed(); r.restore_slot(ix, move w) }
+    if cual != s.pulsado { s.pulsado = cual; r.invalidate(ui.app.MAIN) }
 }
 
 /// Baja la ficha lo que falte para que el campo recién abierto se vea entero, con aire debajo.

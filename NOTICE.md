@@ -17,3 +17,5 @@ La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/hab
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
 
 La música y los efectos del vídeo se crearon para él.
+
+Los cuatro sonidos de la app, apagados de fábrica, están hechos con earshot a partir de grabaciones de dominio público.

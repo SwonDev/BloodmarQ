@@ -57,7 +57,7 @@
 </tr>
 </table>
 
-<p align="center"><b>Lo que aún no hace:</b> sincronizar entre varios Macs. Tampoco hay versión para iPhone ni para Windows.</p>
+<p align="center"><b>Lo que aún no hace:</b> no hay versión para iPhone ni para Windows.</p>
 
 <h2 align="center">Rápida: estas son las cifras</h2>
 
@@ -82,7 +82,7 @@
 
 ## Instalar
 
-1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (200 MB) y arrastra la app a Aplicaciones.
+1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) y arrastra la app a Aplicaciones.
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
 3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. Solo hace falta la primera vez.
 
@@ -95,7 +95,7 @@ Al abrirla descarga el modelo que mejor va en tu Mac. Si ya tienes Ollama o LM S
 | 24 GB | 30 GB |
 | 32 GB o más | 45 GB |
 
-La tabla es el modelo principal. Con 16 GB o más baja antes uno de 3,4 GB para que empieces, y en todos los Mac, uno de 0,3 GB para buscar. La app instalada ocupa 404 MB.
+La tabla es el modelo principal. Con 16 GB o más baja antes uno de 3,4 GB para que empieces, y en todos los Mac, uno de 0,3 GB para buscar. La app instalada ocupa 409 MB.
 
 <b>Antes de usar el asistente.</b> Los modelos son sin censura. El asistente actúa sin preguntar: puede ejecutar órdenes y leer o cambiar tus archivos. Una caja de macOS le cierra el Llavero, 1Password, Bitwarden, <code>pass</code>, las claves SSH, de GitHub, npm, AWS, Google Cloud y Azure, el historial de la terminal, las sesiones de los navegadores más usados y las copias de seguridad de tu biblioteca, y no le deja usar Docker ni tmux. El resto del disco sí está a su alcance. Vaciar la papelera, que no tiene vuelta atrás, solo lo hace si se lo pides y con una copia guardada antes. En <b>Ajustes › Asistente</b> puedes hacer que pregunte; «Proteger mis claves» viene activado.
 

@@ -57,7 +57,7 @@
 </tr>
 </table>
 
-<p align="center"><b>目前还不能：</b>在多台 Mac 之间同步。也没有 iPhone 和 Windows 版本。</p>
+<p align="center"><b>目前还没有：</b>iPhone 和 Windows 版本。</p>
 
 <h2 align="center">快，而且有实测数据</h2>
 
@@ -82,7 +82,7 @@
 
 ## 安装
 
-1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（200 MB），把应用拖进“应用程序”。
+1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（162 MB），把应用拖进“应用程序”。
 2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
 3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。只需操作这一次。
 
@@ -95,7 +95,7 @@
 | 24 GB | 30 GB |
 | 32 GB及以上 | 45 GB |
 
-表中是主模型。16 GB 及以上会先下载 3.4 GB 的模型供你开始使用；所有 Mac 还会下载一个 0.3 GB 的搜索模型。应用本身占 404 MB。
+表中是主模型。16 GB 及以上会先下载 3.4 GB 的模型供你开始使用；所有 Mac 还会下载一个 0.3 GB 的搜索模型。应用本身占 409 MB。
 
 <b>使用助手之前。</b>模型未经审查过滤。助手无需询问即可行动：可以执行命令，读取或修改你的文件。macOS 沙盒让它碰不到钥匙串、1Password、Bitwarden、<code>pass</code>、SSH、GitHub、npm、AWS、Google Cloud 和 Azure 密钥、终端历史记录、常用浏览器的登录状态，以及收藏库的备份，也不能使用 Docker 和 tmux；磁盘上的其他内容它都能访问。清空废纸篓无法撤销，所以只有你明确要求时它才会做，而且会先保存一份备份。在<b>设置 › 助手</b>里可以让它先询问；“保护我的密钥”默认开启。
 

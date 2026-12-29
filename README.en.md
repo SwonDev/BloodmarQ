@@ -57,7 +57,7 @@
 </tr>
 </table>
 
-<p align="center"><b>What it doesn’t do yet:</b> sync between several Macs. There’s no iPhone or Windows version either.</p>
+<p align="center"><b>What it doesn’t do yet:</b> there’s no iPhone or Windows version.</p>
 
 <h2 align="center">Fast. Here are the numbers</h2>
 
@@ -82,7 +82,7 @@
 
 ## Install
 
-1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (200 MB) and drag the app to Applications.
+1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) and drag the app to Applications.
 2. Open it. macOS will block it, because Apple hasn’t notarized it yet. Close the warning.
 3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. You only do this once.
 
@@ -95,7 +95,7 @@ On first launch it downloads the model that suits your Mac best. If you already 
 | 24 GB | 30 GB |
 | 32 GB or more | 45 GB |
 
-That’s the main model. With 16 GB or more, a 3.4 GB one comes first so you can get started, and every Mac gets a 0.3 GB one for search. The app itself takes 404 MB.
+That’s the main model. With 16 GB or more, a 3.4 GB one comes first so you can get started, and every Mac gets a 0.3 GB one for search. The app itself takes 409 MB.
 
 <b>Before you use the assistant.</b> The models are uncensored. The assistant acts without asking: it can run commands and read or change your files. A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and your library’s backups, and keeps it off Docker and tmux. The rest of the disk is within its reach. Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first. In <b>Settings › Assistant</b> you can make it ask first; “Protect my secrets” is on by default.
 

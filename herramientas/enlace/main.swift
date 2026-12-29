@@ -12,7 +12,7 @@
 //   {"orden":"escribir","codigo":"…"}          el código que enseña el otro
 //   {"orden":"dejar"}                          deja de emparejar
 //   {"orden":"di","mac":"…","texto":"…"}
-//   {"orden":"espera","id":1,"ruta":"…","bytes":9}      dónde dejar un archivo que se ha pedido; sigue por donde se quedara
+//   {"orden":"espera","id":1,"ruta":"…","bytes":9,"tope":9}      dónde dejar un archivo que se ha pedido; sigue por donde se quedara
 //   {"orden":"manda","mac":"…","id":1,"ruta":"…","desde":0}
 //   {"orden":"corta","mac":"…"}
 // Y contesta con «yo», «codigo», «emparejado», «sin_pareja», «conectado», «desconectado», «dice», «llegado», «roto», «mandado», «permiso» y «fallo».
@@ -293,9 +293,9 @@ func atender(_ m: String, _ h: Hilo, _ t: Tipo, _ d: Data) {
 // Archivos
 
 final class Llegada {
-    let ruta: String, bytes: Int, de: String
+    let ruta: String, bytes: Int, tope: Int, de: String
     var f: FileHandle?, van = 0, total = 0, suma = ""
-    init(_ ruta: String, _ bytes: Int, _ de: String) { self.ruta = ruta; self.bytes = bytes; self.de = de }
+    init(_ ruta: String, _ bytes: Int, _ tope: Int, _ de: String) { self.ruta = ruta; self.bytes = bytes; self.tope = tope; self.de = de }
 }
 var llegadas: [Int: Llegada] = [:]
 let disco = DispatchQueue(label: "disco", qos: .utility)
@@ -313,7 +313,17 @@ func sumar(_ ruta: String) -> String? {
 }
 func mide(_ ruta: String) -> Int { ((try? FileManager.default.attributesOfItem(atPath: ruta))?[.size] as? Int) ?? 0 }
 
-/// Solo entra lo que se ha pedido, del Mac al que se le pidió y con el tamaño que dijo.
+/// Lo que queda libre en el disco donde se va a dejar. Nada, si no se sabe: entonces no se escribe.
+func libre(_ ruta: String) -> Int {
+    let u = URL(fileURLWithPath: ruta).deletingLastPathComponent()
+    let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+    // En los discos que no son APFS la primera medida es siempre cero.
+    return max(Int(v?.volumeAvailableCapacityForImportantUsage ?? 0), v?.volumeAvailableCapacity ?? 0)
+}
+/// Siempre queda esto sin tocar, para que el Mac no se resienta.
+let holgura = 1_000_000_000
+
+/// Solo entra lo que se ha pedido, del Mac al que se le pidió, con el tamaño que dijo o, si no lo dijo, sin pasar de lo que mide algo así.
 func recibirArchivo(_ m: String, _ t: Tipo, _ d: Data) {
     guard d.count >= 4 else { return }
     let id = d.prefix(4).reduce(0) { $0 << 8 | Int($1) }, resto = d.dropFirst(4)
@@ -322,7 +332,8 @@ func recibirArchivo(_ m: String, _ t: Tipo, _ d: Data) {
     switch t {
     case .archivo:
         let o = objeto(Data(resto))
-        guard let desde = o["desde"] as? Int, let bytes = o["bytes"] as? Int, let suma = o["suma"] as? String, bytes == l.bytes || l.bytes == 0, bytes <= 200_000_000_000, desde == mide(l.ruta), desde <= bytes else { return romper(true) }
+        guard let desde = o["desde"] as? Int, let bytes = o["bytes"] as? Int, let suma = o["suma"] as? String, l.bytes > 0 ? bytes == l.bytes : bytes <= l.tope, desde >= 0, desde == mide(l.ruta), desde <= bytes else { return romper(true) }
+        guard libre(l.ruta) - holgura > bytes - desde else { return romper(false) }
         if desde == 0 { FileManager.default.createFile(atPath: l.ruta, contents: nil) }
         guard let f = FileHandle(forWritingAtPath: l.ruta), (try? f.seekToEnd()) != nil else { return romper(false) }
         l.f = f; l.van = desde; l.suma = suma; l.total = bytes
@@ -339,13 +350,14 @@ func recibirArchivo(_ m: String, _ t: Tipo, _ d: Data) {
     }
 }
 
-func cuatro(_ n: Int) -> Data { withUnsafeBytes(of: UInt32(n).bigEndian) { Data($0) } }
+/// El número de un encargo, en cuatro bytes. Los que no caben no pasan de `obedecer`.
+func cuatro(_ n: Int) -> Data { withUnsafeBytes(of: UInt32(truncatingIfNeeded: n).bigEndian) { Data($0) } }
 
 func mandar(_ m: String, _ id: Int, _ ruta: String, _ desde: Int) {
     guard let h = hilos[m] else { return }
     disco.async {
         let bytes = mide(ruta)
-        guard bytes > 0, desde <= bytes, let suma = sumar(ruta), let f = FileHandle(forReadingAtPath: ruta), (try? f.seek(toOffset: UInt64(desde))) != nil else { cola.async { h.manda(.no, cuatro(id)) }; return }
+        guard bytes > 0, desde >= 0, desde <= bytes, let suma = sumar(ruta), let f = FileHandle(forReadingAtPath: ruta), (try? f.seek(toOffset: UInt64(desde))) != nil else { cola.async { h.manda(.no, cuatro(id)) }; return }
         func sigue() {
             disco.async {
                 // Cada trozo espera a que haya salido el anterior: nunca hay más de uno en la memoria.
@@ -488,15 +500,15 @@ DispatchQueue(label: "entrada").async {
 }
 
 func obedecer(_ o: [String: Any]) {
-    let m = o["mac"] as? String ?? "", id = o["id"] as? Int ?? 0, ruta = o["ruta"] as? String ?? ""
+    let m = o["mac"] as? String ?? "", id = o["id"] as? Int ?? 0, ruta = o["ruta"] as? String ?? "", vale = UInt32(exactly: id) != nil && id > 0
     switch o["orden"] as? String ?? "" {
     case "macs": ponerMacs(o["huellas"] as? [String] ?? [])
     case "ensenar": ensenar()
     case "escribir": escribir(o["codigo"] as? String ?? "")
     case "dejar": acabarPareja(nil)
     case "di": if let h = hilos[m] { h.manda(.texto, Data((o["texto"] as? String ?? "").utf8)) }
-    case "espera": llegadas[id] = Llegada(ruta, o["bytes"] as? Int ?? 0, m)
-    case "manda": mandar(m, id, ruta, o["desde"] as? Int ?? 0)
+    case "espera" where vale: llegadas[id] = Llegada(ruta, o["bytes"] as? Int ?? 0, o["tope"] as? Int ?? 0, m)
+    case "manda" where vale: mandar(m, id, ruta, o["desde"] as? Int ?? 0)
     case "corta": hilos[m]?.cierra()
     default: break
     }

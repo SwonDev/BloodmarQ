@@ -1,0 +1,201 @@
+/// Cerrar sin perder nada: antes de quitar una pestaña se le pregunta a la página si tiene algo escrito, y si lo tiene decide la persona. Vale lo mismo para una,
+/// para varias, para un grupo y para salir de la app. Lo cerrado se recuerda con su historia y con lo que había en sus campos, para reabrirlo como estaba.
+namespace bloodmarq
+
+@derive(Copy, Eq, Show) pub enum Que_cierra { Pestanas, App, Identidad }
+/// Lo que decide la persona: no cerrar nada, solo las que no tienen nada escrito, o todas.
+@derive(Copy, Eq, Show) pub enum Decide_cierre { Ninguna, Limpias, Todas }
+
+/// Algo que se quiere cerrar. `faltan` son las que aún no han dicho si tienen algo escrito; `escritas`, las que sí. La página de X es la 0.
+pub struct Cierre { pub que: Que_cierra = .Pestanas, pub ids: Vec<i64> = [], pub faltan: Vec<i64> = [], pub escritas: Vec<i64> = [], pub desde: i64 = 0, pub pregunta: bool = false }
+
+/// Una que se ha cerrado y se puede reabrir. `ida` va en memoria solo si es de un sitio reservado: de esos no se escribe nada en el disco.
+pub struct Cerrada { pub url: str = "", pub titulo: str = "", pub clave: str = "", pub grupo: i64 = 0, pub sitio: u64 = 0, pub ms: i64 = 0, pub ida: Vec<u8> = [], pub era: i64 = 0 }
+/// La página de una recién cerrada con algo escrito. Ya no está en la fila, pero sigue en marcha un momento: WebKit no apunta lo que hay en los campos hasta que
+/// la página deja de verse.
+@derive(Copy) pub struct Yendose { pub era: i64, pub web: macos.Web, pub desde: i64 }
+@derive(std.Json)
+priv struct Cerrada_dicha { url: str = "", titulo: str = "", clave: str = "", sitio: u64 = 0, ms: i64 = 0 }
+
+pub const MAX_CERRADAS: u64 = 25
+/// Lo que se espera a que conteste una página. La que no contesta está colgada: no se puede guardar nada de ella, pero sí cerrarla.
+priv const PLAZO_CIERRE: i64 = 1500
+/// Lo que tarda WebKit en apuntarlo, con margen.
+priv const APUNTA: i64 = 300
+/// Lo cerrado hace más de una semana se olvida, con lo que tuviera escrito.
+priv const VIDA_CERRADA: i64 = 604_800_000
+
+/// Apunta que se quieren cerrar esas y pregunta a las que están en marcha. Las dormidas ya dijeron que no tenían nada.
+fn pedir_cierre(mut g: Paginas, mut s: Estado, que: Que_cierra, ids: [i64], t: i64) needs { macos.Sys } {
+    let c = std.mem.take(mut s.web.cierre) ?? Cierre {}
+    if que != .Pestanas { c.que = que }
+    for id in ids {
+        if c.ids.contains(id) { continue }
+        c.ids.push(id)
+        let w = if id == 0 { g.vista ?? continue } else {
+            let k = s.web.donde(id) ?? continue
+            if !s.web.pestanas[k].llego { continue }
+            g.vivas[g.viva(id) ?? continue].web ?? continue
+        }
+        w.vela("cierra()")
+        c.faltan.push(id)
+        c.desde = t
+        c.pregunta = false
+    }
+    s.web.cierre = .Some(c)
+}
+
+/// Lo que ha contestado una página: si tiene algo escrito, o si ella misma pide que se pregunte antes de irse.
+pub fn oir_cierre(mut w: Navegador, id: i64, hay: bool) {
+    let .Some(c) = std.mem.take(mut w.cierre) else { return }
+    if c.faltan.contains(id) { c.faltan.retain({ x => x != id }); if hay { c.escritas.push(id) } }
+    w.cierre = .Some(c)
+}
+
+/// Si se está esperando a que contesten: mientras, lo que se teclee espera también.
+pub fn Navegador.cerrando(w: Navegador) -> bool { if w.cierre is .Some(c) { !c.pregunta } else { false } }
+
+/// En cada vuelta: cuando han contestado todas, cierra o pregunta.
+fn mover_cierre(mut g: Paginas, mut s: Estado, t: i64, mut sale: Vec<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+    soltar_yendose(mut g, mut s, t)
+    if g.sale_desde != 0 { if t - g.sale_desde > APUNTA { apuntar_idas(mut g, mut s); apuntar_pestanas(s); s.web.sale = true } else { macos.despertar() }; return }
+    let c = if s.web.cierre is .Some(x) { x.clone() } else { return }
+    // Las que se hayan ido por su cuenta mientras tanto ya no cuentan.
+    let quedan: Vec<i64> = [id for id in c.escritas if id == 0 || s.web.donde(id) is .Some(_)]
+    if c.pregunta { if quedan.is_empty() { s.web.cierre = .None; if c.que == .App { s.web.sale = true } } else if quedan.len() != c.escritas.len() { s.web.cierre = .Some(Cierre { escritas: quedan, ..c.clone() }) }; return }
+    if !c.faltan.is_empty() && t - c.desde < PLAZO_CIERRE { macos.despertar(); return }
+    if quedan.is_empty() { cerrar_ya(mut g, mut s, c.clone(), t, mut sale); return }
+    s.web.cierre = .Some(Cierre { faltan: [], escritas: quedan.clone(), pregunta: true, ..c.clone() })
+    // Se enseña una de ellas: sin verla no se sabe de qué se está hablando.
+    s.web.lista = Lista_abierta {}
+    s.claves.viendo = false
+    if quedan.contains(0) && quedan.len() == 1 { if !s.equis.viendo { sale.push(.VerX) } }
+    else {
+        if !quedan.contains(s.web.activa) { for id in quedan { if id != 0 { s.web.pasar_a(id); repasar_grupos(mut s.web); break } } }
+        if !s.web.se_ve() || s.en_x() { sale.push(.VerWeb) }
+    }
+    sale.push(.FocoCierre)
+}
+
+fn decidir_cierre(mut g: Paginas, mut s: Estado, d: Decide_cierre, t: i64, mut sale: Vec<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+    let .Some(c) = std.mem.take(mut s.web.cierre) else { return }
+    s.web.pide_foco = true
+    match d {
+        .Ninguna => {}
+        .Limpias => cerrar_ya(mut g, mut s, Cierre { que: .Pestanas, ids: [id for id in c.ids if !c.escritas.contains(id)] }, t, mut sale)
+        .Todas => cerrar_ya(mut g, mut s, c, t, mut sale)
+    }
+}
+
+/// Las quita. Al salir de la app se quedan como están, para volver a ellas.
+fn cerrar_ya(mut g: Paginas, mut s: Estado, c: Cierre, t: i64, mut sale: Vec<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+    s.web.cierre = .None
+    if c.que == .App {
+        if c.escritas.is_empty() { apuntar_idas(mut g, mut s); apuntar_pestanas(s); s.web.sale = true; return }
+        g.sale_desde = t
+        macos.despertar()
+        return
+    }
+    let nueva: i64 = if c.que == .Identidad { s.web.identidad += 1; abrir_pestana(mut s, "", true, false) } else { 0 }
+    for id in c.ids {
+        recoger_ida(mut g, mut s, id)
+        if c.escritas.contains(id) && s.web.donde(id) is .Some(k) && !s.web.pestanas[k].privada && g.viva(id) is .Some(i) && g.vivas[i].web is .Some(w) {
+            w.esconder(true)
+            w.callar(true)
+            g.yendose.push(Yendose { era: id, web: w, desde: t })
+            let _ = g.vivas.try_remove(i)
+            macos.despertar()
+        } else { soltar_viva(mut g, id) }
+        quitar_pestana(mut s, id, t)
+    }
+    if nueva != 0 { s.web.activa = nueva; sale.push(.EnfocarDireccion) }
+}
+
+/// Las que ya han apuntado lo que tenían: se guarda y se sueltan del todo.
+fn soltar_yendose(mut g: Paginas, mut s: Estado, t: i64) needs { std.sys.Fs, macos.Sys } {
+    if g.yendose.is_empty() { return }
+    let siguen: Vec<Yendose> = []
+    for y in g.yendose.clone() {
+        if t - y.desde < APUNTA { siguen.push(y); continue }
+        let b = y.web.guardado()
+        for k in 0..s.web.cerradas.len() {
+            if s.web.cerradas[k].era != y.era || b.is_empty() || b.len() > MAX_IDA { continue }
+            if s.web.cerradas[k].clave.is_empty() { s.web.cerradas[k].ida = b.clone() } else { let _ = escribir_ida(s.datos, s.web.cerradas[k].clave, b) }
+        }
+        y.web.retirar()
+    }
+    g.yendose = siguen
+    if !g.yendose.is_empty() { macos.despertar() }
+}
+
+/// Antes de soltar una, se guarda por dónde iba y lo que tenían sus campos.
+fn recoger_ida(mut g: Paginas, mut s: Estado, id: i64) needs { std.sys.Clock, std.sys.Fs, macos.Sys } {
+    let k = s.web.donde(id) ?? return
+    let p = s.web.pestanas[k].clone()
+    if p.privada || !es_enlace(p.url) { return }
+    let i = g.viva(id) ?? return
+    let b = if g.vivas[i].web is .Some(w) { if p.fallo != .Ninguno && p.fallo != .Rota { return }; w.guardado() } else if g.vivas[i].guardada is .Some(d) { d.bytes() } else { return }
+    if b.is_empty() || b.len() > MAX_IDA { return }
+    if es_reservado(p.url) { s.web.pestanas[k].ida = b; s.web.pestanas[k].clave = ""; return }
+    let clave = if p.clave.is_empty() { "${ahora()}-${p.id}" } else { p.clave.clone() }
+    if escribir_ida(s.datos, clave, b) { s.web.pestanas[k].clave = clave }
+}
+
+/// Reabre la última, donde estaba y como estaba. Si se mira una vacía, ocupa su sitio.
+fn reabrir_cerrada(mut s: Estado) {
+    if s.web.cerradas.is_empty() { return }
+    let c = s.web.cerradas[s.web.cerradas.len() - 1].clone()
+    s.web.cerradas.truncate(s.web.cerradas.len() - 1)
+    let vacia = if s.web.actual() is .Some(p) { if p.url.is_empty() && !p.privada && s.web.escrito.trim().is_empty() { p.id } else { 0 } } else { 0 }
+    let id = abrir_pestana(mut s, c.url, false, false)
+    if vacia != 0 { quitar_pestana(mut s, vacia, 0) }
+    let k = s.web.donde(id) ?? return
+    s.web.pestanas[k].titulo = c.titulo.clone()
+    s.web.pestanas[k].clave = c.clave.clone()
+    s.web.pestanas[k].ida = c.ida.clone()
+    s.web.pestanas[k].retoma = !c.clave.is_empty() || !c.ida.is_empty()
+    let grupo = if s.web.grupo(c.grupo) is .Some(_) { c.grupo } else { 0 }
+    poner_pestana(mut s.web, id, c.sitio, grupo)
+    // A un grupo se vuelve por detrás: su sitio de antes puede haber quedado fuera de él.
+    if grupo != 0 { let suyas = s.web.del_grupo(grupo); if suyas.len() > 1 { let otra = if suyas[0] == id { suyas[1] } else { suyas[0] }; if s.web.donde(id) is .Some(a) && s.web.donde(otra) is .Some(b) && (a + suyas.len() <= b || b + suyas.len() <= a) { s.web.pestanas[a].grupo = 0; juntar_pestanas(mut s.web, id, otra) } } }
+    s.web.pasar_a(id)
+}
+
+/// Las claves de lo que hay que conservar en el disco: las abiertas y las que se pueden reabrir.
+pub fn Navegador.claves_vivas(w: Navegador) -> Vec<str> {
+    let out: Vec<str> = [p.clave.clone() for p in w.pestanas if !p.clave.is_empty()]
+    for c in w.cerradas { if !c.clave.is_empty() { out.push(c.clave.clone()) } }
+    out
+}
+
+pub fn apuntar_cerradas(w: Navegador) needs { sql.Db } {
+    let j = std.json.encode<Vec<Cerrada_dicha>>([Cerrada_dicha { url: c.url.clone(), titulo: c.titulo.clone(), clave: c.clave.clone(), sitio: c.sitio, ms: c.ms } for c in w.cerradas])
+    if j != (ajuste("web_cerradas") ?? "[]") { ajustar("web_cerradas", j) ?? () }
+}
+pub fn leer_cerradas(ahora_ms: i64) -> Vec<Cerrada> needs { sql.Db } {
+    [Cerrada { url: c.url.clone(), titulo: c.titulo.clone(), clave: c.clave.clone(), sitio: c.sitio, ms: c.ms } for c in std.json.decode<Vec<Cerrada_dicha>>(ajuste("web_cerradas") ?? "[]") ?? [] if es_enlace(c.url) && ahora_ms - c.ms < VIDA_CERRADA]
+}
+
+// Cómo se pregunta
+
+pub fn pregunta_de_cierre(w: Navegador, l: Idioma) -> str {
+    let c = w.cierre ?? return ""
+    if c.escritas.len() == 1 {
+        let quien = if c.escritas[0] == 0 { "X" } else if w.donde(c.escritas[0]) is .Some(k) { recortar(nombre_pestana(w.pestanas[k], l), 60) } else { "" }
+        return decir_en(l, "«$quien» tiene algo escrito sin enviar")
+    }
+    if c.que == .App || c.escritas.len() == c.ids.len() { decir_en(l, "${c.escritas.len()} pestañas tienen algo escrito sin enviar") } else { decir_en(l, "${c.escritas.len()} de las ${c.ids.len()} tienen algo escrito sin enviar") }
+}
+
+fn ver_cierre(s: Estado, t: Tema, p: Pulso, ancho: f32, mut v: ui.View<Msg>) {
+    let c = s.web.cierre ?? return
+    icono(mut v, p, "icono", .Nota, 18.0)
+    v.text_box("dice", pregunta_de_cierre(s.web, t.idioma), .Fill, .Hug, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.tinta)))
+    v.describe_live_polite()
+    let una = c.ids.len() == 1
+    let limpias = c.que == .Pestanas && c.ids.len() > c.escritas.len()
+    enlace_texto(mut v, t, "no", di(t, if c.que == .App { "No salir" } else if una || ancho < 520.0 { "No cerrar" } else { "No cerrar ninguna" }), t.acento_texto, .MandoWeb(.Decidir(.Ninguna)))
+    v.on_key(.Escape, ui.Mods {}, .MandoWeb(.Decidir(.Ninguna)))
+    if limpias { enlace_texto(mut v, t, "limpias", di(t, if ancho < 520.0 { "Las otras" } else { "Cerrar las otras" }), t.media, .MandoWeb(.Decidir(.Limpias))) }
+    enlace_texto(mut v, t, "si", di(t, if c.que == .App { "Salir" } else if una { "Cerrar" } else if ancho < 520.0 { "Todas" } else { "Cerrar todas" }), t.media, .MandoWeb(.Decidir(.Todas)))
+}

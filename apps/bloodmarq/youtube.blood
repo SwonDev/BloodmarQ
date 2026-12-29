@@ -1,0 +1,76 @@
+/// Las reglas de YouTube. Cambia a menudo, y con una versión nueva de la app no se llega: se renuevan solas, como las listas. De la que mantiene uBlock Origin se leen
+/// solo dos cosas, qué campos añadir a la petición de un vídeo y qué quitar de la respuesta, y pasan por un cedazo: nada de lo que traiga es código para nosotros.
+/// Con esa lista rota, vacía o ajena, quedan las de fábrica.
+namespace bloodmarq
+
+/// Lo que se añade a la petición: `params` a ella, o `clientScreen` a quien dice pedirla. Son los dos únicos que la app sabe poner.
+@derive(std.Json, Eq)
+pub struct Pide_youtube { pub params: str = "", pub clientScreen: str = "" }
+/// `primero` es la manera que sirvió la última vez.
+@derive(std.Json, Eq)
+pub struct Reglas_youtube { pub pide: Vec<Pide_youtube> = [], pub quita: Vec<str> = [], pub primero: u64 = 0 }
+
+pub const LISTA_YOUTUBE: str = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt"
+/// YouTube cambia de un día para otro: se mira cada doce horas, y solo si se usa.
+pub const CADA_YOUTUBE: i64 = 43_200_000
+priv const MAX_MANERAS: u64 = 6
+priv const MAX_QUITA: u64 = 16
+
+/// `eAE` es una sola bandera encendida, la 15 de esa petición. Medido el 29-12-2026: con ella YouTube contesta sin anuncios y sin retener el vídeo.
+pub fn youtube_de_fabrica() -> Reglas_youtube { Reglas_youtube { pide: [Pide_youtube { params: "eAE" }], quita: ["adPlacements", "adSlots", "playerAds", "adBreakHeartbeatParams"] } }
+
+priv fn son(s: str, vale: |u8| -> bool) -> bool { std.bytes.of_str(s).all({ b => vale(b) }) }
+/// Un valor corto y sin nada que no sea de su clase.
+priv fn vale_params(s: str) -> bool { s.len() >= 2 && s.len() <= 64 && son(s, { b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '=' }) }
+priv fn vale_pantalla(s: str) -> bool { s.len() >= 2 && s.len() <= 32 && son(s, { b => (b >= 'A' && b <= 'Z') || b == '_' }) }
+/// Solo lo que empieza por «ad» o acaba en «Ads», y nunca lo que hace falta para ver el vídeo.
+priv fn vale_quitar(s: str) -> bool { s.len() >= 4 && s.len() <= 40 && son(s, { b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }) && (s.ends_with("Ads") || (s.starts_with("ad") && s.byte(2) >= 'A' && s.byte(2) <= 'Z')) }
+
+/// Lo que se entiende de la lista, con lo de fábrica por delante: es lo que se ha probado aquí.
+pub fn leer_reglas_youtube(lista: str) -> Reglas_youtube {
+    let r = youtube_de_fabrica()
+    for l in lista.split("\n") {
+        let x = l.trim()
+        if !x.starts_with("www.youtube.com##+js(") || x.len() > 2000 { continue }
+        if x.contains("(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest]") {
+            let i = x.find("+={") ?? continue
+            let fin = x.find_from("}", i) ?? continue
+            let q = std.json.decode<Pide_youtube>(x[i + 2..fin + 1].clone()) ?? continue
+            // Cada valor en su sitio: los dos a la vez, o ninguno, no es nada que se conozca.
+            let bien = if q.clientScreen.is_empty() { vale_params(q.params) && !x[0..i].ends_with(".client") } else { q.params.is_empty() && vale_pantalla(q.clientScreen) }
+            if bien && r.pide.len() < MAX_MANERAS && !r.pide.any({ y => y == q }) { r.pide.push(q) }
+        } else if x.contains("(json-prune") {
+            for palabra in x[x.find("(") ?? 0..x.len()].clone().replace(",", " ").replace(")", " ").split(" ") {
+                let partes = palabra.split(".")
+                let nombre = partes[partes.len() - 1]
+                if vale_quitar(nombre) && r.quita.len() < MAX_QUITA && !r.quita.contains(nombre) { r.quita.push(nombre.clone()) }
+            }
+        }
+    }
+    r
+}
+
+priv fn archivo_youtube(datos: str) -> str { std.path.join(carpeta_filtros(datos), "youtube.json") }
+/// Las que hay en el disco vuelven a pasar por el cedazo: el archivo lo puede haber tocado cualquiera.
+pub fn reglas_youtube(datos: str) -> Reglas_youtube needs { std.sys.Fs, sql.Db } {
+    let de = std.json.decode<Reglas_youtube>(std.sys.Fs.read_text(archivo_youtube(datos)) ?? "") ?? Reglas_youtube {}
+    let r = youtube_de_fabrica()
+    for q in de.pide { if (if q.clientScreen.is_empty() { vale_params(q.params) } else { q.params.is_empty() && vale_pantalla(q.clientScreen) }) && r.pide.len() < MAX_MANERAS && !r.pide.any({ y => y == q }) { r.pide.push(q.clone()) } }
+    for n in de.quita { if vale_quitar(n) && r.quita.len() < MAX_QUITA && !r.quita.contains(n) { r.quita.push(n.clone()) } }
+    // Se recuerda la manera y no su número: al cambiar la lista, el número es de otra.
+    let sirvio = ajuste("youtube_sirve") ?? ""
+    for i in 0..r.pide.len() { if dicha_manera(r.pide[i]) == sirvio { r.primero = i } }
+    r
+}
+pub fn dicha_manera(q: Pide_youtube) -> str { "${q.params}|${q.clientScreen}" }
+
+/// Trae la lista y apunta lo que se entiende de ella. Si no llega o no dice nada, se queda lo que hubiera.
+pub fn renovar_youtube(datos: str) needs { std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let texto = match try macos.obtener(LISTA_YOUTUBE, 2_000_000, 30_000) { .Ok(r) => if r.estado == 200 { a_texto(r.cuerpo) } else { "" }, .Err(_) => "" }
+    if texto.is_empty() { return }
+    let r = leer_reglas_youtube(texto)
+    // Una lista que ya no dice nada no borra lo que dijo la anterior.
+    if r == youtube_de_fabrica() { return }
+    std.sys.Fs.make_dir_all(carpeta_filtros(datos)) ?? ()
+    std.sys.Fs.write_atomic(archivo_youtube(datos), std.bytes.of_str(std.json.encode<Reglas_youtube>(r))) ?? ()
+}

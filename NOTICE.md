@@ -18,11 +18,14 @@ La app lleva además la [lista pública de sufijos](https://publicsuffix.org) de
 No viaja dentro de la app: cada Mac lo trae de su sitio, y solo si hace falta.
 
 - Las listas para parar anuncios, rastreo y avisos de cookies son [EasyList, EasyPrivacy y EasyList Cookie List](https://easylist.to), de sus autores, con licencia [GPL 3 o CC BY-SA 3.0, a elegir](https://easylist.to/pages/licence.html). BloodmarQ las usa con la segunda y las traduce en el propio Mac a las reglas de WebKit; el traductor es suyo.
+- Las reglas de YouTube se ponen al día con [quick-fixes.txt de uBlock Origin](https://github.com/uBlockOrigin/uAssets), de sus autores, con licencia [GPL 3](https://github.com/uBlockOrigin/uAssets/blob/master/LICENSE). BloodmarQ no la lleva dentro ni ejecuta nada de ella: cada Mac la trae y lee solo qué valores añadir a la petición de un vídeo y qué nombres quitar de la respuesta. Que la espera la ordena el servidor lo explica [brave-yt-sabr-fix.js](https://github.com/brave/adblock-resources), de Brave (MPL 2.0); el guion de BloodmarQ es propio.
 - La pestaña privada usa [Tor](https://www.torproject.org), del Tor Project (BSD de 3 cláusulas), en la versión y con la suma de `empaquetado/piezas.lock`. Llega con sus licencias en `docs/`. BloodmarQ no tiene relación con el Tor Project ni es Tor Browser.
 
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).
-La dirección del navegador, que se coge entera y guarda lo empezado en cada pestaña nueva (`apps/bloodmarq/navegador.blood`), y la búsqueda por palabras sueltas en la lista de pestañas (`apps/bloodmarq/lista_web.blood`) parten de las de [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
+La dirección del navegador, que se coge entera y guarda lo empezado en cada pestaña nueva; la lista de pestañas, que se busca por palabras, por lo que dicen las páginas y en la que se marcan varias; las sesiones con nombre; los atajos de buscador, y mirar el formulario antes de dormir una página parten de [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
+
+Que la barra, el candado y lo que habla de «esta página» salgan del documento que ha llegado, y no del que se ha pedido (`pkg/macos/web.blood`), y qué enlaces de otras apps se admiten y cómo esperan su turno (`pkg/macos/de_fuera.blood`), parten también de Artery: `native/page_identity.blood`, `native/live_document.blood` y `native/system_sessions.blood`.
 El navegador retiene lo que se teclea pegado a un atajo (`pkg/macos/pestana.blood`) como lo hace [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
 La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/oido`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) (MIT, © 2026 Navendu Pottekkat).
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.

@@ -1,0 +1,232 @@
+/// Lo que se le ha dejado a cada sitio y lo que él ha dejado aquí: permisos que se recuerdan, avisos, galletas y datos. Y con quién se busca lo que se escribe
+/// en la barra.
+namespace bloodmarq
+
+@derive(sql.Row, Eq)
+pub struct Permiso_web { pub servidor: str, pub que: str }
+
+pub fn sitios_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS web_permisos(servidor TEXT NOT NULL, que TEXT NOT NULL, PRIMARY KEY(servidor, que)); CREATE TABLE IF NOT EXISTS web_descargas(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, ruta TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL);")?
+}
+
+/// Lo que pide junto se recuerda por separado: dejar la cámara y el micrófono es dejar cada uno.
+priv fn partes_permiso(que: str) -> Vec<str> { if que == "camara y microfono" { ["camara", "microfono"] } else { [que.clone()] } }
+pub fn dejar_siempre(servidor: str, que: str) needs { sql.Db } fails { sql.Error } { if servidor.is_empty() { return }; for x in partes_permiso(que) { let _ = sql"INSERT OR IGNORE INTO web_permisos(servidor, que) VALUES($servidor, $x)".exec()? } }
+pub fn no_dejar(servidor: str, que: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_permisos WHERE servidor = $servidor AND ($que = '' OR que = $que)".exec()? }
+pub fn permisos_web(servidor: str = "") -> Vec<Permiso_web> needs { sql.Db } { sql"SELECT servidor, que FROM web_permisos WHERE $servidor = '' OR servidor = $servidor ORDER BY servidor, que".query_as<Permiso_web>() ?? [] }
+pub fn sitio_puede(servidor: str, que: str) -> bool needs { sql.Db } { let hay = permisos_web(if servidor.is_empty() { "-" } else { servidor.clone() }); partes_permiso(que).all({ x => hay.any({ p => p.que == x }) }) }
+/// Cómo se dice, tras el nombre del sitio.
+pub fn permiso_dicho(que: str) -> str { match que { "camara" => "Cámara", "microfono" => "Micrófono", "lugar" => "Dónde estás", _ => "Avisos" } }
+
+// Con quién se busca
+
+/// Ninguno necesita cuenta. El primero es el de fábrica: `k1=-1` es su ajuste para ver los resultados sin anuncios.
+pub const CON_QUIEN: [(str, str); 4] = [("DuckDuckGo", "https://duckduckgo.com/?q=%s&k1=-1"), ("Brave", "https://search.brave.com/search?q=%s"), ("Startpage", "https://www.startpage.com/do/search?q=%s"), ("Google", "https://www.google.com/search?q=%s")]
+pub fn busqueda_web(q: str, con: u64 = 0) -> str { CON_QUIEN[if con < CON_QUIEN.len() { con } else { 0 }].1.replace("%s", codificar(q)) }
+/// En una privada, siempre el de fábrica: los demás ponen trabas a quien llega por Tor.
+pub fn Navegador.con_quien(w: Navegador) -> u64 { if w.privada() { 0 } else { w.buscador } }
+
+// Las descargas
+
+/// Las que ya acabaron, de la última a la primera. Las de una pestaña privada no se apuntan.
+@derive(sql.Row, Eq)
+pub struct Bajada_web { pub id: i64, pub nombre: str, pub ruta: str, pub bytes: i64, pub ms: i64 }
+pub fn bajadas_web() -> Vec<Bajada_web> needs { sql.Db } { sql"SELECT id, nombre, ruta, bytes, ms FROM web_descargas ORDER BY ms DESC, id DESC LIMIT 300".query_as<Bajada_web>() ?? [] }
+pub fn apuntar_bajada(d: Descarga) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = sql"INSERT INTO web_descargas(nombre, ruta, bytes, ms) VALUES(${d.nombre}, ${d.ruta}, ${d.bytes}, ${d.ms}) RETURNING id".scalar<i64>()?
+    let _ = sql"DELETE FROM web_descargas WHERE id <= ${id - 300}".exec()?
+    id
+}
+pub fn olvidar_bajadas(id: i64 = 0) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_descargas WHERE $id = 0 OR id = $id".exec()? }
+
+/// Lo que se enseña: las de ahora, con lo que llevan, y detrás las de otros días.
+pub fn Navegador.en_descargas(w: Navegador) -> Vec<Descarga> {
+    let q = palabras_de(library.sin_tildes(std.text.lower(w.lista.busca)))
+    let out: Vec<Descarga> = []
+    for k in 0..w.descargas.len() { let d = w.descargas[w.descargas.len() - 1 - k]; if casan(q, d.nombre) { out.push(d.clone()) } }
+    for d in w.lista.bajadas { if !w.descargas.any({ x => x.id == d.id && x.id != 0 }) && casan(q, d.nombre) { out.push(d.clone()) } }
+    out
+}
+
+/// Un sitio en la carpeta donde no haya nada, ni nada que ya esté llegando: `foto.jpg`, `foto (2).jpg`…
+pub fn ruta_sin_pisar(dir: str, nombre: str, ocupadas: [str]) -> str needs { std.sys.Fs } {
+    let punto = nombre.rfind(".") ?? nombre.len()
+    if punto == 0 { punto = nombre.len() }
+    let (base, ext) = (nombre[0..punto].clone(), nombre[punto..nombre.len()].clone())
+    for n in 1..1000u64 {
+        let r = std.path.join(dir, if n == 1 { nombre.clone() } else { "$base ($n)$ext" })
+        if !ocupadas.any({ o => o == r }) && !(std.sys.Fs.exists(r) ?? true) { return r }
+    }
+    ""
+}
+
+/// Dónde deja una descarga. A Descargas sin preguntar; con el ajuste puesto, o si esa carpeta no está, se pregunta.
+fn donde_baja(s: Estado, nombre: str) -> str needs { macos.Sys, std.sys.Fs, std.sys.Env } {
+    let dir = if s.ensayando { std.path.join(s.datos, "descargas") } else { std.path.join(std.sys.Env.var("HOME") ?? "", "Downloads") }
+    if s.ensayando { std.sys.Fs.make_dir_all(dir) ?? () }
+    if (!s.web.pregunta_destino || s.ensayando) && (std.sys.Fs.exists(dir) ?? false) {
+        let r = ruta_sin_pisar(dir, nombre, [d.ruta.clone() for d in s.web.descargas if d.fin == .Va])
+        if !r.is_empty() { return r }
+    }
+    let r = macos.elegir_destino(nombre) ?? return ""
+    // El panel ya ha preguntado si se cambia lo que hubiera; WebKit no escribe encima.
+    std.sys.Fs.remove(r) ?? ()
+    r
+}
+
+// Los datos
+
+/// Los de X se salvan al borrarlo todo: sin su sesión dejarían de entrar los guardados.
+pub const TIRAR_TODO: str = "*\nx.com\ntwitter.com"
+
+/// Lo que se le deja a un sitio y lo que guarda, en un renglón por sitio.
+pub struct Fila_sitio { pub servidor: str, pub permisos: Vec<str> = [], pub datos: bool = false }
+pub fn Navegador.en_sitios(w: Navegador) -> Vec<Fila_sitio> {
+    let q = palabras_de(library.sin_tildes(std.text.lower(w.lista.busca)))
+    let out: Vec<Fila_sitio> = []
+    for p in w.lista.permisos {
+        if out.len() > 0 && out[out.len() - 1].servidor == p.servidor { out[out.len() - 1].permisos.push(p.que.clone()) } else { out.push(Fila_sitio { servidor: p.servidor.clone(), permisos: [p.que.clone()] }) }
+    }
+    // WebKit los junta por su dominio: `ejemplo.org` guarda también lo de `www.ejemplo.org`.
+    for d in w.con_datos { if out.any({ x => es_suyo(x.servidor, d) }) { for k in 0..out.len() { if es_suyo(out[k].servidor, d) { out[k].datos = true } } } else { out.push(Fila_sitio { servidor: d.clone(), datos: true }) } }
+    [x.clone() for x in out if casan(q, x.servidor)]
+}
+
+priv fn es_suyo(servidor: str, dominio: str) -> bool { servidor == dominio || servidor.ends_with(".$dominio") }
+
+/// En cada vuelta: pide lo que se haya pedido y recoge la lista cuando llega.
+fn mover_datos(g: Paginas, mut s: Estado, mut sale: Vec<Msg>) needs { macos.Sys } {
+    if std.mem.take(mut s.web.pide_datos) is .Some(tirar) {
+        let una: Option<macos.Web> = .None
+        for v in g.vivas { if v.web is .Some(w) && s.web.donde(v.id) is .Some(k) && !s.web.pestanas[k].privada { una = .Some(w) } }
+        macos.mirar_datos_web(una, tirar)
+        s.web.espera_datos = true
+    }
+    if s.web.espera_datos && macos.sitios_con_datos() is .Some(l) { s.web.espera_datos = false; s.web.con_datos = l; s.web.con_datos.sort(); sale.push(.Nada) }
+}
+
+// Los avisos
+
+/// Le da a la página la manera de avisar que WebKit deja sin hacer. Solo habla con el velador, por el nombre que él conoce; quien decide es la app. `@DEJAN@` son
+/// los sitios a los que ya se les ha dicho que sí.
+pub const GUION_AVISOS: str = r##"(function(){
+if (window.top !== window || !window.isSecureContext || !('Notification' in window)) return;
+var grita = document.dispatchEvent.bind(document), oye = document.addEventListener.bind(document), Grito = CustomEvent, escribir = JSON.stringify, estado = ' @DEJAN@ '.indexOf(' ' + location.hostname + ' ') >= 0 ? 'granted' : 'default', esperan = [], van = 0, puestos = {};
+function dice(o){ grita(new Grito('@SENA@', {detail: escribir(o)})); }
+oye('@SENA@-r', function(e){ var d = String(e.detail), i = d.indexOf(' '), que = i < 0 ? d : d.slice(0, i);
+  if (que === 'pulsa') { var n = puestos[d.slice(i + 1)]; if (n) { var ev = new Event('click', {cancelable: true}); if (typeof n.onclick === 'function') n.onclick(ev); n.dispatchEvent(ev); } return; }
+  estado = que; esperan.splice(0).forEach(function(f){ f(estado); }); });
+function pide(f){ return new Promise(function(bien){ function fin(x){ if (typeof f === 'function') f(x); bien(x); } if (estado !== 'default') { fin(estado); return; } esperan.push(fin); if (esperan.length === 1) dice({pide: 1}); }); }
+class Aviso extends EventTarget {
+  constructor(titulo, o){ super(); if (!arguments.length) throw new TypeError('Not enough arguments'); o = o || {}; this.title = String(titulo); this.body = String(o.body || ''); this.tag = String(o.tag || ''); this.data = o.data === undefined ? null : o.data; this.icon = String(o.icon || ''); this.lang = ''; this.dir = 'auto'; this.silent = !!o.silent; this.onclick = this.onclose = this.onshow = this.onerror = null;
+    var n = String(++van), yo = this; this._n = n; setTimeout(function(){ if (estado !== 'granted') { if (typeof yo.onerror === 'function') yo.onerror(new Event('error')); return; } puestos[n] = yo; delete puestos[van - 20]; dice({avisa: n, titulo: yo.title.slice(0, 120), dice: yo.body.slice(0, 400), marca: yo.tag.slice(0, 80)}); if (typeof yo.onshow === 'function') yo.onshow(new Event('show')); }, 0); }
+  close(){ if (puestos[this._n]) { delete puestos[this._n]; dice({quita: this._n}); if (typeof this.onclose === 'function') this.onclose(new Event('close')); } }
+  static get permission(){ return estado; }
+  static get maxActions(){ return 0; }
+  static requestPermission(f){ return pide(f); }
+}
+try { Object.defineProperty(Aviso, 'name', {value: 'Notification'}); Object.defineProperty(window, 'Notification', {value: Aviso, configurable: true, writable: true}); } catch (e) {}
+})();"##
+pub fn guion_avisos(dejan: str, sena: str) -> str { GUION_AVISOS.replace("@DEJAN@", dejan.replace("'", "").replace("\\", "").replace("\n", " ")).replace("@SENA@", sena) }
+
+/// Lo que no se ve desde fuera y no se puede cortar: una conexión de las que se quedan puestas, o algo que se está subiendo. Solo habla al empezar la primera y al
+/// acabar la última.
+pub const GUION_TRABAJA: str = r##"(function(){
+if (window.top !== window) return;
+var grita = document.dispatchEvent.bind(document), Grito = CustomEvent, n = 0;
+function va(d){ n += d; if (n === (d > 0 ? 1 : 0)) grita(new Grito('@SENA@', {detail: '{"trabaja":' + (n ? 1 : 0) + '}'})); }
+function una(){ va(1); var ya = false; return function(){ if (!ya) { ya = true; va(-1); } }; }
+function pesa(b){ return !!b && (b instanceof Blob || b instanceof FormData || b instanceof ArrayBuffer || ArrayBuffer.isView(b) || (typeof b === 'string' && b.length > 100000)); }
+['WebSocket', 'EventSource'].forEach(function(k){ var C = window[k]; if (!C) return; window[k] = new Proxy(C, {construct: function(t, a, q){ var s = Reflect.construct(t, a, q === window[k] ? t : q), fin = una(); s.addEventListener('close', fin); s.addEventListener('error', function(){ if (s.readyState === (k === 'WebSocket' ? 3 : 2)) fin(); }); var cierra = s.close; if (k === 'EventSource') s.close = function(){ fin(); return cierra.apply(s, arguments); }; return s; }}); });
+// Con un `Proxy`, porque hay sitios que miran si estas funciones son las de serie y, si no, toman a quien entra por un robot.
+XMLHttpRequest.prototype.send = new Proxy(XMLHttpRequest.prototype.send, {apply: function(f, yo, a){ if (pesa(a[0])) yo.addEventListener('loadend', una()); return Reflect.apply(f, yo, a); }});
+window.fetch = new Proxy(window.fetch, {apply: function(f, yo, a){ var r = Reflect.apply(f, yo, a); if (a[1] && pesa(a[1].body)) { var fin = una(); r.then(fin, fin); } return r; }});
+})();"##
+
+@derive(std.Json)
+struct Aviso_web { pide: i64 = 0, avisa: str = "", titulo: str = "", dice: str = "", marca: str = "", quita: str = "", trabaja: i64 = -1 }
+
+/// Lo que pide una página por ahí. `delante`: se la está mirando, y entonces no hace falta avisar de nada.
+fn oir_aviso_web(w: macos.Web, mut p: Pestana, mut s: Estado, m: str, delante: bool, t: i64, mut sale: Vec<Msg>) needs { sql.Db, macos.Sys } {
+    let a = std.json.decode<Aviso_web>(m) ?? return
+    if a.trabaja >= 0 { p.trabaja = a.trabaja == 1; return }
+    let casa = servidor(p.url)
+    if casa.is_empty() || p.privada { return }
+    if a.pide == 1 {
+        if sitio_puede(casa, "avisos") { w.vela("avisos('granted')") } else if !p.preguntas.any({ q => q.cual == .Avisos }) { p.preguntas.push(Pregunta { cual: .Avisos, de: casa, dice: "avisos" }) }
+        return
+    }
+    if a.avisa.is_empty() || !sitio_puede(casa, "avisos") { return }
+    // Con la página delante ya se ve. Y ninguna puede llenar la pantalla: uno cada cuatro segundos, y el último sustituye al que lleve su misma marca.
+    if delante || t - p.aviso_ms < 4000 { return }
+    p.aviso_ms = t
+    let titulo = una_linea(if a.titulo.is_empty() { casa.clone() } else { a.titulo.clone() }, 120)
+    // Quién lo dice va siempre, para que ninguna se haga pasar por otra.
+    let cuerpo = "$casa${if a.dice.is_empty() { "" } else { " · ${una_linea(a.dice, 300)}" }}"
+    if s.ensayando { s.web.diario.push("AVISA $titulo | $cuerpo") }
+    if s.ensayando || !macos.programar_aviso("web-${if a.marca.is_empty() { "${p.id}-${a.avisa}" } else { "$casa-${a.marca}" }}", titulo, cuerpo, 1.0) { sale.push(.DiceWeb("$titulo · $casa", p.id)) }
+}
+
+// Cómo se ve
+
+fn ver_descargas_lista(s: Estado, t: Tema, p: Pulso, ahora_ms: i64, ancho: f32, mut v: ui.View<Msg>) {
+    let l = s.web.en_descargas()
+    if l.is_empty() { vacia_lista(t, p, .Importar, di(t, if s.web.lista.busca.trim().is_empty() { "Aún no has descargado nada" } else { "Nada con ese nombre" }), di(t, "Lo que bajes de una página irá a tu carpeta Descargas y saldrá aquí."), mut v); return }
+    v.scroll("filas", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 14.0 } }) { mut v =>
+        let dia = ""
+        for k in 0..std.num.min<u64>(l.len(), MAX_FILAS_LISTA) {
+            let x = l[k]
+            let d = dia_del_paso(x.ms, ahora_ms, s.desfase)
+            if d != dia { dia = d.clone(); epigrafe_lista(mut v, t, "dia-$k", mayuscula(di(t, d))) }
+            let como = match x.fin { .Va => marcha_dicha(x, t), .Hecha => if x.falta { di(t, "Ya no está en su sitio") } else { "${decir_bytes(x.bytes, t.idioma)} · ${hora_del_paso(x.ms, s.desfase)}" }, .Mal => di(t, "No se ha descargado") }
+            fila_simple(s, mut v, t, p, k, .Importar, x.nombre, como, s.web.lista.va == k.to_i64(), x.fin == .Va) { mut v =>
+                if x.fin == .Va { enlace_texto(mut v, t, "parar", di(t, "Parar"), t.acento_texto, .MandoWeb(.PararDescarga(x.n))) }
+                else if x.fin == .Hecha && !x.falta {
+                    enlace_texto(mut v, t, "finder", di(t, if ancho > 640.0 { "Mostrar en el Finder" } else { "Mostrar" }), t.acento_texto, .EnsenarRuta(x.ruta.clone()))
+                    if ancho > 520.0 { enlace_texto(mut v, t, "biblioteca", di(t, "Guardar"), t.acento_texto, .GuardarRutas([x.ruta.clone()])) }
+                }
+                if x.fin != .Va { aspa_lista(mut v, t, .ListaWeb(.Quitar(k)), di(t, "Quitar ${x.nombre} de la lista. El archivo se queda donde está")) }
+            }
+        }
+    }
+}
+
+fn ver_sitios(s: Estado, t: Tema, p: Pulso, ancho: f32, mut v: ui.View<Msg>) {
+    let l = s.web.en_sitios()
+    if l.is_empty() {
+        if s.web.espera_datos { v.space(); return }
+        vacia_lista(t, p, .Candado, di(t, if s.web.lista.busca.trim().is_empty() { "Ningún sitio guarda nada" } else { "Ningún sitio se llama así" }), di(t, "Aquí salen los que dejan datos en el navegador y los que pueden usar la cámara, el micrófono, tu posición o los avisos."), mut v)
+        return
+    }
+    v.scroll("filas", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 14.0 } }) { mut v =>
+        for k in 0..std.num.min<u64>(l.len(), MAX_FILAS_LISTA) {
+            let x = l[k]
+            let puede = std.text.join([di(t, permiso_dicho(q)) for q in x.permisos], ", ")
+            let dice = if x.permisos.is_empty() { di(t, "Guarda datos") } else if x.datos { "${di(t, "Puede usar")}: $puede · ${di(t, "Guarda datos")}" } else { "${di(t, "Puede usar")}: $puede" }
+            fila_simple(s, mut v, t, p, k, .Mundo, x.servidor, dice, false, false) { mut v =>
+                if !x.permisos.is_empty() { enlace_texto(mut v, t, "permisos", di(t, "Quitar permisos"), t.acento_texto, .ListaWeb(.SinPermisos(x.servidor.clone()))) }
+                if x.datos { enlace_texto(mut v, t, "datos", di(t, if ancho > 520.0 { "Borrar sus datos" } else { "Borrar" }), t.acento_texto, .ListaWeb(.SinDatos(x.servidor.clone()))) }
+            }
+        }
+    }
+}
+
+pub fn marcha_dicha(d: Descarga, t: Tema) -> str { if d.parte >= 0.0 { "${(d.parte * 100.0).to_u64()} % · ${decir_bytes(d.bytes, t.idioma)}" } else { decir_bytes(d.bytes, t.idioma) } }
+
+fn epigrafe_lista(mut v: ui.View<Msg>, t: Tema, key: str, dice: str) {
+    v.text_box(key, dice, .Fill, .Fixed { pt: 28.0 }, v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 8.0, right: 0.0, bottom: 0.0 }, ..t.texto(12.0, ui.FACE_SEMIBOLD, t.suave) }))
+    v.describe_heading()
+}
+
+/// Un renglón con su icono, dos líneas y lo que se pueda hacer con él.
+fn fila_simple(s: Estado, mut v: ui.View<Msg>, t: Tema, p: Pulso, k: u64, cara: Icono, titulo: str, detalle: str, esta: bool, vivo: bool, mandos: |mut ui.View<Msg>| -> ()) {
+    let _ = s
+    v.row_ix(k, ui.Box { h: .Fixed { pt: 46.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(if esta { t.sangre_fina.with_alpha(0.16) } else { t.velo(0.0) }), radius: 10.0, squircle: true, clip_children: true }) }) { mut v =>
+        icono(mut v, p, "cara", cara, 20.0, if vivo { 1.0 } else { 0.0 })
+        v.col("texto", ui.Box { gap: 1.0, justify: .Center }) { mut v =>
+            v.text_box("titulo", titulo, .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.5, ui.FACE_MEDIUM, t.tinta)))
+            v.text_box("detalle", detalle, .Fill, .Fixed { pt: 16.0 }, v.style(t.texto(12.0, 0u8, t.suave)))
+        }
+        mandos(mut v)
+    }
+}

@@ -1,0 +1,88 @@
+/// Sesiones: unas pestañas con nombre, para cerrarlas hoy y volver a tenerlas cuando toque. No cargan nada hasta que se miran. También pueden quedarse como una
+/// colección de la biblioteca, y una colección abrirse en pestañas: es lo mismo visto desde cada lado. La idea de guardarlas sin historia, sin formularios y sin
+/// sesión de nadie, solo enlaces y orden, es de Artery (Luke Horn, MIT), `core/named_sessions.blood`.
+namespace bloodmarq
+
+@derive(std.Json, Eq)
+pub struct Pagina_sesion { pub url: str = "", pub titulo: str = "", pub grupo: i64 = 0 }
+@derive(std.Json, Eq)
+pub struct Dentro_sesion { pub paginas: Vec<Pagina_sesion> = [], pub grupos: Vec<Grupo_web> = [] }
+pub struct Sesion_web { pub id: i64 = 0, pub nombre: str = "", pub hecha: i64 = 0, pub dentro: Dentro_sesion = Dentro_sesion {} }
+@derive(sql.Row)
+priv struct Fila_sesion { id: i64, nombre: str, hecha: i64, dentro: str }
+
+priv const MAX_PAGINAS: u64 = 200
+/// Lo que se abre de golpe desde una colección.
+pub const MAX_DE_COLECCION: u64 = 60
+
+pub fn sesiones_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS web_sesiones(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, hecha INTEGER NOT NULL, dentro TEXT NOT NULL);")? }
+
+pub fn sesiones_web() -> Vec<Sesion_web> needs { sql.Db } {
+    [Sesion_web { id: f.id, nombre: f.nombre.clone(), hecha: f.hecha, dentro: std.json.decode<Dentro_sesion>(f.dentro) ?? Dentro_sesion {} } for f in sql"SELECT id, nombre, hecha, dentro FROM web_sesiones ORDER BY hecha DESC".query_as<Fila_sesion>() ?? []]
+}
+priv fn mismo_nombre(a: str, b: str) -> bool { library.sin_tildes(std.text.lower(a.trim())) == library.sin_tildes(std.text.lower(b.trim())) }
+
+/// La guarda con ese nombre. Si ya hay una que se llama así, es que se quiere poner al día: ocupa su sitio.
+pub fn guardar_sesion_web(nombre: str, dentro: Dentro_sesion, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let n = recortar(una_linea(nombre, 80).trim(), 80)
+    let j = std.json.encode<Dentro_sesion>(dentro)
+    for x in sesiones_web() { if mismo_nombre(x.nombre, n) { let _ = sql"UPDATE web_sesiones SET nombre = $n, hecha = $ahora_ms, dentro = $j WHERE id = ${x.id}".exec()?; return x.id } }
+    sql"INSERT INTO web_sesiones(nombre, hecha, dentro) VALUES($n, $ahora_ms, $j) RETURNING id".scalar<i64>()?
+}
+pub fn borrar_sesion(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_sesiones WHERE id = $id".exec()? }
+
+/// Lo que se guardaría de esas pestañas; de todas, si no se dice cuáles. Las privadas nunca entran.
+pub fn Navegador.para_sesion(w: Navegador, cuales: [i64]) -> Dentro_sesion {
+    let out = Dentro_sesion {}
+    for p in w.pestanas {
+        if p.privada || !es_enlace(p.url) || (!cuales.is_empty() && !cuales.any({ c => c == p.id })) || out.paginas.len() >= MAX_PAGINAS { continue }
+        out.paginas.push(Pagina_sesion { url: p.url.clone(), titulo: recortar(p.titulo, 200), grupo: p.grupo })
+        if w.grupo(p.grupo) is .Some(g) && !out.grupos.any({ x => x.id == g.id }) { out.grupos.push(Grupo_web { plegado: false, ..g.clone() }) }
+    }
+    out
+}
+/// Cómo la llamaría cualquiera: por su grupo, si van todas en el mismo; si no, por el día.
+pub fn Navegador.nombre_propuesto(w: Navegador, cuales: [i64], ahora_ms: i64, desfase: i64) -> str {
+    let d = w.para_sesion(cuales)
+    if d.grupos.len() == 1 && !d.grupos[0].nombre.is_empty() && d.paginas.all({ p => p.grupo == d.grupos[0].id }) { return d.grupos[0].nombre.clone() }
+    dia_dicho(std.time.format_date(std.time.civil_from_days(dia_local(ahora_ms + desfase * 1000))))
+}
+
+/// Pone sus páginas detrás de las que haya, sin cargarlas, y enseña la primera. Conserva sus grupos; si no tenía, van en uno con su nombre.
+pub fn abrir_sesion(mut w: Navegador, x: Sesion_web, suelta: bool = false) -> Vec<i64> {
+    let nuevas: Vec<i64> = []
+    let cambia: Map<i64, i64> = Map.new()
+    let libre: i64 = 1
+    for g in w.grupos { if g.id >= libre { libre = g.id + 1 } }
+    let grupos: Vec<Grupo_web> = if x.dentro.grupos.is_empty() && !suelta && x.dentro.paginas.len() > 1 { [Grupo_web { id: 0, nombre: recortar(x.nombre, NOMBRE_GRUPO), tinte: w.tinte_libre() }] } else { x.dentro.grupos.clone() }
+    // El suyo, salvo que ya lo lleve otro de los que hay: dos grupos del mismo color parecen uno. El único que venga sin nombre toma el de la sesión.
+    for g in grupos {
+        cambia.insert(g.id, libre)
+        let tinte = if w.grupos.any({ h => h.tinte == g.tinte }) { w.tinte_libre() } else { g.tinte }
+        let nombre = if g.nombre.is_empty() && grupos.len() == 1 { recortar(x.nombre, NOMBRE_GRUPO) } else { g.nombre.clone() }
+        w.grupos.push(Grupo_web { id: libre, plegado: false, tinte, nombre, ..g.clone() })
+        libre += 1
+    }
+    for p in x.dentro.paginas {
+        if !es_enlace(p.url) || nuevas.len() >= MAX_PAGINAS { continue }
+        let id = w.siguiente
+        w.siguiente += 1
+        w.pestanas.push(Pestana { id, url: p.url.clone(), titulo: p.titulo.clone(), grupo: cambia.lookup(p.grupo) ?? 0 })
+        nuevas.push(id)
+    }
+    repasar_grupos(mut w)
+    if !nuevas.is_empty() { w.pides.push(.Elegir(nuevas[0])) }
+    nuevas
+}
+priv fn Navegador.tinte_libre(w: Navegador) -> u64 { for i in 0..SANGRES_GRUPO.len() { if !w.grupos.any({ g => g.tinte == i }) { return i } }; 0 }
+
+/// La colección, como si fuera una sesión. Lo que se guardó por Tor no se abre por fuera, ni los archivos son páginas.
+pub fn sesion_de_coleccion(id: i64, nombre: str) -> Sesion_web needs { sql.Db } {
+    let out = Sesion_web { nombre: nombre.clone() }
+    for i in library.ids_in_collection(id) ?? [] {
+        if out.dentro.paginas.len() >= MAX_DE_COLECCION { break }
+        let b = (library.get(i) ?? .None) ?? continue
+        if b.deleted_ms == 0 && b.file.is_empty() && b.source != DE_TOR && es_enlace(b.url) { out.dentro.paginas.push(Pagina_sesion { url: b.url.clone(), titulo: titulo_de(b) }) }
+    }
+    out
+}

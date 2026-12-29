@@ -63,8 +63,8 @@ mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 .tools/blood/bin/blood build bloodmarq.barra.main -o "$B/Contents/MacOS/BloodmarQ Barra"
 cp empaquetado/Info.plist "$B/Contents/"
 plutil -replace CFBundleIdentifier -string es.bloodmarq.barra "$B/Contents/Info.plist"; plutil -replace CFBundleExecutable -string "BloodmarQ Barra" "$B/Contents/Info.plist"; plutil -replace LSUIElement -bool true "$B/Contents/Info.plist"
-# El menú Servicios y los permisos del navegador son cosa de la app, no de la barra.
-for k in NSServices NSCameraUsageDescription NSMicrophoneUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
+# El menú Servicios, ser el navegador del Mac y los permisos de las páginas son cosa de la app, no de la barra.
+for k in NSServices CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSMicrophoneUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 codesign --sign "$F" --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"

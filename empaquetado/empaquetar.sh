@@ -48,6 +48,8 @@ codesign --sign - --force --entitlements apps/bloodmarq-compartir/caja.plist "$E
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"
+# Los sonidos, en un solo sitio: la miniapp de la barra de menús los lee de aquí.
+cp -R apps/bloodmarq/sonidos "$A/Contents/Resources/sonidos"
 # Lo que ejecuta el modelo, para que funcione en un Mac sin nada: Splash y llama.cpp, en su última versión y comprobados con su suma.
 sh empaquetado/piezas.sh ${OMP:+con-omp}
 # En Resources y no en Helpers: Splash trae guiones de Python, y macOS exige que todo lo de Helpers sea código firmado.

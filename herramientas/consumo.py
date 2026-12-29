@@ -96,14 +96,14 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 class App:
     """La app con su propia copia de la biblioteca. `al_dia` le quita lo que tuviera por visitar, retratar y leer."""
     def __init__(s, m, guion=None, al_dia=True, programa=None, ajustes=(), entorno=()):
-        s.dir = tempfile.mkdtemp(prefix='bq-consumo-', dir='/tmp'); os.makedirs(s.dir + '/casa/Library/Caches')  # sin ella, Metal lo recompila todo en cada arranque
+        s.dir = tempfile.mkdtemp(prefix='bq-consumo-', dir='/tmp'); shutil.copytree(AQUI + '/../apps/bloodmarq/sonidos', s.dir + '/sonidos'); os.makedirs(s.dir + '/casa/Library/Caches')  # sin ella, Metal lo recompila todo en cada arranque
         subprocess.run(['cp', '-Rc', m.al_dia if al_dia else m.datos, s.dir + '/d'], check=True)
         c = sqlite3.connect(s.dir + '/d/biblioteca.sqlite')
         for k, v in ajustes: c.execute('INSERT OR REPLACE INTO ajustes VALUES(?,?)', (k, v))
         c.commit(); c.close()
         e = {k: os.environ[k] for k in ('PATH', 'TMPDIR', 'USER', 'LANG', 'LOGNAME') if k in os.environ}
         # Una carpeta de modelos que no es la de la biblioteca: así un ensayo usa los que haya, pero no descarga ninguno.
-        e |= {'HOME': s.dir + '/casa', 'BLOODMARQ_DATOS': s.dir + '/d', 'BLOODMARQ_PIEZAS': PIEZAS, 'MODELOS_LOCALES': os.environ.get('CONSUMO_MODELOS', s.dir + '/modelos')} | dict(entorno)
+        e |= {'HOME': s.dir + '/casa', 'BLOODMARQ_DATOS': s.dir + '/d', 'BLOODMARQ_SONIDOS': s.dir + '/sonidos', 'BLOODMARQ_PIEZAS': PIEZAS, 'MODELOS_LOCALES': os.environ.get('CONSUMO_MODELOS', s.dir + '/modelos')} | dict(entorno)
         if guion: e['BLOODMARQ_ENSAYO'] = guion
         s.salida = s.dir + '/salida'; s.nace = time.time(); s.pid = poner(m.jaula + [programa or m.programa], e, s.salida); s.ayuda = None; ABIERTAS.append(s)
     def pone(s, m, como):

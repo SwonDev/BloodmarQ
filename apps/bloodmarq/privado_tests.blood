@@ -1,0 +1,127 @@
+/// Nada que venga de algo guardado en privado se visita fuera de Tor, ni se le cuenta a otro Mac.
+namespace bloodmarq
+
+priv const SECRETA: str = "https://secreto.es/diario"
+priv const PUBLICA: str = "https://publico.es/a"
+/// La enlazan las dos.
+priv const COMUN: str = "https://comun.es/x"
+
+/// Una biblioteca con dos publicaciones de X, las dos con foto, vídeo y un enlace: la 1 se guardó antes en privado; la 2, no. `suyo` dice si la privada se
+/// guardó por el enlace que lleva en vez de por su dirección en X.
+priv fn con_una_privada(suyo: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = library.add(library.NewBookmark { url: if suyo { SECRETA } else { "https://x.com/ana/status/${t_priv(1, []).id}" }, source: DE_TOR }, 5)?
+    let _ = guardar_tuits([t_priv(1, [SECRETA, COMUN]), t_priv(2, [PUBLICA, COMUN])], "", 6)?
+}
+priv fn t_priv(n: u64, enlaces: [str]) -> x.Tuit {
+    let t = publicada(n, false)
+    t.enlaces = [e.clone() for e in enlaces]
+    t.medios = [x.Medio { url: "https://pbs.twimg.com/media/p$n.jpg", video: true, dura_ms: 1000, ver: "https://video.twimg.com/v$n.mp4" }]
+    t.imagen = "https://pbs.twimg.com/media/p$n.jpg"
+    t
+}
+
+test "de una publicación guardada en privado no se trae nada: ni sus fotos, ni sus enlaces, ni su vídeo, ni se pregunta por ella" {
+    for suyo in [false, true] { provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        provide { sql.sqlite.Open("/p/b$suyo.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            con_una_privada(suyo)?
+            let (una, dos) = (t_priv(1, []).id, t_priv(2, []).id)
+            assert sql"SELECT count(*) FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE b.source = 'tor'".scalar<i64>()? == 1
+            // La cola que trae las fotos y visita los enlaces.
+            let salen: Vec<str> = []
+            while tomar_incompleta(50)? is .Some(f) { salen.push(f.tuit.clone()) }
+            assert salen == [dos.clone()]
+            // La que pregunta a X si siguen publicadas.
+            while fichar(200)? {}
+            let miradas: Vec<str> = []
+            while library.post_to_check(100, 0)? is .Some(p) { miradas.push(p.post.clone()); library.set_post_gone(p.post, "", 100)? }
+            assert miradas == [dos.clone()]
+            // La que va a buscar sueltas las que faltan.
+            let _ = sql"INSERT INTO x_ausentes(tuit, motivo) VALUES($una, 'falta'), ($dos, 'falta')".exec()?
+            assert siguiente_suelta(1_000)? is .Some((id, _)) && id == dos
+            let _ = sql"DELETE FROM x_ausentes WHERE tuit = $dos".exec()?
+            assert siguiente_suelta(1_000)? is .None
+            // La que va a X a leer hilos enteros, también si lo pide abrirla en la biblioteca.
+            let _ = sql"UPDATE x_posts SET mirado = 1, hilo = '', luego = 0".exec()?
+            assert siguiente_hilo(1_000)? is .Some((id, _)) && id == dos && hilos_por_traer()? == 1
+            let s = Estado {}
+            s.equis.hilo_pedido = una.clone()
+            assert proximo_hilo(mut s, 1_000) is .None
+            s.equis.hilo_pedido = dos.clone()
+            assert proximo_hilo(mut s, 1_000) is .Some(_)
+            // Su foto no se le da a otro Mac aunque la pida por su nombre.
+            assert imagen_de(dos, "x-${numero_medio("https://pbs.twimg.com/media/p2.jpg")}.jpg") && !imagen_de(una, "x-${numero_medio("https://pbs.twimg.com/media/p1.jpg")}.jpg")
+            // Ni se llega a ella por su dirección, ni a la que se guardó por el enlace que lleva.
+            let suya = "https://x.com/ana/status/$una"
+            assert guardada_en_privado(suya) && guardada_en_privado("https://x.com/i/status/$una") && guardada_en_privado(SECRETA) == suyo
+            assert !guardada_en_privado("https://x.com/ana/status/$dos") && !guardada_en_privado(PUBLICA)
+        }
+    } }
+}
+
+test "el vídeo de una publicación privada no se pide a nadie" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("privado")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open("$dir/b.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            con_una_privada(false)?
+            // Un programa que apunta que le han llamado, en lugar de curl.
+            std.sys.Fs.write("$dir/llamado", std.bytes.of_str("#!/bin/sh\necho llamado >> '$dir/llamadas'\nexit 1\n"))?
+            let _ = correr("/bin/chmod", ["+x", "$dir/llamado"], 5)
+            let id = sql"SELECT id FROM bookmarks WHERE source = 'tor'".scalar<i64>()?
+            let _ = guardar_videos(dir, id, 1_000_000_000_000, "$dir/llamado")
+            assert !(std.sys.Fs.exists("$dir/llamadas")?)
+        }
+    }
+}
+
+test "lo que ya se había visitado de una privada no viaja a otro Mac; lo de una pública, sí" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/x")?
+        let a = nuevo_mac_x("/x", "a", 1_798_500_000_000)?
+        let b = nuevo_mac_x("/x", "b", 1_798_500_000_000)?
+        provide { sql.sqlite.Open(en_x(mut a), .{}) } {
+            con_una_privada(false)?
+            let _ = sql"INSERT INTO x_enlaces(url, titulo, texto) VALUES($SECRETA, 'Mi diario', 'lo que nadie sabe'), ($PUBLICA, 'Portada', 'lo de todos'), ($COMUN, 'Común', 'lo de las dos')".exec()?
+        }
+        juntarse(mut a, mut b)?
+        provide { sql.sqlite.Open(en_x(mut b), .{}) } {
+            assert sql"SELECT count(*) FROM x_enlaces WHERE url IN ($PUBLICA, $COMUN)".scalar<i64>()? == 2
+            assert sql"SELECT count(*) FROM x_enlaces WHERE url = $SECRETA".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM sinc_celdas WHERE valor LIKE '%secreto%' OR valor LIKE '%nadie sabe%' OR valor LIKE '%Mi diario%'".scalar<i64>()? == 0
+        }
+        // Tampoco si luego se borra la privada para siempre y se vuelve a emparejar: ya no hay de quién sea.
+        provide { sql.sqlite.Open(en_x(mut a), .{}) } {
+            let id = sql"SELECT id FROM bookmarks WHERE source = 'tor'".scalar<i64>()?
+            library.trash(id, 50)?
+            let _ = medios_en_uso()?
+            assert sql"SELECT count(*) FROM x_enlaces WHERE url = $SECRETA".scalar<i64>()? == 0 && sql"SELECT count(*) FROM x_enlaces".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "lo que se arrastra desde una pestaña privada se guarda como privado y no se visita; desde otra, como siempre" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = con_pestanas_de([(1, "https://publico.es/", false), (2, "https://secreto.es/", true)])
+        s.delante = true
+        s.web.viendo = true
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let c = ui.Cmds.new<Msg>()
+        for (pestana, url) in [(2i64, SECRETA), (1i64, PUBLICA)] {
+            s.web.activa = pestana
+            guardar_traido(mut s, [.Enlace { url: url.clone(), titulo: "Uno" }], 900.0, 500.0, trabajos, mut c)
+        }
+        assert guardada_en_privado(SECRETA) && !guardada_en_privado(PUBLICA) && library.count(.All)? == 2
+        let van: Vec<str> = []
+        while trabajos.try_recv() is .Ok(x) { if x is .Visitar { url, .. } { van.push(url.clone()) } }
+        assert van == [PUBLICA]
+    }
+}

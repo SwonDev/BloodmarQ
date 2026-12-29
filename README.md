@@ -8,7 +8,7 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="300" alt="Descargar para Mac"></a><br><sub>Gratis · Apple silicon · macOS 15 o posterior</sub><br><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.zh.md">中文</a></p>
 
-<h2 align="center">Copia un enlace. Ya está guardado</h2>
+<h2 align="center">Copia un enlace y se guarda solo</h2>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-es.webp"><img src="arte/captura-es.webp" width="620" alt="La ficha de un ajolote con su portada, su resumen y sus etiquetas. Después se ve cómo ha llegado: se copia la dirección, cae una gota y el enlace aparece en la biblioteca"></picture></p>
 

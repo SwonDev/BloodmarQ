@@ -56,7 +56,7 @@ priv const RENUMERA: u64 = 10
 pub const FORMA_X: str = "2"
 
 pub fn tanda_migrar() needs { sql.Db } fails { sql.Error } {
-    // `x_ausentes`: las que X no da o no se han entendido. «falta» y «rara» se van a buscar de una en una; «descartada» es la que la persona no quiere.
+    // `x_ausentes`: las que X no da o no se han entendido. «falta» y «rara» se van a buscar de una en una. Las que la persona no quiere van aparte, en `descartes`.
     sql.exec_script("CREATE TABLE IF NOT EXISTS x_firmes(lista TEXT NOT NULL, tuit TEXT NOT NULL, puesto INTEGER NOT NULL, indice TEXT NOT NULL DEFAULT '', PRIMARY KEY(lista, tuit)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS x_huecos(id INTEGER PRIMARY KEY, lista TEXT NOT NULL, repaso INTEGER NOT NULL DEFAULT 0, lote INTEGER NOT NULL DEFAULT 0, puesto INTEGER NOT NULL DEFAULT 0, tras TEXT NOT NULL DEFAULT '', cursor TEXT NOT NULL DEFAULT '', veces INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS x_ausentes(tuit TEXT PRIMARY KEY, motivo TEXT NOT NULL, veces INTEGER NOT NULL DEFAULT 0, luego INTEGER NOT NULL DEFAULT 0);")?
     let tengo = sql"SELECT count(*) FROM x_vistos".scalar<i64>()? > 0
     if tengo && ajuste("x_completa")? == "si" && sql"SELECT count(*) FROM x_firmes".scalar<i64>()? == 0 {
@@ -83,8 +83,8 @@ priv const DE_HUECO: str = "SELECT id, lista, repaso, lote, puesto, tras, cursor
 priv struct Firme { pub puesto: i64, pub indice: str }
 
 /// Guarda una página de la lista y dice cómo seguir. `con` es con qué la pidió X: «» la primera, «?» si no se sabe, «dom» si se
-/// ha leído de la pantalla y «!…» si había que saltar y no se ha podido.
-pub fn recibir_pagina(antes: Tanda, p: x.Pagina, con: str) -> Avance needs { sql.Db } fails { sql.Error } {
+/// ha leído de la pantalla y «!…» si había que saltar y no se ha podido. `dura` es lo que espera lo nuevo en su gota; con 0, nada.
+pub fn recibir_pagina(antes: Tanda, p: x.Pagina, con: str, dura: i64 = 0, ahora_ms: i64 = 0) -> Avance needs { sql.Db } fails { sql.Error } {
     let t = antes.clone()
     let pedido = con.clone()
     // El salto no ha llegado a su petición: hay que buscar el hueco andando.
@@ -96,14 +96,14 @@ pub fn recibir_pagina(antes: Tanda, p: x.Pagina, con: str) -> Avance needs { sql
             t.anda = true
             t.espera = "*"
             // Si solo era para confirmar el final, no merece recorrerlo todo otra vez.
-            if sql"DELETE FROM x_huecos WHERE id = ${t.hueco} AND veces > 0".exec()? > 0 { t.hueco = 0; return Avance { tanda: t, manda: .Basta, nuevos: guardar_lista(p.tuits, t.carpeta(), t.lote, "")? } }
+            if sql"DELETE FROM x_huecos WHERE id = ${t.hueco} AND veces > 0".exec()? > 0 { t.hueco = 0; return Avance { tanda: t, manda: .Basta, nuevos: dejar_entrar(p.tuits, t.carpeta(), t.lote, "", if t.repasa { 0 } else { dura }, ahora_ms)? } }
         }
     }
     if p.error { return Avance { tanda: t, manda: .Falla } }
     if p.tuits.is_empty() && p.raros > 0 { return Avance { tanda: t, manda: .NoSeEntiende } }
     let suya = pedido == t.espera || (!t.salta && (t.espera == "*" || pedido == "?" || pedido == "dom"))
     if !suya {
-        let nuevos = guardar_lista(p.tuits, t.carpeta(), t.lote, "")?
+        let nuevos = dejar_entrar(p.tuits, t.carpeta(), t.lote, "", if t.repasa { 0 } else { dura }, ahora_ms)?
         // Venía ya de camino cuando se pidió saltar: el salto se da desde ella.
         if t.salta && pedido == t.desde && t.modo == .Hueco && !p.sigue.is_empty() && p.sigue != t.espera { t.desde = p.sigue.clone(); return Avance { tanda: t.clone(), manda: .Salta(t.desde.clone(), t.espera.clone()), nuevos } }
         return Avance { tanda: t, manda: .Espera, nuevos }
@@ -116,7 +116,7 @@ pub fn recibir_pagina(antes: Tanda, p: x.Pagina, con: str) -> Avance needs { sql
     if t.modo == .Andando && h is .Some(x) { for i in 0..p.orden.len() { if p.orden[i].id == x.tras { desde = i + 1; t.modo = .Hueco } } }
     let vacia = p.orden.is_empty()
     let llega = !t.repasa && t.modo != .Andando && !vacia && llegado(t, p.orden, desde)?
-    let nuevos = guardar_lista(p.tuits, t.carpeta(), t.lote, if t.repasa { t.ultima } else { "" })?
+    let nuevos = dejar_entrar(p.tuits, t.carpeta(), t.lote, if t.repasa { t.ultima } else { "" }, if t.repasa { 0 } else { dura }, ahora_ms)?
     let acaba = vacia && (if h is .Some(x) { t.anda || x.veces + 1 >= CONFIRMA } else { true })
     let ultima = if vacia { "" } else { p.orden[p.orden.len() - 1].id.clone() }
     // Si la lista se ha acabado, por ahí mismo se vuelve a mirar otro día.
@@ -124,7 +124,7 @@ pub fn recibir_pagina(antes: Tanda, p: x.Pagina, con: str) -> Avance needs { sql
     let (lista, puesto, lote, modo) = (t.lista.clone(), t.puesto, t.lote, t.modo)
     t.hueco = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         for i in 0..p.orden.len() { let o = p.orden[i].clone(); let _ = tx.exec(sql"INSERT INTO x_firmes(lista, tuit, puesto, indice) VALUES($lista, ${o.id}, ${puesto - i.to_i64()}, ${o.indice}) ON CONFLICT(lista, tuit) DO UPDATE SET puesto = excluded.puesto, indice = CASE WHEN excluded.indice <> '' THEN excluded.indice ELSE indice END")? }
-        for (id, f) in p.faltas { let _ = tx.exec(sql"INSERT INTO x_ausentes(tuit, motivo) SELECT $id, ${motivo_de_falta(f)} WHERE NOT EXISTS (SELECT 1 FROM x_posts WHERE tuit = $id) ON CONFLICT(tuit) DO UPDATE SET motivo = excluded.motivo WHERE motivo <> 'descartada'")? }
+        for (id, f) in p.faltas { let _ = tx.exec(sql"INSERT INTO x_ausentes(tuit, motivo) SELECT $id, ${motivo_de_falta(f)} WHERE NOT EXISTS (SELECT 1 FROM x_posts WHERE tuit = $id) ON CONFLICT(tuit) DO UPDATE SET motivo = excluded.motivo")? }
         let id = if h is .Some(x) { x.id } else { 0 }
         // Andando desde arriba hasta el final no queda ninguno.
         if acaba && t.anda { let _ = tx.exec(sql"DELETE FROM x_huecos WHERE lista = $lista")?; return 0 }
@@ -210,6 +210,9 @@ pub fn es_motivo_de_x(dicho: str) -> bool { EN_LA_FICHA.any({ x => x.1 == dicho 
 /// Recorrida la lista entera, las que siguen sin su detalle ya no están en ella. De paso, nada visto puede quedar sin cuenta.
 pub fn cuadrar_x() needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO x_ausentes(tuit, motivo) SELECT tuit, 'falta' FROM x_firmes WHERE lista = '' AND tuit NOT IN (SELECT tuit FROM x_vistos) ON CONFLICT(tuit) DO NOTHING".exec()?
+    // Ni falta lo que cuelga ni lo que no se quiere, aunque lo haya dicho otro Mac.
+    let _ = sql"DELETE FROM x_ausentes WHERE CAST(tuit AS INTEGER) IN (SELECT id FROM descartes)".exec()?
+    for id in tuits_colgando()? { let _ = sql"DELETE FROM x_ausentes WHERE tuit = $id".exec()? }
     if sql"SELECT count(*) FROM x_huecos WHERE veces = 0".scalar<i64>()? > 0 || ajuste("x_recorrida")?.is_empty() { return }
     let _ = sql"INSERT INTO x_ausentes(tuit, motivo) SELECT v.tuit, 'fuera' FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE b.deleted_ms = 0 AND v.tuit NOT IN (SELECT tuit FROM x_posts) ON CONFLICT(tuit) DO NOTHING".exec()?
     decir_ausencias()?
@@ -220,14 +223,14 @@ priv struct Ausente { pub marcador: i64, pub motivo: str }
 
 /// Cada una dice por qué no está entera, y deja de decirlo cuando lo está.
 priv fn decir_ausencias() needs { sql.Db } fails { sql.Error } {
-    for a in sql"SELECT v.marcador AS marcador, a.motivo AS motivo FROM x_ausentes a JOIN x_vistos v ON v.tuit = a.tuit JOIN bookmarks b ON b.id = v.marcador WHERE b.deleted_ms = 0 AND a.motivo NOT IN ('falta', 'rara', 'descartada') AND a.tuit NOT IN (SELECT tuit FROM x_posts)".query_as<Ausente>()? {
+    for a in sql"SELECT v.marcador AS marcador, a.motivo AS motivo FROM x_ausentes a JOIN x_vistos v ON v.tuit = a.tuit JOIN bookmarks b ON b.id = v.marcador WHERE b.deleted_ms = 0 AND a.motivo NOT IN ('falta', 'rara') AND a.tuit NOT IN (SELECT tuit FROM x_posts)".query_as<Ausente>()? {
         if library.shortfall_of(a.marcador)? is .None { for (m, dicho) in EN_LA_FICHA { if m == a.motivo { library.set_shortfall(a.marcador, dicho, true)? } } }
     }
 }
 
 /// Ya se tiene entera: deja de constar que falta, y su ficha de decirlo.
 pub fn ya_no_falta(tuit: str, marcador: i64) needs { sql.Db } fails { sql.Error } {
-    if sql"DELETE FROM x_ausentes WHERE tuit = $tuit AND motivo <> 'descartada'".exec()? == 0 { return }
+    if sql"DELETE FROM x_ausentes WHERE tuit = $tuit".exec()? == 0 { return }
     if library.shortfall_of(marcador)? is .Some(f) && es_motivo_de_x(f.reason) { library.set_shortfall(marcador, "", false)? }
 }
 
@@ -236,23 +239,25 @@ pub fn falta_una(tuit: str) needs { sql.Db } fails { sql.Error } { let _ = sql"I
 
 /// La siguiente que hay que ir a buscar suelta, y su dirección.
 pub fn siguiente_suelta(ahora_ms: i64) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
-    let id = sql"SELECT tuit FROM x_ausentes WHERE motivo IN ('falta', 'rara') AND luego <= $ahora_ms ORDER BY veces, length(tuit) DESC, tuit DESC LIMIT 1".scalar_opt<str>()? ?? return .None
+    let id = sql"SELECT tuit FROM x_ausentes WHERE motivo IN ('falta', 'rara') AND luego <= $ahora_ms AND CAST(tuit AS INTEGER) NOT IN (SELECT id FROM descartes) ORDER BY veces, length(tuit) DESC, tuit DESC LIMIT 1".scalar_opt<str>()? ?? return .None
     .Some((id.clone(), "https://x.com/i/status/$id"))
 }
 
 /// Ha llegado la página de una publicación que faltaba, o su hueco. Devuelve si ha cambiado algo.
-pub fn recibir_suelta(p: x.Pagina, foco: str, ahora_ms: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn recibir_suelta(p: x.Pagina, foco: str, ahora_ms: i64, dura: i64 = 0) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let cambia = false
     for t in p.tuits {
         if publicacion_guardada(t.id) { continue }
         let falta = sql"SELECT motivo FROM x_ausentes WHERE tuit = ${t.id}".scalar_opt<str>()? ?? ""
         let marcador = sql"SELECT marcador FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()?
-        if falta == "descartada" || (falta.is_empty() && marcador is .None) || marcador is .Some(0) { continue }
-        let _ = guardar_lista([t.clone()], "", ahora_ms, "")?
+        if descartado(t.id)? || (falta.is_empty() && marcador is .None) || marcador is .Some(0) { continue }
+        // La que se acaba de guardar navegando espera en su gota; la que ya estaba en la lista de X se está completando.
+        let nueva = marcador is .None && sql"SELECT 1 FROM x_firmes WHERE tuit = ${t.id}".scalar_opt<i64>()? is .None
+        let _ = dejar_entrar([t.clone()], "", ahora_ms, "", if nueva { dura } else { 0 }, ahora_ms)?
         if marcador is .Some(m) { let _ = recomponer(m)? }
         cambia = true
     }
-    for (id, f) in p.faltas { if id == foco && f != .Rara { let _ = sql"UPDATE x_ausentes SET motivo = ${motivo_de_falta(f)} WHERE tuit = $id AND motivo <> 'descartada'".exec()?; cambia = true } }
+    for (id, f) in p.faltas { if id == foco && f != .Rara { let _ = sql"UPDATE x_ausentes SET motivo = ${motivo_de_falta(f)} WHERE tuit = $id".exec()?; cambia = true } }
     if cambia { decir_ausencias()? }
     cambia
 }
@@ -278,8 +283,9 @@ pub fn cuentas_x() -> Cuentas needs { sql.Db } fails { sql.Error } {
     c.enteras = sql"SELECT count(*) FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador JOIN x_posts p ON p.tuit = v.tuit WHERE b.deleted_ms = 0".scalar<i64>()?
     // Las que ni siquiera llegaron a entrar; de las que están, el porqué va en su ficha.
     for m in sql"SELECT motivo, count(*) AS n FROM x_ausentes WHERE tuit NOT IN (SELECT tuit FROM x_vistos) GROUP BY motivo".query_as<Cuenta>()? {
-        match m.motivo { "borrada" => c.no_existen += m.n, "rara" => c.raras += m.n, "falta" => c.por_llegar += m.n, "descartada" => c.descartadas += m.n, _ => c.no_da += m.n }
+        match m.motivo { "borrada" => c.no_existen += m.n, "rara" => c.raras += m.n, "falta" => c.por_llegar += m.n, _ => c.no_da += m.n }
     }
+    c.descartadas = library.discards_count()?
     c.repasa = sql"SELECT count(*) FROM x_huecos WHERE repaso = 1 AND veces = 0".scalar<i64>()? > 0
     c.a_medias = sql"SELECT count(*) FROM x_huecos WHERE repaso = 0 AND veces = 0".scalar<i64>()? > 0
     if !c.repasa && !c.a_medias { c.recorrida = std.num.parse_i64(ajuste("x_recorrida")?) ?? 0 }

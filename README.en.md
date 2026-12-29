@@ -8,7 +8,7 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-en.webp" width="300" alt="Download for Mac"></a><br><sub>Free · Apple silicon · macOS 15 or later</sub><br><a href="README.md">Español</a> · <b>English</b> · <a href="README.zh.md">中文</a></p>
 
-<h2 align="center">Copy a link. It’s saved</h2>
+<h2 align="center">Copy a link. It saves itself</h2>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-en.webp"><img src="arte/captura-en.webp" width="620" alt="A red panda’s card with its cover, summary and tags. Then, how it got there: the address is copied, a drop falls and the link shows up in the library"></picture></p>
 

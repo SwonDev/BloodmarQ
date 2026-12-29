@@ -1,0 +1,222 @@
+/// Un respiro antes de guardar solo. Lo que se copia o llega de X cuelga unos segundos como una gota: si cae, se guarda; si se cancela, no ha pasado nada.
+/// Las gotas viven en la biblioteca, porque las enseñan dos programas —la app si está delante y, si no, la miniapp— y porque si se cierran de golpe no se
+/// pierden: nadie las canceló.
+namespace bloodmarq
+
+/// Una gota colgando. `que` es «enlace» o «x»; `total` y `queda` son milisegundos. `desde` es cuándo empezó a correr lo que queda: 0 si nadie la ha
+/// enseñado aún y, mientras está parada, un momento que todavía no ha llegado: así, si quien la paraba desaparece, sigue sola.
+@derive(sql.Row, Eq, Show)
+pub struct Gota { pub id: i64, pub que: str, pub url: str, pub titulo: str, pub cuantos: i64, pub total: i64, pub queda: i64, pub desde: i64, pub nacida: i64 }
+
+/// Una publicación que espera en la gota, y de qué carpeta de X viene.
+@derive(std.Json, Eq)
+pub struct De_gota { pub tuit: x.Tuit, pub carpeta: str = "" }
+
+/// Lo que se puede elegir en los ajustes, en segundos; 0, sin espera.
+pub const RESPIROS: [i64; 4] = [3, 5, 10, 0]
+priv const RESPIRO: i64 = 5
+/// Con VoiceOver hay que oírla, entenderla y llegar hasta ella.
+pub const RESPIRO_OIDO: i64 = 15_000
+/// Lo que aguanta parada sin que nadie lo repita, y cada cuánto se repite.
+pub const PARADA: i64 = 1_500
+pub const REPITE_PARADA: i64 = 700
+/// Si quien la estaba guardando no ha acabado en este rato, se ha cerrado a medias: la guarda otro.
+priv const SE_CORTO: i64 = 10_000
+
+pub fn gotas_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS gotas(id INTEGER PRIMARY KEY AUTOINCREMENT, clave TEXT NOT NULL UNIQUE, que TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', titulo TEXT NOT NULL DEFAULT '', cuantos INTEGER NOT NULL DEFAULT 1, total INTEGER NOT NULL, queda INTEGER NOT NULL, desde INTEGER NOT NULL DEFAULT 0, nacida INTEGER NOT NULL, cae INTEGER NOT NULL DEFAULT 0, lote INTEGER NOT NULL DEFAULT 0, cuerpo TEXT NOT NULL DEFAULT '');")?
+    library.discards_migrate()?
+}
+
+/// Los segundos elegidos, y lo que dura una gota en milisegundos.
+pub fn respiro() -> i64 needs { sql.Db } { let x = ajuste("respiro") ?? ""; if x.is_empty() { RESPIRO } else { std.num.parse_i64(x) ?? RESPIRO } }
+pub fn dura_gota() -> i64 needs { sql.Db, macos.Sys } { let ms = respiro() * 1000; if ms > 0 && macos.voz_encendida() { std.num.max<i64>(ms, RESPIRO_OIDO) } else { ms } }
+
+/// Si lo copiado le toca a quien pregunta: la app y la miniapp miran el mismo portapapeles, y solo una puede hacerle caso a cada cambio.
+pub fn tomar_copia(cambios: i64) -> bool needs { sql.Db } { (sql"INSERT INTO ajustes(clave, valor) VALUES('pizarra_vista', ${"$cambios"}) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor WHERE valor <> excluded.valor".exec() ?? 1) > 0 }
+
+/// Cuelga un enlace. Si ya colgaba, vuelve a tener todo su tiempo.
+pub fn colgar_enlace(url: str, titulo: str, dura: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO gotas(clave, que, url, titulo, total, queda, nacida) VALUES(${library.duplicate_key(url)}, 'enlace', $url, $titulo, $dura, $dura, $ahora_ms) ON CONFLICT(clave) DO UPDATE SET total = $dura, queda = $dura, desde = CASE desde WHEN 0 THEN 0 ELSE $ahora_ms END".exec()?
+}
+
+@derive(sql.Row)
+priv struct Con_cuerpo { pub id: i64, pub cuerpo: str, pub lote: i64 }
+
+priv fn dentro(cuerpo: str) -> Vec<De_gota> { std.json.decode<Vec<De_gota>>(cuerpo) catch { _ => [] } }
+
+/// Separa de lo que ha llegado de X lo que aún no se tiene ni se ha descartado.
+pub fn apartar_nuevos(ts: [x.Tuit]) -> (Vec<x.Tuit>, Vec<x.Tuit>) needs { sql.Db } fails { sql.Error } {
+    let (viejos, nuevos): (Vec<x.Tuit>, Vec<x.Tuit>) = ([], [])
+    for t in ts { if sql"SELECT 1 FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(_) { viejos.push(t.clone()) } else if !descartado(t.id)? { nuevos.push(t.clone()) } }
+    (viejos, nuevos)
+}
+pub fn descartado(tuit: str) -> bool needs { sql.Db } fails { sql.Error } { library.is_discarded(std.num.parse_i64(tuit) ?? 0)? }
+
+/// Cuelga lo nuevo de X, todo en una sola gota. Lo que siga llegando se le suma y le devuelve su tiempo. Dice cuántas publicaciones no colgaban ya.
+pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if ts.is_empty() { return 0 }
+    let estan: Set<str> = Set.new()
+    let juntos: Vec<De_gota> = []
+    let cuelga: Option<i64> = .None
+    // También cuentan las de la que se está guardando ahora mismo.
+    for g in sql"SELECT id, cuerpo, lote FROM gotas WHERE que = 'x' ORDER BY cae".query_as<Con_cuerpo>()? {
+        let suyos = dentro(g.cuerpo)
+        for d in suyos { estan.insert(d.tuit.id.clone()) }
+        if cuelga is .None && sql"SELECT 1 FROM gotas WHERE id = ${g.id} AND cae = 0".scalar_opt<i64>()? is .Some(_) { cuelga = .Some(g.id); juntos = suyos }
+    }
+    let nuevos: i64 = 0
+    let cambia = false
+    for t in ts {
+        if estan.contains(t.id) {
+            // Los guardados llegan antes que las carpetas.
+            for k in 0..juntos.len() { if juntos[k].tuit.id == t.id && !carpeta.is_empty() && juntos[k].carpeta != carpeta { juntos[k].carpeta = carpeta.clone(); cambia = true } }
+            continue
+        }
+        estan.insert(t.id.clone())
+        // Colgando ya no falta: no hay que ir a buscarla.
+        let _ = sql"DELETE FROM x_ausentes WHERE tuit = ${t.id}".exec()?
+        juntos.push(De_gota { tuit: t.clone(), carpeta: carpeta.clone() })
+        nuevos += 1
+    }
+    if nuevos == 0 && !cambia { return 0 }
+    // Con algo nuevo, las carpetas de X pueden haber cambiado.
+    if nuevos > 0 && carpeta.is_empty() { ajustar("x_carpetas", "0")? }
+    let json = std.json.encode<Vec<De_gota>>(juntos)
+    let n = juntos.len().to_i64()
+    let titulo = if n == 1 { titulo_tuit(juntos[0].tuit) } else { "" }
+    if cuelga is .Some(id) {
+        let _ = if nuevos == 0 { sql"UPDATE gotas SET cuerpo = $json WHERE id = $id AND cae = 0".exec()? } else { sql"UPDATE gotas SET cuerpo = $json, cuantos = $n, titulo = $titulo, total = $dura, queda = $dura, desde = CASE desde WHEN 0 THEN 0 ELSE $ahora_ms END WHERE id = $id AND cae = 0".exec()? }
+    } else { let _ = sql"INSERT INTO gotas(clave, que, titulo, cuantos, total, queda, nacida, lote, cuerpo) VALUES('x', 'x', $titulo, $n, $dura, $dura, $ahora_ms, $lote, $json)".exec()? }
+    nuevos
+}
+
+pub fn gotas() -> Vec<Gota> needs { sql.Db } fails { sql.Error } { sql"SELECT id, que, url, titulo, cuantos, total, queda, desde, nacida FROM gotas WHERE cae = 0 ORDER BY id".query_as<Gota>()? }
+pub fn tuits_de_gota(id: i64) -> Vec<De_gota> needs { sql.Db } fails { sql.Error } { dentro(sql"SELECT cuerpo FROM gotas WHERE id = $id AND cae = 0".scalar_opt<str>()? ?? "") }
+
+/// Las publicaciones que cuelgan o se están guardando ahora mismo.
+pub fn tuits_colgando() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for g in sql"SELECT id, cuerpo, lote FROM gotas WHERE que = 'x'".query_as<Con_cuerpo>()? { for d in dentro(g.cuerpo) { out.push(d.tuit.id.clone()) } }
+    out
+}
+
+/// Lo que le queda, y cuánto lleva, de 0 a 1.
+pub fn Gota.resto(g: Gota, ahora_ms: i64) -> i64 { if g.desde == 0 { g.queda } else { std.num.max<i64>(0, std.num.min<i64>(g.queda, g.desde + g.queda - ahora_ms)) } }
+pub fn Gota.lleva(g: Gota, ahora_ms: i64) -> f32 { ui.clamp01(1.0 - g.resto(ahora_ms).to_f32() / std.num.max<i64>(1, g.total).to_f32()) }
+
+/// Ya se la ve: empieza a correr su tiempo, que con VoiceOver no baja de `minimo`.
+pub fn mostrar_gota(id: i64, minimo: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE gotas SET total = max(total, $minimo), queda = max(queda, $minimo), desde = $ahora_ms WHERE id = $id AND desde = 0 AND cae = 0".exec()? }
+/// La para un momento; quien la quiera parada tiene que repetirlo.
+pub fn parar_gota(id: i64, ahora_ms: i64, rato: i64 = PARADA) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE gotas SET queda = CASE desde WHEN 0 THEN queda ELSE max(0, min(queda, desde + queda - $ahora_ms)) END, desde = ${ahora_ms + rato} WHERE id = $id AND cae = 0".exec()? }
+pub fn seguir_gota(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE gotas SET desde = $ahora_ms WHERE id = $id AND desde > $ahora_ms AND cae = 0".exec()? }
+
+/// Las que ya han cumplido hace `mas` milisegundos, y las que alguien dejó a medio guardar.
+pub fn gotas_maduras(ahora_ms: i64, mas: i64 = 0) -> Vec<Gota> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, que, url, titulo, cuantos, total, queda, desde, nacida FROM gotas WHERE (cae = 0 AND desde > 0 AND desde + queda + $mas <= $ahora_ms) OR (cae > 0 AND cae <= ${ahora_ms - SE_CORTO}) ORDER BY id".query_as<Gota>()?
+}
+
+/// La coge para guardarla: solo uno puede, y mientras la guarda ya no cuelga. Con `ya`, sin esperar a que cumpla.
+pub fn tomar_gota(id: i64, ahora_ms: i64, ya: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE gotas SET cae = $ahora_ms, clave = 'cae-' || id WHERE id = $id AND ((cae = 0 AND ($ya OR (desde > 0 AND desde + queda <= $ahora_ms))) OR (cae > 0 AND cae <= ${ahora_ms - SE_CORTO}))".exec()? > 0
+}
+/// No ha podido ser: se vuelve a probar dentro de un minuto.
+pub fn aplazar_gota(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE gotas SET cae = ${ahora_ms + 50_000} WHERE id = $id".exec()? }
+pub fn gota_guardada(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM gotas WHERE id = $id".exec()? }
+
+/// Lo que llega de X: lo que ya se tiene se pone al día, y lo nuevo cuelga `dura` milisegundos. Con 0 entra sin esperar, como la primera vez y lo que se completa.
+pub fn dejar_entrar(ts: [x.Tuit], carpeta: str, lote: i64, tras: str, dura: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if dura <= 0 { return guardar_lista(ts, carpeta, lote, tras)? }
+    let (viejos, nuevos) = apartar_nuevos(ts)?
+    let _ = colgar_tuits(nuevos, carpeta, lote, dura, ahora_ms)?
+    guardar_lista(viejos, carpeta, lote, tras)?
+}
+
+/// Guarda una de X ya cogida. Dice qué ha entrado.
+pub fn guardar_gota_x(id: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let g = sql"SELECT id, cuerpo, lote FROM gotas WHERE id = $id".query_opt<Con_cuerpo>()? ?? return []
+    let n: Vec<i64> = []
+    // En el orden en que llegaron, que es el de X.
+    for d in dentro(g.cuerpo) { for i in guardar_lista([d.tuit.clone()], d.carpeta, if g.lote == 0 { ahora_ms } else { g.lote }, "")? { n.push(i) } }
+    gota_guardada(id)?
+    n
+}
+
+/// Guarda un enlace ya cogido, donde no hay ventana que lo cuente. Dice si es nuevo.
+pub fn guardar_gota_enlace(g: Gota, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    querer(g.url)?
+    let (id, nuevo) = library.add(library.NewBookmark { url: g.url.clone(), title: g.titulo_propio(), source: "portapapeles" }, ahora_ms)?
+    if nuevo { apuntar_visita(id)?; let _ = library.record_added("Guardar ${library.site_of(g.url)}", id, 0, ahora_ms)? }
+    gota_guardada(g.id)?
+    nuevo
+}
+
+/// Se recoge, y no ha pasado nada. Lo de X se apunta, porque allí sigue guardado y volvería a llegar.
+pub fn cancelar_gota(id: i64, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for d in tuits_de_gota(id)? { descartar(d.tuit, ahora_ms)? }
+    sql"DELETE FROM gotas WHERE id = $id AND cae = 0".exec()? > 0
+}
+
+/// De una tanda de X se quedan solo unas; las demás no se quieren. Falso si no queda ninguna.
+pub fn dejar_en_gota(id: i64, quedan: Set<str>, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let siguen: Vec<De_gota> = []
+    for d in tuits_de_gota(id)? { if quedan.contains(d.tuit.id) { siguen.push(d.clone()) } else { descartar(d.tuit, ahora_ms)? } }
+    if siguen.is_empty() { let _ = sql"DELETE FROM gotas WHERE id = $id AND cae = 0".exec()?; return false }
+    sql"UPDATE gotas SET cuerpo = ${std.json.encode<Vec<De_gota>>(siguen)}, cuantos = ${siguen.len().to_i64()} WHERE id = $id AND cae = 0".exec()? > 0
+}
+
+// Lo que no se quiere de X
+
+priv fn descartar(t: x.Tuit, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM x_ausentes WHERE tuit = ${t.id}".exec()?; library.discard(std.num.parse_i64(t.id) catch { _ => return }, std.json.encode<x.Tuit>(t), ahora_ms)? }
+
+/// Lo que se descartó, lo último primero.
+pub fn descartes() -> Vec<x.Tuit> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<x.Tuit> = []
+    // Puede venir de otro Mac: lo que no se entienda se enseña con lo único seguro, su número.
+    for d in library.discards()? { let t = std.json.decode<x.Tuit>(d.data) catch { _ => x.Tuit { id: "${d.id}" } }; t.id = "${d.id}"; out.push(t) }
+    out
+}
+
+/// Al final sí se quiere: entra ahora, como si acabara de llegar.
+pub fn recuperar_descarte(tuit: str, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for t in descartes()? {
+        if t.id != tuit { continue }
+        let _ = library.undiscard(std.num.parse_i64(tuit) ?? 0)?
+        // Si ya se tuvo y se fue, X no la contaría como nueva.
+        let _ = sql"DELETE FROM x_vistos WHERE tuit = $tuit AND marcador NOT IN (SELECT id FROM bookmarks WHERE deleted_ms = 0)".exec()?
+        return guardar_tuits([t.clone()], "", ahora_ms)? > 0
+    }
+    false
+}
+
+/// Guardar a propósito la dirección de una publicación descartada es quererla.
+pub fn querer(url: str) needs { sql.Db } fails { sql.Error } { if es_tuit(url) { let _ = library.undiscard(library.post_of(url, ""))? } }
+
+// Cómo se llama lo que se ha copiado, sin ir a buscarlo
+
+/// El título que trae la propia copia: el de la página abierta en la app, si es esa; el que dejó escrito quien lo copió, o lo que se reconoce en la
+/// dirección. Vacío si no se sabe: entonces se enseña la dirección.
+pub fn titulo_de_copia(url: str, rico: str, nombre: str, titulo_abierta: str = "", abierta: str = "") -> str {
+    let suyos: Vec<str> = [if !abierta.is_empty() && misma_direccion(abierta, url) { titulo_abierta.clone() } else { "" }, nombre.clone(), if solo_ancla(rico) is .Some(x) { x } else { "" }]
+    for x in suyos { let t = sin_cola(una_linea(x, 160)); if !t.is_empty() && !t.contains("://") && !parece_dominio(t) { return t } }
+    reconocer(url)
+}
+/// Un repositorio o un vídeo se reconocen por su dirección.
+priv fn reconocer(url: str) -> str {
+    let entera = direccion_corta(url)
+    let camino = entera[0..entera.find("?") ?? entera.find("#") ?? entera.len()].clone()
+    let ruta: Vec<str> = [p.clone() for p in camino.split("/") if !p.is_empty()]
+    if ruta.is_empty() { return "" }
+    let sitio = ruta[0].clone()
+    ruta.drop_front(1)
+    if (sitio == "github.com" || sitio == "gitlab.com") && ruta.len() >= 2 && !["topics", "search", "settings", "orgs", "sponsors", "marketplace"].any({ p => p == ruta[0] }) { return "${ruta[0]}/${ruta[1]}" }
+    if sitio == "youtu.be" || (sitio.ends_with("youtube.com") && !ruta.is_empty() && ["watch", "shorts", "live"].any({ p => p == ruta[0] })) { return "Vídeo de YouTube" }
+    ""
+}
+priv fn solo_ancla(rico: str) -> Option<str> { if rico.is_empty() { return .None }; let xs = anclas_en(rico); if xs.len() == 1 { .Some(xs[0].1.clone()) } else { .None } }
+/// El nombre del sitio detrás del título sobra: su icono ya lo dice.
+priv fn sin_cola(t: str) -> str { for c in [" - YouTube", " · GitHub", " / X"] { if t.ends_with(c) { return t[0..t.len() - c.len()].trim().clone() } }; t.trim().clone() }
+/// El título con el que se guarda: solo si venía con la copia. Lo que se ha deducido de la dirección lo dirá mejor su página.
+pub fn Gota.titulo_propio(g: Gota) -> str { if g.titulo == reconocer(g.url) { "" } else { g.titulo.clone() } }
+/// «sitio.es/lo/que/siga», sin lo que no dice nada.
+pub fn direccion_corta(url: str) -> str { let x = url.replace("https://", "").replace("http://", ""); if x.starts_with("www.") { x = x[4..x.len()].clone() }; if x.ends_with("/") { x = x[0..x.len() - 1].clone() }; x }

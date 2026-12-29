@@ -1,17 +1,21 @@
-/// La miniapp de la barra de menús: `bloodmarq.barra.main`. Es otro proceso y comparte la biblioteca. Con BloodmarQ cerrada guarda los
-/// enlaces que se copian; al pulsarla abre un panel para guardar, buscar y volver a lo último.
+/// La miniapp de la barra de menús: `bloodmarq.barra.main`. Es otro proceso y comparte la biblioteca. Con BloodmarQ cerrada
+/// o detrás enseña lo que se copia, colgando unos segundos antes de guardarse; al pulsarla abre un panel para guardar, buscar y volver a lo último.
 namespace bloodmarq.barra
 
 priv const APP: str = "es.bloodmarq.app"
 priv const ANCHO: f32 = 340.0
 priv const ALTO: f32 = 494.0
+/// La ventana de las gotas: las que se ven a la vez y lo que mide cada una. Cuelga de la barra de menús, en el rincón.
+priv const ANCHO_GOTAS: f32 = 352.0
+priv const A_LA_VEZ: u64 = 3
+priv const PIE_GOTAS: f32 = 34.0
 /// Cuánto se queda el aviso de «guardado».
 priv const DURA: i64 = 2200
 
 @derive(Copy, Eq)
-priv enum Ventana { Panel, Aviso }
+priv enum Ventana { Panel, Aviso, Gotas }
 
-priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(str), AbreApp, Captura, Sesion, Pestanas, Late, Nada }
+priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(str), AbreApp, Captura, Sesion, Pestanas, Late, Nada, Cancela(i64), CancelaTodas, Guarda(i64), Para(i64), Sigue(i64), Elige(i64) }
 
 priv struct Estado {
     abierto: bool = false
@@ -43,6 +47,20 @@ priv struct Estado {
     /// Se están pidiendo las pestañas de los navegadores.
     leyendo: bool = false
     delante: bool = false
+    /// Lo que cuelga y le toca enseñar a esta, los iconos de sus sitios, dónde está el rincón y cuándo se miró.
+    gotas: Vec<bloodmarq.Colgada> = []
+    sellos_gotas: Map<str, ui.ImageId> = Map.new()
+    rincon_x: f32 = 0.0
+    rincon_y: f32 = 30.0
+    /// Dónde está el techo de la pantalla: `y` se cuenta desde él, y macOS, desde el suelo.
+    techo: f32 = 900.0
+    gotas_ms: i64 = 0
+    paradas_ms: i64 = 0
+    /// Cuántas filas caben en su ventana. Encoge cuando las que quedan ya han subido: hasta entonces las cortaría.
+    filas_gotas: u64 = 0
+    encoge_ms: i64 = 0
+    quieto: bool = false
+    dibuja_ms: i64 = 0
     abierto_ms: i64 = 0
     /// El motor se presenta en el Dock con su primera ventana: la primera es invisible, y después se quita de ahí.
     lista: bool = false
@@ -65,6 +83,96 @@ priv fn guardar(mut s: Estado, url: str) needs { sql.Db, std.sys.Clock } {
     s.aviso = "${if nuevo { "Guardado" } else { "Ya lo tenías" }} · ${library.site_of(limpia)}"
     s.aviso_ms = bloodmarq.ahora()
     releer(mut s)
+}
+
+/// Cuelga lo copiado, o lo guarda ya si no se quiere espera. Lo que ya se tiene no hay que pensárselo.
+priv fn ofrecer(mut s: Estado, url: str, titulo: str) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let dura = bloodmarq.dura_gota()
+    let ya = if (library.id_of(url) ?? .None) is .Some(i) { if (library.get(i) ?? .None) is .Some(b) { b.deleted_ms == 0 } else { false } } else { false }
+    if dura == 0 || ya { guardar(mut s, url); return }
+    if (try library.canonical_url(url)) is .Err(_) { return }
+    bloodmarq.colgar_enlace(url.trim(), titulo, dura, bloodmarq.ahora()) ?? ()
+    mirar_gotas(mut s, bloodmarq.ahora())
+}
+
+/// Mira cómo es la pantalla en la que se trabaja.
+priv fn situar(mut s: Estado) needs { macos.Sys } { let (x, y, techo) = macos.rincon(); s.rincon_x = x.to_f32(); s.rincon_y = y.to_f32(); s.techo = techo.to_f32() }
+
+/// Lee lo que cuelga. Con la app delante lo enseña ella, y aquí no se ve nada.
+priv fn mirar_gotas(mut s: Estado, t: i64) needs { sql.Db, macos.Sys } {
+    s.gotas_ms = t
+    let hay = bloodmarq.gotas() ?? []
+    if hay.is_empty() && s.gotas.is_empty() { return }
+    if bloodmarq.app_delante() { s.gotas = []; return }
+    if s.gotas.is_empty() {
+        situar(mut s)
+        s.quieto = (bloodmarq.ajuste("quieta") ?? "") == "si" || macos.reducir_movimiento()
+        releer(mut s)
+    }
+    for i in 0..s.gotas.len() {
+        if s.gotas[i].fin != .Cuelga || hay.any({ g => g.id == s.gotas[i].g.id }) { continue }
+        s.gotas[i].fin = if s.gotas[i].g.resto(t) <= 0 { .Cae } else { .Sube }
+        s.gotas[i].fin_ms = t
+    }
+    for g in hay {
+        let esta = false
+        for i in 0..s.gotas.len() { if s.gotas[i].g.id == g.id { esta = true; s.gotas[i].g = g.clone() } }
+        if !esta { s.gotas.push(bloodmarq.Colgada { g: g.clone(), llego_ms: t }) }
+    }
+    arrancar(mut s, t)
+}
+
+/// Las que se ven empiezan a correr; las demás esperan su sitio.
+priv fn arrancar(mut s: Estado, t: i64) needs { sql.Db, macos.Sys } {
+    let minimo = if macos.voz_encendida() { bloodmarq.RESPIRO_OIDO } else { 0 }
+    for i in 0..std.num.min<u64>(A_LA_VEZ, s.gotas.len()) {
+        let g = s.gotas[i].g.clone()
+        if g.desde != 0 || s.gotas[i].fin != .Cuelga { continue }
+        bloodmarq.mostrar_gota(g.id, minimo, t) ?? ()
+        s.gotas[i].g = bloodmarq.Gota { desde: t, total: std.num.max<i64>(g.total, minimo), queda: std.num.max<i64>(g.queda, minimo), ..g }
+    }
+    s.filas_gotas = std.num.max<u64>(s.filas_gotas, std.num.min<u64>(A_LA_VEZ, s.gotas.len()))
+}
+
+/// En cada vuelta: guarda la que cae, mantiene parada la que tiene el puntero encima y quita las que ya se han ido.
+priv fn mover_gotas(mut s: Estado, t: i64) needs { sql.Db, macos.Sys } {
+    if s.gotas.is_empty() { s.filas_gotas = 0; return }
+    for i in 0..s.gotas.len() { if s.gotas[i].fin == .Cuelga && s.gotas[i].g.desde != 0 && s.gotas[i].g.resto(t) <= 0 { soltar(mut s, i, t, false) } }
+    for i in 0..s.gotas.len() {
+        if !s.gotas[i].encima || s.gotas[i].sale_ms == 0 || t - s.gotas[i].sale_ms < bloodmarq.SE_HA_IDO { continue }
+        s.gotas[i].encima = false
+        s.gotas[i].sale_ms = 0
+        bloodmarq.seguir_gota(s.gotas[i].g.id, t) ?? ()
+        s.gotas[i].g = bloodmarq.Gota { desde: t, ..s.gotas[i].g.clone() }
+    }
+    if t - s.paradas_ms > bloodmarq.REPITE_PARADA { s.paradas_ms = t; for i in 0..s.gotas.len() { if s.gotas[i].encima && s.gotas[i].fin == .Cuelga { parar(mut s, i, t) } } }
+    if s.gotas.any({ c => c.fin != .Cuelga && t - c.fin_ms > bloodmarq.IDA_GOTA }) {
+        let siguen: Vec<bloodmarq.Colgada> = []
+        for c in std.mem.take(mut s.gotas) { if c.fin == .Cuelga || t - c.fin_ms <= bloodmarq.IDA_GOTA { siguen.push(bloodmarq.Colgada { g: c.g.clone(), ..c }) } }
+        s.gotas = siguen
+        s.encoge_ms = t + 450
+        arrancar(mut s, t)
+    } else if t > s.encoge_ms { s.filas_gotas = std.num.min<u64>(A_LA_VEZ, s.gotas.len()) }
+}
+priv fn parar(mut s: Estado, i: u64, t: i64) needs { sql.Db } {
+    let g = s.gotas[i].g.clone()
+    bloodmarq.parar_gota(g.id, t) ?? ()
+    s.gotas[i].g = bloodmarq.Gota { queda: g.resto(t), desde: t + bloodmarq.PARADA, ..g }
+}
+priv fn soltar(mut s: Estado, i: u64, t: i64, ya: bool) needs { sql.Db } {
+    let g = s.gotas[i].g.clone()
+    s.gotas[i].fin_ms = t
+    if !(bloodmarq.tomar_gota(g.id, t, ya) ?? false) { s.gotas[i].fin = .Sube; return }
+    s.gotas[i].fin = .Cae
+    let dicho = try { if g.que == "x" { let n = bloodmarq.guardar_gota_x(g.id, t)?.len().to_i64(); if n == 1 { "Guardado de X" } else { "${bloodmarq.cifra(n)} guardados de X" } } else if bloodmarq.guardar_gota_enlace(g, t)? { "Guardado · ${library.site_of(g.url)}" } else { "Ya lo tenías · ${library.site_of(g.url)}" } }
+    if dicho is .Ok(x) { s.aviso = x.clone(); s.aviso_ms = t } else { bloodmarq.aplazar_gota(g.id, t) ?? () }
+}
+priv fn puesto_de(s: Estado, id: i64) -> Option<u64> { for i in 0..s.gotas.len() { if s.gotas[i].g.id == id && s.gotas[i].fin == .Cuelga { return .Some(i) } }; .None }
+priv fn cancelar(mut s: Estado, id: i64) needs { sql.Db, std.sys.Clock } {
+    let i = puesto_de(s, id) ?? return
+    if !(bloodmarq.cancelar_gota(id, bloodmarq.ahora()) ?? false) { return }
+    s.gotas[i].fin = .Sube
+    s.gotas[i].fin_ms = bloodmarq.ahora()
 }
 
 priv fn id_campo() -> ui.Id { ui.key("raiz").child("cuerpo").child("campo").child("texto") }
@@ -102,6 +210,7 @@ priv fn abrir(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
     s.abierto = true
     s.abierto_ms = bloodmarq.ahora()
     s.delante = false
+    situar(mut s)
     s.texto = ""
     s.sesion = macos.con_la_sesion()
     let pide = macos.contraste_y_opaco()
@@ -131,19 +240,29 @@ priv fn atender(mut s: Estado, m: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, s
         .Sesion => { let si = s.sesion != 1; let _ = macos.poner_con_la_sesion(si); bloodmarq.ajustar("barra_sesion", if si { "si" } else { "no" }) ?? (); s.sesion = macos.con_la_sesion() }
         // El permiso de macOS sale por delante y se llevaría el panel: se cierra antes.
         .Pestanas => if !s.leyendo { s.leyendo = true; s.pide = "pestañas"; s.abierto = false; s.vuelve_a = 0; s.aviso = "Leyendo las pestañas"; s.aviso_ms = bloodmarq.ahora() }
+        .Cancela(id) => cancelar(mut s, id)
+        .CancelaTodas => for g in bloodmarq.gotas() ?? [] { if puesto_de(s, g.id) is .Some(_) { cancelar(mut s, g.id) } else { let _ = bloodmarq.cancelar_gota(g.id, bloodmarq.ahora()) ?? false } }
+        .Guarda(id) => if puesto_de(s, id) is .Some(i) { soltar(mut s, i, bloodmarq.ahora(), true) }
+        .Para(id) => if puesto_de(s, id) is .Some(i) { s.gotas[i].sale_ms = 0; if !s.gotas[i].encima { s.gotas[i].encima = true; parar(mut s, i, bloodmarq.ahora()) } }
+        .Sigue(id) => if puesto_de(s, id) is .Some(i) { if s.gotas[i].encima && s.gotas[i].sale_ms == 0 { s.gotas[i].sale_ms = bloodmarq.ahora() } }
+        // Se eligen en la app, que es donde se ven. Mientras llega, no se cae.
+        .Elige(id) => { bloodmarq.parar_gota(id, bloodmarq.ahora(), 20_000) ?? (); bloodmarq.ajustar("elegir_gota", "$id") ?? (); let _ = macos.abrir_app(APP) }
         .Late | .Nada => {}
     }
 }
 
-/// Una vez por segundo: lo copiado, si la app grande está cerrada. Con ella abierta ya se encarga ella.
+/// Una vez por segundo: lo copiado, si la app no está delante. Con ella delante lo ofrece ella, en la misma ventana en que se está.
 priv fn vigilar(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
     s.viva = macos.esta_abierta(APP)
     revisar_atajo(mut s)
     let n = macos.cambios_portapapeles()
-    if n == s.cambios { return }
-    s.cambios = n
-    if s.viva || (bloodmarq.ajuste("capturar") ?? "") == "no" { return }
-    if macos.texto_portapapeles() is .Some(t) { if t.len() < 4096 && bloodmarq.es_enlace(t) && !bloodmarq.un_solo_uso(t) { guardar(mut s, t) } }
+    if n != s.cambios {
+        s.cambios = n
+        if (bloodmarq.ajuste("capturar") ?? "") != "no" && !bloodmarq.app_delante() && bloodmarq.tomar_copia(n) {
+            if macos.texto_portapapeles() is .Some(t) { if t.len() < 4096 && bloodmarq.es_enlace(t) && !bloodmarq.un_solo_uso(t) { ofrecer(mut s, t, bloodmarq.titulo_de_copia(t.trim(), macos.html_portapapeles(), macos.nombre_portapapeles())) } }
+        }
+    }
+    mirar_gotas(mut s, bloodmarq.ahora())
 }
 
 priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
@@ -158,6 +277,7 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
         }
         return
     }
+    if w == .Gotas { dibujar_gotas(s, t, p, mut v); return }
     v.stack("raiz", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.fondo), color: .Some(t.tinta), radius: 18.0, squircle: true, border_w: 1.0, border: .Some(t.raya(0.14)), clip_children: true }) }) { mut v =>
         v.stack("cornisa", ui.Box { h: .Fixed { pt: 60.0 } }) { mut v => bloodmarq.cortina(mut v, p, ui.Rect.new(-6.0, 0.0, ANCHO + 12.0, 60.0), 22.0, 0.8) }
         v.decorative()
@@ -212,6 +332,43 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
     }
 }
 
+/// Dónde empieza la que hace el número `i`, desde cero.
+priv fn caida(i: u64) -> f32 { if i == 0 { 0.0 } else { bloodmarq.ALTO_GOTA + (i - 1).to_f32() * (bloodmarq.ALTO_GOTA - bloodmarq.TECHO_GOTA) } }
+
+/// Las gotas, una debajo de otra. La primera cuelga de la barra de menús; las demás, de su propia placa.
+priv fn dibujar_gotas(s: Estado, t: bloodmarq.Tema, p: bloodmarq.Pulso, mut v: ui.View<Msg>) {
+    // Encima de cualquier app: sin vidrio, para que se lea sobre lo que sea.
+    let liso = bloodmarq.Tema { opaco: true, ..t }
+    let ahora_ms = s.dibuja_ms
+    v.stack("gotas", ui.Box { h: .Fill }) { mut v =>
+        let n = std.num.min<u64>(A_LA_VEZ, s.gotas.len())
+        for i in 0..n {
+            let c = s.gotas[i]
+            let id = c.g.id
+            v.col("espera-$id", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: v.spring("espera-y-$id", caida(i), bloodmarq.VIAJE), right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                let abrir: Option<Msg> = if c.g.que == "x" && c.g.cuantos > 1 { .Some(.Elige(id)) } else { .None }
+                bloodmarq.gota_colgada(mut v, liso, p, c, ahora_ms, ANCHO_GOTAS - 16.0, s.quieto, bloodmarq.Mandos_gota<Msg> { cancelar: .Cancela(id), guardar: .Guarda(id), abrir, para: .Para(id), sigue: .Sigue(id) }, { mut v =>
+                    if c.g.que == "x" { bloodmarq.icono(mut v, p, "sello", .X, 18.0) } else {
+                        let sitio = library.site_of(c.g.url)
+                        v.row("sello", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, squircle: true, clip_children: true, bg: .Some(if s.sellos_gotas.contains(sitio) { bloodmarq.HUESO } else { t.velo(0.12) }) }) }) { mut v =>
+                            if s.sellos_gotas.lookup(sitio) is .Some(i) { v.image("icono", ui.Size { w: 15.0, h: 15.0 }, i) } else { v.text("inicial", bloodmarq.inicial(sitio), v.style(t.texto(11.0, ui.FACE_BOLD, t.media))) }
+                        }
+                        v.decorative()
+                    }
+                }, i == 0)
+            }
+        }
+        if s.gotas.len() > 1 {
+            v.row("pie", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: v.spring("pie-y", caida(n), bloodmarq.VIAJE), right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                v.row("placa", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(liso.vidrio(ui.Style { radius: 10.0, squircle: true, border_w: 1.0, border: .Some(t.raya(0.18)) })) }) { mut v =>
+                    if s.gotas.len() > n { v.text("mas", "  +${s.gotas.len() - n}", v.style(t.texto(12.5, ui.FACE_SEMIBOLD, t.media))) }
+                    bloodmarq.enlace_texto(mut v, t, "no", bloodmarq.di(t, "Cancelar todas"), t.media, .CancelaTodas)
+                }
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { bloodmarq.Maquina, std.tasks.PoolTasks, macos.Sys, ui.WindowHost, bloodmarq.Tintorero } {
         let datos = bloodmarq.carpeta()
@@ -250,6 +407,18 @@ priv fn traer_sellos(mut s: Estado, ventana: u64, dir: str) -> bool needs { std.
     traidos
 }
 
+priv fn traer_sellos_de_gotas(mut s: Estado, ventana: u64, dir: str) -> bool needs { std.sys.Fs, macos.Sys, ui.WindowHost } {
+    let traidos = false
+    for c in s.gotas {
+        let sitio = library.site_of(c.g.url)
+        if s.sellos_gotas.contains(sitio) { continue }
+        let i = macos.leer_imagen(std.sys.Fs.read(bloodmarq.archivo_sitio(dir, sitio) ?? continue) catch { _ => continue }, 48) ?? continue
+        s.sellos_gotas.insert(sitio, ui.ImageId { raw: ui.WindowHost.image(ventana, 0, i.rgba, i.w, i.h).to_u32() })
+        traidos = true
+    }
+    traidos
+}
+
 priv fn vivir(imagenes: str, pedidos: std.sync.Channel<bool>, hechas: std.sync.Channel<bloodmarq.Pestanas>) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
     let s = Estado { cambios: macos.cambios_portapapeles(), sesion: macos.con_la_sesion() }
     releer(mut s)
@@ -259,40 +428,63 @@ priv fn vivir(imagenes: str, pedidos: std.sync.Channel<bool>, hechas: std.sync.C
     let barra: Option<macos.Barra> = .None
     let mirada: i64 = 0
     let hablado = ""
-    let tenidas: [bool; 2] = [false, false]
+    let nace = bloodmarq.ahora()
+    let sobra = ui.Cmds.new<Msg>()
+    let tenidas: [bool; 3] = [false, false, false]
     // Para las pruebas: abre el panel al arrancar.
     // Tiene que estar cuando la app no está: se abre con la sesión salvo que la persona lo haya quitado.
     let de_prueba = !(std.sys.Env.var("BLOODMARQ_DATOS") ?? "").is_empty()
     if !de_prueba && (bloodmarq.ajuste("barra_sesion") ?? "").is_empty() { let _ = macos.poner_con_la_sesion(true); bloodmarq.ajustar("barra_sesion", "si") ?? (); s.sesion = macos.con_la_sesion() }
-    let copiado = if de_prueba { (std.sys.Env.var("BLOODMARQ_COPIADO") ?? "").clone() } else { "" }
+    // En las pruebas, lo que se copiaría, separado por «|»: uno por segundo, y vacío es un segundo de espera.
+    let gestos: Vec<str> = if de_prueba && !(std.sys.Env.var("BLOODMARQ_GESTOS") ?? "").is_empty() { (std.sys.Env.var("BLOODMARQ_GESTOS") ?? "").split("|") } else { [] }
+    let copiados: Vec<str> = if de_prueba && !(std.sys.Env.var("BLOODMARQ_COPIADO") ?? "").is_empty() { (std.sys.Env.var("BLOODMARQ_COPIADO") ?? "").split("|") } else { [] }
     let probar = std.sys.Env.var("BLOODMARQ_BARRA") is .Some(_)
     while r.next(mut s, { s, mut sh =>
         // Las ventanas solo existen mientras se ven: en reposo no queda nada de la tarjeta gráfica en memoria.
-        if s.abierto { sh.window_with(.Panel, "BloodmarQ", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size.new(ANCHO, ALTO), origin: .Some(ui.app.Point { x: s.x, y: s.y }), focus: .Activating }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 1024 })
+        if s.abierto { sh.window_with(.Panel, "BloodmarQ", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size.new(ANCHO, ALTO), origin: .Some(ui.app.Point { x: s.x, y: s.techo - s.y - ALTO }), focus: .Activating }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 1024 })
         sh.on_change() { info => .Info(info) } }
-        let sale = !s.aviso.is_empty() && !s.abierto
-        if sale || !s.lista { sh.window_with(.Aviso, "Guardado", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(300.0, 52.0), origin: .Some(ui.app.Point { x: s.x, y: 40.0 }), ignores_mouse: true, visible: s.lista }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
-        if s.abierto || sale { sh.every("latido", std.time.millis(42), .Late) } else if s.lista { sh.every("vigila", std.time.seconds(1), .Late) }
+        let sale = !s.aviso.is_empty() && !s.abierto && s.gotas.is_empty()
+        if sale || !s.lista { sh.window_with(.Aviso, "Guardado", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(300.0, 52.0), origin: .Some(ui.app.Point { x: s.rincon_x - 308.0, y: s.techo - s.rincon_y - 60.0 }), ignores_mouse: true, visible: s.lista }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
+        if !s.gotas.is_empty() { let k = std.num.max<u64>(s.filas_gotas, 1); let alto = caida(k) + (if k > 1 { PIE_GOTAS } else { 0.0 }); sh.window_with(.Gotas, "BloodmarQ", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(ANCHO_GOTAS, alto), origin: .Some(ui.app.Point { x: s.rincon_x - ANCHO_GOTAS - 4.0, y: s.techo - s.rincon_y - alto }) }, theme: bloodmarq.Tema.de(s.tema).token(), motion: if s.quieto { .Reduced } else { .Full }, capacity: 512 }) }
+        if !s.gotas.is_empty() { sh.every("gotas", std.time.millis(if s.quieto { 200 } else if s.gotas.any({ c => c.fin != .Cuelga || c.llego_ms + 320 > s.dibuja_ms }) { 16 } else { 33 }), .Late) }
+        else if s.abierto || sale { sh.every("latido", std.time.millis(42), .Late) } else if s.lista { sh.every("vigila", std.time.seconds(1), .Late) }
     }, { w, s, mut v => dibujar(s, w, mut v) }, { mut s, move m, mut c => atender(mut s, m, mut c) }) {
         let t = bloodmarq.ahora()
         if barra is .None {
             macos.vivir_en_la_barra()
             barra = macos.Barra.poner("BloodmarQ")
             s.lista = true
+            situar(mut s)
             if probar { s.abierto = true; s.abierto_ms = t; s.x = 900.0 }
             revisar_atajo(mut s)
             if std.sys.Env.var("BLOODMARQ_ATAJO") is .Some(_) { std.sys.Stdio.eprintln("atajo ${s.atajo_nombre}: ${if macos.fingir_atajo() { "llega" } else { "no llega" }}") }
             r.invalidate_all()
             continue
         }
-        if barra is .Some(b) { if b.pulsada() { if s.abierto { s.abierto = false } else { s.x = (macos.puntero_x() - 170.0).to_f32(); s.y = 34.0; s.vuelve_a = 0; abrir(mut s) }; r.invalidate_all() } }
+        if barra is .Some(b) { if b.pulsada() { if s.abierto { s.abierto = false } else { s.x = (macos.puntero_x() - 170.0).to_f32(); s.y = std.num.max<f32>(34.0, s.rincon_y + 4.0); s.vuelve_a = 0; abrir(mut s) }; r.invalidate_all() } }
         for recado in macos.recoger() { if recado[0] == "atajo" { alternar_con_atajo(mut s); r.invalidate_all() } }
         if s.pide == "pestañas" { s.pide = ""; let _ = pedidos.try_send(true) }
         if hechas.try_recv() is .Ok(x) { s.leyendo = false; s.aviso = bloodmarq.contar_pestanas(x); s.aviso_ms = t; releer(mut s); r.invalidate_all() }
         if s.idioma != hablado { hablado = s.idioma.clone(); let _ = macos.completar_voz(hablado) }
-        if t - mirada > 900 { mirada = t; vigilar(mut s); if !copiado.is_empty() { s.x = 900.0; guardar(mut s, std.mem.take(mut copiado)); r.invalidate_all() } }
+        s.dibuja_ms = t
+        let colgaban = s.gotas.len()
+        if t - mirada > 900 { mirada = t; vigilar(mut s); if !copiados.is_empty() { let u = copiados[0].clone(); copiados.drop_front(1); if !u.is_empty() { ofrecer(mut s, u, bloodmarq.titulo_de_copia(u, "", "")) } } }
+        // Mientras cuelga algo se mira más a menudo: puede cancelarse o llegar más desde la app.
+        if !s.gotas.is_empty() && t - s.gotas_ms > 300 { mirar_gotas(mut s, t) }
+        mover_gotas(mut s, t)
+        // En las pruebas: «4 para|7 sigue|8 cancela|9 guarda», segundos desde que arranca, sobre la primera.
+        if !gestos.is_empty() && !s.gotas.is_empty() {
+            let g = gestos[0].split(" ")
+            if t - nace > (std.num.parse_i64(g[0]) ?? 0) * 1000 { gestos.drop_front(1); let id = s.gotas[0].g.id; atender(mut s, match g[g.len() - 1] { "para" => .Para(id), "sigue" => .Sigue(id), "guarda" => .Guarda(id), "todas" => .CancelaTodas, _ => .Cancela(id) }, mut sobra) }
+        }
+        if s.gotas.len() != colgaban { r.invalidate_all() }
         if !s.aviso.is_empty() && t - s.aviso_ms > DURA { s.aviso = ""; r.invalidate_all() }
         if !r.is_open(.Panel) { if !s.sellos.is_empty() { s.sellos = Map.new() } } else if traer_sellos(mut s, r.window_handle(.Panel), imagenes) { r.invalidate_all() }
-        for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso)] { if !r.is_open(w) { tenidas[k] = false } else if !tenidas[k] { tenidas[k] = bloodmarq.tenir(r.window_handle(w), s.tema, bloodmarq.gustos_guardados().lustre) } }
+        if !r.is_open(.Gotas) { if !s.sellos_gotas.is_empty() { s.sellos_gotas = Map.new() } } else if traer_sellos_de_gotas(mut s, r.window_handle(.Gotas), imagenes) { r.invalidate_all() }
+        for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso), (2, .Gotas)] { if !r.is_open(w) { tenidas[k] = false } else if !tenidas[k] {
+            tenidas[k] = bloodmarq.tenir(r.window_handle(w), s.tema, bloodmarq.gustos_guardados().lustre)
+            // Preparar la ventana lleva un momento: aparecen cuando ya se las puede ver.
+            if w == .Gotas { for g in 0..s.gotas.len() { s.gotas[g].llego_ms = bloodmarq.ahora() } }
+        } }
     }
 }

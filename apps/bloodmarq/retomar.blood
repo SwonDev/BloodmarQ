@@ -6,13 +6,13 @@ pub fn retomar_migrar() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS lecturas(id INTEGER PRIMARY KEY, capitulo INTEGER NOT NULL, parte REAL NOT NULL, quedan INTEGER NOT NULL, vista_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS vueltas(id INTEGER PRIMARY KEY, dia INTEGER NOT NULL);")?
 }
 
-/// Lo que se ofrece. Con `quedan`, se dejó a medio leer y son los minutos que faltan; si no, `por` es a qué viene.
+/// Lo que se ofrece. Con `quedan`, se dejó a medio leer y son los minutos que faltan; si no, `por` es a qué viene. De un libro se dice por qué parte se va.
 @derive(Eq)
-pub struct Vuelve { pub id: i64, pub titulo: str, pub quedan: i64 = 0, pub parte: f32 = 0.0, pub por: str = "" }
+pub struct Vuelve { pub id: i64, pub titulo: str, pub quedan: i64 = 0, pub por: str = "", pub capitulo: i64 = 0, pub partes: i64 = 0 }
 
-/// Por dónde se va en lo que se está leyendo, de 0 a 1. `retoma` es hasta dónde se había leído otro día: se baja hasta ahí en cuanto el texto está compuesto.
+/// Por dónde se va en lo que se está leyendo, de 0 a 1; `partes` son las de un libro, y `parte`, la de la que se tiene delante. `retoma` es hasta dónde se había leído otro día: se baja hasta ahí en cuanto el texto está compuesto.
 @derive(Copy)
-pub struct Lee { pub id: i64 = 0, pub capitulo: u64 = 0, pub parte: f32 = 0.0, pub rodada: f32 = 0.0, pub ventana: f32 = 1.0, pub apuntada: f32 = 0.0, pub palabras: u64 = 0, pub larga: bool = false, pub retoma: f32 = 0.0, pub vistos: u64 = 0, pub acabada: bool = false }
+pub struct Lee { pub id: i64 = 0, pub capitulo: u64 = 0, pub partes: u64 = 1, pub parte: f32 = 0.0, pub rodada: f32 = 0.0, pub ventana: f32 = 1.0, pub apuntada: f32 = 0.0, pub palabras: u64 = 0, pub larga: bool = false, pub retoma: f32 = 0.0, pub vistos: u64 = 0, pub acabada: bool = false }
 
 /// Apunta el décimo del texto por el que se pasa.
 pub fn Lee.pasar(mut l: Lee, parte: f32) { l.vistos |= 1 << std.num.min<u64>(9, (ui.clamp01(parte) * 10.0).to_u64()) }
@@ -24,6 +24,9 @@ pub fn Lee.leido(l: Lee) -> bool {
     l.parte >= ACABADA && n >= 7
 }
 
+/// Lo leído contando todas las partes.
+pub fn Lee.del_todo(l: Lee) -> f32 { if l.partes < 2 { l.parte } else { (l.capitulo.to_f32() + l.parte) / l.partes.to_f32() } }
+
 /// Antes de esto no se ha empezado; pasado esto, se ha acabado.
 const EMPEZADA: f32 = 0.04
 const ACABADA: f32 = 0.985
@@ -34,21 +37,21 @@ priv const REPOSO_DIAS: i64 = 180
 /// Cuánto hace que se guardó algo para poder llamarlo olvidado.
 priv const OLVIDO_MS: i64 = 2_592_000_000
 
-/// Apunta por dónde se va; si no se ha empezado no hay nada que apuntar, y si se ha acabado se olvida.
+/// Apunta por dónde se va; si no se ha empezado no hay nada que apuntar, y si se ha acabado se olvida. Acabar una parte de un libro no es acabarlo.
 pub fn apuntar_lectura(l: Lee, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
-    if l.id == 0 || l.parte < EMPEZADA { return }
-    if l.parte >= ACABADA { olvidar_lectura(l.id)?; return }
-    let quedan = std.num.max<i64>(1, (l.palabras.to_f32() * (1.0 - l.parte) / 220.0).round().to_i64())
+    if l.id == 0 || l.retoma > 0.0 || (l.capitulo == 0 && l.parte < EMPEZADA) { return }
+    if l.parte >= ACABADA && l.capitulo + 1 >= l.partes { olvidar_lectura(l.id)?; return }
+    let quedan = minutos_leer(l.palabras, l.parte)
     let parte = l.parte.to_f64()
     let _ = sql"INSERT INTO lecturas(id, capitulo, parte, quedan, vista_ms) VALUES(${l.id}, ${l.capitulo.to_i64()}, $parte, $quedan, $ahora_ms) ON CONFLICT(id) DO UPDATE SET capitulo = excluded.capitulo, parte = excluded.parte, quedan = excluded.quedan, vista_ms = excluded.vista_ms".exec()?
 }
 
 pub fn olvidar_lectura(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM lecturas WHERE id = $id".exec()? }
 
-/// De lo que se dejó a medio leer, por dónde iba: hasta ahí se ha vaciado su señal en la lista. De un libro solo se sabe por qué parte de un capítulo.
+/// De lo que se dejó a medio leer, por dónde iba: hasta ahí se ha vaciado su señal en la lista.
 pub fn lecturas_a_medias() -> Map<i64, f32> needs { sql.Db } fails { sql.Error } {
     let out: Map<i64, f32> = Map.new()
-    for d in sql"SELECT id, quedan, parte FROM lecturas WHERE capitulo = 0".query_as<Dejada>()? { out.insert(d.id, d.parte.to_f32()) }
+    for d in sql"SELECT ${sql.frag(DE_LECTURAS)} FROM lecturas l".query_as<Dejada>()? { out.insert(d.id, Lee { capitulo: d.capitulo.to_u64(), partes: std.num.max<i64>(1, d.partes).to_u64(), parte: d.parte.to_f32() }.del_todo()) }
     out
 }
 
@@ -58,14 +61,15 @@ pub fn lectura_dejada(id: i64, capitulo: u64) -> f32 needs { sql.Db } fails { sq
 }
 
 @derive(sql.Row)
-priv struct Dejada { id: i64, quedan: i64, parte: f64 }
+priv struct Dejada { id: i64, quedan: i64, parte: f64, capitulo: i64, partes: i64 }
+priv const DE_LECTURAS: str = "l.id AS id, l.quedan AS quedan, l.parte AS parte, l.capitulo AS capitulo, (SELECT count(*) FROM chapters c WHERE c.bookmark = l.id) AS partes"
 
 /// Lo de hoy. Se elige una vez y no cambia hasta mañana, aunque se abra la app veinte veces.
 pub fn que_vuelve(ahora_ms: i64, dia: i64, idioma: str) -> Option<Vuelve> needs { sql.Db } fails { sql.Error } {
     if ajuste("vuelve")? == "no" || ajuste("vuelve_visto")? == "$dia" { return .None }
     let desde = ahora_ms - RECIENTE_MS
-    if sql"SELECT l.id AS id, l.quedan AS quedan, l.parte AS parte FROM lecturas l JOIN bookmarks b ON b.id = l.id WHERE b.deleted_ms = 0 AND b.read = 0 AND l.vista_ms > $desde ORDER BY l.vista_ms DESC LIMIT 1".query_opt<Dejada>()? is .Some(d) {
-        if library.get_localized(d.id, idioma)? is .Some(b) { return .Some(Vuelve { id: d.id, titulo: titulo_de(b), quedan: d.quedan, parte: d.parte.to_f32() }) }
+    if sql"SELECT ${sql.frag(DE_LECTURAS)} FROM lecturas l JOIN bookmarks b ON b.id = l.id WHERE b.deleted_ms = 0 AND b.read = 0 AND l.vista_ms > $desde ORDER BY l.vista_ms DESC LIMIT 1".query_opt<Dejada>()? is .Some(d) {
+        if library.get_localized(d.id, idioma)? is .Some(b) { return .Some(Vuelve { id: d.id, titulo: titulo_de(b), quedan: d.quedan, capitulo: d.capitulo, partes: d.partes }) }
     }
     let hoy = sql"SELECT id FROM vueltas WHERE dia = $dia LIMIT 1".scalar_opt<i64>()?
     let (id, por) = if hoy is .Some(x) { (x, ajuste("vuelve_por")?) } else { olvidado_afin(ahora_ms, dia)? ?? return .None }
@@ -106,27 +110,31 @@ pub fn olvidado_afin(ahora_ms: i64, dia: i64) -> Option<(i64, str)> needs { sql.
     .Some((id, if library.get(de)? is .Some(b) { titulo_de(b) } else { "" }))
 }
 
-/// Lo que ocupa al pie de la navegación.
-pub const ALTO_VUELVE: f32 = 50.0
+/// Lo que ocupa al pie de la navegación; en una ventana baja, un renglón como los demás.
+fn Estado.alto_vuelve(s: Estado) -> f32 { if s.vuelve is .None { 0.0 } else if s.nav_baja() { PASO_BAJO } else { 50.0 } }
 
 /// Al pie de la navegación, encima de los ajustes: un título, a qué viene y nada más.
 fn ver_vuelve(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
     let x = s.vuelve ?? return
     let llega = if s.quieto { 1.0 } else { ui.clamp01(v.spring("llega", 1.0, motion.SETTLE)) }
-    let dice = if x.quedan == 1 { di(t, "Queda 1 min") } else if x.quedan > 1 { di(t, "Quedan ${x.quedan} min") } else { di(t, "Va con «${x.por}»") }
-    v.row("vuelve", ui.Box { h: .Fixed { pt: ALTO_VUELVE }, gap: 10.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: v.style(ui.Style { fade_enter: true, opacity: llega, ..t.control(false) }) }) { mut v =>
+    let dice = if x.partes > 1 { di(t, "Parte ${x.capitulo + 1} de ${x.partes}") } else if x.quedan > 0 { decir_quedan(t.idioma, x.quedan) } else { di(t, "Va con «${x.por}»") }
+    // En una ventana baja, un renglón: el título y, si cabe en dos palabras, cuánto queda.
+    let baja = s.nav_baja()
+    v.row("vuelve", ui.Box { h: .Fixed { pt: s.alto_vuelve() }, gap: 9.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: v.style(ui.Style { fade_enter: true, opacity: llega, ..t.control(false) }) }) { mut v =>
         let sobre = encima(mut v)
         let vivo = v.spring("vivo", if sobre { 1.0 } else { 0.0 }, motion.POP)
-        icono(mut v, p, "icono", if x.quedan > 0 { .PorLeer } else { .Reloj }, 23.0 + 2.5 * vivo - 4.0 * hundido(mut v, p), ui.clamp01(vivo) * 0.7, 1.0 - 0.85 * x.parte)
+        v.row("caja", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => icono(mut v, p, "icono", if x.quedan > 0 { .Senal } else { .Reloj }, 23.0 + 2.5 * vivo - 4.0 * hundido(mut v, p), ui.clamp01(vivo) * 0.7, if x.quedan > 0 { nivel_leido(false, s.parte_leida(x.id)) } else { 1.0 }) }
         v.col("textos", ui.Box { gap: 1.0 }) { mut v =>
             v.text_box("titulo", una_linea(x.titulo, 60), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, ui.FACE_MEDIUM, if sobre { t.tinta } else { t.media })))
-            v.text_box("por", una_linea(dice, 60), .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, 0u8, t.suave)))
+            if !baja { v.text_box("por", una_linea(dice, 60), .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, 0u8, t.suave))) }
         }
-        v.row("cerrar", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: ui.clamp01(vivo), ..t.control(false) }) }) { mut v => aspa(mut v, t.media) }
+        if baja && !sobre && x.quedan > 0 && x.partes < 2 { v.text("cuanto", di(t, "${x.quedan} min"), v.style(t.texto(11.5, ui.FACE_MEDIUM, t.suave))) }
+        // El aspa solo ocupa sitio cuando se la ve.
+        v.row("cerrar", ui.Box { w: .Fixed { pt: if sobre { 24.0 } else { 0.0 } }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: ui.clamp01(vivo), ..t.control(false) }) }) { mut v => if sobre { aspa(mut v, t.media) } }
         v.on_click(.CerrarVuelve)
         al_oido(mut v, di(t, "Quitarlo por hoy"))
     }
     v.on_click(.AbrirVuelve)
-    con_rotulo(mut v, s, x.titulo)
+    con_rotulo(mut v, s, if baja { "${x.titulo} · $dice" } else { x.titulo })
     al_oido(mut v, "${if x.quedan > 0 { di(t, "Seguir leyendo") } else { di(t, "Lo guardaste hace tiempo") }}: ${x.titulo}. $dice")
 }

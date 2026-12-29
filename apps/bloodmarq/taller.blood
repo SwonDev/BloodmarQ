@@ -178,7 +178,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
                 // Una frase entera que encuentra algo por su sentido está bien escrita.
                 let (ids, lejos): (Vec<i64>, Vec<i64>) = if quiso.is_empty() || q.trim().contains(" ") { por_sentido(q) } else { ([], []) }
                 // En una frase, que sus palabras salgan sueltas por un texto largo que trata de otra cosa no es haberlo encontrado.
-                let sobran: Vec<i64> = if es_frase(q) && !lejos.is_empty() { [i for i in library.words_scattered(q) ?? [] if lejos.contains(i)] } else { [] }
+                let sobran: Vec<i64> = if es_frase(q) && !lejos.is_empty() { library.words_scattered(q, .Some(en_conjunto(lejos))) ?? [] } else { [] }
                 if ids.is_empty() && !quiso.is_empty() { let _ = canal.try_send(.Haz([.Quiso(q.clone(), quiso)])) }
                 let _ = canal.try_send(.Semejantes { consulta: q.clone(), ids: ids.clone(), sobran })
                 macos.despertar()
@@ -281,18 +281,32 @@ priv fn preparar(mut historia: Vec<agent.Message>) needs { sql.Db } {
 }
 
 /// Falso solo si no hay conexión. `avisa` es para lo que la persona acaba de pedir; lo atrasado se hace en silencio.
-pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+pub fn visitar_y_guardar(imagenes: str, id: i64, url: str, avisa: bool, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Process } {
     let traido: Option<library.Bookmark> = if es_tuit(url) { library.get(id) ?? .None } else { .None }
     let pagina = if traido is .Some(b) && b.source == "x" { Pagina { url: url.clone(), titulo: b.title.clone(), descripcion: b.description.clone(), portada: b.cover.clone(), texto: b.description.clone() } } else { visitar(url) catch { f => {
         if !(f is .SinConexion) { visita_fallida(id, ahora(), f.motivo()) ?? (); let _ = canal.try_send(.Biblioteca) }
         // Muchos sitios solo contestan a un navegador, y de otros se sabe dónde está la imagen sin entrar.
         let merece = match f { .Privada | .SinConexion => false, .Estado(n) => n != 404 && n != 410, .Red(_) | .Muro => true }
         if merece { let _ = poner_portada(imagenes, id, url, Pagina { url: url.clone() }, avisa, canal) }
-        if avisa { let _ = canal.try_send(.Nota(f.texto())) }
+        if avisa { let _ = canal.try_send(.Nota(if f is .SinConexion { f.texto() } else { f.motivo() })) }
         return !(f is .SinConexion)
     } } }
+    if pagina.tipo.starts_with("application/pdf") { leer_documento(imagenes, id, mut pagina) }
     guardar_visita(imagenes, id, url, pagina, avisa, canal)
     true
+}
+
+/// Trae un PDF una sola vez y lo abre aparte: su título, su primera página y cómo empieza están en el momento, sin esperar a que le toque el turno de que
+/// se lea entero. El archivo se queda para esa lectura, que lo borra al acabar.
+priv fn leer_documento(imagenes: str, id: i64, mut p: Pagina) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Process } {
+    let (_, r) = traer(p.url, MAX_PDF, 60_000) catch { _ => return }
+    let paso = archivo_por_leer(imagenes, id)
+    if !es_pdf(r.cuerpo) { return }
+    std.sys.Fs.write(paso, r.cuerpo) catch { _ => return }
+    let a = std.json.decode<Abierto>(aparte(std.path.join(imagenes, "abridor"), ["abrir", paso, "$id", imagenes.clone()], false)) catch { _ => return }
+    p.titulo = if a.titulo.is_empty() { a.titular.clone() } else { a.titulo.clone() }
+    p.texto = a.cuerpo.clone()
+    if a.w > 0 { anotar_portada(id, a.w.to_u64(), a.h.to_u64()) ?? (); quitar_retrato(id) ?? () }
 }
 
 /// Completa un enlace con lo que se ha visto en su página.
@@ -303,7 +317,7 @@ priv fn guardar_visita(imagenes: str, id: i64, url: str, move pagina: Pagina, av
     // Lo que la persona escribió o trajo de otra aplicación manda sobre lo que diga la página.
     let mandan = !previo.title.is_empty() && if previo.own_title == 0 { !titulo_de_muro(previo.title, url) } else { previo.own_title > 1 || !es_de_portero(previo.title) }
     if previo.own_title == 1 { library.set_own_title(id, if !mandan || es_de_la_pagina(previo.title, pagina.titulo) || es_de_la_pagina(previo.title, pagina.rotulo) { 0 } else { 2 }) ?? () }
-    let titulo = if mandan { previo.title.clone() } else if pagina.titulo.is_empty() { if extension_de(url).is_empty() { url.clone() } else { "" } } else { pagina.titulo.clone() }
+    let titulo = if mandan { previo.title.clone() } else if pagina.titulo.is_empty() { if extension_de(url).is_empty() && !pagina.tipo.starts_with("application/pdf") { url.clone() } else { "" } } else { pagina.titulo.clone() }
     let descripcion = if previo.description.is_empty() { pagina.descripcion.clone() } else { previo.description.clone() }
     if pagina.portada.is_empty() { pagina.portada = previo.cover.clone() }
     let (texto, clase, dentro) = guardar_lectura(imagenes, id, pagina)
@@ -313,7 +327,7 @@ priv fn guardar_visita(imagenes: str, id: i64, url: str, move pagina: Pagina, av
     if !texto.is_empty() { pagina.texto = texto }
     if previo.kind == "link" && clase != "link" { library.set_kind(id, clase) ?? () }
     library.set_details(id, titulo, descripcion, pagina.portada, cuerpo_con_x(id, url, pagina.texto) ?? pagina.texto, ahora()) catch { _ => return }
-    library.set_published(id, pagina.publicado) ?? ()
+    library.set_published(id, pagina.publicado, ahora()) ?? ()
     visita_hecha(id) ?? ()
     let _ = canal.try_send(.Biblioteca)
     macos.despertar()
@@ -346,6 +360,8 @@ priv fn completar_enlace(imagenes: str, id: i64, abierta: str, fuente: str, cana
 /// Dice si ha puesto una nueva.
 priv fn poner_portada(imagenes: str, id: i64, url: str, p: Pagina, avisa: bool, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
     let habia = medida_portada(id)
+    // La de un documento es su primera página, y ya se ha dibujado al traerlo.
+    if p.tipo.starts_with("application/pdf") && habia is .Some((w, _)) && w > 0 { let _ = canal.try_send(.Portada(id)); macos.despertar(); return false }
     let tuit = es_tuit(url)
     let urls = candidatas(url, p)
     let repetidas: Vec<str> = if tuit { [] } else { [u.clone() for u in urls if (sql"SELECT count(*) FROM bookmarks WHERE site = ${library.site_of(url)} AND cover = $u AND id <> $id AND deleted_ms = 0".scalar<i64>() ?? 0) > 1] }

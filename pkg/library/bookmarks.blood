@@ -128,8 +128,23 @@ pub fn set_reminder(id: i64, at_ms: i64, now_ms: i64) needs { sql.Db } fails { s
     let _ = sql"UPDATE bookmarks SET reminder_ms = $at_ms, reminded = 0, updated_ms = $now_ms WHERE id = $id".exec()?
 }
 
-/// La primera fecha que se sepa es la que vale: la de la publicación que lo contó o la de la propia página.
-pub fn set_published(id: i64, ms: i64) needs { sql.Db } fails { sql.Error } { if ms > 0 { let _ = sql"UPDATE bookmarks SET published_ms = $ms WHERE id = $id AND published_ms = 0".exec()? } }
+/// Lo que se escribe entre muchos y no se acaba nunca: la fecha que da es la de cuando se empezó o la del último retoque, y ninguna es la de publicarse.
+priv const DE_WIKI: str = "(site LIKE '%wikipedia.org' OR site LIKE '%wiktionary.org' OR site LIKE '%wikibooks.org' OR site LIKE '%wikivoyage.org' OR site LIKE '%wikiquote.org' OR site LIKE '%wikiversity.org' OR site LIKE '%wikidata.org' OR site LIKE '%wikimedia.org' OR site LIKE '%fandom.com' OR site LIKE 'wiki.%')"
+
+/// La primera fecha que se sepa es la que vale: la de la publicación que lo contó o la de la propia página. La que aún no ha llegado no es de fiar.
+pub fn set_published(id: i64, ms: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if ms > 0 && ms <= now_ms + UN_DIA { let _ = sql"UPDATE bookmarks SET published_ms = $ms WHERE id = $id AND published_ms = 0 AND NOT ${sql.frag(DE_WIKI)}".exec()? }
+}
+
+/// Los relojes de dos sitios no van a la vez, y un día puede haber empezado antes en el otro.
+priv const UN_DIA: i64 = 86_400_000
+
+/// Quita las fechas que no podían ser y ya estaban guardadas: la de publicación de una enciclopedia y las que aún no han llegado. Las demás no se tocan.
+pub fn repair_dates(now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let tope = now_ms + UN_DIA
+    let _ = sql"UPDATE bookmarks SET published_ms = 0 WHERE id IN (SELECT id FROM breves WHERE published_ms > $tope OR (published_ms <> 0 AND ${sql.frag(DE_WIKI)}))".exec()?
+    let _ = sql"UPDATE bookmarks SET created_ms = $now_ms, updated_ms = min(updated_ms, $now_ms) WHERE id IN (SELECT id FROM breves WHERE created_ms > $tope)".exec()?
+}
 
 pub fn due_reminders(now_ms: i64) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
     sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE deleted_ms = 0 AND reminder_ms <> 0 AND reminder_ms <= $now_ms AND reminded = 0 ORDER BY reminder_ms, id".query_as<Bookmark>()?
@@ -195,6 +210,7 @@ priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
     let _ = tx.exec(sql"DELETE FROM enrichments WHERE bookmark = $id")?
     let _ = tx.exec(sql"DELETE FROM enrich_tries WHERE bookmark = $id")?
     let _ = tx.exec(sql"DELETE FROM media_text WHERE bookmark = $id")?
+    let _ = tx.exec(sql"DELETE FROM openings WHERE bookmark = $id")?
     borrar_dicho(mut tx, id)?
     borrar_guardado(mut tx, id)?
     let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
@@ -235,6 +251,13 @@ pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
     })?
 }
 
+/// Guardado hace más de un año y sin abrir en todo ese tiempo, que se sepa. Lo que la persona ha marcado de algún modo no está olvidado, y un archivo no se
+/// guarda para abrirlo a menudo.
+priv const OLVIDADO: str = "created_ms < (strftime('%s', 'now') - 31536000) * 1000 AND favorite = 0 AND note = '' AND reminder_ms = 0 AND file = '' AND CASE WHEN read = 0 THEN id NOT IN (SELECT bookmark FROM openings WHERE ms >= (strftime('%s', 'now') - 31536000) * 1000) ELSE id IN (SELECT bookmark FROM openings WHERE ms < (strftime('%s', 'now') - 31536000) * 1000) END AND id NOT IN (SELECT bookmark FROM highlights)"
+
+/// Apunta cuándo se abrió por última vez, en el navegador o dentro de la app.
+pub fn mark_opened(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } { for id in ids { let _ = sql"INSERT INTO openings(bookmark, ms) VALUES($id, $now_ms) ON CONFLICT(bookmark) DO UPDATE SET ms = excluded.ms".exec()? } }
+
 priv fn donde(scope: Scope) -> sql.Query {
     match scope {
         .All => sql"deleted_ms = 0"
@@ -246,6 +269,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n)"
         .Untagged => sql"deleted_ms = 0 AND id NOT IN (SELECT bookmark_id FROM bookmark_tags)"
         .Broken => sql"deleted_ms = 0 AND health = 'rota'"
+        .Stale => sql"deleted_ms = 0 AND ${sql.frag(OLVIDADO)}"
         .Files => sql"deleted_ms = 0 AND file <> ''"
         .WithNote => sql"deleted_ms = 0 AND note <> ''"
         .WithReminder => sql"deleted_ms = 0 AND reminder_ms <> 0"

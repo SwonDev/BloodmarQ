@@ -14,7 +14,7 @@ pub fn tomar_visita(ahora_ms: i64) -> Option<PorVisitar> needs { sql.Db } fails 
     if mias > 0 { .Some(v) } else { .None }
 }
 
-pub fn visitar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+pub fn visitar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Process } {
     while true {
         if macos.apurado(imagenes) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
         if (tomar_visita(ahora()) ?? .None) is .Some(v) {
@@ -434,11 +434,20 @@ pub fn parecidos_a(id: i64, cuantos: u64, idioma: str) -> Vec<library.Bookmark> 
     out
 }
 
-/// Una frase, y no unas palabras sueltas ni un filtro: cuatro palabras o más. En ella lo que se quiere decir cuenta tanto como las palabras.
-pub fn es_frase(consulta: str) -> bool {
+pub fn en_conjunto(ids: [i64]) -> Set<i64> { let s: Set<i64> = Set.new(); for i in ids { s.insert(i) }; s }
+
+/// Más de una palabra, y ni un filtro ni algo entre comillas. En ella lo que se quiere decir cuenta tanto como las palabras: «freír sin aceite» está escrito
+/// tal cual en una receta que no va de eso.
+pub fn es_frase(consulta: str) -> bool { cuantas_palabras(consulta) >= 2 }
+
+/// Cuatro o más: aquí las palabras sueltas engañan tanto que ni siquiera se enseñan mientras llega lo que se busca por el sentido.
+pub fn es_frase_larga(consulta: str) -> bool { cuantas_palabras(consulta) >= 4 }
+
+/// Cero si lleva algún filtro o algo entre comillas.
+priv fn cuantas_palabras(consulta: str) -> u64 {
     let n: u64 = 0
-    for p in consulta.split(" ") { if !p.is_empty() { n += 1; if p.starts_with("-") { return false } } }
-    n >= 4 && !consulta.contains(":") && !consulta.contains("#") && !consulta.contains("\"")
+    for p in consulta.split(" ") { if !p.is_empty() { n += 1; if p.starts_with("-") { return 0 } } }
+    if consulta.contains(":") || consulta.contains("#") || consulta.contains("\"") { 0 } else { n }
 }
 
 /// Une el orden de lo que casa por sus palabras con el de lo que se parece por su sentido. Lo que está en los dos gana; si no, el sentido pesa un poco más.
@@ -459,7 +468,7 @@ pub fn mezclar_ordenes(literales: [i64], afines: [i64]) -> Vec<i64> {
 /// Con `amplio` caben también los dudosos: es para el asistente, que sabe apartarlos.
 pub fn semejantes(consulta: str, amplio: bool = false) -> Vec<i64> needs { sql.Db, std.sys.Clock, http.Client } { por_sentido(consulta, amplio).0 }
 
-/// Lo mismo y, aparte, los que tratan claramente de otra cosa.
+/// Lo mismo y, aparte, los que tratan de otra cosa.
 pub fn por_sentido(consulta: str, amplio: bool = false) -> (Vec<i64>, Vec<i64>) needs { sql.Db, std.sys.Clock, http.Client } {
     // Así pide EmbeddingGemma que se le presente una búsqueda frente a los textos entre los que busca.
     let pregunta = ["task: search result | query: $consulta"]
@@ -469,11 +478,53 @@ pub fn por_sentido(consulta: str, amplio: bool = false) -> (Vec<i64>, Vec<i64>) 
     for _ in 0..12u64 { if respuesta is .None { std.sys.Clock.sleep(std.time.millis(400)); respuesta = sentidos(pregunta) } }
     let vs = respuesta ?? return ([], [])
     let notas = puntuar(vs[0], sql"SELECT v.id AS id, v.v AS v FROM vectores v JOIN breves b ON b.id = v.id WHERE b.deleted_ms = 0".query_as<Entendido>() ?? [])
-    (elegir_semejantes(notas, amplio), [id for (id, p) in notas if p < OTRA_COSA])
+    let lejos: Vec<i64> = [id for (id, p) in notas if p < OTRA_COSA]
+    (elegir_semejantes(if amplio { notas } else { desempatar(vs[0], notas) }, amplio), lejos)
 }
 
-/// Por debajo de este parecido, un enlace trata de otra cosa.
-priv const OTRA_COSA: f64 = 0.15
+/// Por debajo de este parecido, un enlace trata de otra cosa. No sube con la biblioteca, como el listón: quitar algo que lleva las palabras pide estar seguro.
+priv const OTRA_COSA: f64 = 0.22
+
+/// Cuántos se miran de cerca cuando varios se parecen casi igual, y cuántos trozos de cada uno.
+priv const EMPATADOS: u64 = 4
+priv const TROZOS: u64 = 4
+
+/// Lo que se da a entender de un enlace mezcla todo lo que dice, y entre dos que tratan casi de lo mismo la diferencia es de centésimas. Se comparan los
+/// primeros por su mejor trozo: el resumen, para qué sirve y el principio de su texto. Medido con ochenta y ocho búsquedas: el bueno, primero en dos más.
+priv fn desempatar(pregunta: [u8], notas: [(i64, f64)]) -> Vec<(i64, f64)> needs { sql.Db, http.Client } {
+    let out: Vec<(i64, f64)> = [x for x in notas]
+    if notas.is_empty() || notas[0].1 < liston_de(notas.len()) { return out }
+    let n: u64 = 0
+    while n < std.num.min<u64>(EMPATADOS, notas.len()) && notas[n].1 >= notas[0].1 * 0.65 { n += 1 }
+    if n < 2 { return out }
+    let textos: Vec<str> = []
+    let de: Vec<u64> = []
+    for k in 0..n { for x in trozos_de(notas[k].0) { textos.push(x.clone()); de.push(k) } }
+    let vs = sentidos(textos) ?? return out
+    let mejores: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..vs.len() { mejores[de[i]] = std.f64.max(mejores[de[i]], parecido(pregunta, vs[i])) }
+    let suman: f64 = 0.0
+    // De uno sin nada que leer no se sabe: no gana ni pierde.
+    let con: u64 = 0
+    for m in mejores { if m > 0.0 { suman += m; con += 1 } }
+    if con == 0 { return out }
+    for k in 0..n { if mejores[k] > 0.0 { out[k].1 += mejores[k] - suman / con.to_f64() } }
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    out
+}
+
+@derive(sql.Row)
+priv struct Con_trozos { resumen: str, usos: str, suyo: str, cuerpo: str }
+
+priv fn trozos_de(id: i64) -> Vec<str> needs { sql.Db } {
+    let x = (sql"SELECT coalesce((SELECT e.summary FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS resumen, coalesce((SELECT e.uses FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), '') AS usos, substr(b.description, 1, 400) || ' ' || substr(b.note, 1, 400) AS suyo, substr(b.body, 1, 2400) AS cuerpo FROM bookmarks b WHERE b.id = $id".query_opt<Con_trozos>() ?? .None) ?? return []
+    let cuerpo = frases_de(x.cuerpo, 640)
+    let mitad = cuerpo.floor_char_boundary(std.num.min<u64>(320, cuerpo.len()))
+    let todos: Vec<str> = [x.resumen.clone(), x.usos.clone(), x.suyo.clone(), cuerpo[0..mitad].clone(), cuerpo[mitad..cuerpo.len()].clone()]
+    let out: Vec<str> = []
+    for y in todos { if y.trim().len() > 12 && out.len() < TROZOS { out.push(y.trim().clone()) } }
+    out
+}
 
 /// Lo que para este modelo tienen en común cincuenta textos cualesquiera, de temas y en idiomas distintos, y cuánto pesa. Hace de fondo mientras
 /// hay pocos enlaces: sin él, tres fotos sin texto se parecían a cualquier búsqueda.
@@ -511,13 +562,15 @@ fn puntuar(pregunta: [u8], todos: [Entendido]) -> Vec<(i64, f64)> {
     out
 }
 
+/// Desde qué parecido se puede decir que un enlace trata de lo que se pide. Entre muchos siempre hay alguno que se parece por casualidad: sube con cuántos
+/// hay. Con muy pocos, lo que tienen en común se conoce peor y también se exige más. Medido con cincuenta y tres búsquedas en bibliotecas de tres a cincuenta
+/// enlaces, y quince sobre tres mil cuatrocientos.
+priv fn liston_de(cuantos: u64) -> f64 { if cuantos < 20 { 0.26 } else { 0.127 + 0.055 * std.f64.log10(cuantos.to_f64()) } }
+
 /// De los puntuados, los que tratan de lo que se pide.
 fn elegir_semejantes(notas: [(i64, f64)], amplio: bool = false) -> Vec<i64> {
     if notas.is_empty() { return [] }
-    // Entre muchos enlaces siempre hay alguno que se parece por casualidad: el listón sube con cuántos hay. Con muy pocos, lo que tienen en común se
-    // conoce peor y también se exige más. Medido con cincuenta y tres búsquedas en bibliotecas de tres a cincuenta enlaces, y quince sobre tres mil
-    // cuatrocientos.
-    let liston = if notas.len() < 20 { 0.26 } else { 0.127 + 0.055 * std.f64.log10(notas.len().to_f64()) }
+    let liston = liston_de(notas.len())
     let corte = std.f64.max(if amplio { liston - 0.05 } else { liston }, (if amplio { 0.55 } else { 0.8 }) * std.f64.min(notas[0].1, 0.42))
     [notas[i].0 for i in 0..std.num.min<u64>(24, notas.len()) if notas[i].1 >= corte]
 }

@@ -8,19 +8,23 @@ pub fn collections() -> Vec<Collection> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded, coalesce(n.cuantos, 0) + (SELECT count(*) FROM bookmark_collections o JOIN breves b ON b.id = o.bookmark WHERE o.collection = collections.id AND b.deleted_ms = 0) AS count FROM collections LEFT JOIN (SELECT collection AS suya, count(*) AS cuantos FROM breves WHERE deleted_ms = 0 GROUP BY collection) n ON n.suya = collections.id ORDER BY position, id".query_as<Collection>()?
 }
 
+/// La hija de `parent` que se llama así, sin que cuenten mayúsculas ni tildes; si no la hay, la crea. Dentro de una que ya no existe no se vería: va fuera.
 pub fn ensure_collection(name: str, parent: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let clean = nombre_limpio(name)
-    let buscado = minusculas(clean)
-    // Se compara aquí porque el lower() de SQLite no conoce las letras con tilde.
-    for c in collections()? { if c.parent == parent && minusculas(c.name) == buscado { return c.id } }
+    let todas = collections()?
+    if parent != 0 && !todas.any({ c => c.id == parent }) { return ensure_collection(name, 0)? }
+    // Se compara aquí porque el lower() de SQLite no conoce las letras con tilde. Primero, la que está escrita igual.
+    let (justo, buscado) = (minusculas(clean), sin_tildes(clean))
+    for c in todas { if c.parent == parent && minusculas(c.name) == justo { return c.id } }
+    for c in todas { if c.parent == parent && sin_tildes(c.name) == buscado { return c.id } }
     let pos = sql"SELECT count(*) FROM collections WHERE parent = $parent".scalar<i64>()?
     sql"INSERT INTO collections(name, parent, position) VALUES($clean, $parent, $pos) RETURNING id".returning_one<IdRow>()?.id
 }
 
 /// Dos hermanas con el mismo nombre no se distinguen: falla con `Constraint`.
 priv fn sin_tocaya(id: i64, nombre: str, madre: i64) needs { sql.Db } fails { sql.Error } {
-    let n = minusculas(nombre)
-    if collections()?.any({ c => c.id != id && c.parent == madre && minusculas(c.name) == n }) { fail sql.Error.Constraint }
+    let n = sin_tildes(nombre)
+    if collections()?.any({ c => c.id != id && c.parent == madre && sin_tildes(c.name) == n }) { fail sql.Error.Constraint }
 }
 
 /// Falla con `Constraint` si una hermana ya se llama así.
@@ -34,32 +38,82 @@ pub fn rename_collection(id: i64, name: str) needs { sql.Db } fails { sql.Error 
 /// Quita solo la colección: sus enlaces siguen en las demás en que estén y, si no hay otra, vuelven a la bandeja. Sus hijas suben un nivel.
 pub fn delete_collection(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection = $id")?
         quitar_en(mut tx, id)?
         ascender(mut tx)?
     })?
 }
 
+/// Sus hijas suben, y los enlaces que le queden, también los de la papelera, vuelven a la bandeja: en una que no existe no los encontraría nadie.
 priv fn quitar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
     let .Some(c) = tx.query_opt<IdRow>(sql"SELECT parent AS id FROM collections WHERE id = $id")? else { return }
     let _ = tx.exec(sql"UPDATE collections SET parent = ${c.id} WHERE parent = $id")?
+    let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE collection = $id AND deleted_ms >= 0")?
     let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?
 }
 
 priv fn es_descendiente(id: i64, de: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let actual = de
-    while actual != 0 {
+    let vistas: Vec<i64> = []
+    while actual != 0 && !vistas.contains(actual) {
         if actual == id { return true }
+        vistas.push(actual)
         let padre = sql"SELECT parent AS id FROM collections WHERE id = $actual".query_opt<IdRow>()?
         if padre is .Some(p) { actual = p.id } else { break }
     }
     false
 }
 
-/// Mover una colección: no hace nada si formaría un ciclo, y falla con `Constraint` si donde va ya hay otra con su nombre.
+@derive(sql.Row, Copy)
+priv struct Dentro { pub id: i64, pub parent: i64 }
+
+/// Ninguna colección está dentro de una que no existe ni, a través de otras, de sí misma: no se vería en ninguna parte. La que lo esté sube al primer nivel.
+/// Puede llegar así de una copia vieja, o al deshacer cuando otro Mac ha movido la de encima.
+priv fn enderezar(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    for id in torcidas(tx.query_as<Dentro>(sql.frag(DENTRO))?) { let _ = tx.exec(sql"UPDATE collections SET parent = 0 WHERE id = $id")? }
+}
+priv const DENTRO: str = "SELECT id, parent FROM collections ORDER BY id"
+/// Las que hay que subir.
+priv fn torcidas(todas: [Dentro]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let madres: Map<i64, i64> = Map.new()
+    for c in todas { madres.insert(c.id, c.parent) }
+    for c in todas {
+        let va = c.parent
+        let n: u64 = 0
+        while va != 0 && va != c.id && madres.contains(va) && n < todas.len() { va = madres.lookup(va) ?? 0; n += 1 }
+        if va == c.id || (c.parent != 0 && !madres.contains(c.parent)) { madres.insert(c.id, 0); out.push(c.id) }
+    }
+    out
+}
+
+/// El número de una colección no se vuelve a usar: el historial puede hablar aún de la que lo tenía, y al deshacer sus enlaces acabarían en otra. En las
+/// bibliotecas de antes se rehace la tabla. Con ella se van sus disparadores: el suyo lo vuelve a poner `varias_colecciones`, y los que cuentan a otros Mac, `sync_refresh`.
+priv fn numeros_sin_repetir() needs { sql.Db } fails { sql.Error } {
+    let como = sql"SELECT sql AS name FROM sqlite_schema WHERE type = 'table' AND name = 'collections'".query_opt<Nombre>()? ?? return
+    if como.name.contains("AUTOINCREMENT") { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for x in tx.query_as<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'collections'")? { let _ = tx.exec(sql.frag("DROP TRIGGER ${x.name}"))? }
+        // Con disparadores en la biblioteca, el motor no deja cambiar de nombre una tabla: las filas van y vuelven.
+        let forma = como.name[como.name.find("(") ?? 0..como.name.len()].clone()
+        let _ = tx.exec(sql.frag("CREATE TABLE collections_paso $forma"))?
+        let _ = tx.exec(sql"INSERT INTO collections_paso SELECT * FROM collections")?
+        let _ = tx.exec(sql"DROP TABLE collections")?
+        let _ = tx.exec(sql.frag("CREATE TABLE collections ${forma.replace("INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")}"))?
+        let _ = tx.exec(sql"INSERT INTO collections SELECT * FROM collections_paso")?
+        let _ = tx.exec(sql"DROP TABLE collections_paso")?
+        let _ = tx.exec(sql"DELETE FROM sqlite_sequence WHERE name = 'collections'")?
+        let _ = tx.exec(sql"INSERT INTO sqlite_sequence(name, seq) SELECT 'collections', max(coalesce((SELECT max(id) FROM collections), 0), coalesce((SELECT max(CAST(substr(json_extract(j.value, '$.c'), 3) AS INTEGER)) FROM history h, json_each(CASE WHEN json_valid(h.changes) THEN h.changes ELSE '[]' END) j WHERE json_extract(j.value, '$.c') LIKE 'c|%'), 0))")?
+    })?
+}
+
+/// Esa colección o, si ya no existe, ninguna. Quien mira puede tener el número de una que otro Mac acaba de quitar.
+priv fn la_que_hay(mut tx: sql.Tx, id: i64) -> i64 needs { sql.Db } fails { sql.Error } { if id == 0 || tx.query_opt<IdRow>(sql"SELECT id FROM collections WHERE id = $id")? is .None { 0 } else { id } }
+
+/// Mover una colección: no hace nada si formaría un ciclo o si donde va ya no existe, y falla con `Constraint` si donde va ya hay otra con su nombre.
 pub fn move_collection(id: i64, parent: i64, before: i64) needs { sql.Db } fails { sql.Error } {
-    if parent == id || es_descendiente(id, parent)? { return }
-    for c in collections()? { if c.id == id && c.parent != parent { sin_tocaya(id, c.name, parent)? } }
+    let todas = collections()?
+    if parent == id || es_descendiente(id, parent)? || (parent != 0 && !todas.any({ c => c.id == parent })) { return }
+    for c in todas { if c.id == id && c.parent != parent { sin_tocaya(id, c.name, parent)? } }
     let hermanos: Vec<IdRow> = sql"SELECT id FROM collections WHERE parent = $parent AND id <> $id ORDER BY position, id".query_as<IdRow>()?
     let orden: Vec<i64> = []
     for r in hermanos { orden.push(r.id) }
@@ -103,7 +157,7 @@ pub fn delete_empty_collections() -> i64 needs { sql.Db } fails { sql.Error } {
         }
     }
     let vacias: Vec<i64> = [c.id for c in todas if !ocupadas.contains(c.id)]
-    sql.tx_write(|mut tx: sql.Tx| -> () { for id in vacias { quitar_en(mut tx, id)? } })?
+    sql.tx_write(|mut tx: sql.Tx| -> () { for id in vacias { quitar_en(mut tx, id)? }; ascender(mut tx)? })?
     vacias.len().to_i64()
 }
 
@@ -136,8 +190,11 @@ pub fn set_all_expanded(on: bool) needs { sql.Db } fails { sql.Error } { let _ =
 pub fn ids_in_collection(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let todas = descendientes(id)?
     todas.push(id)
-    [r.id for r in sql"SELECT id FROM bookmarks WHERE ${en_alguna(todas)}".query_as<Id>()?]
+    [r.id for r in sql"SELECT id FROM bookmarks WHERE deleted_ms >= 0 AND ${en_alguna(todas)}".query_as<Id>()?]
 }
+
+/// Los de la papelera: una colección vacía aún puede tener ahí los suyos, y quitarla los cambia.
+pub fn ids_in_trash() -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM breves WHERE deleted_ms > 0".query_as<Id>()?] }
 
 /// Los que están en alguna de estas colecciones.
 priv fn en_alguna(cs: [i64]) -> sql.Query { sql"(collection IN (${lista_ids(cs)}) OR id IN (SELECT bookmark FROM bookmark_collections WHERE collection IN (${lista_ids(cs)})))" }
@@ -175,6 +232,7 @@ pub fn add_to_collection(ids: [i64], collection: i64, now_ms: i64) needs { sql.D
 }
 
 priv fn anadir_en(mut tx: sql.Tx, ids: [i64], collection: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if la_que_hay(mut tx, collection)? == 0 { return }
     let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_collections(bookmark, collection) SELECT id, $collection FROM bookmarks WHERE id IN (${lista_ids(ids)}) AND collection NOT IN (0, $collection)")?
     let _ = tx.exec(sql"UPDATE bookmarks SET collection = CASE WHEN collection = 0 THEN $collection ELSE collection END, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})")?
 }
@@ -211,10 +269,10 @@ priv fn tirar_de(mut tx: sql.Tx, cuales: sql.Query, todas: [i64], now_ms: i64) n
 }
 
 /// Solo los suyos, sin los de sus hijas.
-pub fn ids_directly_in(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks WHERE ${en_alguna([id])}".query_as<Id>()?] }
+pub fn ids_directly_in(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM bookmarks WHERE deleted_ms >= 0 AND ${en_alguna([id])}".query_as<Id>()?] }
 
 pub fn ids_with_tag(name: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    [r.id for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $name".query_as<Id>()?]
+    [r.id for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.clave = ${sin_tildes(name)}".query_as<Id>()?]
 }
 
 /// Borra la colección y sus hijas; sus enlaces van a la papelera y, si se restauran, vuelven a la bandeja. El que esté además en otra se queda en ella.

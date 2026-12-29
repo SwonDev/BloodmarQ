@@ -9,21 +9,29 @@ priv struct Id { pub id: i64 }
 
 priv const COLUMNAS: str = "id, url, title, description, site, cover, collection, favorite, read, source, note, created_ms, updated_ms, deleted_ms, kind, file, position, reminder_ms, health, archive, published_ms, own_title, own_cover, 0 AS turn"
 
-/// Sin «#» delante, recortadas, en minúsculas y sin repetir.
+/// Sin «#» delante, recortadas, en minúsculas y sin repetir. La de dentro es suya: «c#» no es «c». Dos que solo cambian en las tildes son la misma.
 pub fn normalize_tags(tags: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for t in tags {
-        let n = minusculas(nombre_limpio(t.replace("#", " ")))
-        if !n.is_empty() && !out.contains(n) { out.push(n) }
+        let n = nombre_limpio(compuesta(minusculas(t)))
+        while n.starts_with("#") { n = n[1..n.len()].trim().clone() }
+        if !n.is_empty() && !hay_etiqueta(out, n) { out.push(n) }
     }
     out
 }
 
+/// Quien mira puede tener el número de un enlace que otro programa acaba de borrar: lo que se le ponga sería de nadie, y mañana, del que lleve ese número.
+priv fn hay_enlace(mut tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Id>(sql"SELECT id FROM breves WHERE id = $id")? is .Some(_) }
+
 priv fn poner_etiquetas(mut tx: sql.Tx, id: i64, tags: [str]) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM bookmark_tags WHERE bookmark_id = $id")?
     for name in tags {
-        let _ = tx.exec(sql"INSERT INTO tags(name) VALUES($name) ON CONFLICT(name) DO NOTHING")?
-        let _ = tx.exec(sql"INSERT INTO bookmark_tags(bookmark_id, tag_id) SELECT $id, id FROM tags WHERE name = $name")?
+        let suya: i64 = if etiqueta_en(mut tx, name)? is .Some(t) {
+            // La que ya no lleva ningún enlace a la vista se llama como se acaba de escribir.
+            if t.name != name && tx.query_opt<Id>(sql"SELECT b.id AS id FROM bookmark_tags bt JOIN breves b ON b.id = bt.bookmark_id WHERE bt.tag_id = ${t.id} AND b.deleted_ms = 0 LIMIT 1")? is .None { llamar_etiqueta(mut tx, name)? }
+            t.id
+        } else { tx.returning_one<Id>(sql"INSERT INTO tags(name, clave) VALUES($name, ${sin_tildes(name)}) ON CONFLICT(name) DO UPDATE SET clave = excluded.clave RETURNING id")?.id }
+        let _ = tx.exec(sql"INSERT INTO bookmark_tags(bookmark_id, tag_id) VALUES($id, $suya) ON CONFLICT DO NOTHING")?
     }
 }
 
@@ -37,22 +45,23 @@ pub fn add(b: NewBookmark, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { 
     let tags = normalize_tags(b.tags)
     let clave = duplicate_key(url)
     sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
+        let en = la_que_hay(mut tx, b.collection)?
         // Lo que se quitó al deshacer una importación es como si nunca hubiera entrado: este es nuevo.
         quitar_ocultos(mut tx, [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE clave = $clave AND deleted_ms < 0")?])?
         let previo = tx.query_opt<Id>(dueno(clave, url))?
         let id = match previo {
             .Some(p) => {
-                let _ = tx.exec(sql"UPDATE bookmarks SET own_title = CASE WHEN title = '' AND ${b.title} <> '' THEN ${b.own_title} ELSE own_title END, title = CASE WHEN title = '' THEN ${b.title} ELSE title END, description = CASE WHEN description = '' THEN ${b.description} ELSE description END, cover = CASE WHEN cover = '' THEN ${b.cover} ELSE cover END, body = CASE WHEN body = '' THEN ${b.body} ELSE body END, collection = CASE WHEN collection = 0 THEN ${b.collection} ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
+                let _ = tx.exec(sql"UPDATE bookmarks SET own_title = CASE WHEN title = '' AND ${b.title} <> '' THEN ${b.own_title} ELSE own_title END, title = CASE WHEN title = '' THEN ${b.title} ELSE title END, description = CASE WHEN description = '' THEN ${b.description} ELSE description END, cover = CASE WHEN cover = '' THEN ${b.cover} ELSE cover END, body = CASE WHEN body = '' THEN ${b.body} ELSE body END, collection = CASE WHEN collection = 0 THEN $en ELSE collection END, deleted_ms = 0, updated_ms = $now_ms WHERE id = ${p.id}")?
                 aparte_en(mut tx, p.id, b.source)?
                 p.id
             }
             .None => {
                 let sitio = site_of(url)
-                tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, note, own_title, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, ${b.note}, ${if b.title.is_empty() { 0i64 } else { b.own_title }}, $now_ms, $now_ms) RETURNING id")?.id
+                tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, note, own_title, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, $en, ${b.source}, ${b.note}, ${if b.title.is_empty() { 0i64 } else { b.own_title }}, $now_ms, $now_ms) RETURNING id")?.id
             }
         }
         let todas = etiquetas_en(mut tx, id)?
-        for t in tags { if !todas.contains(t) { todas.push(t.clone()) } }
+        for t in tags { if !hay_etiqueta(todas, t) { todas.push(t.clone()) } }
         poner_etiquetas(mut tx, id, todas)?
         reindexar(mut tx, id)?
         (id, previo is .None)
@@ -69,7 +78,8 @@ pub fn add_copy(b: NewBookmark, now_ms: i64) -> i64 needs { sql.Db } fails { sql
     let tags = normalize_tags(b.tags)
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let sitio = site_of(url)
-        let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, ${b.collection}, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
+        let en = la_que_hay(mut tx, b.collection)?
+        let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, description, site, cover, body, collection, source, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, ${b.title}, ${b.description}, $sitio, ${b.cover}, ${b.body}, $en, ${b.source}, $now_ms, $now_ms) RETURNING id")?.id
         poner_etiquetas(mut tx, id, tags)?
         reindexar(mut tx, id)?
         id
@@ -123,7 +133,11 @@ pub fn set_own_title(id: i64, own: i64) needs { sql.Db } fails { sql.Error } {
 pub fn set_kind(id: i64, kind: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET kind = $kind WHERE id = $id".exec()? }
 /// Lo que tenía en la biblioteca de la que viene y no se le pone al guardarlo.
 pub fn unpack(id: i64, kind: str, own_title: i64, description: str, position: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE bookmarks SET kind = CASE WHEN $kind = '' THEN kind ELSE $kind END, own_title = $own_title, description = CASE WHEN description = '' THEN $description ELSE description END, position = $position WHERE id = $id".exec()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE bookmarks SET kind = CASE WHEN $kind = '' THEN kind ELSE $kind END, own_title = $own_title, position = $position WHERE id = $id")?
+        // La de un archivo no entra al guardarlo: hay que poder encontrarlo también por ella.
+        if tx.exec(sql"UPDATE bookmarks SET description = $description WHERE id = $id AND description = '' AND $description <> ''")? > 0 { reindexar(mut tx, id)? }
+    })?
 }
 
 /// El texto de la página, que no viaja con el enlace porque puede ser largo.
@@ -244,8 +258,8 @@ priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
 /// Borra del todo lo que se quitó sin pasar por la papelera, y lo que el historial decía de ello.
 priv fn quitar_ocultos(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } {
     if ids.is_empty() { return }
-    for id in ids { borrar_en(mut tx, id)? }
     olvidar_en(mut tx, ids)?
+    for id in ids { borrar_en(mut tx, id)? }
 }
 
 /// Lo que se quitó al deshacer una importación hace más de treinta días, los mismos que duran las copias diarias. Lo que aún se puede rehacer se queda.
@@ -261,7 +275,7 @@ pub fn forget_undone(now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Borra para siempre, solo lo que ya está en la papelera.
 pub fn erase(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms > 0")? is .Some(_) { borrar_con_ellas(mut tx, id)?; olvidar_en(mut tx, [id])? }
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms > 0")? is .Some(_) { olvidar_en(mut tx, [id])?; borrar_con_ellas(mut tx, id)? }
     })?
 }
 
@@ -270,8 +284,8 @@ pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
     let habia = en_la_papelera()?
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let ids: Vec<i64> = [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms > 0")?]
-        for id in ids { borrar_con_ellas(mut tx, id)? }
         olvidar_en(mut tx, ids)?
+        for id in ids { borrar_con_ellas(mut tx, id)? }
         // Y las publicaciones sueltas de enlaces que se quedan.
         for r in tx.query_as<Id>(sql"SELECT DISTINCT p.bookmark AS id FROM posts p JOIN tossed t ON t.post = p.post WHERE t.at_ms > 0")? { let _ = vaciar_suyas(mut tx, r.id, .None)? }
         habia
@@ -293,7 +307,7 @@ priv fn donde(scope: Scope) -> sql.Query {
         .Unread => sql"deleted_ms = 0 AND read = 0"
         .Trash => sql"(deleted_ms > 0 OR (deleted_ms = 0 AND id IN (SELECT p.bookmark FROM posts p JOIN tossed t ON t.post = p.post WHERE t.at_ms > 0)))"
         .Collection(c) => sql"deleted_ms = 0 AND ${en_alguna([c])}"
-        .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n)"
+        .Tag(n) => sql"deleted_ms = 0 AND id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.clave = ${sin_tildes(n)})"
         .Untagged => sql"deleted_ms = 0 AND id NOT IN (SELECT bookmark_id FROM bookmark_tags)"
         .Broken => sql"deleted_ms = 0 AND health = 'rota'"
         .Stale => sql"deleted_ms = 0 AND ${sql.frag(OLVIDADO)}"
@@ -393,6 +407,7 @@ pub fn tags_of(id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
 pub fn set_tags(id: i64, tags: [str], now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let limpias = normalize_tags(tags)
     sql.tx_write(|mut tx: sql.Tx| -> () {
+        if !hay_enlace(mut tx, id)? { return }
         poner_etiquetas(mut tx, id, limpias)?
         let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
         reindexar(mut tx, id)?
@@ -435,8 +450,11 @@ priv fn en_orden(ts: Vec<TagCount>) -> Vec<TagCount> {
 pub fn move_many(ids: [i64], collection: i64, now_ms: i64, from: i64 = 0) needs { sql.Db } fails { sql.Error } {
     let de: Vec<i64> = if from == 0 || collection == 0 { [] } else { descendientes(from)? }
     if from != 0 && collection != 0 { de.push(from) }
+    // Al que ya está en ella no se le saca para volver a meterlo: perdería su puesto.
+    de = [c for c in de if c != collection]
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        if de.is_empty() {
+        if collection != la_que_hay(mut tx, collection)? { return }
+        if from == 0 || collection == 0 {
             let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE bookmark IN (${lista_ids(ids)})")?
             let _ = tx.exec(sql"UPDATE bookmarks SET collection = $collection, updated_ms = $now_ms WHERE id IN (${lista_ids(ids)})")?
         } else {
@@ -451,10 +469,13 @@ pub fn tag_many(ids: [i64], add: [str], remove: [str], now_ms: i64) needs { sql.
     let suma = normalize_tags(add)
     let quita = normalize_tags(remove)
     sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Cambiar «musica» por «música» es escribirla de otra manera.
+        for t in suma { if hay_etiqueta(quita, t) { llamar_etiqueta(mut tx, t)? } }
         for id in ids {
+            if !hay_enlace(mut tx, id)? { continue }
             let tenia = etiquetas_en(mut tx, id)?
-            let quedan: Vec<str> = [t.clone() for t in tenia if !quita.contains(t)]
-            for t in suma { if !quedan.contains(t) { quedan.push(t.clone()) } }
+            let quedan: Vec<str> = [t.clone() for t in tenia if !hay_etiqueta(quita, t)]
+            for t in suma { if !hay_etiqueta(quedan, t) { quedan.push(t.clone()) } }
             // Rehacer su índice es lo caro: si no cambia nada, no se toca.
             if quedan == tenia { continue }
             poner_etiquetas(mut tx, id, quedan)?

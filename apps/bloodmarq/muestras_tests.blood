@@ -1,0 +1,142 @@
+/// Actualizar no toca nada de lo guardado. En `muestras` hay una biblioteca hecha con cada versión publicada (`herramientas/muestra.sh`). Aquí se abre cada
+/// una con la app de ahora, se le pasa lo que la app hace sola las primeras veces y se compara, fila a fila y columna a columna, con lo que había: enlaces,
+/// notas, etiquetas, colecciones, papelera, subrayados, ajustes, conversaciones, publicaciones, archivos y lo que se añada mañana.
+namespace bloodmarq
+
+/// Lo único que puede cambiar, y por qué. Tabla y columna; con «+», puede tener filas de más; con «*», se compara aparte. Lo demás que cambie es un fallo.
+priv const PUEDE: [(str, str, str); 14] = [
+    ("tags", "*", "«Música» y «musica» son ahora la misma: se comprueba que ningún enlace pierde la suya")
+    ("bookmark_tags", "*", "va con las etiquetas")
+    ("breves", "*", "es un resumen de los enlaces que se vuelve a calcular; los enlaces se comparan enteros")
+    ("ajustes", "+", "la app apunta por dónde va de sus repasos")
+    ("history", "id", "solo es el orden de los apuntes, que se compara por lo que dicen")
+    ("preferencias", "*", "lo que se le pidió recordar pasa a los recuerdos: se comprueba que está, con su fecha")
+    ("zona", "*", "la hora de este Mac, que la app apunta al abrirse")
+    ("visitas", "*", "lo que la app tiene pendiente de leer: es suyo y cambia solo")
+    ("por_mirar", "*", "lo que la app tiene pendiente de mirar")
+    ("por_copiar", "*", "lo que la app tiene pendiente de copiar")
+    ("retratos", "*", "las portadas que la app tiene pendientes de hacer")
+    ("stored_files", "opened", "un archivo del que no se sacó nada se vuelve a abrir")
+    ("hablas", "*", "lo que la app tiene pendiente de escuchar")
+    ("interior", "*", "lo que la app saca de un vídeo o un audio, que se vuelve a sacar")
+]
+priv fn puede(tabla: str, que: str) -> bool { PUEDE.any({ p => p.0 == tabla && p.1 == que }) }
+
+@derive(sql.Row)
+priv struct Linea_de { pub t: str }
+
+/// Las tablas de una biblioteca con sus columnas, sin las del índice de búsqueda ni las de SQLite.
+priv fn tablas_de() -> Vec<(str, Vec<str>)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(str, Vec<str>)> = []
+    for t in sql"SELECT name AS t FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'sqlite_%' ORDER BY name".query_as<Linea_de>()? {
+        out.push((t.t.clone(), [c.name.clone() for c in sql.frag("PRAGMA table_info(${t.t})").query_as<Columna>()? if !puede(t.t, c.name)]))
+    }
+    out
+}
+priv fn filas_en(tabla: str, columnas: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [x.t.clone() for x in sql.frag("SELECT ${std.text.join(["'$c=' || quote($c)" for c in columnas], " || '  ' || ")} AS t FROM $tabla ORDER BY 1").query_as<Linea_de>()?]
+}
+
+/// Lo que lleva cada enlace, con las que son la misma en una, y cuántos llevan cada una.
+priv fn etiquetado() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new()
+    for x in sql"SELECT bt.bookmark_id || ' ' || t.name AS t FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id".query_as<Linea_de>()? { out.insert(library.sin_tildes(x.t)) }
+    let l: Vec<str> = [x.clone() for x in out.items_view()]
+    l.sort()
+    l
+}
+
+/// Lo que la persona pidió recordar, esté donde esté.
+priv fn recordado() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = [x.t.clone() for x in sql"SELECT texto || ' ' || creada_ms AS t FROM preferencias".query_as<Linea_de>()?]
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'recuerdos'".scalar<i64>()? > 0 { for x in sql"SELECT texto || ' ' || creado_ms AS t FROM recuerdos".query_as<Linea_de>()? { out.push(x.t.clone()) } }
+    out.sort()
+    out
+}
+
+/// Todo lo que hay en la carpeta, con lo que dice cada archivo, menos la propia base de datos y las copias.
+priv fn archivos_en(dir: str, dentro: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if dentro.is_empty() { dir.clone() } else { "$dir/$dentro" })? {
+        let ruta = if dentro.is_empty() { e.name.clone() } else { "$dentro/${e.name}" }
+        if ruta.starts_with("biblioteca") || ruta == "copias" { continue }
+        if std.sys.Fs.stat("$dir/$ruta")?.kind is .Dir { archivos_en(dir, ruta, mut out)? } else { out.push("$ruta ${std.sys.Fs.read_text("$dir/$ruta") ?? "?"}") }
+    }
+    out.sort()
+}
+
+priv fn copiar_carpeta(de: str, a: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(a)?
+    for e in std.sys.Fs.list(de)? {
+        if std.sys.Fs.stat("$de/${e.name}")?.kind is .Dir { copiar_carpeta("$de/${e.name}", "$a/${e.name}")? } else { std.sys.Fs.write("$a/${if e.name == "biblioteca" { "biblioteca.sqlite" } else { e.name }}", std.sys.Fs.read("$de/${e.name}")?)? }
+    }
+}
+
+/// Lo que la app hace sola con una biblioteca que acaba de poner al día, sin red ni modelo.
+priv fn primeros_repasos(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let imagenes = std.path.join(dir, "imagenes")
+    library.set_zone(3600)?
+    repasar_guardado(ahora())?
+    while repasar_indice()? {}
+    repasar_direcciones(imagenes)?
+    repasar_nombres(imagenes)?
+    repasar_resumenes()?
+    repasar_portadas()?
+    repasar_capturas()?
+    limpiar_restos()?
+    limpiar_guardado(dir, ahora())
+}
+
+priv fn se_actualiza(muestra: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, macos.Sys } fails { sql.Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("muestra") catch { _ => return "no se puede crear la carpeta" }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp).clone()
+    copiar_carpeta(muestra, dir)?
+    let base = std.path.join(dir, "biblioteca.sqlite")
+    let eran: Vec<(str, Vec<str>, Vec<str>)> = []
+    let (etiquetas, recuerdos): (Vec<str>, Vec<str>) = ([], [])
+    provide { sql.sqlite.Open(base, .{}) } { for (t, cs) in tablas_de()? { if !puede(t, "*") { eran.push((t.clone(), cs.clone(), filas_en(t, cs)?)) } }; etiquetas = etiquetado()?; recuerdos = recordado()? }
+    let habia: Vec<str> = []
+    archivos_en(dir, "", mut habia)?
+    let copia = ""
+    // Dos veces: la segunda ya está al día, y tampoco puede cambiar nada.
+    for vez in 0..2u64 {
+        provide { sql.sqlite.Open(base, .{}) } {
+            if vez == 0 && library.upgrade_pending()? == .Nada { return "no se sabe que es de otra versión, y no se haría la copia de antes" }
+            if abrir_biblioteca(dir) != .Bien { return "no se abre" }
+            primeros_repasos(dir)?
+            for (t, cs, antes) in eran {
+                let hay = filas_en(t, cs)?
+                for f in antes { if !hay.contains(f) { return "falta en $t: $f\n\nhay:\n${std.text.join(hay, "\n")}" } }
+                if hay.len() != antes.len() && !puede(t, "+") { return "en $t había ${antes.len()} filas y hay ${hay.len()}:\n${std.text.join([f.clone() for f in hay if !antes.contains(f)], "\n")}" }
+            }
+            if etiquetado()? != etiquetas { return "las etiquetas de los enlaces eran\n${std.text.join(etiquetas, "\n")}\ny son\n${std.text.join(etiquetado()?, "\n")}" }
+            if recordado()? != recuerdos { return "lo que recordaba era\n${std.text.join(recuerdos, "\n")}\ny es\n${std.text.join(recordado()?, "\n")}" }
+            for b in library.list(.All, "", 1000, 0)? {
+                if !b.title.is_empty() && !library.list(.All, b.title, 1000, 0)?.any({ x => x.id == b.id }) { return "no se encuentra «${b.title}»" }
+                for e in library.tags_of(b.id)? { if !library.list(.Tag(e.clone()), "", 1000, 0)?.any({ x => x.id == b.id }) { return "«$e» no lleva a «${b.title}»" } }
+            }
+        }
+        let quedan: Vec<str> = []
+        archivos_en(dir, "", mut quedan)?
+        for f in habia { if !quedan.contains(f) { return "falta un archivo: $f" } }
+        // La copia de antes de actualizar tiene lo mismo que la biblioteca de entonces, y solo se hace una.
+        let cs = backup.list_upgrades(dir)
+        if cs.len() != 1 { return "hay ${cs.len()} copias de antes de actualizar" }
+        copia = cs[0].path.clone()
+    }
+    provide { sql.sqlite.Open(copia, .{}) } { for (t, cs, antes) in eran { if filas_en(t, cs)? != antes { return "la copia de antes de actualizar no tiene lo mismo en $t" } } }
+    ""
+}
+
+test "una biblioteca de cada versión publicada se abre con esta sin perder ni cambiar nada" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, macos.Sys } {
+        let raiz = "apps/bloodmarq/muestras"
+        let versiones: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(raiz)?]
+        versiones.sort()
+        for v in ["0.1.0", "0.1.1", "0.2.0"] { assert versiones.contains(v) }
+        for v in versiones {
+            let falla = se_actualiza("$raiz/$v")?
+            assert if falla.is_empty() { "" } else { "$v: $falla" } == ""
+        }
+    }
+}

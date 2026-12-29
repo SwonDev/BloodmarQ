@@ -1,6 +1,44 @@
 /// Etiquetas como conjunto. Cada cambio rehace en la misma transacción el índice de los enlaces que la llevaban.
 namespace library
 
+@derive(sql.Row)
+priv struct Etiqueta { pub id: i64, pub name: str, pub clave: str }
+
+/// La que es la misma que `name`, esté escrita como esté.
+priv fn etiqueta_en(mut tx: sql.Tx, name: str) -> Option<Etiqueta> needs { sql.Db } fails { sql.Error } { tx.query_opt<Etiqueta>(sql"SELECT id, name, clave FROM tags WHERE clave = ${sin_tildes(name)} LIMIT 1")? }
+/// Desde ahora se escribe así, en todos los enlaces que la llevan.
+priv fn llamar_etiqueta(mut tx: sql.Tx, name: str) needs { sql.Db } fails { sql.Error } { let _ = tx.exec(sql"UPDATE tags SET name = $name WHERE clave = ${sin_tildes(name)} AND name <> $name")? }
+/// Si son la misma etiqueta, aunque una lleve tilde y la otra no.
+pub fn same_tag(a: str, b: str) -> bool { a == b || sin_tildes(tag_name(a)) == sin_tildes(tag_name(b)) }
+priv fn hay_etiqueta(tags: [str], name: str) -> bool { let clave = sin_tildes(name); tags.any({ t => t == name || sin_tildes(t) == clave }) }
+/// Las claves de unas etiquetas, para saber si son las mismas aunque alguna se escriba ya de otra manera.
+priv fn claves_de(tags: [str]) -> Vec<str> { let out: Vec<str> = [sin_tildes(t) for t in tags]; out.sort(); out }
+
+/// Cada etiqueta lleva su clave, sin mayúsculas ni tildes, y no hay dos con la misma. En las bibliotecas de antes «música» y «musica» eran dos: se quedan en
+/// la que lleven más enlaces, con los de las dos. Se mira al abrir, por si una versión anterior ha escrito en ella.
+priv fn unir_etiquetas() needs { sql.Db } fails { sql.Error } {
+    if !sql"PRAGMA table_info(tags)".query_as<ColInfo>()?.any({ c => c.name == "clave" }) { sql.exec_script("ALTER TABLE tags ADD COLUMN clave TEXT NOT NULL DEFAULT '';")? }
+    sql.exec_script("CREATE INDEX IF NOT EXISTS por_clave_de_etiqueta ON tags(clave);")?
+    if sync_on() && sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_formas'".scalar<i64>()? == 0 { sql.tx_write(|mut tx: sql.Tx| -> () { preparar_formas(mut tx)? })? }
+    if sql"SELECT id, name, clave FROM tags".query_as<Etiqueta>()?.all({ t => t.clave == sin_tildes(t.name) && t.name == compuesta(t.name) }) { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let sucios: i64 = if hay_sincronia(mut tx)? { tx.scalar<i64>(sql"SELECT coalesce(max(n), 0) FROM sinc_sucios")? } else { -1 }
+        let quedan: Map<str, i64> = Map.new()
+        let llamar: Vec<Etiqueta> = []
+        for t in tx.query_as<Etiqueta>(sql"SELECT t.id AS id, t.name AS name, t.clave AS clave FROM tags t ORDER BY (SELECT count(*) FROM bookmark_tags bt WHERE bt.tag_id = t.id) DESC, t.name DESC")? {
+            let clave = sin_tildes(t.name)
+            if quedan.lookup(clave) is .Some(suya) {
+                let _ = tx.exec(sql"INSERT INTO bookmark_tags(bookmark_id, tag_id) SELECT bookmark_id, $suya FROM bookmark_tags WHERE tag_id = ${t.id} ON CONFLICT DO NOTHING")?
+                let _ = tx.exec(sql"DELETE FROM bookmark_tags WHERE tag_id = ${t.id}")?
+                let _ = tx.exec(sql"DELETE FROM tags WHERE id = ${t.id}")?
+            } else { quedan.insert(clave.clone(), t.id); llamar.push(Etiqueta { id: t.id, name: compuesta(t.name), clave }) }
+        }
+        for t in llamar { let _ = tx.exec(sql"UPDATE tags SET name = ${t.name}, clave = ${t.clave} WHERE id = ${t.id} AND (name <> ${t.name} OR clave <> ${t.clave})")? }
+        // Cada Mac lo hace por su cuenta y nadie ha tocado esos enlaces: no se cuenta como un cambio. Queda por ver cuál lleva más entre todos.
+        if sucios >= 0 { let _ = tx.exec(sql"DELETE FROM sinc_sucios WHERE n > $sucios")?; pedir_nombres(mut tx)? }
+    })?
+}
+
 priv fn primera_tag(name: str) -> Option<str> {
     let v = normalize_tags([name.clone()])
     if v.is_empty() { .None } else { .Some(v[0].clone()) }
@@ -20,6 +58,9 @@ pub fn delete_tag(name: str) needs { sql.Db } fails { sql.Error } { cambiar_tags
 /// Cómo se guardará un nombre de etiqueta; vacío si no queda nada de él.
 pub fn tag_name(name: str) -> str { primera_tag(name) ?? "" }
 
+/// Cómo está escrita la que ya hay; si no hay ninguna, como se guardaría.
+pub fn tag_called(name: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT name FROM tags WHERE clave = ${sin_tildes(tag_name(name))} AND id IN (SELECT tag_id FROM bookmark_tags)".scalar_opt<str>()? ?? tag_name(name) }
+
 /// Las etiquetas de unos enlaces, con cuántos de ellos lleva cada una.
 pub fn tags_in(ids: [i64]) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } {
     en_orden(sql"SELECT t.name AS name, count(*) AS count FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.bookmark_id IN (${lista_ids(ids)}) GROUP BY t.name ORDER BY t.name".query_as<TagCount>()?)
@@ -28,7 +69,7 @@ pub fn tags_in(ids: [i64]) -> Vec<TagCount> needs { sql.Db } fails { sql.Error }
 /// Todos los enlaces que llevan alguna de estas, también los de la papelera.
 pub fn ids_with_tags(names: [str]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Set<i64> = Set.new()
-    for n in normalize_tags(names) { for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $n".query_as<Id>()? { out.insert(r.id) } }
+    for n in normalize_tags(names) { for r in sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.clave = ${sin_tildes(n)}".query_as<Id>()? { out.insert(r.id) } }
     [i for i in out.items_view()]
 }
 
@@ -48,15 +89,17 @@ pub fn tags_reach(names: [str], into: str = "") -> Reach needs { sql.Db } fails 
 priv fn cambiar_tags(names: [str], destino: Option<str>) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for name in normalize_tags(names) {
-            if destino is .Some(d) { if d == name { continue } }
-            let suyos = tx.query_as<Id>(sql"SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $name")?
-            for r in suyos {
-                let quedan: Vec<str> = [e.clone() for e in etiquetas_en(mut tx, r.id)? if e != name]
-                if destino is .Some(d) { if !quedan.contains(d) { quedan.push(d.clone()) } }
+            let clave = sin_tildes(name)
+            let esta = etiqueta_en(mut tx, name)? ?? continue
+            let otra_forma = destino is .Some(d) && sin_tildes(d) == clave
+            if otra_forma { if destino is .Some(d) { if d == esta.name { continue }; llamar_etiqueta(mut tx, d)? } }
+            for r in tx.query_as<Id>(sql"SELECT bookmark_id AS id FROM bookmark_tags WHERE tag_id = ${esta.id}")? {
+                let quedan: Vec<str> = [e.clone() for e in etiquetas_en(mut tx, r.id)? if sin_tildes(e) != clave]
+                if destino is .Some(d) { if !hay_etiqueta(quedan, d) { quedan.push(d.clone()) } }
                 poner_etiquetas(mut tx, r.id, quedan)?
                 reindexar(mut tx, r.id)?
             }
-            let _ = tx.exec(sql"DELETE FROM tags WHERE name = $name")?
+            if !otra_forma { let _ = tx.exec(sql"DELETE FROM tags WHERE id = ${esta.id}")? }
         }
     })?
 }

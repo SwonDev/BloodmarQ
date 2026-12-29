@@ -1,0 +1,363 @@
+/// La biblioteca no se equivoca nunca: cada fallo que se encontró, con la historia que lo sacaba.
+namespace library
+
+test "deshacer una colección tras reutilizar su número no mete enlaces en la nueva" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let vieja = ensure_collection("Vieja", 0)?
+        let (id, _) = add(NewBookmark { url: "https://a.es/1", collection: vieja }, 100)?
+        let antes = photo([id])?
+        trash_collection(vieja, 200)?
+        assert record("Tirar una colección", antes, 0, "", 200)?
+        let _ = ensure_collection("Nueva", 0)?
+        let _ = undo(300)?
+        let suya = (get(id)? ?? fail sql.Error.NotFound).collection
+        assert [c.name.clone() for c in collections()? if c.id == suya] == ["Vieja"]
+    }
+}
+
+test "mover una colección no se cuelga si ya hay un ciclo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = ensure_collection("A", 0)?
+        let b = ensure_collection("B", 0)?
+        let c = ensure_collection("C", 0)?
+        let _ = sql"UPDATE collections SET parent = $c WHERE id = $b".exec()?
+        let _ = sql"UPDATE collections SET parent = $b WHERE id = $c".exec()?
+        move_collection(a, b, 0)?
+        assert collections()?.len() == 3
+    }
+}
+
+test "una dirección de un enlace que se quitó al deshacer no se pierde al ponérsela a otro" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1" }, 100)?
+        add_address(a, "https://repo.es/a", "", 100)?
+        let _ = record_many("Importar", photo([])?, [a], 0, 150, true)?
+        let _ = undo(200)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2" }, 300)?
+        add_address(b, "https://repo.es/a", "", 300)?
+        assert addresses_of(b)?.len() == 1 && id_of("https://repo.es/a")? == .Some(b)
+    }
+}
+
+test "las etiquetas que solo cambian en tildes o en cómo se escriben por dentro son una" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1", tags: ["Música"] }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2", tags: ["musica"] }, 2)?
+        let (c, _) = add(NewBookmark { url: "https://a.es/3", tags: ["mu\u{301}sica"] }, 3)?
+        assert tags_of(a)? == ["música"] && tags_of(b)? == ["música"] && tags_of(c)? == ["música"]
+        assert all_tags()?.len() == 1
+    }
+}
+
+test "dos colecciones que solo cambian en tildes no se duplican" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = ensure_collection("Árbol", 0)?
+        assert ensure_collection("arbol", 0)? == a && collections()?.len() == 1
+        let otra = ensure_collection("Otra", 0)?
+        assert (try rename_collection(otra, "ARBOL")) is .Err(.Constraint)
+    }
+}
+
+test "«C#» no es «c»: solo se quita la almohadilla de delante" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1", tags: ["C#"] }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2", tags: ["#c", "a#b"] }, 1)?
+        assert tags_of(a)? == ["c#"] && tags_of(b)? == ["a#b", "c"]
+    }
+}
+
+test "un control dentro del servidor no es una dirección válida" {
+    for mala in ["https://exa\tmple.com/a", "https://a.es\n/x", "https://a.es\r/x"] { assert (try canonical_url(mala)) is .Err(_) }
+}
+
+test "el puerto se normaliza y no puede pasarse del máximo" {
+    assert canonical_url("http://a.es:080/x")? == "http://a.es/x" && canonical_url("http://a.es:08080/x")? == "http://a.es:8080/x"
+    assert duplicate_key("http://a.es:080/x") == duplicate_key("http://a.es/x")
+    assert (try canonical_url("http://a.es:99999/")) is .Err(_)
+}
+
+test "coser palabras partidas no multiplica el texto" {
+    let partes: Vec<str> = []
+    for _ in 0..1000u64 { partes.push("a-\nb") }
+    let s = std.text.join(partes, "")
+    assert mend_words(s).len() <= s.len() * 2
+}
+
+test "quitar las colecciones vacías no deja en ninguna parte lo que tenían en la papelera, y deshacerlo lo devuelve a ellas" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("Casa", 0)?
+        let (id, _) = add(NewBookmark { url: "https://a.es/1", collection: c }, 1)?
+        trash(id, 2)?
+        let antes = photo(ids_in_trash()?)?
+        assert delete_empty_collections()? == 1 && record("Quitar colecciones vacías", antes, 0, "", 3)?
+        restore(id, 4)?
+        assert count(.Inbox)? == 1 && collections_of(id)?.is_empty()
+        trash(id, 5)?
+        let _ = undo(6)?
+        restore(id, 7)?
+        assert collections_of(id)? == [c] && count(.Collection(c))? == 1
+    }
+}
+
+test "deshacer dos veces y rehacer dos veces deja el enlace en la colección en que se guardó" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let vacia = photo([])?
+        let c = ensure_collection("Casa", 0)?
+        assert record("Crear una colección", vacia, 0, "", 1)?
+        let (id, _) = add(NewBookmark { url: "https://a.es/1", collection: c }, 2)?
+        assert record_added("Guardar", id, 0, 2)?
+        for _ in 0..2u64 { let _ = undo(3)? }
+        assert collections()?.is_empty() && count(.Trash)? == 1
+        for _ in 0..2u64 { let _ = redo(4)? }
+        assert collections_of(id)? == [c] && count(.Collection(c))? == 1
+    }
+}
+
+test "deshacer no mete una colección dentro de otra que ya no está ni en círculo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = ensure_collection("A", 0)?
+        let b = ensure_collection("B", a)?
+        let antes = photo([])?
+        move_collection(b, 0, 0)?
+        assert record("Mover una colección", antes, 0, "", 1)?
+        // Lo que llega de otro Mac no se apunta: allí metieron A en B.
+        move_collection(a, b, 0)?
+        let _ = undo(2)?
+        assert collections()?.all({ c => c.parent == 0 || collections()?.any({ x => x.id == c.parent && x.parent == 0 }) })
+        // Y una copia vieja puede traer el círculo hecho, o una dentro de la nada.
+        let _ = sql"UPDATE collections SET parent = CASE id WHEN $a THEN $b ELSE $a END".exec()?
+        let _ = sql"INSERT INTO collections(name, parent) VALUES('Suelta', 99)".exec()?
+        migrate()?
+        assert [c.name.clone() for c in collections()? if c.parent == 0].contains("Suelta") && descendientes(0)?.len() == 3
+    }
+}
+
+test "un subrayado que vuelve no pisa a otro que lleva ahora su número" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1" }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2" }, 1)?
+        let h = add_highlight(a, "el primero", "", "", 1)?
+        let antes = photo([a])?
+        delete_highlight(h)?
+        assert record("Quitar un subrayado", antes, 0, "", 2)?
+        assert add_highlight(b, "llega de otro Mac", "", "", 3)? == h
+        let _ = undo(4)?
+        assert [x.text.clone() for x in highlights_of(a)?] == ["el primero"] && [x.text.clone() for x in highlights_of(b)?] == ["llega de otro Mac"]
+    }
+}
+
+test "lo que se le pone a un enlace que ya no existe no se queda esperando a quien herede su número" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        tag_many([7], ["de nadie"], [], 1)?
+        set_tags(7, ["de nadie"], 1)?
+        assert add_highlight(7, "de nadie", "", "", 1)? == 0
+        let puesta: Option<()> = try add_address(7, "https://a.es/x", "", 1)
+        assert puesta is .None
+        let (id, _) = add_copy_n(7)?
+        assert id == 7 && tags_of(7)?.is_empty() && highlights_of(7)?.is_empty() && addresses_of(7)?.is_empty()
+        // Ni se guarda dentro de una colección que otro acaba de quitar: no se vería en ninguna parte.
+        let (x, _) = add(NewBookmark { url: "https://a.es/9", collection: 50 }, 1)?
+        move_many([x], 51, 2)?
+        add_to_collection([x], 52, 2)?
+        assert count(.Inbox)? == 8 && ensure_collection("Dentro", 60)? > 0 && collections()?[0].parent == 0
+    }
+}
+priv fn add_copy_n(n: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } { let id: i64 = 0; for i in 0..n { id = add(NewBookmark { url: "https://b.es/$i" }, 1)?.0 }; (id, true) }
+
+test "deshacer lo de antes de colocar a mano deja cada enlace en su puesto" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("C", 0)?
+        let ids: Vec<i64> = []
+        for i in 0..5i64 { let (id, _) = add(NewBookmark { url: "https://a.es/$i", collection: if i == 2 { c } else { 0 } }, i + 1)?; ids.push(id) }
+        let orden = [b.id for b in list_sorted(.All, "", .Manual, false, 9, 0)?]
+        let f = photo([ids[2]])?
+        move_many([ids[2]], 0, 10)?
+        assert record("Mover", f, 0, "", 10)?
+        let g = photo_order([ids[0]])?
+        reorder_many([ids[0]], ids[4])?
+        assert record("Colocar", g, 0, "", 11)?
+        for _ in 0..2u64 { let _ = undo(12)? }
+        assert [b.id for b in list_sorted(.All, "", .Manual, false, 9, 0)?] == orden && sql"SELECT max(position) FROM bookmarks".scalar<i64>()? == 0
+    }
+}
+
+test "poner la tilde que falta cambia el nombre de la etiqueta en todas partes, y se deshace" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1", tags: ["musica", "pan"] }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2", tags: ["Música"] }, 2)?
+        let antes = photo([a, b])?
+        rename_tag("musica", "música")?
+        assert record("Cambiar el nombre", antes, 0, "", 3)?
+        assert tags_of(a)? == ["música", "pan"] && tags_of(b)? == ["música"] && all_tags()?.len() == 2 && ids_with_tag("musica")?.len() == 2
+        let _ = undo(4)?
+        assert tags_of(a)? == ["musica", "pan"] && tags_of(b)? == ["musica"]
+        let _ = redo(5)?
+        assert tags_of(b)? == ["música"] && list(.Tag("MUSICA"), "", 9, 0)?.len() == 2
+        // Lo mismo desde la lista: quitar una y poner la otra.
+        tag_many([a, b], ["musica"], ["música"], 6)?
+        assert tags_of(a)? == ["musica", "pan"] && tag_called("MÚSICA")? == "musica" && same_tag("#Música", "musica") && !same_tag("año", "ano")
+    }
+}
+
+test "«#c#» encuentra esa etiqueta y no todas las que empiezan por ce" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ids: Vec<i64> = []
+        for t in ["C#", "c", "C++", "cocina"] { let (id, _) = add(NewBookmark { url: "https://a.es/${ids.len()}", tags: [t.clone()] }, 1)?; ids.push(id) }
+        for (q, cual) in [("#c#", 0u64), ("c#", 0), ("tag:c++", 2), ("c++", 2), ("#\"C#\"", 0)] { assert [b.id for b in list(.All, q, 9, 0)?] == [ids[cual]] }
+        assert list(.All, "-#c#", 9, 0)?.len() == 3 && list(.All, "#coc", 9, 0)?.len() == 1
+    }
+}
+
+test "las etiquetas que una biblioteca de antes tenía dos veces se quedan en la que llevan más enlaces, con todos" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for i in 0..6i64 { let _ = add(NewBookmark { url: "https://a.es/$i" }, i + 1)? }
+        // Como las dejaba la versión anterior: sin clave.
+        sql.exec_script("DELETE FROM tags; INSERT INTO tags(id, name) VALUES(1, 'musica'), (2, 'música'), (3, 'mu\u{301}sica'), (4, 'c'), (5, 'ano'), (6, 'año'); INSERT INTO bookmark_tags(bookmark_id, tag_id) VALUES(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (5, 3), (6, 4), (6, 5), (6, 6);")?
+        sql.exec_script("PRAGMA user_version = 2;")?
+        for _ in 0..2u64 { migrate()? }
+        assert [(t.name.clone(), t.count) for t in all_tags()?] == [("ano", 1), ("año", 1), ("c", 1), ("música", 5)]
+        assert tags_of(1)? == ["música"] && tags_of(2)? == ["música"] && tags_of(6)?.len() == 3 && list(.All, "#musica", 9, 0)?.len() == 5
+    }
+}
+
+test "quitar el resumen de una ficha lo quita también de la búsqueda" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (id, _) = add(NewBookmark { url: "https://a.es/1", title: "Pan" }, 1)?
+        set_enrichment(id, "es", Enrichment { title: "Pan", summary: "inventado", uses: "" }, 2)?
+        assert list(.All, "inventado", 9, 0)?.len() == 1
+        drop_enriched_summary(id)?
+        assert list(.All, "inventado", 9, 0)?.is_empty() && list(.All, "pan", 9, 0)?.len() == 1
+    }
+}
+
+// Lo que nadie probaba
+
+test "marcar varios como leídos y corregir cuándo se guardó uno no toca los demás" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ids: Vec<i64> = []
+        for i in 0..4i64 { let (id, _) = add(NewBookmark { url: "https://a.es/$i", title: "Número $i" }, 100 + i)?; ids.push(id) }
+        read_many([ids[1], ids[3]], true, 900)?
+        assert [(get(i)? ?? fail sql.Error.NotFound).read for i in ids] == [false, true, false, true] && count(.Unread)? == 2
+        assert [(get(i)? ?? fail sql.Error.NotFound).updated_ms for i in ids] == [100, 900, 102, 900]
+        read_many([ids[1]], false, 901)?
+        set_saved(ids[0], 999)?
+        assert count(.Unread)? == 3 && [b.id for b in list(.All, "", 9, 0)?] == [ids[0], ids[3], ids[2], ids[1]] && list(.All, "número", 9, 0)?.len() == 4
+    }
+}
+
+test "un resumen que no salió de ningún sitio se quita; el que salió de algo, no" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1", title: "Nada" }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.es/2", title: "Algo", description: "Dice algo" }, 1)?
+        for id in [a, b] { set_enrichment(id, "es", Enrichment { title: "Ficha", summary: "resumido", uses: "usos" }, 2)? }
+        assert drop_empty_summaries()? == [a] && drop_empty_summaries()?.is_empty()
+        assert (enrichment_of(a, "es")? ?? fail sql.Error.NotFound).title == "Ficha" && [x.id for x in list(.All, "resumido", 9, 0)?] == [b]
+    }
+}
+
+test "cerrar la puerta de una versión vieja deja abiertas las demás" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for (n, letra) in [(1i64, "a"), (2, "b")] {
+            let sha = letra.repeat(64)
+            let _ = add_file(NewFile { sha: sha.clone(), name: "n$n.txt", title: "n$n", kind: "document", bytes: 5 }, n)?
+            for w in watched_files()? { if w.sha == sha { let _ = new_version(w, "${"${n + 2}".repeat(64)}/n$n.txt", 6, 1, n + 10)? } }
+        }
+        let puertas = file_doors()?
+        assert puertas.len() == 2
+        close_door(puertas[0].file)?
+        close_door("no es de nadie")?
+        assert [p.file.clone() for p in file_doors()?] == [puertas[1].file.clone()] && count(.Files)? == 2
+    }
+}
+
+test "olvidar un Mac no olvida a los demás ni deja de apuntar" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        sync_start("aaaaaaaaaaaaaaaa")?
+        for m in ["b", "c"] { sync_add_mac(m, "Mac $m", "huella")? }
+        sync_seen("c", 7, 500)?
+        assert [(m.sabe, m.visto_ms) for m in sync_macs()?] == [(0, 0), (7, 500)]
+        sync_drop_mac("b")?
+        assert [m.mac.clone() for m in sync_macs()?] == ["c"]
+        // Al cambiar la biblioteca por la de otro día se llama de otra manera y sigue contando desde donde iba.
+        let _ = add(NewBookmark { url: "https://a.es/1" }, 1)?
+        while sync_seal(9)? {}
+        let sec = sync_me()?.sec
+        sync_rename("dddddddddddddddd")?
+        assert sync_me()?.autor == "dddddddddddddddd" && sync_me()?.sec == sec && sec > 0
+        sync_forget_macs()?
+        assert sync_macs()?.is_empty() && sync_on() && !sync_pending(sec)?
+    }
+}
+
+test "borrar para siempre al vecino no impide deshacer lo colocado a mano" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ids: Vec<i64> = []
+        for i in 0..5i64 { let (id, _) = add(NewBookmark { url: "https://a.es/$i" }, i + 1)?; ids.push(id) }
+        // De arriba abajo: 5, 4, 3, 2, 1. El 5 baja al final, y el 4, que iba detrás de él, se borra.
+        let f = photo_order([ids[4]])?
+        reorder_many([ids[4]], 0)?
+        assert record("Colocar", f, 0, "", 10)?
+        trash(ids[3], 11)?
+        erase(ids[3])?
+        let r = undo(12)? ?? fail sql.Error.NotFound
+        assert r.done > 0 && [b.id for b in list_sorted(.All, "", .Manual, false, 9, 0)?] == [ids[4], ids[2], ids[1], ids[0]]
+    }
+}
+
+test "una colección plegada que se borra vuelve plegada, y plegarla no es algo que deshacer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("Casa", 0)?
+        let antes = photo([])?
+        set_expanded(c, false)?
+        assert !record("Nada", antes, 0, "", 1)?
+        let f = photo([])?
+        trash_collection(c, 2)?
+        assert record("Tirar una colección", f, 0, "", 2)?
+        let _ = undo(3)?
+        assert [x.expanded for x in collections()?] == [false]
+    }
+}
+
+test "a una biblioteca de antes, también emparejada, se le rehace la tabla de colecciones sin perder nada de lo que colgaba de ella" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("Casa", 0)?
+        let (id, _) = add(NewBookmark { url: "https://a.es/1", collection: c }, 1)?
+        sync_start("aaaaaaaaaaaaaaaa")?
+        while sync_seal(99)? {}
+        let habia = disparadores_de_colecciones()?
+        // Como la dejaba la versión anterior.
+        let forma = "(id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT '', view TEXT NOT NULL DEFAULT '', sort TEXT NOT NULL DEFAULT '', hide TEXT NOT NULL DEFAULT '', expanded INTEGER NOT NULL DEFAULT 1)"
+        for orden in ["CREATE TABLE paso $forma", "INSERT INTO paso SELECT * FROM collections", "DROP TABLE collections", "CREATE TABLE collections $forma", "INSERT INTO collections SELECT * FROM paso", "DROP TABLE paso"] { let _ = sql.frag(orden).exec()? }
+        migrate()?
+        assert disparadores_de_colecciones()? == habia && habia.len() > 5
+        assert collections()?.len() == 1 && collections_of(id)? == [c]
+        let sec = sync_me()?.sec
+        assert !sync_pending(sec)?
+        delete_collection(c)?
+        assert ensure_collection("Otra", 0)? > c && sync_pending(sec)?
+    }
+}
+priv fn disparadores_de_colecciones() -> Vec<str> needs { sql.Db } fails { sql.Error } { [x.name.clone() for x in sql"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'collections' ORDER BY name".query_as<Nombre>()?] }

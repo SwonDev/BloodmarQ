@@ -26,7 +26,7 @@
 
 <p align="center">Reúne lo que ya tienes, busca fuera lo que te falta y te deja el prompt escrito.<br><sub>Respuesta real de Qwen4, sin las esperas.</sub></p>
 
-<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video-es.webp" width="560" alt="Ver la película"></a><br><a href="arte/bloodmarq.mp4">Ver la película</a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es"><img src="arte/video-es.webp" width="560" alt="Ver la película"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=es">Ver la película</a></p>
 
 <h2 align="center">Todo lo que subrayas, junto</h2>
 

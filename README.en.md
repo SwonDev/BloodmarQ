@@ -26,7 +26,7 @@
 
 <p align="center">It gathers what you already have, looks outside for what’s missing and writes the prompt.<br><sub>A real answer from Qwen4, with the waiting cut out.</sub></p>
 
-<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video-en.webp" width="560" alt="Watch the film (in Spanish)"></a><br><a href="arte/bloodmarq.mp4">Watch the film (in Spanish)</a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><img src="arte/video-en.webp" width="560" alt="Watch the film (in Spanish)"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=en">Watch the film (in Spanish)</a></p>
 
 <h2 align="center">All your highlights in one place</h2>
 

@@ -26,7 +26,7 @@
 
 <p align="center">它先整理你已有的，再到外面找缺的，最后写好提示词。<br><sub>Qwen4 的真实回答，剪去了等待时间。</sub></p>
 
-<p align="center"><a href="arte/bloodmarq.mp4"><img src="arte/video-zh.webp" width="560" alt="观看影片（西班牙语）"></a><br><a href="arte/bloodmarq.mp4">观看影片（西班牙语）</a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><img src="arte/video-zh.webp" width="560" alt="观看影片（西班牙语）"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=zh">观看影片（西班牙语）</a></p>
 
 <h2 align="center">你划过的句子，都在一处</h2>
 

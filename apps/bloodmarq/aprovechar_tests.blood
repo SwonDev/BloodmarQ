@@ -1,0 +1,115 @@
+namespace bloodmarq
+
+priv const PESOS: str = "GGUF los pesos de verdad"
+priv const DE_PESOS: str = "1d6e543247d2a593c6ba950db6eaef203e2ff5f102769bddf3097e8e07b1aa6a"
+priv const BORRADOR: str = "\u{10}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}{\"__metadata__\":1}"
+priv const DE_BORRADOR: str = "3e06ce75e224a2ccafcfc1d9986e47628fb7f472ec669c995e293925d4807ab9"
+
+priv fn pieza_de(nombre: str, suma: str) -> Parte { Parte { url: "https://huggingface.co/x", nombre: nombre.clone(), suma: suma.clone() } }
+
+priv fn escribe(ruta: str, que: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } { std.sys.Fs.make_dir_all(std.path.parent(ruta)?)?; std.sys.Fs.write_atomic(ruta, std.bytes.of_str(que))? }
+
+test "una pieza que ya está en el Mac se usa donde está, y se conoce por lo que es y no por su nombre" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("aprovechar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        // Con otro nombre, dentro de la caché de Hugging Face; y, con el nombre bueno, otra cosa que mide lo mismo.
+        escribe("$d/hub/models--x/blobs/abc", PESOS)?
+        std.sys.Fs.make_dir_all("$d/hub/models--x/snapshots/1")?
+        std.sys.Fs.symlink("../../blobs/abc", "$d/hub/models--x/snapshots/1/otro.gguf")?
+        escribe("$d/lm/pesos.gguf", "GGUF los pesos de menti.")?
+        escribe("$d/lm/pesos.gguf.parte", PESOS)?
+        escribe("$d/lm/draft/model.safetensors", BORRADOR)?
+        let hay = parecidas(["$d/hub", "$d/lm", "$d/no-existe"], [PESOS.len(), BORRADOR.len()])
+        assert hay.len() == 3
+        let malas: Vec<str> = []
+        for (p, de) in [(pieza_de("pesos.gguf", DE_PESOS), "$d/hub/models--x/blobs/abc"), (pieza_de("dflash2/model.safetensors", DE_BORRADOR), "$d/lm/draft/model.safetensors")] {
+            assert la_que_vale([(p.suma.clone(), if p.suma == DE_PESOS { PESOS.len() } else { BORRADOR.len() })], hay, mut malas) is .Some((h, s)) && h.ruta == de && s == p.suma
+            let ruta = "$d/mia/${p.nombre}"
+            unir(ruta, hay.find({ h => h.ruta == de }) ?? Hallada { ruta: "", bytes: 0 }, p.suma)
+            assert entero(ruta, p.suma) && prestada(ruta) && std.sys.Fs.read_link(ruta)? == de
+        }
+        // La que no era no se vuelve a sumar.
+        assert malas.len() == 1 && malas[0].contains("/lm/pesos.gguf")
+        // El dueño la borra, o pone otra cosa en su sitio: ya no vale.
+        std.sys.Fs.remove("$d/hub/models--x/blobs/abc")?
+        assert !entero("$d/mia/pesos.gguf", DE_PESOS)
+        escribe("$d/hub/models--x/blobs/abc", "GGUF otra cosa diferente")?
+        assert !entero("$d/mia/pesos.gguf", DE_PESOS)
+        // Y al quitar la unión, lo suyo sigue donde estaba.
+        desunir("$d/mia/pesos.gguf")
+        assert !(std.sys.Fs.exists("$d/mia/pesos.gguf")?) && std.sys.Fs.exists("$d/hub/models--x/blobs/abc")?
+        // Un archivo propio no se quita.
+        escribe("$d/mia/propio", "x")?
+        desunir("$d/mia/propio")
+        assert std.sys.Fs.exists("$d/mia/propio")?
+    }
+}
+
+test "la tabla n-gram en BF16 sirve en lugar de las otras, y nada más sirve en lugar de nada" {
+    for r in RECETAS { for p in r.partes() {
+        let v = valen(p.suma)
+        assert v[0] == p.suma && (v.len() == 2) == (p.nombre.contains("-00002-of-00002"))
+        if v.len() == 2 { assert medida(v[1]) == 40_960_917_696 }
+    } }
+}
+
+test "lo que falta por bajar no cuenta lo que ya hay en el Mac, y lo que está a medias cuenta por lo que lleva" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("falta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let r = RECETAS[0].clone()
+        assert le_falta(d, r, [], []) == r.bytes()
+        // En otra carpeta hay una que mide lo que la tabla en BF16.
+        let hay = [Hallada { ruta: "/otra/tabla.gguf", bytes: 40_960_917_696 }]
+        assert le_falta(d, r, hay, []) == r.bytes() - 21_760_487_616
+        // Se miró y no era.
+        assert le_falta(d, r, hay, ["${valen(r.partes()[1].suma)[1]} /otra/tabla.gguf"]) == r.bytes()
+        escribe("$d/${r.id}/${r.partes()[0].nombre}.parte", "0123456789")?
+        assert le_falta(d, r, hay, []) == r.bytes() - 21_760_487_616 - 10 && a_medio_bajar(d, r) && !a_medio_bajar(d, RECETAS[1])
+    }
+}
+
+/// Un archivo que mide `bytes` y empieza como un GGUF de esa familia; el resto es hueco y no ocupa.
+priv fn finge_gguf(ruta: str, familia: str, tensores: u64, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let b: Vec<u8> = [x for x in std.bytes.of_str("GGUF")]
+    let clave = if familia.is_empty() { "split.no" } else { "general.architecture" }
+    for (n, de) in [(3u64, 4u64), (tensores, 8), (3, 8), (clave.len(), 8)] { for i in 0..de { b.push(((n >> (i * 8)) & 0xff).to_u8()) } }
+    for x in std.bytes.of_str(clave) { b.push(x) }
+    for (n, de) in [(8u64, 4u64), (familia.len(), 8)] { for i in 0..de { b.push(((n >> (i * 8)) & 0xff).to_u8()) } }
+    for x in std.bytes.of_str(familia) { b.push(x) }
+    while b.len() < 128 { b.push(0u8) }
+    std.sys.Fs.make_dir_all(std.path.parent(ruta)?)?
+    std.sys.Fs.write_atomic(ruta, b)?
+    let f = std.sys.Fs.open(ruta, .Append)?
+    defer std.sys.Fs.close(move f) ?? ()
+    std.sys.Fs.truncate(f, bytes)?
+}
+
+test "un Qwen4 entero que ya tiene el Mac se usa tal cual, con la compresión que sea, y se deja si su dueño lo borra" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("entero")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let m = "$d/modelos"
+        finge_gguf("$m/a/Qwen4-Q3_K-00001-of-00002.gguf", "qwen4exp", 911, 16_614_736_160)?
+        finge_gguf("$m/a/tabla.gguf", "", 1, 40_960_917_696)?
+        finge_gguf("$m/a/otro-modelo.gguf", "qwen35moe", 912, 20_000_000_000)?
+        // Sin ojos no sirve.
+        assert unir_el_del_mac("$d/mia", [m.clone()], 18_800_000_000, "") is .None
+        finge_gguf("$m/a/ojos.gguf", "clip", 334, 902_822_048)?
+        assert unir_el_del_mac("$d/mia", [m.clone()], 18_800_000_000, "") is .Some(r) && r.id == EN_DOS && std.sys.Fs.read_link("$d/mia/${r.id}/pesos-00002-of-00002.gguf")? == "$m/a/tabla.gguf"
+        // Todo está ya: lo único que podría faltar es el borrador.
+        assert unir_el_del_mac("$d/mia", [m.clone()], 18_800_000_000, "") is .Some(q) && le_falta("$d/mia", q, [], []) == medida(RECETAS[0].partes()[2].suma) + 2_072
+        // Con uno sin censura en un solo archivo, ese.
+        finge_gguf("$m/b/Qwen4-Uncensored-AD-IQ2_XS.gguf", "qwen4exp", 912, 24_229_947_680)?
+        assert unir_el_del_mac("$d/mia", [m.clone()], 18_800_000_000, "") is .Some(s) && s.id == EN_UNO && sigue_lo_del_mac("$d/mia", s)
+        // Si no arrancó, se vuelve al otro; y los que no caben, ni se miran.
+        assert unir_el_del_mac("$d/mia", [m.clone()], 18_800_000_000, "$m/b/Qwen4-Uncensored-AD-IQ2_XS.gguf") is .Some(t) && t.id == EN_DOS
+        assert unir_el_del_mac("$d/mia", [m.clone()], 9_000_000_000, "") is .None
+        std.sys.Fs.remove("$m/b/Qwen4-Uncensored-AD-IQ2_XS.gguf")?
+        assert !sigue_lo_del_mac("$d/mia", recetas_del_mac()[0])
+    }
+}

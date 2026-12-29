@@ -1,5 +1,6 @@
-/// El motor propio: para quien no tiene ninguno. Dentro de la app vienen omp y llama.cpp; aquí se elige el modelo que va mejor en este Mac, se
-/// descarga, se pone en marcha, se vigila, se repara y se mantiene al día. Si ya hay otro motor configurado, no hace nada: manda el de la persona.
+/// El motor propio: para quien no tiene ninguno. Dentro de la app vienen Splash y llama.cpp; aquí se toma lo que ya haya en el Mac (`aprovechar.blood`) del
+/// modelo que le toca (`equipo.blood`), se descarga lo que falte, se pone en marcha, se vigila, se repara y se mantiene al día. Si ya hay un
+/// Splash con Qwen4 en marcha, no hace nada: se usa ese.
 namespace bloodmarq
 
 /// Un modelo que se puede descargar. Todos ven imágenes y ninguno tiene censura.
@@ -50,15 +51,12 @@ pub fn Receta.partes(r: Receta) -> Vec<Parte> {
 pub const PUERTO_PROPIO: u64 = 18797
 priv const HORA_MS: i64 = 3_600_000
 
-pub fn receta(id: str) -> Option<Receta> { for r in RECETAS { if r.id == id { return .Some(r.clone()) } }; .None }
+/// Todas con las que se puede arrancar: la del Qwen4 que ya tuviera el Mac y las nuestras.
+pub fn todas() -> Vec<Receta> { let out = recetas_del_mac(); for r in RECETAS { out.push(r.clone()) }; out }
 
-/// La mejor para una memoria dada.
-pub fn receta_ideal(ram_gb: u64) -> Receta {
-    for r in RECETAS { if ram_gb >= r.desde { return r.clone() } }
-    RECETAS[RECETAS.len() - 1].clone()
-}
+pub fn receta(id: str) -> Option<Receta> { for r in todas() { if r.id == id { return .Some(r.clone()) } }; .None }
 
-/// Con cuánto contexto se arranca: más memoria, conversaciones más largas.
+/// Con cuánto contexto se cuenta si el Splash que ya estaba en marcha no lo dice.
 pub fn contexto_para(ram_gb: u64) -> u64 { if ram_gb >= 32 { 65_536 } else if ram_gb >= 16 { 32_768 } else { 16_384 } }
 
 /// El valor de una cabecera en lo que escribe `curl -I`; el primero que haya, porque las redirecciones repiten nombres.
@@ -119,14 +117,14 @@ fn correr(programa: str, args: [str], plazo_s: u64) -> Option<str> needs { std.s
 
 /// La carpeta de los modelos: la que la persona tenga dispuesta para ellos o, si no ha dicho nada, la de la app.
 pub fn carpeta_modelos(datos: str) -> str needs { std.sys.Env } {
+    // Un ensayo no escribe fuera de lo suyo: lo que haya en la de la persona lo toma con enlaces (`sitios_de_modelos`).
+    if en_ensayo() { return std.path.join(datos, "modelos") }
     let suya = std.sys.Env.var("MODELOS_LOCALES") ?? ""
     if suya.is_empty() { std.path.join(datos, "modelos") } else { std.path.join(suya, "bloodmarq") }
 }
 
 /// Si están todos sus archivos, enteros y comprobados.
 pub fn receta_lista(dir: str, r: Receta) -> bool needs { std.sys.Fs } { r.partes().all({ a => entero("$dir/${r.id}/${a.nombre}", a.suma) }) }
-
-priv fn entero(ruta: str, suma: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$ruta.sha256") ?? "").trim() == suma && (std.sys.Fs.exists(ruta) ?? false) }
 
 /// Descarga un archivo de Hugging Face. Sigue donde se quedó, y solo vale si su suma es la que se espera. Se corta si la persona la para o si, siendo
 /// mucho, la red pasa a ser de las que se pagan.
@@ -164,25 +162,28 @@ priv fn bajar(url: str, suma: str, ruta: str, canal: std.sync.Channel<Resultado>
     false
 }
 
-/// Trae una receta entera. Falso si no ha podido: se volverá a intentar y seguirá por donde iba.
-priv fn traer_receta(dir: str, r: Receta, b: Bajada, canal: std.sync.Channel<Resultado>) -> bool needs { std.sys.Env, sql.Db, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    if sin_bajar() { return false }
-    std.sys.Fs.make_dir_all("$dir/${r.id}") catch { _ => return false }
-    let total = (r.gb * 1.0e9).to_u64()
+@derive(Copy, Eq)
+priv enum Traida { Entera, SinSitio, Cortada }
+
+/// Trae lo que falte de una receta. Si no ha podido, se volverá a intentar y seguirá por donde iba.
+priv fn traer_receta(dir: str, r: Receta, b: Bajada, canal: std.sync.Channel<Resultado>) -> Traida needs { std.sys.Env, sql.Db, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if sin_bajar() { return .Cortada }
+    std.sys.Fs.make_dir_all("$dir/${r.id}") catch { _ => return .Cortada }
+    let total = a_traer(dir, r)
     // Tiene que quedar sitio de sobra para que el Mac no se resienta.
-    let libre = (macos.libre(dir) ?? 0).to_u64()
-    let falta = le_falta(dir, r) + 15_000_000_000
-    if libre < falta { let _ = canal.try_send(.Bajada(Bajada { como: .SinSitio((falta - libre) / 1_000_000_000 + 1), ..b.clone() })); return false }
+    let libre = sitio_libre(dir)
+    let falta = le_falta(dir, r, [], [])
+    if falta > 0 && libre < falta + margen(r) { let _ = canal.try_send(.Bajada(Bajada { como: .SinSitio((falta + margen(r) - libre) / 1_000_000_000 + 1), ..b.clone() })); return .SinSitio }
     let antes: u64 = 0
     for a in r.partes() {
         let ruta = "$dir/${r.id}/${a.nombre}"
         std.sys.Fs.make_dir_all(std.path.parent(ruta) ?? dir) ?? ()
         // Lo que bajó otra versión de la app sin apuntar esta suma se comprueba en vez de volver a traerlo.
         if !entero(ruta, a.suma) && (std.sys.Fs.exists(ruta) ?? false) && macos.suma(ruta) == a.suma { std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str(a.suma)) ?? () }
-        if !entero(ruta, a.suma) { if !bajar(a.url, a.suma, ruta, canal, b, antes, total) { return false } }
-        if (try std.sys.Fs.stat(ruta)) is .Ok(x) { antes += x.len }
+        if !entero(ruta, a.suma) { if !bajar(a.url, a.suma, ruta, canal, b, antes, total) { return .Cortada } }
+        if !prestada(ruta) { antes += medida(a.suma) }
     }
-    true
+    .Entera
 }
 
 /// Un programa que vive mientras viva la app: al cerrarse la tubería, por lo que sea, se apaga y suelta la memoria; si acaba él, se sabe con qué
@@ -194,31 +195,39 @@ priv const VIDA_ATADA: str = r#""$@" >/dev/null 2>&1 & p=$!; exec 3<&0; (cat <&3
 /// Si hay que poner motor propio. Lo decide quien mira los modelos, y lo deja apuntado.
 pub fn hace_falta() -> bool needs { sql.Db } { (ajuste("motor_propio") ?? "") == "si" }
 
-/// La que se quiere usar: la que haya elegido la persona o la ideal para este Mac.
-priv fn receta_buscada(ram: u64) -> Receta needs { sql.Db } { receta(ajuste("modelo") ?? "") ?? receta_ideal(ram) }
-
-/// Los bytes que quedan por bajar de una receta, contando lo que ya está a medias.
-priv fn le_falta(dir: str, r: Receta) -> u64 needs { std.sys.Fs } {
-    let hay: u64 = 0
-    for a in r.partes() { for f in ["$dir/${r.id}/${a.nombre}", "$dir/${r.id}/${a.nombre}.parte"] { if (try std.sys.Fs.stat(f)) is .Ok(x) { hay += x.len; break } } }
-    let total = (r.gb * 1.0e9).to_u64()
-    if hay >= total { 0 } else { total - hay }
+/// El plan para este Mac, con lo que ya hay en él. Lo que se empezó a bajar se acaba, aunque ande justo de sitio: se dice cuánto falta.
+priv fn plan_actual(dir: str, e: Equipo, hay: [Hallada], malas: [str]) -> Plan needs { sql.Db, std.sys.Fs } {
+    let meta = ajuste("motor_meta") ?? ""
+    plan(e, [if r.id == meta && a_medio_bajar(dir, r) { 0 } else { le_falta(dir, r, hay, malas) } for r in RECETAS], ajuste("modelo") ?? "")
 }
+
+/// La que se quiere usar: la que dijo quien prepara, que es quien mira lo que hay en el Mac.
+priv fn receta_buscada(dir: str, e: Equipo) -> Receta needs { sql.Db, std.sys.Fs } { receta(ajuste("modelo") ?? "") ?? receta(ajuste("motor_meta") ?? "") ?? plan_actual(dir, e, [], []).receta }
 
 /// Un ensayo usa los modelos que ya haya, pero no trae ninguno: son decenas de GB por cada app de prueba. Para probar la descarga hay que pedirlo.
 priv fn sin_bajar() -> bool needs { std.sys.Env } { en_ensayo() && (std.sys.Env.var("BLOODMARQ_BAJAR") ?? "") != "si" }
 
+/// Cada cuánto se vuelve a mirar qué hay en las carpetas de modelos mientras falte algo.
+priv const REBUSCA_MS: i64 = 600_000
+
 /// Trae lo que falte: primero una pequeña, para poder conversar en minutos, y después la buena. Además pone las piezas que tocan a esta versión de la app.
-pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { http.Client, sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let dir = carpeta_modelos(datos)
-    let prestada = sin_bajar()
-    let ram = macos.memoria_gb()
     let espera: u64 = 20
     let avisado = false
     let al_dia = false
     let mirado: i64 = 0
     let dicho = ""
     let ensena = false
+    let hay: Vec<Hallada> = []
+    let malas: Vec<str> = []
+    let buscado: i64 = 0
+    let toca = ""
+    // Lo que ya está completo, y lo que había elegido la persona.
+    let puesta: Option<Receta> = .None
+    let elegida = ""
+    let buscado_entero: i64 = 0
+    let este: Option<Equipo> = .None
     std.sys.Clock.sleep(std.time.seconds(6))
     while true {
         // omp ya no viene con la app: se trae si la persona lo elige y no lo tiene.
@@ -226,51 +235,111 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
             if !avisado { avisado = true; let _ = canal.try_send(.Nota("Estoy descargando omp. Mientras, sigo con el motor de BloodmarQ")) }
             if traer_omp(datos) { let _ = canal.try_send(.Nota("omp ya está listo")) } else { std.sys.Clock.sleep(std.time.seconds(300)); continue }
         }
+        if !hace_falta() {
+            // Hay un Splash con él en marcha: se dice, y no se baja nada.
+            if toca != "otro" { toca = "otro"; if qwen4_en_marcha() is .Some(m) { let _ = canal.try_send(.Toca(Toca { nombre: m.nombre.clone(), gb: 0.0, equipo: este_equipo(datos), porque: .EnMarcha })) } }
+        }
         if !hace_falta() { if ensena { ensena = false; dicho = ""; for r in RECETAS { let _ = canal.try_send(.FinBajada(r.id.clone())) } }; std.sys.Clock.sleep(std.time.seconds(15)); continue }
-        let meta = receta_buscada(ram)
+        // Con todo puesto basta con ver que sigue ahí, que la persona no ha elegido otro y que no toca mirar si hay un Splash nuevo.
+        if puesta is .Some(r) && al_dia && (ajuste("modelo") ?? "") == elegida && receta_lista(dir, r) && ahora() < numero("splash_mirado") + DIA_MS { std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        puesta = .None
+        elegida = ajuste("modelo") ?? ""
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        // Lo único que cambia de un Mac es el sitio.
+        if este is .None { este = .Some(este_equipo(dir)) }
+        let e = Equipo { libre: sitio_libre(dir), ..este ?? este_equipo(dir) }
+        let p = plan_actual(dir, e, hay, malas)
+        if !receta_lista(dir, p.receta) && ahora() - buscado > REBUSCA_MS {
+            buscado = ahora()
+            let medidas: Vec<u64> = []
+            for r in RECETAS { for x in r.partes() { for s in valen(x.suma) { if !medidas.contains(medida(s)) { medidas.push(medida(s)) } } } }
+            hay = parecidas(sitios_de_modelos(datos), medidas)
+            p = plan_actual(dir, e, hay, malas)
+        }
+        // Un Qwen4 entero que ya tenga el Mac vale igual que el nuestro, sea cual sea su compresión: no se baja otro.
+        if elegida.is_empty() && e.con_splash() && !receta_lista(dir, p.receta) {
+            let suya: Option<Receta> = .None
+            for r in recetas_del_mac() { if suya is .None && sigue_lo_del_mac(dir, r) { suya = .Some(r.clone()) } }
+            if suya is .None && ahora() - buscado_entero > REBUSCA_MS {
+                buscado_entero = ahora()
+                suya = unir_el_del_mac(dir, sitios_de_modelos(datos), std.num.max<u64>(medida(p.receta.partes()[0].suma) / 100 * 115, e.grafica / 2), ajuste("del_mac_malo") ?? "")
+            }
+            if suya is .Some(r) { p = Plan { receta: r.clone(), porque: .EnMac, ..p.clone() } }
+        }
+        let meta = p.receta.clone()
         ajustar("motor_meta", meta.id) ?? ()
+        // Lo que ya esté entero en el Mac, primero y empezando por lo pequeño: con eso se conversa mientras llega o se comprueba lo demás.
+        for i in 0..RECETAS.len() {
+            let r = RECETAS[RECETAS.len() - 1 - i].clone()
+            if todas().any({ x => receta_lista(dir, x) }) || p.porque == .EnMac { break }
+            if r.id != meta.id && le_falta(dir, r, hay, malas) == 0 { ensena = aprovechar(dir, r, hay, mut malas, canal, Bajada { de: meta.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) || ensena }
+        }
+        if !receta_lista(dir, meta) { ensena = aprovechar(dir, meta, hay, mut malas, canal, Bajada { de: meta.id.clone(), nombre: meta.nombre.clone(), gb: meta.gb }) || ensena }
+        let suyo = Toca { nombre: meta.nombre.clone(), gb: meta.bytes().to_f64() / 1.0e9, ya: (meta.bytes() - a_traer(dir, meta)).to_f64() / 1.0e9, equipo: Equipo { libre: 0, queda: e.grafica, ..e }, porque: p.porque }
+        if toca != "$suyo" { toca = "$suyo"; let _ = canal.try_send(.Toca(suyo)) }
         let chica = RECETAS[RECETAS.len() - 1].clone()
-        let alguna = RECETAS.any({ r => receta_lista(dir, r) })
+        let alguna = todas().any({ r => receta_lista(dir, r) })
         let entero = if receta_lista(dir, meta) { meta.id.clone() } else { "" }
-        if (ajuste("motor_entero") ?? "") != entero { ajustar("motor_entero", entero) ?? () }
-        let falta: Option<Receta> = if !alguna && le_falta(dir, meta) > le_falta(dir, chica) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
-        if prestada { std.sys.Clock.sleep(std.time.seconds(20)); continue }
+        if (ajuste("motor_entero") ?? "") != entero { ajustar("motor_entero", entero) ?? (); if !entero.is_empty() { limpiar_a_medias(dir, meta) } }
+        let falta: Option<Receta> = if !alguna && le_falta(dir, meta, [], []) > le_falta(dir, chica, [], []) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
+        if ensena && (falta is .None || sin_bajar()) { ensena = false; let _ = canal.try_send(.FinBajada(meta.id.clone())) }
+        if sin_bajar() { let _ = esperar_a(REBUSCA_MS.to_u64() / 1000); continue }
+        // Sin motor no hay asistente, por muchos modelos que haya: es lo primero.
+        if pieza(datos, "llama/llama-server") is .None { let _ = poner_al_dia(datos, e.con_splash()) }
         if falta is .Some(r) {
-            let falta_suya = le_falta(dir, r)
-            let luego = if r.id == meta.id { 0.0 } else { le_falta(dir, meta).to_f64() / 1.0e9 }
+            if r.id != meta.id { let _ = aprovechar(dir, r, hay, mut malas, canal, Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) }
+            let falta_suya = le_falta(dir, r, [], [])
+            let suya = std.num.max<u64>(1, a_traer(dir, r))
+            let luego = if r.id == meta.id { 0.0 } else { le_falta(dir, meta, [], []).to_f64() / 1.0e9 }
             let sentido = if receta_lista(dir, RECETA_SENTIDO) { 0.0 } else { RECETA_SENTIDO.gb }
-            let b = Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb, luego, quedan: falta_suya.to_f64() / 1.0e9 + luego + sentido, parte: 1.0 - falta_suya.to_f64() / (r.gb * 1.0e9), alguna }
+            let b = Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: suya.to_f64() / 1.0e9, luego, quedan: falta_suya.to_f64() / 1.0e9 + luego + sentido, parte: 1.0 - falta_suya.to_f64() / suya.to_f64(), alguna }
             ensena = true
-            if !puede_bajar(b, falta_suya < (r.gb * 1.0e9).to_u64(), canal, mut dicho) { continue }
-            if traer_receta(dir, r, b, canal) {
-                espera = 20
-                let _ = canal.try_send(.FinBajada(r.id.clone()))
-                let _ = canal.try_send(.Nota(if r.id == meta.id { "El asistente ya está completo" } else { "Ya puedes conversar con el asistente" }))
-            } else if en_pausa() || (r.gb >= ES_MUCHO && !red_sin_limite()) { continue } else {
-                // Si no es por el sitio, que ya se ha dicho, es por la red.
-                if correr("/usr/bin/curl", ["-sI", "--max-time", "8", "https://huggingface.co"], 10) is .None { let _ = canal.try_send(.Bajada(Bajada { como: .SinRed, ..b.clone() })) }
-                std.sys.Clock.sleep(std.time.seconds(espera.to_i64())); espera = std.num.min<u64>(espera * 2, 1800) }
+            if !puede_bajar(b, falta_suya < suya, canal, mut dicho) { continue }
+            match traer_receta(dir, r, b, canal) {
+                .Entera => {
+                    espera = 20
+                    let _ = canal.try_send(.FinBajada(r.id.clone()))
+                    let _ = canal.try_send(.Nota(if r.id == meta.id { "El asistente ya está completo" } else { "Ya puedes conversar con el asistente" }))
+                }
+                .SinSitio => esperar_a(30)
+                .Cortada => {
+                    if en_pausa() || (r.gb >= ES_MUCHO && !red_sin_limite()) { continue }
+                    // O no hay internet, o lo que llega no es lo que se pidió.
+                    let hay_red = correr("/usr/bin/curl", ["-sI", "--max-time", "8", "https://huggingface.co"], 10) is .Some(_)
+                    let _ = canal.try_send(.Bajada(Bajada { como: if hay_red { .Falla } else { .SinRed }, ..b.clone() }))
+                    if esperar_a(espera) { espera = 20 } else { espera = std.num.min<u64>(espera * 2, 1800) }
+                }
+            }
             continue
         }
         // Las piezas cambian con la app: una vez puestas las suyas no hay nada que mirar hasta la versión siguiente.
-        if !al_dia && ahora() - mirado > HORA_MS { mirado = ahora(); al_dia = poner_al_dia(datos) }
+        if !al_dia && ahora() - mirado > HORA_MS { mirado = ahora(); al_dia = poner_al_dia(datos, e.con_splash()) }
+        if al_dia && ahora() - numero("splash_mirado") > DIA_MS { ajustar("splash_mirado", "${ahora()}") ?? (); if e.con_splash() { traer_splash(datos) } }
+        puesta = .Some(meta.clone())
         std.sys.Clock.sleep(std.time.seconds(20))
     }
 }
 
+/// Con el modelo ya entero, lo que se quedó a medio bajar de otros no sirve para nada y ocupa mucho.
+priv fn limpiar_a_medias(dir: str, meta: Receta) needs { std.sys.Fs } { for r in RECETAS { if r.id != meta.id { for p in r.partes() { std.sys.Fs.remove("$dir/${r.id}/${p.nombre}.parte") ?? () } } } }
+
 /// Tiene el servidor en marcha mientras alguien lo use y lo levanta si se cae. Cambia a la buena en cuanto está entera y nadie está hablando.
 pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { http.Client, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys } {
     let dir = carpeta_modelos(datos)
-    let ram = macos.memoria_gb()
     let caidas: u64 = 0
-    let guarda = Vec.new_linear<std.sys.PipeChild>()
-    defer guarda.drain_with { move p => std.sys.PipeChild.abort(move p) }
-    let de = ""
+    let avisa_de = ""
+    // Cuándo se apagó por no usarlo.
+    let suelto: i64 = 0
     while true {
-        if !hace_falta() || !en_vela(macos.memoria_justa()) { esperar_timbre(oido, if de.is_empty() { 60 } else { 5 }); cuidar_prestado(mut guarda, mut de, canal); continue }
+        if !hace_falta() || !en_vela(macos.memoria_justa()) || !pedido_desde(suelto) { esperar_timbre(oido, 60); continue }
+        // Otra BloodmarQ de este Mac puede tenerlo ya en marcha: se usa ese, que dos no caben, y no se le toca.
+        if ya_en_marcha() is .Some(id) { usar_el_de_otra(id, oido, canal); continue }
+        let e = este_equipo(dir)
         // Mientras no haya ninguno bajado no hay nada que levantar: en cuanto lo haya se apunta, y eso toca el timbre.
-        let .Some(r) = la_mejor_lista(dir, receta_buscada(ram), caidas) else { esperar_timbre(oido, 10); continue }
-        let .Some(orden) = orden_servidor(datos, dir, r, ram, caidas) else { let _ = canal.try_send(.Motor { texto: "Falta el motor. Vuelve a instalar BloodmarQ", parte: -1.0 }); std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        let .Some((r, a)) = la_mejor_lista(dir, e, receta_buscada(dir, e), caidas) else { esperar_timbre(oido, 10); continue }
+        // Con el motor parado se puede cambiar Splash por el que se haya bajado.
+        if a.splash { estrenar_splash(datos) }
+        let .Some(orden) = orden_servidor(datos, dir, r, a, e) else { let _ = canal.try_send(.Motor { texto: "Estoy trayendo el motor del asistente", parte: 0.0 }); std.sys.Clock.sleep(std.time.seconds(10)); continue }
         let tarda = std.num.parse_i64(ajuste("tarda_${r.id}") ?? "") ?? 0
         let _ = canal.try_send(.Motor { texto: if tarda > 0 { "Despertando ${r.nombre}: unos ${(tarda + 999) / 1000} s" } else { "Despertando ${r.nombre} por primera vez" }, parte: 1.0 })
         let cmd = std.sys.command("/bin/sh")
@@ -280,7 +349,10 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         let hijo = std.sys.spawn_stdin(cmd) catch { _ => { std.sys.Clock.sleep(std.time.seconds(10)); continue } }
         let nada = std.bytes.Bytes.new()
         let desde = ahora()
-        let ligero = r.splash && caidas < 2
+        if caidas > 0 && avisa_de != r.id && r.id != receta_buscada(dir, e).id && e.queda < 12_000_000_000 { let _ = canal.try_send(.Nota("Queda poca memoria libre: sigo con un modelo más pequeño hasta que haya sitio")) }
+        avisa_de = r.id.clone()
+        let ligero = a.splash
+        ajustar("motor_contexto", "${a.contexto}") ?? ()
         let (sano, dormido) = (false, false)
         let mudo: u64 = 0
         let mirado: i64 = 0
@@ -290,7 +362,8 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
             let justo = macos.memoria_justa()
             if !hace_falta() { break }
             if !en_vela(justo, if sano && ligero { REPOSO_LIGERO } else { REPOSO }) {
-                if !sano || !ligero || !dormita(justo) { break }
+                // Con el Mac justo también suelta primero los pesos, que es casi todo lo que ocupa; si ni así se alivia, se apaga.
+                if !sano || !ligero || !dormita(justo && dormido) { suelto = ahora(); break }
                 // Sigue contestando, pero sin los pesos: los trae la pregunta siguiente. Si no puede soltarlos, se apaga.
                 if !dormido {
                     if pedir_json("http://127.0.0.1:$PUERTO_PROPIO/v1/memory/release", "{}") is .None { break }
@@ -306,36 +379,69 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
             if sano && ahora() - mirado < 15_000 { continue }
             mirado = ahora()
             let responde = pedir_json("http://127.0.0.1:$PUERTO_PROPIO/health", "") is .Some(_)
-            if responde { mudo = 0; if !sano { sano = true; ajustar("tarda_${r.id}", "${ahora() - desde}") ?? (); recuperar_leido(datos, r); ajustar("sin_estrenar", "si") ?? (); ajustar("motor_sano", r.id) ?? (); let _ = canal.try_send(.Motor { texto: "", parte: 0.0 }); let _ = canal.try_send(.Vela(true)); let _ = canal.try_send(.Haz([.MotorDespierto])); macos.despertar() } } else { mudo += 1 }
+            if responde { mudo = 0; if !sano { sano = true; if a.splash && !(ajuste("splash_estrena") ?? "").is_empty() { ajustar("splash_estrena", "") ?? (); std.sys.Fs.remove_tree(std.path.join(datos, "motor/splash.vieja")) ?? () }; ajustar("tarda_${r.id}", "${ahora() - desde}") ?? (); if !a.splash { recuperar_leido(datos, r) }; ajustar("sin_estrenar", "si") ?? (); ajustar("motor_sano", r.id) ?? (); let _ = canal.try_send(.Motor { texto: "", parte: 0.0 }); let _ = canal.try_send(.Vela(true)); let _ = canal.try_send(.Haz([.MotorDespierto])); macos.despertar() } } else { mudo += 1 }
             // Cargar un modelo grande desde un disco lento lleva su tiempo; una vez sano, un minuto callado es que se ha colgado.
             if (sano && mudo > 3) || (!sano && ahora() - desde > 420_000) { caidas += 1; break }
             if sano && ahora() - desde > 900_000 { caidas = 0 }
-            if !conversando() { if la_mejor_lista(dir, receta_buscada(ram), caidas) is .Some(otra) { if otra.id != r.id { break } } }
+            if !conversando() { if la_mejor_lista(dir, e, receta_buscada(dir, e), caidas) is .Some((otra, _)) { if otra.id != r.id { break } } }
         }
         ajustar("motor_sano", "") ?? ()
         ajustar("motor_dormido", "") ?? ()
         std.sys.PipeChild.abort(move hijo)
+        // Si el Qwen4 que ya tenía el Mac no arranca, se deja en paz y se sigue con el nuestro.
+        if r.es_del_mac() && !sano && caidas > 1 { ajustar("del_mac_malo", std.sys.Fs.read_link("$dir/${r.id}/${r.partes()[0].nombre}") ?? "") ?? (); for p in r.partes() { desunir("$dir/${r.id}/${p.nombre}") }; caidas = 0 }
+        // Un Splash recién puesto que no arranca se quita, y con el de antes se empieza de cero.
+        if a.splash && !sano && caidas > 0 && volver_splash(datos) { caidas = 0 }
         let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
         let _ = canal.try_send(.Vela(false))
-        if caidas > 0 { std.sys.Clock.sleep(std.time.seconds(std.num.min<u64>(1 + caidas * 3, 30).to_i64())) }
+        // Las primeras veces se arregla solo, con menos contexto o con el otro motor. Si ni así, se dice.
+        if caidas > 4 { let _ = canal.try_send(.Motor { texto: if macos.memoria_justa() { "El asistente no arranca: falta memoria libre. Cierra alguna app grande" } else { "El asistente no arranca. Sigo intentándolo" }, parte: -1.0 }) }
+        for _ in 0..(if caidas == 0 { 0 } else { std.num.min<u64>(1 + caidas * 3, 30) }) {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if !(ajuste("motor_ya") ?? "").is_empty() { ajustar("motor_ya", "") ?? (); caidas = 0; break }
+        }
     }
 }
 
-/// Con qué se arranca una receta. Splash pone solo la memoria y el contexto que admita el Mac; si no se tiene en pie, o el macOS es anterior al 26,
-/// el mismo modelo va con llama.cpp, y tras varias caídas con menos contexto. Python deja lo compilado fuera de la app, que va firmada: sin eso lo
-/// compila entero cada vez que despierta.
-priv fn orden_servidor(datos: str, dir: str, r: Receta, ram: u64, caidas: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// La receta que sirve ahora mismo otra copia de la app en nuestro puerto.
+priv fn ya_en_marcha() -> Option<str> needs { http.Client } {
+    for m in leer_anunciados(pedir_json("http://127.0.0.1:$PUERTO_PROPIO/v1/models", "") ?? return .None) { if receta(m.id) is .Some(_) { return .Some(m.id.clone()) } }
+    .None
+}
+
+/// Usa el motor que ha arrancado otra copia de la app mientras siga en pie. No es nuestro: ni se apaga ni se le pide que suelte nada.
+priv fn usar_el_de_otra(id: str, oido: std.sync.Channel<bool>, canal: std.sync.Channel<Resultado>) needs { http.Client, sql.Db, std.sys.Clock, macos.Sys } {
+    ajustar("motor_contexto", "") ?? ()
+    ajustar("motor_sano", id) ?? ()
+    let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
+    let _ = canal.try_send(.Vela(true))
+    let _ = canal.try_send(.Haz([.MotorDespierto]))
+    macos.despertar()
+    while hace_falta() && en_vela(macos.memoria_justa()) && pedir_json("http://127.0.0.1:$PUERTO_PROPIO/health", "") is .Some(_) { esperar_timbre(oido, 15) }
+    ajustar("motor_sano", "") ?? ()
+    let _ = canal.try_send(.Vela(false))
+}
+
+/// Con qué se arranca una receta, según lo que admite el Mac (`como_va`). Python deja lo compilado fuera de la app, que va firmada: sin eso lo compila entero
+/// cada vez que despierta.
+priv fn orden_servidor(datos: str, dir: str, r: Receta, a: Ajuste, e: Equipo) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let partes = r.partes()
     let base = "$dir/${r.id}"
     let ojos = "$base/${partes[partes.len() - 1].nombre}"
-    if r.splash && caidas < 2 {
-        if pieza(datos, "splash/python/bin/python3") is .Some(py) {
-            let casa = py.replace("/python/bin/python3", "").clone()
-            return .Some(["-c", "cd \"$$1\" || exit 1; shift; export PYTHONNOUSERSITE=1 PYTHONPYCACHEPREFIX=\"$$1/compilado\" DO_NOT_TRACK=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_OFFLINE=1 SPLASH_DATA_DIR=\"$$1\"; shift; $VIDA_ATADA", "sh", casa, std.path.join(datos, "motor/datos-splash"), py, "-P", "-c", "import sys; sys.path.insert(0, '.'); from install.launcher import main; sys.exit(main())", "serve", "--model", "bloodmarq/${r.id}", "--model-dir", "$base/${partes[0].nombre}", "--mmproj", ojos, "--draft-model", "$base/dflash2", "--offline", "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--served-model-name", r.id.clone(), "--announce-served-name", "--no-webui", "--allow-idle-sleep", "--persistent-cache", "--max-cache-disk", "8G", "--max-context", "${contexto_para(ram)}"])
-        }
+    if a.splash {
+        let py = pieza(datos, "splash/python/bin/python3") ?? return .None
+        let casa = py.replace("/python/bin/python3", "").clone()
+        // Una conversación larga no cabe en memoria: Splash la deja en el disco, cifrada, y necesita sitio para ella.
+        let en_disco = if a.contexto > 262_144 && e.libre > 60_000_000_000 { "16G" } else { "8G" }
+        let out: Vec<str> = ["-c", "cd \"$$1\" || exit 1; shift; export PYTHONNOUSERSITE=1 PYTHONPYCACHEPREFIX=\"$$1/compilado\" DO_NOT_TRACK=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_OFFLINE=1 SPLASH_DATA_DIR=\"$$1\"; shift; $VIDA_ATADA", "sh", casa, std.path.join(datos, "motor/datos-splash"), py, "-P", "-c", "import sys; sys.path.insert(0, '.'); from install.launcher import main; sys.exit(main())", "serve", "--model", "bloodmarq/${r.id}", "--model-dir", "$base/${partes[0].nombre}", "--mmproj", ojos, "--draft-model", "$base/dflash2", "--offline", "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--served-model-name", r.id.clone(), "--announce-served-name", "--no-webui", "--allow-idle-sleep", "--persistent-cache", "--max-cache-disk", en_disco, "--max-context", "${a.contexto}", "--kv-format", a.kv()]
+        if e.tope_splash() > 0 { out.push("--max-memory"); out.push("${e.tope_splash()}G") }
+        return .Some(out)
     }
     let s = pieza(datos, "llama/llama-server") ?? return .None
-    .Some(["-c", VIDA_ATADA.clone(), "sh", s, "-m", "$base/${partes[0].nombre}", "--mmproj", ojos, "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--alias", r.id.clone(), "-c", "${contexto_para(ram) >> std.num.min<u64>(caidas, 2)}", "--jinja", "--no-webui", "--cors-origins", "localhost", "--slot-save-path", carpeta_leido(datos)])
+    let out: Vec<str> = ["-c", VIDA_ATADA.clone(), "sh", s, "-m", "$base/${partes[0].nombre}", "--mmproj", ojos, "--host", "127.0.0.1", "--port", "$PUERTO_PROPIO", "--alias", r.id.clone(), "-c", "${a.contexto}", "-ctk", a.kv(), "-ctv", a.kv(), "--jinja", "--no-webui", "--cors-origins", "localhost", "--slot-save-path", carpeta_leido(datos)]
+    // Estos llevan dentro la capa que adelanta palabras.
+    if r.splash { out.push("--spec-type"); out.push("draft-mtp") }
+    .Some(out)
 }
 
 // Lo que el modelo ya ha leído
@@ -350,7 +456,7 @@ priv fn nombre_leido(r: Receta) -> str { "${r.id}-${r.partes()[0].suma[0..12]}" 
 priv fn ranura(k: u64, hace: str, archivo: str) -> str needs { std.sys.Process } { correr("/usr/bin/curl", ["-sf", "--max-time", "20", "-H", "Content-Type: application/json", "-d", "{\"filename\":\"$archivo\"}", "http://127.0.0.1:$PUERTO_PROPIO/slots/$k?action=$hace"], 22) ?? "" }
 
 priv fn recuperar_leido(datos: str, r: Receta) needs { std.sys.Fs, std.sys.Process } {
-    if !r.splash && (std.sys.Fs.exists("${carpeta_leido(datos)}/${nombre_leido(r)}") ?? false) { let _ = ranura(0, "restore", nombre_leido(r)) }
+    if (std.sys.Fs.exists("${carpeta_leido(datos)}/${nombre_leido(r)}") ?? false) { let _ = ranura(0, "restore", nombre_leido(r)) }
 }
 
 /// Se llama cuando acaba de leer las instrucciones; solo vale recién despierto, antes de que haya oído nada de la persona. `suma` es la de ellas: mientras no cambien, lo guardado sirve.
@@ -371,8 +477,10 @@ pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Opti
     let dir = carpeta_modelos(datos)
     if !receta_lista(dir, RECETA_SENTIDO) {
         // La pausa es de todo lo que se descarga, y se sigue enseñando: es donde se quita.
-        let b = Bajada { de: RECETA_SENTIDO.id.clone(), nombre: RECETA_SENTIDO.nombre.clone(), gb: RECETA_SENTIDO.gb, quedan: le_falta(dir, RECETA_SENTIDO).to_f64() / 1.0e9 }
-        let hecho = !en_pausa() && traer_receta(dir, RECETA_SENTIDO, b, canal)
+        let b = Bajada { de: RECETA_SENTIDO.id.clone(), nombre: RECETA_SENTIDO.nombre.clone(), gb: RECETA_SENTIDO.gb, quedan: le_falta(dir, RECETA_SENTIDO, [], []).to_f64() / 1.0e9 }
+        let malas: Vec<str> = []
+        let _ = aprovechar(dir, RECETA_SENTIDO, parecidas(sitios_de_modelos(datos), [RECETA_SENTIDO.bytes()]), mut malas, canal, b)
+        let hecho = receta_lista(dir, RECETA_SENTIDO) || (!en_pausa() && traer_receta(dir, RECETA_SENTIDO, b, canal) == .Entera)
         let _ = canal.try_send(if en_pausa() { .Bajada(Bajada { como: .Pausa, parte: 1.0 - b.quedan / b.gb, ..b.clone() }) } else { .FinBajada(b.de.clone()) })
         if !hecho { return .None }
     }
@@ -390,11 +498,14 @@ pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Opti
     .None
 }
 
-/// La buscada si está entera; si no, o si no hay manera de que arranque, la mayor de las demás.
-priv fn la_mejor_lista(dir: str, buscada: Receta, caidas: u64) -> Option<Receta> needs { std.sys.Fs } {
-    if caidas < 3 && receta_lista(dir, buscada) { return .Some(buscada.clone()) }
-    for r in RECETAS { if r.gb < buscada.gb && receta_lista(dir, r) { return .Some(r.clone()) } }
-    if receta_lista(dir, buscada) { .Some(buscada.clone()) } else { .None }
+/// La buscada si está entera, y cómo arrancarla tras esas caídas; si no, o si no hay manera de que arranque, la mayor de las demás que puedan.
+priv fn la_mejor_lista(dir: str, e: Equipo, buscada: Receta, caidas: u64) -> Option<(Receta, Ajuste)> needs { std.sys.Fs } {
+    let esta = receta_lista(dir, buscada)
+    if esta && caidas < 4 { if como_va(e, buscada, caidas) is .Some(a) { return .Some((buscada.clone(), a)) } }
+    for r in todas() { if r.id != buscada.id && r.gb < buscada.gb && receta_lista(dir, r) { if como_va(e, r, caidas.saturating_sub(4)) is .Some(a) { return .Some((r.clone(), a)) } } }
+    // Con el Mac lleno puede que no quepa ni la más pequeña. Se intenta con lo mínimo la menor que haya: macOS aparta lo que no se usa.
+    for i in 0..RECETAS.len() { let r = RECETAS[RECETAS.len() - 1 - i].clone(); if receta_lista(dir, r) { if como_va(Equipo { queda: e.grafica, ..e }, r, std.num.min<u64>(caidas, 3)) is .Some(a) { return .Some((r, if a.splash { a } else { Ajuste { contexto: 16_384, ligera: true, ..a } })) } } }
+    .None
 }
 
 // Al día
@@ -408,12 +519,15 @@ priv fn pieza_fijada(nombre: str) -> Option<Fijada> {
 priv struct Fijada { repo: str, version: str, archivo: str, suma: str }
 
 /// Splash, llama.cpp y, para quien lo use, omp, en la versión que toca. Se comprueban con su suma y se prueban antes de ponerlos: si algo falla,
-/// se queda lo que había. Cierto si están todos.
-priv fn poner_al_dia(datos: str) -> bool needs { macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// se queda lo que había. Cierto si están todos. En un Mac
+/// donde Splash no arranca no se trae.
+priv fn poner_al_dia(datos: str, con_splash: bool) -> bool needs { macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let bien = pieza(datos, "omp") is .None || traer_omp(datos)
     let obra = std.path.join(datos, "motor/obra")
     for (nombre, prueba) in [("splash", "python/bin/python3"), ("llama", "llama-server")] {
         let f = pieza_fijada(nombre) ?? continue
+        // Splash se pone al día por su cuenta: el de la app no pisa a uno más nuevo.
+        if nombre == "splash" && (!con_splash || es_posterior(version_de_pieza(datos, "splash"), f.version)) { continue }
         if version_puesta(datos, nombre, f.version) { continue }
         std.sys.Fs.remove_tree(obra) ?? ()
         std.sys.Fs.make_dir_all("$obra/dentro") catch { _ => return false }
@@ -422,6 +536,50 @@ priv fn poner_al_dia(datos: str) -> bool needs { macos.Sys, std.sys.Process, std
     std.sys.Fs.remove_tree(obra) ?? ()
     bien
 }
+
+priv const DE_SPLASH_REPO: str = "incoai/splash"
+
+/// Si hay un Splash estable más nuevo que el que se tiene, lo baja, lo comprueba con la suma que publica GitHub, lo prueba y lo deja a la espera de que el
+/// motor pare. El que ya falló aquí no se vuelve a traer.
+priv fn traer_splash(datos: str) needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if sin_bajar() { return }
+    let v = ultima_version(DE_SPLASH_REPO) ?? return
+    if !es_posterior(v, version_de_pieza(datos, "splash")) || (ajuste("splash_malo") ?? "") == v { return }
+    let (obra, espera) = (std.path.join(datos, "motor/obra-splash"), std.path.join(datos, "motor/splash.nueva"))
+    std.sys.Fs.remove_tree(obra) ?? ()
+    std.sys.Fs.make_dir_all("$obra/dentro") catch { _ => return }
+    if bajar_pieza(DE_SPLASH_REPO, v, "splash-$v-arm64-macos26.tar.gz", "$obra/pieza.tgz") && correr("/usr/bin/tar", ["xzf", "$obra/pieza.tgz", "--strip-components", "1", "-C", "$obra/dentro"], 120) is .Some(_) && correr("$obra/dentro/python/bin/python3", ["--version"], 30) is .Some(_) {
+        std.sys.Fs.remove_tree(espera) ?? ()
+        std.sys.Fs.write_atomic("$espera.version", std.bytes.of_str(v)) ?? ()
+        std.sys.Fs.rename("$obra/dentro", espera) ?? ()
+    }
+    std.sys.Fs.remove_tree(obra) ?? ()
+}
+
+/// Pone el que espera, si lo hay. El anterior se guarda hasta que este haya arrancado una vez.
+priv fn estrenar_splash(datos: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let espera = std.path.join(datos, "motor/splash.nueva")
+    if !(std.sys.Fs.exists(espera) ?? false) { return }
+    let v = (std.sys.Fs.read_text("$espera.version") ?? "").trim().clone()
+    // La app puede haber traído entretanto uno igual o más nuevo.
+    if es_posterior(v, version_de_pieza(datos, "splash")) { cambiar_pieza(datos, espera, "splash", v); ajustar("splash_estrena", v) ?? () } else { std.sys.Fs.remove_tree(espera) ?? () }
+    std.sys.Fs.remove("$espera.version") ?? ()
+}
+
+/// Quita el recién estrenado y pone el de antes, que es el que se guardó o el que trae la app. Falso si no se estrenaba ninguno.
+priv fn volver_splash(datos: str) -> bool needs { sql.Db, std.sys.Fs } {
+    let v = ajuste("splash_estrena") ?? ""
+    if v.is_empty() { return false }
+    let sitio = std.path.join(datos, "motor/splash")
+    std.sys.Fs.remove_tree(sitio) ?? ()
+    std.sys.Fs.remove("$sitio.version") ?? ()
+    if std.sys.Fs.exists("$sitio.vieja") ?? false { std.sys.Fs.rename("$sitio.vieja", sitio) ?? (); std.sys.Fs.rename("$sitio.vieja.version", "$sitio.version") ?? () }
+    ajustar("splash_malo", v) ?? ()
+    ajustar("splash_estrena", "") ?? ()
+    true
+}
+
+priv fn version_de_pieza(datos: str, que: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } { (std.sys.Fs.read_text(pieza(datos, "$que.version") ?? return "") ?? "").trim().clone() }
 
 /// El omp de esta versión de la app, comprobado y probado antes de ponerlo. Cierto si después hay uno que sirve.
 priv fn traer_omp(datos: str) -> bool needs { macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -445,6 +603,7 @@ priv fn cambiar_pieza(datos: str, nueva: str, nombre: str, v: str) needs { std.s
     let sitio = std.path.join(datos, "motor/$nombre")
     std.sys.Fs.remove_tree("$sitio.vieja") ?? ()
     std.sys.Fs.rename(sitio, "$sitio.vieja") ?? ()
+    std.sys.Fs.rename("$sitio.version", "$sitio.vieja.version") ?? ()
     std.sys.Fs.rename(nueva, sitio) catch { _ => { std.sys.Fs.rename("$sitio.vieja", sitio) ?? (); return } }
     std.sys.Fs.write_atomic("$sitio.version", std.bytes.of_str(v)) ?? ()
 }

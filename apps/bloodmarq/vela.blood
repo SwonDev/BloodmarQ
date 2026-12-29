@@ -1,6 +1,5 @@
 /// Cuándo está despierto el modelo, que ocupa más que todo lo demás junto. Se despierta al abrir el asistente o al empezar a escribirle, y se suelta al
-/// rato de no usarlo, antes si el Mac anda justo de memoria. Splash puede soltar los pesos sin apagarse, y entonces vuelve en un par de segundos. Lo de fondo se junta en tandas y no lo retiene entre medias. A Ollama, LM Studio y
-/// parecidos se les pide que suelten solo lo que BloodmarQ cargó, y por su propia vía. A Brida nunca se le pide nada: decide ella.
+/// rato de no usarlo, antes si el Mac anda justo de memoria. Splash puede soltar los pesos sin apagarse, y entonces vuelve en un par de segundos. Lo de fondo se junta en tandas y no lo retiene entre medias. El que ha arrancado otro programa no se toca.
 namespace bloodmarq
 
 /// Lo que se le espera después de hablar con él, y lo que se le espera cuando la memoria hace falta para otra cosa.
@@ -24,7 +23,7 @@ priv const DE_FONDO: [str; 2] = ["ordenar", "fichas"]
 priv fn numero(que: str) -> i64 needs { sql.Db } { std.num.parse_i64(ajuste(que) ?? "") ?? 0 }
 
 /// Al abrir la app no hay nadie usándolo, dijera lo que dijera la última vez.
-pub fn apagar_velas() needs { sql.Db } { for x in ["modelo_pedido", "hablado", "prestado", "motor_sano", "motor_dormido", "soltado", "fondo_ordenar", "fondo_fichas"] { if !(ajuste(x) ?? "").is_empty() { ajustar(x, "") ?? () } } }
+pub fn apagar_velas() needs { sql.Db } { for x in ["modelo_pedido", "hablado", "motor_sano", "motor_dormido", "soltado", "fondo_ordenar", "fondo_fichas"] { if !(ajuste(x) ?? "").is_empty() { ajustar(x, "") ?? () } } }
 
 /// Lo llama quien va a usar el modelo, para que se despierte o no se duerma.
 pub fn pedir_modelo() needs { sql.Db, std.sys.Clock } { let t = ahora(); if t - numero("modelo_pedido") > 20_000 { ajustar("modelo_pedido", "$t") ?? () } }
@@ -37,6 +36,10 @@ pub fn en_vela(justo: bool, reposo: i64 = REPOSO) -> bool needs { sql.Db, std.sy
     if usado() > numero("soltado") && t - usado() < (if justo { REPOSO_JUSTO } else { reposo }) { return true }
     DE_FONDO.any({ q => t < numero("fondo_$q") })
 }
+
+/// Si alguien lo ha pedido después de soltarlo. Con el Mac justo se suelta antes, y al soltarlo deja de estarlo: sin mirar esto se encendería otra vez solo, y
+/// así sin parar.
+pub fn pedido_desde(suelto: i64) -> bool needs { sql.Db, std.sys.Clock } { let t = ahora(); suelto == 0 || usado() > suelto || DE_FONDO.any({ q => t < numero("fondo_$q") }) }
 
 /// Si, ya sin nadie que lo use, compensa dejarlo a medio dormir: no si falta memoria, si lo ha soltado la persona o si hace mucho.
 pub fn dormita(justo: bool) -> bool needs { sql.Db, std.sys.Clock } { !justo && usado() > numero("soltado") && ahora() - usado() < DORMITA }
@@ -57,79 +60,18 @@ pub fn toca_tanda(quien: str, pendientes: i64, despierto: bool, enchufado: bool)
 }
 
 /// El modelo para una tanda de fondo, ya despierto. Hay que decir `acabar_tanda` al terminar.
-pub fn modelo_para(quien: str, pendientes: i64) -> Option<agent.Config> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Process, macos.Sys } {
+pub fn modelo_para(quien: str, pendientes: i64) -> Option<agent.Config> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, macos.Sys } {
     let propio = hace_falta()
     let cfg = localizar_modelo(true)
-    let despierto = if propio { !(ajuste("motor_sano") ?? "").is_empty() && (ajuste("motor_dormido") ?? "").is_empty() } else if cfg is .Some(c) { ya_en_memoria(c.base_url, c.model) ?? false } else { return .None }
+    let despierto = if propio { !(ajuste("motor_sano") ?? "").is_empty() && (ajuste("motor_dormido") ?? "").is_empty() } else if cfg is .Some(_) { true } else { return .None }
     if !toca_tanda(quien, pendientes, despierto, macos.enchufado()) { return .None }
     ajustar("fondo_$quien", "${ahora() + DE_TANDA}") ?? ()
     if propio && !despierto {
         for _ in 0..600u64 { if !(ajuste("motor_sano") ?? "").is_empty() { break }; std.sys.Clock.sleep(std.time.millis(500)) }
         cfg = localizar_modelo(true)
     }
-    if cfg is .Some(c) { ajustar("sin_estrenar", "") ?? (); apuntar_prestado(c.base_url, c.model) } else { acabar_tanda(quien) }
+    if cfg is .Some(_) { ajustar("sin_estrenar", "") ?? () } else { acabar_tanda(quien) }
     cfg
 }
 
 pub fn acabar_tanda(quien: str) needs { sql.Db, std.sys.Clock } { ajustar("fondo_$quien", "${ahora() + ENTRE_TANDAS}") ?? () }
-
-// Lo prestado: el motor es de la persona
-
-/// Dónde dice cada motor lo que tiene en memoria. Nada para los que no son de estos.
-priv fn donde_dice(base: str) -> Option<str> {
-    if base.ends_with(":11434") { .Some("$base/api/ps") } else if base.ends_with(":1234") { .Some("$base/api/v0/models") } else if base.ends_with(":8000") { .Some("$base/v1/models/status") } else if base.ends_with(":8080") { .Some("$base/v1/models") } else { .None }
-}
-
-priv fn ya_en_memoria(base: str, id: str) -> Option<bool> needs { std.sys.Process } { .Some(en_memoria(correr("/usr/bin/curl", ["-sf", "--max-time", "3", donde_dice(base) ?? return .None], 5) ?? return .None, id)) }
-
-/// Antes de usar un modelo de otro motor: si no estaba en memoria, lo va a cargar BloodmarQ y es cosa suya soltarlo. Lo que ya estaba es de otro.
-pub fn apuntar_prestado(base: str, id: str) needs { sql.Db, std.sys.Process } {
-    let que = "$base|$id"
-    // Los servidores de Brida pueden estar en cualquiera de estos puertos, y sus modelos no son cosa nuestra aunque los despertáramos.
-    if (ajuste("con_brida") ?? "") == "si" { return }
-    if (ajuste("prestado") ?? "") == que || !((ya_en_memoria(base, id) ?? true) == false) { return }
-    ajustar("prestado", que) ?? ()
-}
-
-/// Cómo se le pide a cada motor que suelte un modelo: la dirección y lo que se le manda.
-pub fn como_soltar(prestado: str) -> Option<(str, str)> {
-    let i = prestado.find("|") ?? return .None
-    let base = prestado[0..i].clone()
-    let id = prestado[i + 1..prestado.len()].clone()
-    let suyo = std.json.encode<str>(id)
-    if base.ends_with(":11434") { .Some(("$base/api/generate", "{\"model\":$suyo,\"keep_alive\":0}")) }
-    else if base.ends_with(":1234") { .Some(("$base/api/v1/models/unload", "{\"instance_id\":$suyo}")) }
-    else if base.ends_with(":8000") { .Some(("$base/v1/models/$id/unload", "{}")) }
-    else if base.ends_with(":8080") { .Some(("$base/models/unload", "{\"model\":$suyo}")) }
-    else { .None }
-}
-
-/// Espera a que se cierre la tubería, por lo que sea —un rato sin usarlo, la persona, que la app se cierre o que se caiga—, y entonces lo pide. Las
-/// versiones de LM Studio que no lo entienden por la red lo entienden por su orden.
-priv const AL_SOLTAR: str = r#"cat >/dev/null; curl -sf --max-time 8 -H 'Content-Type: application/json' -d "$2" "$1" >/dev/null 2>&1 || { case $1 in *:1234/*) "$HOME/.lmstudio/bin/lms" unload "$3" >/dev/null 2>&1;; esac; }"#
-
-/// Tiene a mano quien suelte lo prestado, y lo suelta cuando ya nadie lo usa. `de` es lo que guarda el que hay en `guarda`.
-priv fn cuidar_prestado(mut guarda: Vec<std.sys.PipeChild>, mut de: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Process, std.sys.Clock, macos.Sys } {
-    let que = if (ajuste("con_brida") ?? "") == "si" { "" } else { ajuste("prestado") ?? "" }
-    if !de.is_empty() && (que != de || !en_vela(macos.memoria_justa())) {
-        guarda.drain_with { move p => {
-            std.sys.PipeChild.close_stdin(mut p)
-            let nada = std.bytes.Bytes.new()
-            while (std.sys.PipeChild.read_within(mut p, mut nada, 12_000_000_000) catch { _ => 0u64 }) > 0 { nada.clear() }
-            std.sys.PipeChild.abort(move p)
-        } }
-        guarda = Vec.new_linear<std.sys.PipeChild>()
-        if que == de { ajustar("prestado", "") ?? (); que = "" }
-        de = ""
-        let _ = canal.try_send(.Vela(false))
-    }
-    if que.is_empty() || !de.is_empty() { return }
-    let (donde, manda) = como_soltar(que) ?? return
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", AL_SOLTAR.clone(), "sh", donde, manda, que[(que.find("|") ?? 0) + 1..que.len()].clone()] { std.sys.arg(mut cmd, a) }
-    cmd.stdout = .Capture
-    cmd.stderr = .Null
-    guarda.push_linear(std.sys.spawn_stdin(cmd) catch { _ => return })
-    de = que
-    let _ = canal.try_send(.Vela(true))
-}

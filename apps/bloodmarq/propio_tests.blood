@@ -1,15 +1,13 @@
 namespace bloodmarq
 
-test "cada Mac recibe la receta que le cabe, siempre con visión" {
-    assert receta_ideal(8).id == "qwen3.5-4b" && receta_ideal(16).id == "qwen4-35b-a3b-iq2" && receta_ideal(24).id == "qwen4-35b-a3b-iq3"
-    assert receta_ideal(36).id == "qwen4-35b-a3b-q4" && receta_ideal(128).id == "qwen4-35b-a3b-q4"
+test "cada receta trae sus ojos y va a una revisión fija con su suma" {
     for r in RECETAS {
         let ps = r.partes()
         assert ps.len() >= 2 && ps[ps.len() - 1].nombre.contains("mmproj") && ps.all({ p => p.url.starts_with("https://huggingface.co/") && !p.nombre.contains("..") })
     }
     // Siempre de una revisión fija y con su suma: nada que pueda cambiar después de probarlo.
     for r in RECETAS { for p in r.partes() { assert p.suma.len() == 64 && !p.url.contains("/resolve/main/") && p.url.find_from("/resolve/", 0)? + 50 < p.url.len() } }
-    let ps = receta_ideal(24).partes()
+    let ps = RECETAS[1].partes()
     assert ps[1].url.ends_with("/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf") && ps[1].nombre.ends_with("IQ3_XXS-00002-of-00002.gguf") && ps[2].nombre == "dflash2/model.safetensors"
 }
 
@@ -41,5 +39,53 @@ test "un modelo con otra suma no se da por bueno" {
         std.sys.Fs.write_atomic("$dir/m.gguf", std.bytes.of_str("x"))?
         std.sys.Fs.write_atomic("$dir/m.gguf.sha256", std.bytes.of_str("aaaa"))?
         assert entero("$dir/m.gguf", "aaaa") && !entero("$dir/m.gguf", "bbbb") && !entero("$dir/n.gguf", "aaaa")
+    }
+}
+
+test "se arranca con el motor, el contexto y la memoria que dice la regla, y con la capa que adelanta palabras si no es Splash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("orden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        for x in ["splash/python/bin/python3", "llama/llama-server"] { std.sys.Fs.make_dir_all("$d/motor/${std.path.parent(x)?}")?; std.sys.Fs.write_atomic("$d/motor/$x", std.bytes.of_str("x"))? }
+        let r = RECETAS[0].clone()
+        let con = std.text.join(orden_servidor(d, "$d/m", r, Ajuste { splash: true, contexto: 524_288, ligera: false }, mac(24)) ?? [], " ")
+        assert con.contains("--max-context 524288 --kv-format int8") && con.contains("--max-cache-disk 16G") && con.contains("--max-memory 14G") && con.contains("--draft-model $d/m/${r.id}/dflash2") && con.contains("--offline")
+        let sin = std.text.join(orden_servidor(d, "$d/m", r, Ajuste { splash: false, contexto: 65_536, ligera: true }, mac(24)) ?? [], " ")
+        assert sin.contains("-c 65536 -ctk q8_0 -ctv q8_0") && sin.contains("--spec-type draft-mtp") && sin.contains("--host 127.0.0.1")
+        // El pequeño no la lleva.
+        assert !std.text.join(orden_servidor(d, "$d/m", RECETAS[4], Ajuste { splash: false, contexto: 16_384, ligera: true }, mac(24)) ?? [], " ").contains("--spec-type")
+    }
+}
+
+test "un ensayo nunca escribe en la carpeta de modelos de la persona, aunque sí mira lo que hay en ella" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        for (k, v) in [("HOME", "/casa"), ("MODELOS_LOCALES", "/modelos")] { std.sys.Env.TestControl.set(k, v) }
+        assert carpeta_modelos("/d") == "/modelos/bloodmarq"
+        std.sys.Env.TestControl.set("BLOODMARQ_DATOS", "/ensayo")
+        assert carpeta_modelos("/ensayo") == "/ensayo/modelos" && sitios_de_modelos("/ensayo").contains("/modelos")
+    }
+}
+
+test "un Splash nuevo se estrena con el motor parado y, si no arranca, vuelve el de antes y no se insiste con él" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("splash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let pone = "$d/motor"
+        for (x, v) in [("splash", "1.9.3"), ("splash.nueva", "1.10.0")] { std.sys.Fs.make_dir_all("$pone/$x")?; std.sys.Fs.write_atomic("$pone/$x/quien", std.bytes.of_str(v))?; std.sys.Fs.write_atomic("$pone/$x.version", std.bytes.of_str(v))? }
+        // Sin estrenar nada no hay a qué volver.
+        assert !volver_splash(d) && version_de_pieza(d, "splash") == "1.9.3"
+        estrenar_splash(d)
+        assert version_de_pieza(d, "splash") == "1.10.0" && std.sys.Fs.read_text("$pone/splash/quien")? == "1.10.0" && !(std.sys.Fs.exists("$pone/splash.nueva")?)
+        assert volver_splash(d) && version_de_pieza(d, "splash") == "1.9.3" && std.sys.Fs.read_text("$pone/splash/quien")? == "1.9.3"
+        assert ajuste("splash_malo")? == "1.10.0" && !volver_splash(d)
+        // Uno más viejo que el puesto no se estrena.
+        std.sys.Fs.make_dir_all("$pone/splash.nueva")?
+        std.sys.Fs.write_atomic("$pone/splash.nueva.version", std.bytes.of_str("1.8.0"))?
+        estrenar_splash(d)
+        assert version_de_pieza(d, "splash") == "1.9.3" && !(std.sys.Fs.exists("$pone/splash.nueva")?)
     }
 }

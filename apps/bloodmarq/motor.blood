@@ -32,7 +32,7 @@ priv const PLAZO_ARRANQUE: i64 = 30_000
 /// Sin una sola señal en este rato, el modelo está colgado: cargar el mayor de ellos lleva bastante menos.
 priv const PLAZO_MUDO: i64 = 240_000
 
-/// Dónde está omp. Se prefiere el envoltorio del usuario, que además carga y descarga el modelo local.
+/// Dónde está omp, si la persona lo tiene.
 pub fn ruta_omp() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let casa = std.sys.Env.var("HOME") ?? return .None
     for r in ["$casa/.local/bin/omp", "$casa/.bun/bin/omp", "/opt/homebrew/bin/omp", "/usr/local/bin/omp"] { if std.sys.Fs.exists(r) ?? false { return .Some(r.clone()) } }
@@ -57,12 +57,14 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
                     if ms.is_empty() && hace_falta() { let _ = canal.try_send(.Acabado); continue }
                     for i in 0..ms.len() {
                         en_uso(ms[i], ms, canal)
+                        let culpa_del_modelo = false
                         // El que haya elegido la persona; si no arranca, los demás.
                         for con in programas(datos, ms[i]) {
                             match conversar(con, datos, texto, mensaje_, ordenes, trabajos, canal, mandos) {
                                 .Sigue(x) => { siguiente = x.clone(); hecho = true }
                                 .NoArranca => continue
                                 .Falla { motivo, pedido } => {
+                                    culpa_del_modelo = true
                                     if i + 1 == ms.len() { let _ = canal.try_send(.Fallo(motivo)); hecho = true } else {
                                         let _ = canal.try_send(.Nota("${ms[i].nombre} no ha respondido. Sigo con ${ms[i + 1].nombre}."))
                                         mensaje_ = pedido.clone()
@@ -71,7 +73,8 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
                             }
                             break
                         }
-                        if hecho { break }
+                        // Si lo que no arranca es el arnés, con otro modelo tampoco arrancaría: sigue el bucle propio con este.
+                        if hecho || !culpa_del_modelo { break }
                     }
                 }
                 if hecho { continue }
@@ -85,7 +88,7 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
             .Parar => { let _ = canal.try_send(.Acabado) }
             .Cambiar(sesion) => { ajustar("sesion", sesion) ?? () }
             .Usar(id) => { ajustar("modelo", id) ?? (); let _ = mirar_modelos(datos, canal) }
-            .Mirar => { let _ = mirar_modelos(datos, canal, true) }
+            .Mirar => { let _ = mirar_modelos(datos, canal) }
             .Soltar => soltar_modelo()
             .Calentar => if ahora() - caliente > 60_000 && calentar_uno(mirar_modelos(datos, canal), datos, avisos) { caliente = ahora(); ajustar("hablado", "$caliente") ?? () }
         }
@@ -106,12 +109,8 @@ priv fn calentar_uno(ms: Vec<Modelo>, datos: str, avisos: std.sync.Channel<Arnes
 pub fn calentar_siempre(datos: str, avisos: std.sync.Channel<Arnes>) needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     while true {
         let con = avisos.recv() catch { _ => return }
-        let sujeto = Vec.new_linear<std.sys.PipeChild>()
-        sujetar_modelo(con, mut sujeto)
-        if !con.de_brida { apuntar_prestado(con.base, con.modelo) }
         let leido = calentar(con, datos)
         if leido && con.base == "http://127.0.0.1:$PUERTO_PROPIO" { guardar_leido(datos, con.modelo, suma_instrucciones(datos)) }
-        sujeto.drain_with { move p => std.sys.PipeChild.abort(move p) }
     }
 }
 
@@ -138,9 +137,9 @@ priv fn calentar(con: Arnes, datos: str) -> bool needs { macos.Sys, sql.Db, std.
     false
 }
 
-/// Los modelos que se probarán, por orden. Con `todos` se pregunta de cada uno si cabe ahora, que es lo que tarda. Si la persona ha elegido uno, solo ese: no se le cambia por otro sin decírselo.
-priv fn mirar_modelos(datos: str, canal: std.sync.Channel<Resultado>, todos: bool = false) -> Vec<Modelo> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
-    let ms = detectar_modelos(datos, todos)
+/// Los modelos que se probarán, por orden. Si la persona ha elegido uno, solo ese: no se le cambia por otro sin decírselo.
+priv fn mirar_modelos(datos: str, canal: std.sync.Channel<Resultado>) -> Vec<Modelo> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let ms = detectar_modelos(datos)
     let fijo = ajuste("modelo") ?? ""
     if !fijo.is_empty() && !ms.is_empty() && !ms.any({ m => m.id == fijo }) && !(hace_falta() && receta(fijo) is .Some(_)) {
         fijo = ""
@@ -242,16 +241,12 @@ priv fn de_hoy(sabe: Vec<str> = []) -> str needs { sql.Db, std.sys.Clock, macos.
 
 priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command needs { macos.Sys, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command("/usr/bin/env")
-    let proveedor = "local-mcode"
     if actua_solo() { for a in sin_heredar() { std.sys.arg(mut cmd, a) } }
-    if !con.suyo {
-        // Con su propia carpeta: ni lee ni toca la configuración de omp que haya en el Mac.
-        let suya = std.path.join(datos, "asistente/omp")
-        std.sys.Fs.make_dir_all(suya) ?? ()
-        std.sys.Fs.write_atomic(std.path.join(suya, "models.yml"), std.bytes.of_str(modelos_yml(con.base, con.modelo, con.nombre, con.contexto))) ?? ()
-        std.sys.arg(mut cmd, "PI_CODING_AGENT_DIR=$suya")
-        proveedor = "bloodmarq"
-    }
+    // Con su propia carpeta: ni lee ni toca la configuración de omp que haya en el Mac.
+    let suya = std.path.join(datos, "asistente/omp")
+    std.sys.Fs.make_dir_all(suya) ?? ()
+    std.sys.Fs.write_atomic(std.path.join(suya, "models.yml"), std.bytes.of_str(modelos_yml(con.base, con.modelo, con.nombre, con.contexto))) ?? ()
+    std.sys.arg(mut cmd, "PI_CODING_AGENT_DIR=$suya")
     if actua_solo() { for a in entorno(datos, false) { std.sys.arg(mut cmd, a) } }
     for a in caja(datos, true) { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, con.programa)
@@ -269,7 +264,7 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str) -> std.sys.Command n
     if libre { std.sys.arg(mut cmd, "--tools"); std.sys.arg(mut cmd, "read,bash,edit,write,glob,grep") } else { std.sys.arg(mut cmd, "--no-tools") }
     let vacia = std.path.join(datos, "asistente")
     // Con el proveedor delante: el mismo nombre podría existir también en un servicio de internet.
-    for (k, v) in [("--cwd", vacia.clone()), ("--session-dir", std.path.join(vacia, "sesiones")), ("--model", "$proveedor/${con.modelo}"), ("--append-system-prompt", if libre { SISTEMA_LIBRE.clone() } else { SOLO_LO_SUYO.clone() }), ("--system-prompt", instrucciones(nombre_idioma(idioma_en_uso())))] { std.sys.arg(mut cmd, k); std.sys.arg(mut cmd, v) }
+    for (k, v) in [("--cwd", vacia.clone()), ("--session-dir", std.path.join(vacia, "sesiones")), ("--model", "bloodmarq/${con.modelo}"), ("--append-system-prompt", if libre { SISTEMA_LIBRE.clone() } else { SOLO_LO_SUYO.clone() }), ("--system-prompt", instrucciones(nombre_idioma(idioma_en_uso())))] { std.sys.arg(mut cmd, k); std.sys.arg(mut cmd, v) }
     if !sesion.is_empty() { std.sys.arg(mut cmd, "--session"); std.sys.arg(mut cmd, sesion) }
     cmd.stderr = .Null
     cmd.stdout = .Capture
@@ -281,10 +276,7 @@ pub struct Arnes {
     programa: str
     /// pi-blood, que viene con la app; si no, omp.
     nativo: bool = false
-    /// El omp de la persona, con su propia configuración.
-    suyo: bool = false
     base: str = ""
-    de_brida: bool = false
     modelo: str
     nombre: str
     contexto: u64
@@ -292,12 +284,11 @@ pub struct Arnes {
 
 /// Los arneses que hay para un modelo, por orden. Lo normal es el nativo; con omp elegido va primero el de la persona y después el de la app.
 priv fn programas(datos: str, m: Modelo) -> Vec<Arnes> needs { macos.Sys, sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let base = if m.base.is_empty() { "http://127.0.0.1:8790" } else { m.base.clone() }
-    let uno = Arnes { programa: "", base, de_brida: m.base.is_empty(), modelo: m.id.clone(), nombre: m.nombre.clone(), contexto: if m.contexto > 0 { m.contexto } else { contexto_para(macos.memoria_gb()) } }
+    let uno = Arnes { programa: "", base: m.base.clone(), modelo: m.id.clone(), nombre: m.nombre.clone(), contexto: if m.contexto > 0 { m.contexto } else { contexto_para(macos.memoria_gb()) } }
     let nativos: Vec<Arnes> = []
     if arnes_nativo() is .Some(p) { nativos.push(Arnes { programa: p, nativo: true, ..uno.clone() }) }
     let otros: Vec<Arnes> = []
-    if m.base.is_empty() { if ruta_omp() is .Some(p) { otros.push(Arnes { programa: p, suyo: true, ..uno.clone() }) } }
+    if ruta_omp() is .Some(p) { otros.push(Arnes { programa: p, ..uno.clone() }) }
     if pieza(datos, "omp") is .Some(p) { otros.push(Arnes { programa: p, contexto: contexto_para(macos.memoria_gb()), ..uno.clone() }) }
     let out: Vec<Arnes> = []
     let con_omp = quiere_omp()
@@ -318,6 +309,8 @@ priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.
     while hace_falta() {
         pedir_modelo()
         let sano = ajuste("motor_sano") ?? ""
+        // Puede haber despertado después de mirar la última vez: sin volver a mirar, parecería que no hay ninguno y lo pedido se perdería.
+        if !sano.is_empty() && !ms.any({ m => m.id == sano }) { ms = mirar_modelos(datos, canal) }
         if !sano.is_empty() { return ([m.clone() for m in ms if m.id == sano || m.base != "http://127.0.0.1:$PUERTO_PROPIO"], .None) }
         // En pausa no va a llegar solo: prometer una respuesta sería mentir.
         if ms.is_empty() && en_pausa() { let _ = canal.try_send(.Fallo("El asistente está en pausa. Pulsa «Seguir» para que acabe de descargarse y te contesto")); return ([], .None) }
@@ -331,12 +324,8 @@ priv fn esperar_modelo(datos: str, ordenes: std.sync.Channel<Orden>, canal: std.
 }
 
 priv fn conversar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
-    let sujeto = Vec.new_linear<std.sys.PipeChild>()
-    sujetar_modelo(con, mut sujeto)
-    if !con.de_brida { ajustar("sin_estrenar", "") ?? (); apuntar_prestado(con.base, con.modelo) }
-    let salida = charlar(con, datos, texto, pedido, ordenes, trabajos, canal, mandos)
-    sujeto.drain_with { move p => std.sys.PipeChild.abort(move p) }
-    salida
+    ajustar("sin_estrenar", "") ?? ()
+    charlar(con, datos, texto, pedido, ordenes, trabajos, canal, mandos)
 }
 
 priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
@@ -386,6 +375,8 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
             ultima = ahora()
             match o {
                 .Decir { texto: otro, contexto: visto } => {
+                    // El de otro puede haberse apagado desde lo último: se vuelve a elegir.
+                    if !c.ocupado && !sigue_en_marcha(con.base, con.modelo) { return .Sigue(.Some(o.clone())) }
                     c.dichos.push(otro.clone())
                     c.decidido = []
                     c.pasos = 0
@@ -413,7 +404,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, ordenes: std.sy
                     despachar(mut c, mut hijo, trabajos, canal, mandos)
                 }
                 .Calentar => {}
-                .Mirar => { let _ = mirar_modelos(datos, canal, true) }
+                .Mirar => { let _ = mirar_modelos(datos, canal) }
                 .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return .Sigue(.None) }
                 .Cambiar(_) | .Usar(_) => return .Sigue(.Some(o.clone()))
             }

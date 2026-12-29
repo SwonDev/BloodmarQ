@@ -1,0 +1,152 @@
+/// Leer sin que la lista se mueva, y volver a cada sección por donde se iba.
+namespace bloodmarq
+
+priv fn enlaces(desde: i64, hasta: i64) needs { sql.Db } fails { sql.Error } { for i in desde..hasta { let _ = library.add(library.NewBookmark { url: "https://a.es/$i", title: "Enlace $i" }, i * 1000)? } }
+/// La primera cuyo principio se ve, y a qué altura.
+priv fn primera(s: Estado) -> (str, f32) { for a in asomadas(s, repartir(s), 0) { if a.en.y >= 0.0 { return (s.filas[a.i].title.clone(), a.en.y) } }; ("", 0.0) }
+
+priv fn regresar(mut s: Estado) needs { sql.Db } { if parada_de(mut s) is .Some(p) { colocar_parada(mut s, p) } }
+
+test "leyendo al final de lo cargado, lo que entra por delante no echa lo que se ve" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        enlaces(0, 500)?
+        let s = Estado { vista_comun: .Lista }
+        recargar(mut s)
+        assert s.filas.len() == 200
+        s.desplazado = s.alto_fila() * 190.0 + 7.0
+        let antes = primera(s)
+        let p = plano(s, 0)
+        enlaces(500, 530)?
+        recargar(mut s)
+        mudar(mut s, p, 0)
+        std.test.assert_msg(primera(s) == antes && s.filas.len() == 230, "${primera(s).0} en ${primera(s).1} y no ${antes.0} en ${antes.1}; hay ${s.filas.len()}")
+    }
+}
+
+test "cada sección se deja por donde se iba y se vuelve a ella, también tras cerrar la app y con cosas nuevas por delante" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        enlaces(0, 900)?
+        let s = Estado { vista_comun: .Lista }
+        recargar(mut s)
+        s.tope = 700
+        relistar(mut s)
+        s.desplazado = s.alto_fila() * 600.0 + 11.0
+        let antes = primera(s)
+        // Otra sección, y vuelta.
+        dejar_parada(mut s)
+        s.alcance = .Inbox
+        s.desplazado = 0.0
+        relistar(mut s)
+        regresar(mut s)
+        assert s.desplazado == 0.0
+        dejar_parada(mut s)
+        enlaces(900, 950)?
+        s.alcance = .All
+        s.tope = 200
+        relistar(mut s)
+        regresar(mut s)
+        std.test.assert_msg(primera(s) == antes, "al volver: ${primera(s).0} en ${primera(s).1} y no ${antes.0} en ${antes.1}")
+        // Se guarda solo cuando la lista lleva un momento quieta, y nada al abrir.
+        let va = s.desplazado
+        s.desplazado = 0.0
+        for _ in 0..3u64 { guardar_paradas(mut s) }
+        assert leer_paradas().is_empty()
+        s.desplazado = va
+        guardar_paradas(mut s)
+        assert leer_paradas().is_empty()
+        guardar_paradas(mut s)
+        assert leer_paradas().len() == 2
+        // La que se leía se ha borrado mientras tanto: vale la siguiente.
+        let ida = s.filas[asomadas(s, repartir(s), 0)[0].i].id
+        library.trash(ida, 5)?
+        let otra = Estado { vista_comun: .Lista, paradas: Paradas { lista: leer_paradas() } }
+        assert clave_alcance(alcance_de_clave(otra.paradas.lista[1].clave)) == "todos"
+        recargar(mut otra)
+        regresar(mut otra)
+        std.test.assert_msg(primera(otra) == antes, "al reabrir: ${primera(otra).0} en ${primera(otra).1}")
+        // Arriba del todo no hay nada que recordar: se ve lo último.
+        otra.desplazado = 0.0
+        dejar_parada(mut otra)
+        regresar(mut otra)
+        assert otra.desplazado == 0.0
+    }
+}
+
+test "las secciones se guardan con su nombre y se reconocen" {
+    let todas: [library.Scope; 8] = [.All, .Posts, .Trash, .WithHighlights, .Collection(12), .Tag("diseño web"), .Kind("video"), .Incomplete]
+    for a in todas { assert mismo(alcance_de_clave(clave_alcance(a)), a) }
+    assert alcance_de_clave("cualquiera") is .Collection(0) && alcance_de_clave("") is .All
+}
+
+test "si a un enlace llega otra publicación, la que se leía sigue siendo la que se ve" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let ts = [x.Tuit { id: "${50_000_000_000 + n}", usuario: "ana", texto: "la $n", enlaces: ["https://ejemplo.org/$n"] } for n in 1..81i64]
+        let _ = guardar_tuits([ts[79 - i].clone() for i in 0..80u64], "", 1_000_000)?
+        let s = Estado { alcance: .Posts, vista_x: .Lista }
+        recargar(mut s)
+        s.desplazado = s.alto_fila() * 40.0
+        let k = asomadas(s, repartir(s), 0)[4].i
+        let (dice, y) = (s.publicadas.get(s.filas[k].row())?.x.texto.clone(), k.to_f32() * s.alto_fila() - s.desplazado)
+        let p = plano(s, 0)
+        let _ = guardar_tuits([x.Tuit { id: "50000000999", usuario: "eva", texto: "nueva", enlaces: s.publicadas.get(s.filas[k].row())?.x.enlaces.clone() }], "", 2_000_000)?
+        recargar(mut s)
+        renombrar(mut p, s)
+        mudar(mut s, p, 0)
+        let hay = [s.publicadas.get(s.filas[a.i].row())?.x.texto.clone() for a in asomadas(s, repartir(s), 0) if std.f32.abs(a.en.y - y) < 0.6]
+        std.test.assert_msg(hay == [dice.clone()] && !s.mudanza.en_marcha(1), "a esa altura se ve ${std.text.join(hay, ", ")} y era $dice")
+    }
+}
+
+test "un renglón de más en la cabecera de X no mueve lo que se lee" {
+    let s = Estado { alcance: .Posts, vista: .Seguida, equis: Equis { conectada: true, decidido: true, fase: .AlDia } }
+    s.desplazado = 40.0
+    sostener_cabecera(mut s)
+    let alto = s.alto_cabecera()
+    s.equis.cuentas.hilos = 3
+    sostener_cabecera(mut s)
+    assert s.alto_cabecera() > alto && s.desplazado - 40.0 == s.alto_cabecera() - alto
+    s.equis.cuentas.hilos = 0
+    sostener_cabecera(mut s)
+    assert s.desplazado == 40.0
+}
+
+test "al volver al mosaico cada una sigue en su columna, aunque hayan entrado más por delante" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        enlaces(0, 300)?
+        for vista in [Vista.Mosaico, .Tarjetas] {
+            let s = Estado { vista_comun: vista, tope: 300 }
+            recargar(mut s)
+            for b in s.filas { s.portadas.insert(b.id, (1000, 500 + b.id * 37 % 900)) }
+            s.fijas = Set.new()
+            s.desplazado = 2000.0
+            let eran = [(s.filas[a.i].id, a.en) for a in asomadas(s, repartir(s), 0) if a.en.y + a.en.h > 1.0 && a.en.y < s.area().1]
+            dejar_parada(mut s)
+            enlaces(300, 305)?
+            let medidas = s.portadas.clone()
+            // Se vuelve desde otra sección, como al pulsarla.
+            s.alcance = .Inbox
+            s.desplazado = 0.0
+            let p = plano(s, 0)
+            s.alcance = .All
+            s.pases += 1
+            relistar(mut s)
+            s.portadas = medidas
+            s.fijas = Set.new()
+            regresar(mut s)
+            mudar(mut s, p, 0)
+            for (id, r) in eran {
+                let hay = s.caja_vista(id, 0) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+                std.test.assert_msg(std.f32.abs(hay.x - r.x) + std.f32.abs(hay.y - r.y) < 1.0, "${vista.clave()}: el $id estaba en ${r.x},${r.y} y está en ${hay.x},${hay.y}")
+            }
+            library.trash_many([b.id for b in s.filas if b.title.starts_with("Enlace 30")], 5)?
+        }
+    }
+}

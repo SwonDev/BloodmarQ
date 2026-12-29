@@ -49,6 +49,7 @@ for k in CFBundleShortVersionString CFBundleVersion; do plutil -replace $k -stri
 codesign --sign - --force --entitlements apps/bloodmarq-compartir/caja.plist "$E"
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
+cp -R licencias "$A/Contents/Resources/licencias"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"
 # Los sonidos, en un solo sitio: la miniapp de la barra de menús los lee de aquí.
 cp -R apps/bloodmarq/sonidos "$A/Contents/Resources/sonidos"

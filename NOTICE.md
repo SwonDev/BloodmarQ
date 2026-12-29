@@ -23,13 +23,14 @@ No viaja dentro de la app: cada Mac lo trae de su sitio, y solo si hace falta.
 
 Lo que el asistente recuerda de la persona (`apps/bloodmarq/recuerdos.blood`) sigue el modelo de [Engram](https://github.com/Gentleman-Programming/engram) (MIT, © 2026 Alan Buscaglia): conclusiones cortas con su tipo y su tema, lo nuevo de un tema sustituye a lo viejo y lo deja como historia, lo que se parece se mira por si choca, y cada tipo se repasa a su tiempo. Está escrito de nuevo en Blood y se comprueba con lo que contesta su 3.9.0; el programa no viaja dentro. BloodmarQ no tiene relación con el proyecto Engram.
 
-Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
-La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).
-La dirección del navegador, que se coge entera y guarda lo empezado en cada pestaña nueva; la lista de pestañas, que se busca por palabras, por lo que dicen las páginas y en la que se marcan varias; las sesiones con nombre; los atajos de buscador, y mirar el formulario antes de dormir una página parten de [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
+Está escrita en [Blood](https://github.com/anomalyco/blood) ([MIT](licencias/Blood.txt), © 2026 Anomaly) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
+La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) ([MIT](licencias/Vein.txt), © 2026 Aiden Kim).
+La dirección del navegador, que se coge entera y guarda lo empezado en cada pestaña nueva; la lista de pestañas, que se busca por palabras, por lo que dicen las páginas y en la que se marcan varias; las sesiones con nombre; los atajos de buscador, y mirar el formulario antes de dormir una página parten de [Artery](https://github.com/nyfeblade/Artery) ([MIT](licencias/Artery.txt), © 2026 Luke Horn).
 
 Que la barra, el candado y lo que habla de «esta página» salgan del documento que ha llegado, y no del que se ha pedido (`pkg/macos/web.blood`), y qué enlaces de otras apps se admiten y cómo esperan su turno (`pkg/macos/de_fuera.blood`), parten también de Artery: `native/page_identity.blood`, `native/live_document.blood` y `native/system_sessions.blood`.
-El navegador retiene lo que se teclea pegado a un atajo (`pkg/macos/pestana.blood`) como lo hace [Artery](https://github.com/nyfeblade/Artery) (MIT, © 2026 Luke Horn).
-La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/oido`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) (MIT, © 2026 Navendu Pottekkat).
+El navegador retiene lo que se teclea pegado a un atajo (`pkg/macos/pestana.blood`) como lo hace [Artery](https://github.com/nyfeblade/Artery) ([MIT](licencias/Artery.txt), © 2026 Luke Horn).
+La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/oido`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) ([MIT](licencias/macml-blood.txt), © 2026 Navendu Pottekkat).
+El texto entero de cada una de esas licencias está en `licencias/` y viaja dentro de la app.
 Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
 
 La música y los efectos del vídeo se crearon para él.

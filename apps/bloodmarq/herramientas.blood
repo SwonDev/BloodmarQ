@@ -1263,18 +1263,27 @@ priv fn pestanas_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>
 }
 
 /// Un archivo de la persona, si está donde el asistente puede mirar: la app lee más que él, y por aquí no se saca lo que tiene cerrado.
-priv fn suyo_legible(crudo: str) -> Option<str> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// Va con la suma de lo que ha leído la propia caja: si entretanto alguien pone ahí un enlace a otro archivo, lo que se guarde no será eso, y no se guarda.
+priv fn suyo_legible(crudo: str) -> Option<(str, str)> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let r = crudo.trim().clone()
     if r.starts_with("~/") { r = "${std.sys.Env.var("HOME") ?? ""}${r[1..r.len()]}" }
     if !r.starts_with("/") || !legible_en_caja(r) { return .None }
-    if (try std.sys.Fs.stat(r)) is .Ok(x) && x.kind is .File { .Some(r) } else { .None }
+    if (try std.sys.Fs.stat(r)) is .Ok(x) && x.kind is .File { .Some((r, suma_en_caja(r) ?? return .None)) } else { .None }
+}
+priv fn suma_en_caja(ruta: str) -> Option<str> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let orden = caja("/var/empty", quiere_omp())
+    for a in ["/usr/bin/shasum", "-a", "256", "-b", ruta.clone()] { orden.push(a.clone()) }
+    let dice = correr(orden[0], orden[1..orden.len()], 600) ?? return .None
+    // Un nombre con saltos de renglón lleva una barra delante de la suma.
+    let suma = tijera.principio(if dice.starts_with("\\") { tijera.resto(dice, 1) } else { dice }, 64)
+    if suma.len() == 64 { .Some(suma) } else { .None }
 }
 
 priv fn guardar_suyo(a: Argumentos, canal: std.sync.Channel<Resultado>) -> str needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let r = suyo_legible(a.archivo ?? "") ?? return fallida("Ese archivo no existe o no se puede leer.")
+    let (r, suma) = suyo_legible(a.archivo ?? "") ?? return fallida("Ese archivo no existe o no se puede leer.")
     let destino = destino_de(a.coleccion ?? "") catch { _ => return fallida("Esa colección no vale.") }
     let eran = sql"SELECT coalesce(max(id), 0) FROM bookmarks".scalar<i64>() ?? 0
-    let _ = canal.try_send(.Haz([.GuardarRutasEn([r.clone()], destino)]))
+    let _ = canal.try_send(.Haz([.GuardarRutasEn([r.clone()], destino, suma)]))
     // Copiarlo lo hace el taller: se espera a que aparezca para poder decir cuál es.
     for _ in 0..40u64 {
         std.sys.Clock.sleep(std.time.millis(250))
@@ -1294,7 +1303,7 @@ priv fn portada_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>)
     let datos = carpeta()
     let imagen = (a.imagen ?? "").trim().clone()
     let suya: str = if !imagen.is_empty() {
-        let de: Origen_portada = if es_enlace(imagen) { .Direccion(imagen) } else { .Ruta(suyo_legible(imagen) ?? return fallida("Ese archivo no existe o no se puede leer.")) }
+        let de: Origen_portada = if es_enlace(imagen) { .Direccion(imagen) } else { let (r, suma) = suyo_legible(imagen) ?? return fallida("Ese archivo no existe o no se puede leer."); .Sumada(r, suma) }
         if de is .Direccion(_) && b.source == DE_TOR { return fallida("$SOLO_POR_TOR.") }
         hacer_propia(datos, b.id, de) ?? return fallida("Eso no es una imagen que se pueda poner de portada. La de ahora sigue igual.")
     } else { match a.cual ?? "otra" {
@@ -1418,7 +1427,7 @@ pub layer Caja(canal: std.sync.Channel<Resultado>, trabajos: std.sync.Channel<Tr
     fn run(call: agent.ToolCall) -> str { usar(call, false, trabajos, canal, mandos) }
     fn stopped() -> bool { han_parado("$encargo") }
     // Aunque actúe solo, lo que duraría para siempre y puede venir de una página se le pregunta a ella: aquí no hay quien lo rechace por el camino.
-    fn needs_approval(call: agent.ToolCall, history: [agent.Message]) -> bool { sin_vuelta(call) || (if actua_solo() { viene_de_fuera(call, history) } else { exige_permiso(call, history) }) }
+    fn needs_approval(call: agent.ToolCall, history: [agent.Message]) -> bool { sin_vuelta(call) || (if actua_solo() { viene_de_fuera(call, history, cuantos_toca(call)) || deja_dudas(call, history, canal, mandos) } else { exige_permiso(call, history) }) }
 }
 
 /// Lo que una web escribe en su título llega al modelo al buscar. Desde ese momento no se le permite, sin preguntar, nada con lo que
@@ -1496,6 +1505,7 @@ pub fn pedir_permiso(llamada: agent.ToolCall) -> str needs { sql.Db } {
         "borrar_coleccion" => "¿Eliminar la colección «${(a.coleccion ?? "").trim()}»? Los enlaces que no estén en otra irán a la Bandeja."
         "borrar_para_siempre" => "¿Borrar para siempre ${if ids.len() == 1 { nombrar(ids).replace("».", "»") } else { "${cuantos(ids.len())}: ${nombrar(ids).replace("».", "»")}" }}? No se puede deshacer."
         "vaciar_recuerdos" => "¿Olvidar todo lo que sé de ti? No se puede deshacer. Tus enlaces y tus conversaciones siguen igual."
+        "pestanas" if (a.accion ?? "") == "cerrar" => "¿Cierro ${(a.ids.clone() ?? []).len()} pestañas? No parecen las que has dicho."
         "pestanas" => "¿Abrir ${recortar((a.url ?? "").trim(), 200)}? No la has nombrado tú: puede venir de una página."
         "manejar_app" => if (a.accion ?? "") == "volver_a_copia" { "¿Volver a esa copia de la biblioteca? Antes guardo la de ahora." } else if (a.accion ?? "") == "vaciar_papelera" { "¿Borrar para siempre los ${library.count(.Trash) ?? 0} enlaces de la papelera? Antes guardo una copia de la biblioteca." } else { describir(llamada) }
         _ => describir(llamada)

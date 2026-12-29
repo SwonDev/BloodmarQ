@@ -97,27 +97,80 @@ fn apuntar_vuelta(id: i64, por: str, dia: i64) needs { sql.Db } fails { sql.Erro
 @derive(sql.Row, Copy)
 priv struct Uno { id: i64 }
 
-/// Lo guardado hace más de un mes y sin leer que más se parece a lo último que se ha guardado o leído, y a qué de ello. Nada si nada se le parece: algo
-/// al azar no es un motivo.
+/// Cuántas de las cosas que dicen algo de ella se miran, y lo más que pesa una sola: volver veinte veces a lo mismo no tapa lo demás.
+priv const QUE_DICEN: u64 = 24
+priv const TOPE_UNA: f64 = 3.0
+/// Un día de cada tantos se ofrece algo de fuera de lo de siempre.
+priv const VARIA_CADA: i64 = 7
+
+/// Lo guardado hace más de un mes y sin leer que mejor va con lo que le interesa ahora —lo que guarda, abre, lee entero y marca, con lo reciente por delante— y por
+/// qué. Se aparta de lo que ha tirado o no ha querido y de lo que se ofreció los últimos días. Nada si nada va con ello: algo al azar no es un motivo.
 pub fn olvidado_afin(ahora_ms: i64, dia: i64) -> Option<(i64, str)> needs { sql.Db } fails { sql.Error } {
     let todos = sql"SELECT v.id AS id, v.v AS v FROM vectores v JOIN breves b ON b.id = v.id WHERE b.deleted_ms = 0".query_as<Entendido>()?
     let (viejo, cansa) = (ahora_ms - OLVIDO_MS, dia - REPOSO_DIAS)
     let valen: Set<i64> = Set.new()
-    for x in sql"SELECT id FROM bookmarks WHERE deleted_ms = 0 AND read = 0 AND created_ms < $viejo AND id NOT IN (SELECT id FROM vueltas WHERE dia > $cansa)".query_as<Uno>()? { valen.insert(x.id) }
-    let mejor: Option<(i64, i64, f64)> = .None
-    for r in sql"SELECT b.id AS id FROM bookmarks b LEFT JOIN lecturas l ON l.id = b.id WHERE b.deleted_ms = 0 AND b.created_ms >= $viejo ORDER BY max(b.created_ms, coalesce(l.vista_ms, 0)) DESC LIMIT 5".query_as<Uno>()? {
-        for e in todos {
-            if e.id != r.id { continue }
-            for (x, p) in puntuar(e.v, todos) {
-                if p < SE_PARECE { break }
-                if x == r.id || !valen.contains(x) { continue }
-                if mejor is .None || (mejor is .Some(m) && p > m.2) { mejor = .Some((x, r.id, p)) }
-                break
-            }
-        }
+    for x in sql"SELECT id FROM bookmarks WHERE deleted_ms = 0 AND read = 0 AND created_ms < $viejo AND source <> $DE_TOR AND id NOT IN (SELECT id FROM vueltas WHERE dia > $cansa)".query_as<Uno>()? { valen.insert(x.id) }
+    if valen.is_empty() { return .None }
+    let hay = senales(ahora_ms, MEDIA_VIDA_HOY)?
+    let notas: Map<i64, Afin> = Map.new()
+    let miradas: u64 = 0
+    for s in hay {
+        if s.peso <= 0.0 || miradas == QUE_DICEN { break }
+        let yo = todos.find_index({ e => e.id == s.id }) ?? continue
+        miradas += 1
+        sumar_afines(s.id, std.f64.min(TOPE_UNA, s.peso), puntuar(todos[yo].v, todos), valen, mut notas)
     }
-    let (id, de, _) = mejor ?? return .None
-    .Some((id, if library.get(de)? is .Some(b) { titulo_de(b) } else { "" }))
+    if dia % VARIA_CADA == 0 { if para_variar(ahora_ms, todos, valen, notas)? is .Some(x) { return .Some(x) } }
+    // Lo que no ha querido, y lo de los últimos días: cada día algo distinto.
+    let k: u64 = 0
+    for i in 0..hay.len() {
+        let s = hay[hay.len() - 1 - i]
+        if s.peso >= 0.0 || k == 8 { break }
+        k += 1
+        // Lo tirado ya no está entre lo entendido de la lista, pero su significado sigue.
+        let v = sql"SELECT id, v FROM vectores WHERE id = ${s.id}".query_opt<Entendido>()? ?? continue
+        for (x, p) in puntuar(v.v, todos) { if p < SE_PARECE { break }; if notas.lookup(x) is .Some(n) { notas.insert(x, Afin { nota: n.nota + s.peso * p, ..n }) } }
+    }
+    for r in sql"SELECT id FROM vueltas WHERE dia > ${dia - 4} ORDER BY dia DESC LIMIT 3".query_as<Uno>()? {
+        let v = sql"SELECT id, v FROM vectores WHERE id = ${r.id}".query_opt<Entendido>()? ?? continue
+        for (x, p) in puntuar(v.v, todos) { if p < SE_PARECE { break }; if notas.lookup(x) is .Some(n) { notas.insert(x, Afin { nota: n.nota * (1.0 - 0.7 * p), ..n }) } }
+    }
+    let (id, a) = la_mejor(notas) ?? return .None
+    .Some((id, "Va con «${titulo_corto_de(a.de)?}»"))
+}
+
+/// Lo que suma un enlace, con cuál va más y cuánto pone ese.
+@derive(Copy)
+priv struct Afin { nota: f64, de: i64, pone: f64 }
+
+priv fn sumar_afines(de: i64, peso: f64, orden: [(i64, f64)], valen: Set<i64>, mut notas: Map<i64, Afin>) {
+    for (x, p) in orden {
+        if p < SE_PARECE { break }
+        if x == de || !valen.contains(x) { continue }
+        let pone = peso * p
+        let n = notas.lookup(x) ?? Afin { nota: 0.0, de, pone: 0.0 }
+        notas.insert(x, Afin { nota: n.nota + pone, de: if pone > n.pone { de } else { n.de }, pone: std.f64.max(pone, n.pone) })
+    }
+}
+priv fn la_mejor(notas: Map<i64, Afin>) -> Option<(i64, Afin)> {
+    let m: Option<(i64, Afin)> = .None
+    for (x, a) in notas.entries() { if a.nota > 0.0 && (m is .None || (m is .Some(y) && (a.nota > y.1.nota || (a.nota == y.1.nota && x > y.0)))) { m = .Some((x, a)) } }
+    m
+}
+priv fn titulo_corto_de(id: i64) -> str needs { sql.Db } fails { sql.Error } { if library.get(id)? is .Some(b) { una_linea(titulo_de(b), 60) } else { "" } }
+
+/// Algo que no se parece a nada de lo de ahora, pero sí a algo que marcó o leyó hace tiempo.
+priv fn para_variar(ahora_ms: i64, todos: [Entendido], valen: Set<i64>, notas: Map<i64, Afin>) -> Option<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let otros: Set<i64> = Set.new()
+    for x in valen.items_view() { if !notas.contains(x) { otros.insert(x) } }
+    let viejas: Map<i64, Afin> = Map.new()
+    let hace = ahora_ms - 2 * OLVIDO_MS
+    for r in sql"SELECT b.id AS id FROM bookmarks b LEFT JOIN openings o ON o.bookmark = b.id WHERE b.deleted_ms = 0 AND b.source <> $DE_TOR AND (b.favorite = 1 OR b.read = 1) AND max(b.created_ms, coalesce(o.ms, 0)) < $hace AND max(b.created_ms, coalesce(o.ms, 0)) > ${desde_que_sabe()} ORDER BY b.favorite DESC, max(b.created_ms, coalesce(o.ms, 0)) DESC LIMIT 24".query_as<Uno>()? {
+        let yo = todos.find_index({ e => e.id == r.id }) ?? continue
+        sumar_afines(r.id, 1.0, puntuar(todos[yo].v, todos), otros, mut viejas)
+    }
+    let (id, a) = la_mejor(viejas) ?? return .None
+    .Some((id, "Para variar: va con «${titulo_corto_de(a.de)?}»"))
 }
 
 /// Lo que ocupa al pie de la navegación; en una ventana baja, un renglón como los demás.
@@ -127,7 +180,7 @@ fn Estado.alto_vuelve(s: Estado) -> f32 { if s.vuelve is .None { 0.0 } else if s
 fn ver_vuelve(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
     let x = s.vuelve ?? return
     let llega = if s.quieto { 1.0 } else { ui.clamp01(v.spring("llega", 1.0, motion.SETTLE)) }
-    let dice = if x.partes > 1 { di(t, "Parte ${x.capitulo + 1} de ${x.partes}") } else if x.quedan > 0 { decir_quedan(t.idioma, x.quedan) } else { di(t, "Va con «${x.por}»") }
+    let dice = if x.partes > 1 { di(t, "Parte ${x.capitulo + 1} de ${x.partes}") } else if x.quedan > 0 { decir_quedan(t.idioma, x.quedan) } else { di(t, x.por) }
     // En una ventana baja, un renglón: el título y, si cabe en dos palabras, cuánto queda.
     let baja = s.nav_baja()
     v.row("vuelve", ui.Box { h: .Fixed { pt: s.alto_vuelve() }, gap: 9.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: v.style(ui.Style { fade_enter: true, opacity: llega, ..t.control(false) }) }) { mut v =>

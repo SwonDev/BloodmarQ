@@ -1,0 +1,300 @@
+/// Lo que se aprende de lo que hace la persona. Cada gesto se apunta en un renglón, en el momento y sin gastar nada: qué abre, qué lee entero, qué marca, dónde
+/// lo pone, qué quita de donde lo puso la app. De ahí salen sus reglas —una corrección repetida— y sus gustos, con pesos que se van olvidando. Nada de aquí
+/// mira qué dicen las páginas: solo lo que ella hace con los enlaces que guarda.
+namespace bloodmarq
+
+pub fn gestos_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS gestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL, que TEXT NOT NULL, enlace INTEGER NOT NULL DEFAULT 0, dato TEXT NOT NULL DEFAULT '', apunte INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS gestos_por_enlace ON gestos(enlace); CREATE TABLE IF NOT EXISTS puestos_solos(id INTEGER PRIMARY KEY, coleccion INTEGER NOT NULL, etiquetas TEXT NOT NULL);")?
+}
+
+/// Lo que se guarda de gestos: más atrás ya no pesan.
+priv const GUARDA_MS: i64 = 34_560_000_000
+/// Repetir lo mismo en este rato es el mismo gesto.
+priv const MISMO_RATO: i64 = 1_800_000
+
+/// Apunta un gesto. Con lo que aprende apagado, o sobre algo guardado desde una pestaña privada, no queda nada.
+pub fn gesto(que: str, enlace: i64, dato: str, ahora_ms: i64, apunte: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    if !aprende() { return }
+    let id = sql"INSERT INTO gestos(ms, que, enlace, dato, apunte) SELECT $ahora_ms, $que, $enlace, $dato, $apunte WHERE NOT EXISTS (SELECT 1 FROM bookmarks WHERE id = $enlace AND source = $DE_TOR) AND NOT EXISTS (SELECT 1 FROM gestos WHERE enlace = $enlace AND que = $que AND dato = $dato AND ms > ${ahora_ms - MISMO_RATO} AND $enlace <> 0) RETURNING id".scalar_opt<i64>()? ?? return
+    if id % 256 == 0 { let _ = sql"DELETE FROM gestos WHERE ms < ${ahora_ms - GUARDA_MS}".exec()? }
+}
+
+/// La persona abre algo que tenía guardado.
+pub fn abierto(ids: [i64], ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    library.mark_opened(ids, ahora_ms)?
+    if ids.len() < 12 { for id in ids { gesto("abre", id, "", ahora_ms)? } }
+}
+
+/// Lo que ha puesto la app por su cuenta: si la persona lo cambia, la está corrigiendo.
+pub fn puesto_solo(id: i64, coleccion: i64, etiquetas: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO puestos_solos(id, coleccion, etiquetas) VALUES($id, $coleccion, ${junto(etiquetas)}) ON CONFLICT(id) DO UPDATE SET coleccion = excluded.coleccion, etiquetas = excluded.etiquetas".exec()?
+}
+@derive(sql.Row)
+priv struct Puesto_solo { coleccion: i64, etiquetas: str }
+
+// De sus cambios
+
+/// Lo que enseña la acción que acaba de hacer. Devuelve qué regla nueva sale de ella, para decírselo.
+pub fn aprender_del_cambio(ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if !aprende() { return [] }
+    let p = library.last_step()? ?? return []
+    if p.batch > 0 || p.title.starts_with(IMPORTAR) || p.entries.is_empty() { return [] }
+    let apunte = p.entries[0]
+    let sitios: Set<str> = Set.new()
+    let etiquetas: Set<str> = Set.new()
+    for c in p.changes {
+        let era = sql"SELECT coleccion, etiquetas FROM puestos_solos WHERE id = ${c.id}".query_opt<Puesto_solo>()?
+        if c.field == "in" {
+            let (antes, despues) = (partidas(c.before, ","), partidas(c.after, ","))
+            for x in despues { if !antes.contains(x) { gesto("coloca", c.id, x, ahora_ms, apunte)? } }
+            if era is .Some(e) && e.coleccion != 0 && antes.contains("${e.coleccion}") && !despues.contains("${e.coleccion}") { gesto("saca", c.id, "${e.coleccion}", ahora_ms, apunte)? }
+            if library.get(c.id)? is .Some(b) { sitios.insert(b.site.clone()) }
+        } else if c.field == "tags" {
+            let (antes, despues) = (partidas(c.before, "\n"), partidas(c.after, "\n"))
+            let pone: Vec<str> = [x.clone() for x in despues if !antes.contains(x)]
+            for x in antes {
+                if despues.contains(x) { continue }
+                let suya = if era is .Some(e) { !partidas(e.etiquetas, "\n").contains(x) } else { true }
+                // Cambiar una por otra en varios a la vez es ponerle nombre, sea de quien sea.
+                if suya && !(pone.len() == 1 && p.changes.len() > 1) { continue }
+                gesto("cambia", c.id, "$x\n${if pone.len() == 1 { pone[0].clone() } else { "" }}", ahora_ms, apunte)?
+                etiquetas.insert(x.clone())
+            }
+            // Quita una y enseguida pone otra: es un cambio, hecho en dos veces.
+            if pone.len() == 1 && pone[0].len() > 0 && !antes.any({ x => !despues.contains(x) }) {
+                let _ = sql"UPDATE gestos SET dato = dato || ${pone[0]} WHERE que = 'cambia' AND enlace = ${c.id} AND ms > ${ahora_ms - 600_000} AND dato LIKE '%' || char(10)".exec()?
+                for g in sql"SELECT dato AS texto FROM gestos WHERE que = 'cambia' AND enlace = ${c.id} AND ms > ${ahora_ms - 600_000}".query_as<Texto_suelto>()? { etiquetas.insert(partidas(g.texto, "\n")[0].clone()) }
+            }
+        } else if c.field == "favorite" && c.after == "1" { gesto("marca", c.id, "", ahora_ms, apunte)? }
+        else if c.field == "deleted_ms" && c.before == "0" && c.after != "0" && p.title.starts_with("Tirar") { gesto("tira", c.id, "", ahora_ms, apunte)? }
+    }
+    let nuevas: Vec<i64> = []
+    for s in sitios.items_view() { if repasar_sitio(s, ahora_ms)? is .Some(id) { nuevas.push(id) } }
+    for e in etiquetas.items_view() { if repasar_etiqueta(e, ahora_ms)? is .Some(id) { nuevas.push(id) } }
+    nuevas
+}
+
+/// Se ha deshecho algo. Si lo había hecho ella, lo que enseñó ya no vale; si lo había hecho el asistente, es que ahí no iba.
+pub fn aprender_de_deshacer(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let p = library.last_step(true)? ?? return
+    for a in p.entries { let _ = sql"DELETE FROM gestos WHERE apunte = $a".exec()? }
+    if p.batch <= 0 || !aprende() { return }
+    for c in p.changes {
+        if c.field != "in" { continue }
+        let antes = partidas(c.before, ",")
+        for x in partidas(c.after, ",") { if !antes.contains(x) { gesto("saca", c.id, x, ahora_ms)? } }
+    }
+}
+
+priv fn partidas(t: str, por: str) -> Vec<str> { [x.clone() for x in t.split(por) if !x.is_empty() && x != "0"] }
+
+@derive(sql.Row)
+priv struct Colocada { enlace: i64, dato: str, ms: i64 }
+
+/// Las veces que hace falta repetir una corrección para que sea regla, y qué parte de lo del mismo sitio tiene que ir ahí. Donde hay de todo hace falta mucho más:
+/// que dos artículos de medium.com vayan de viajes no dice nada del siguiente.
+priv const VECES: u64 = 2
+priv const VECES_SITIO: u64 = 3
+priv const VECES_DE_TODO: u64 = 8
+priv const DE_TODO: [str; 24] = ["youtube.com", "youtu.be", "vimeo.com", "medium.com", "substack.com", "reddit.com", "x.com", "twitter.com", "wikipedia.org", "facebook.com", "instagram.com", "tiktok.com", "pinterest.com", "amazon.com", "amazon.es", "archive.org", "blogspot.com", "wordpress.com", "tumblr.com", "bilibili.com", "zhihu.com", "weibo.com", "google.com", "linkedin.com"]
+priv fn hay_de_todo(sitio: str) -> bool { DE_TODO.any({ d => sitio == d || sitio.ends_with(".$d") }) }
+priv const CASI_TODO: f64 = 0.75
+priv const MEDIA_VIDA_REGLA: f64 = 60.0
+
+priv fn ocasiones(cs: [Colocada]) -> u64 { let o: Set<i64> = Set.new(); for c in cs { o.insert(c.ms / 60_000) }; o.len() }
+
+/// Mira si lo de un sitio va siempre a la misma colección. Una vez suelta no dice nada; tres, en momentos distintos y con casi todo lo suyo ahí, sí. Cuando ya hay regla, las
+/// dos últimas mandan: así cambia con ella.
+pub fn repasar_sitio(sitio: str, ahora_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sitio.is_empty() { return .None }
+    let tema = "sitio|$sitio"
+    let hay = sql"SELECT g.enlace AS enlace, g.dato AS dato, max(g.ms) AS ms FROM gestos g JOIN bookmarks b ON b.id = g.enlace WHERE g.que = 'coloca' AND b.site = $sitio AND b.deleted_ms = 0 GROUP BY g.enlace ORDER BY ms DESC LIMIT 24".query_as<Colocada>()?
+    let era = recuerdo_de(tema)?
+    if hay.len() < (if era is .Some(_) { VECES } else if hay_de_todo(sitio) { VECES_DE_TODO } else { VECES_SITIO }) { return .None }
+    let nombres = library.collections()?
+    let c = hay[0].dato.clone()
+    let nombre = nombre_coleccion(std.num.parse_i64(c) ?? 0, nombres)
+    if nombre.is_empty() || !nombres.any({ x => "${x.id}" == c }) { return .None }
+    let ultimas: Vec<Colocada> = [x.clone() for x in hay.slice(0, 2)]
+    if ocasiones(ultimas) < 2 { let otras = [x.clone() for x in hay if x.ms / 60_000 != hay[0].ms / 60_000]; if otras.is_empty() { return .None }; ultimas = [hay[0].clone(), otras[0].clone()] }
+    if !ultimas.all({ x => x.dato == c }) {
+        // La última contradice la regla: una sola no la quita, pero dos seguidas que no coinciden dicen que ya no hay.
+        if era is .Some(e) && ultimas.all({ x => x.dato != e.dato }) { let _ = sql"DELETE FROM recuerdos WHERE id = ${e.id} AND fijo = 0".exec()? }
+        return .None
+    }
+    if era is .None {
+        // También cuenta lo que sigue donde lo puso la app: si le hubiera parecido mal, lo habría movido.
+        let (suyo, todo): (f64, f64) = (0.0, 0.0)
+        for x in hay { let w = decae(ahora_ms - x.ms, MEDIA_VIDA_REGLA); todo += w; if x.dato == c { suyo += w } }
+        for x in sql"SELECT b.id AS enlace, '' || b.collection AS dato, b.created_ms AS ms FROM bookmarks b WHERE b.site = $sitio AND b.deleted_ms = 0 AND b.collection <> 0 AND b.id NOT IN (SELECT enlace FROM gestos WHERE que = 'coloca') ORDER BY b.created_ms DESC LIMIT 200".query_as<Colocada>()? { let w = 0.5 * decae(ahora_ms - x.ms, MEDIA_VIDA_REGLA); todo += w; if x.dato == c { suyo += w } }
+        if todo <= 0.0 || suyo / todo < CASI_TODO { return .None }
+    }
+    let veces: i64 = 0
+    for x in hay { if x.dato == c { veces += 1 } }
+    let id = apuntar_recuerdo(Nuevo { tipo: "regla", texto: "Lo de $sitio va a «$nombre»", tema: tema.clone(), origen: "corregido", dato: c, veces }, ahora_ms)?
+    if id != 0 && (era is .None || (era is .Some(e) && e.dato != hay[0].dato)) { .Some(id) } else { .None }
+}
+
+@derive(sql.Row)
+priv struct Quitada { enlace: i64, dato: str, ms: i64 }
+
+/// Una etiqueta que quita una y otra vez de donde la puso la app, o que cambia siempre por la misma.
+pub fn repasar_etiqueta(e: str, ahora_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let hay = sql"SELECT enlace, dato, max(ms) AS ms FROM gestos WHERE que = 'cambia' AND instr(dato, ${"$e\n"}) = 1 GROUP BY enlace ORDER BY ms DESC LIMIT 12".query_as<Quitada>()?
+    if hay.len() < VECES { return .None }
+    let por = partidas(hay[0].dato, "\n")
+    let nueva = if por.len() > 1 { por[1].clone() } else { "" }
+    let iguales: Vec<Quitada> = [x.clone() for x in hay if x.dato == hay[0].dato]
+    let momentos: Set<i64> = Set.new()
+    for x in iguales { momentos.insert(x.ms / 60_000) }
+    // Cambiarle el nombre a la etiqueta entera es una sola acción, pero no una corrección suelta.
+    let entera = !nueva.is_empty() && sql"SELECT count(*) FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $e".scalar<i64>()? == 0
+    if (momentos.len() < VECES && !entera) || iguales.len() * 4 < hay.len() * 3 { return .None }
+    // Si la deja en muchos más de los que la quita, no es que no le guste.
+    if nueva.is_empty() && sql"SELECT count(*) FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $e".scalar<i64>()? > 2 * iguales.len().to_i64() { return .None }
+    let era = recuerdo_de("etiqueta|$e")?
+    let id = apuntar_recuerdo(Nuevo { tipo: "regla", texto: if nueva.is_empty() { "La etiqueta «$e» no la uses" } else { "En vez de la etiqueta «$e», pon «$nueva»" }, tema: "etiqueta|$e", origen: "corregido", dato: nueva.clone(), veces: iguales.len().to_i64() }, ahora_ms)?
+    if id != 0 && (era is .None || (era is .Some(x) && x.dato != nueva)) { .Some(id) } else { .None }
+}
+
+/// La persona recoge la gota de un enlace que ha copiado. Con la tercera de un sitio del que no ha guardado nada mientras tanto, se deja de ofrecer.
+pub fn descarta_sitio(sitio: str, ahora_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sitio.is_empty() { return .None }
+    gesto("descarta", 0, sitio, ahora_ms)?
+    let desde = std.num.max<i64>(ahora_ms - 2 * MES_MS, sql"SELECT coalesce(max(created_ms), 0) FROM bookmarks WHERE site = $sitio AND deleted_ms = 0".scalar<i64>()?)
+    if sql"SELECT count(*) FROM gestos WHERE que = 'descarta' AND dato = $sitio AND ms > $desde".scalar<i64>()? < 3 || recuerdo_de("gota|$sitio")? is .Some(_) { return .None }
+    let id = apuntar_recuerdo(Nuevo { tipo: "regla", texto: "No le ofrezcas guardar lo que copia de $sitio", tema: "gota|$sitio", origen: "corregido", veces: 3 }, ahora_ms)?
+    if id == 0 { .None } else { .Some(id) }
+}
+/// Se ha arrepentido de recogerla.
+pub fn no_descartaba(sitio: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM gestos WHERE id = (SELECT max(id) FROM gestos WHERE que = 'descarta' AND dato = $sitio)".exec()?
+    let _ = sql"DELETE FROM recuerdos WHERE tema = ${tema_de("gota|$sitio")} AND fijo = 0".exec()?
+}
+pub fn se_ofrece(sitio: str) -> bool needs { sql.Db } { (recuerdo_de(tema_de("gota|$sitio")) ?? .None) is .None }
+
+// Al colocar
+
+/// La colección de un sitio según sus reglas; 0 si no hay o ya no existe.
+pub fn regla_de_sitio(sitio: str, cs: [library.Collection]) -> i64 needs { sql.Db } {
+    let r = (recuerdo_de(tema_de("sitio|$sitio")) ?? .None) ?? return 0
+    let id = std.num.parse_i64(r.dato) ?? 0
+    if cs.any({ c => c.id == id }) { id } else { 0 }
+}
+/// Las etiquetas como las quiere ella.
+pub fn etiquetas_a_su_gusto(es: [str]) -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    for e in es {
+        let x = if (recuerdo_de(tema_de("etiqueta|$e")) ?? .None) is .Some(r) && r.tipo == "regla" { r.dato.clone() } else { e.clone() }
+        if !x.is_empty() && !out.contains(x) { out.push(x) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct Ejemplo { id: i64, v: Vec<u8>, coleccion: i64, suyo_ms: i64 }
+
+/// Cuántos enlaces ya colocados se miran, y hasta cuándo es reciente lo que ha puesto ella con su mano.
+priv const EJEMPLOS_MIRADOS: i64 = 1500
+priv const HACE_POCO: i64 = 1_814_400_000
+
+/// Lo que dice su biblioteca de dónde va un enlace: las colecciones de lo que más se le parece, de más a menos, y una que manda, o 0. Manda si las dos últimas cosas
+/// parecidas que ha movido ella a mano han ido al mismo sitio: es lo mismo que una regla, por el tema en vez de por la página, y así un cambio de costumbre no espera a
+/// que se olvide lo de antes.
+@derive(Eq, Show)
+pub struct Donde_va { pub tiene: Vec<i64> = [], pub manda: i64 = 0 }
+
+/// Vale también lo que puso la app y ella ha dejado ahí; con solo lo corregido, lo que se colocaba bien se iba detrás de las correcciones de otros temas.
+pub fn donde_lo_tiene(sentidos_: [Vec<u8>], cs: [library.Collection], ahora_ms: i64) -> Vec<Donde_va> needs { sql.Db } fails { sql.Error } {
+    let hay = sql"SELECT b.id AS id, v.v AS v, b.collection AS coleccion, coalesce((SELECT max(g.ms) FROM gestos g WHERE g.enlace = b.id AND g.que = 'coloca'), 0) AS suyo_ms FROM breves b JOIN vectores v ON v.id = b.id WHERE b.deleted_ms = 0 AND b.collection <> 0 ORDER BY suyo_ms DESC, b.id DESC LIMIT $EJEMPLOS_MIRADOS".query_as<Ejemplo>()?
+    let de: Map<i64, (i64, i64)> = Map.new()
+    for x in hay { if cs.any({ c => c.id == x.coleccion }) { de.insert(x.id, (x.coleccion, x.suyo_ms)) } }
+    let todos: Vec<Entendido> = [Entendido { id: x.id, v: x.v.clone() } for x in hay]
+    let out: Vec<Donde_va> = []
+    for q in sentidos_ {
+        let d = Donde_va {}
+        // Las dos últimas de su mano, la más reciente primero.
+        let (una, otra): ((i64, i64), (i64, i64)) = ((0, 0), (0, 0))
+        for (id, p) in puntuar(q, todos) {
+            if p < SE_PARECE { break }
+            let (c, ms) = de.lookup(id) ?? continue
+            if d.tiene.len() < 4 { d.tiene.push(c) }
+            if ms == 0 || ahora_ms - ms > HACE_POCO { continue }
+            if ms > una.1 { otra = una; una = (c, ms) } else if ms > otra.1 { otra = (c, ms) }
+        }
+        if una.0 != 0 && una.0 == otra.0 && una.1 / 60_000 != otra.1 / 60_000 { d.manda = una.0 }
+        out.push(d)
+    }
+    out
+}
+
+// Sus gustos
+
+/// Lo que pesa cada gesto cuando se hace. Leer algo entero o marcarlo dice más que guardarlo; tirarlo o apartarlo, lo contrario.
+priv fn peso_de(que: str) -> f64 { match que { "lee" => 2.0, "marca" => 2.0, "acepta" => 1.5, "guarda" => 1.0, "a_medias" => 0.8, "abre" => 0.6, "tira" => -1.5, "pasa" => -1.0, _ => 0.0 } }
+/// Para decir qué le interesa, en un mes pesa la mitad y en un año, nada. Para elegir qué ofrecerle hoy, en una semana: medido con una persona fingida que cambia de
+/// gustos, a la semana acierta 69 de cada 100 veces y al mes 89; con un mes de memoria tardaba en enterarse y se quedaba en 24.
+priv const MEDIA_VIDA: f64 = 30.0
+const MEDIA_VIDA_HOY: f64 = 7.0
+priv fn decae(hace_ms: i64, media: f64) -> f64 { std.f64.exp(0.0 - 0.693147 * std.f64.max(0.0, hace_ms.to_f64()) / 86_400_000.0 / media) }
+
+/// Un enlace que dice algo de ella, y cuánto dice hoy.
+@derive(sql.Row, Copy, Show)
+pub struct Senal { pub id: i64, pub peso: f64 }
+@derive(sql.Row)
+priv struct Gesto_visto { enlace: i64, que: str, ms: i64 }
+
+/// Los enlaces que dicen algo de lo que le interesa ahora, de más a menos. Lo guardado a montones el mismo día, como al traer lo de X, cuenta como una docena.
+pub fn senales(ahora_ms: i64, media: f64 = MEDIA_VIDA) -> Vec<Senal> needs { sql.Db } fails { sql.Error } {
+    let desde = std.num.max<i64>(desde_que_sabe(), ahora_ms - 180 * 86_400_000)
+    let suma: Map<i64, f64> = Map.new()
+    let vistos = sql"SELECT enlace, que, ms FROM gestos WHERE enlace <> 0 AND ms > $desde UNION ALL SELECT bookmark AS enlace, 'marca' AS que, max(created_ms) AS ms FROM highlights WHERE created_ms > $desde GROUP BY bookmark UNION ALL SELECT id AS enlace, 'a_medias' AS que, vista_ms AS ms FROM lecturas WHERE vista_ms > $desde AND parte > 0.2".query_as<Gesto_visto>()?
+    // Con lo que aprende apagado, solo cuenta lo que ya está a la vista: lo que se guarda y lo que se deja a medias.
+    for g in vistos { if g.que != "a_medias" && !aprende() { continue }; suma.insert(g.enlace, (suma.lookup(g.enlace) ?? 0.0) + peso_de(g.que) * decae(ahora_ms - g.ms, media)) }
+    let guardados = sql"SELECT id AS enlace, source AS que, created_ms AS ms FROM bookmarks WHERE deleted_ms = 0 AND created_ms > $desde AND source NOT IN ('importado', 'mcp', $DE_TOR)".query_as<Gesto_visto>()?
+    let por_dia: Map<i64, f64> = Map.new()
+    for g in guardados { por_dia.insert(g.ms / 86_400_000, (por_dia.lookup(g.ms / 86_400_000) ?? 0.0) + 1.0) }
+    for g in guardados { suma.insert(g.enlace, (suma.lookup(g.enlace) ?? 0.0) + peso_de("guarda") * std.f64.min(1.0, 12.0 / (por_dia.lookup(g.ms / 86_400_000) ?? 1.0)) * decae(ahora_ms - g.ms, media)) }
+    let out: Vec<Senal> = [Senal { id, peso } for (id, peso) in suma.entries() if peso > 0.02 || peso < -0.02]
+    out.sort_by { a, b => if a.peso > b.peso { .Less } else if a.peso < b.peso { .Greater } else { b.id.cmp(a.id) } }
+    out
+}
+
+/// Con cuántos enlaces y cuánto peso se puede decir que algo le interesa, y de cuántas cosas se dice.
+priv const GUSTO_ENLACES: i64 = 4
+priv const GUSTO_PESO: f64 = 3.0
+priv const GUSTOS: u64 = 6
+
+@derive(sql.Row)
+priv struct Rasgo { enlace: i64, clave: str, nombre: str }
+
+/// Saca de todo eso lo que le interesa ahora, en frases que se puedan leer y quitar. Lo que ya no pesa se va solo; lo delicado no sale nunca.
+pub fn repasar_gustos(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if !aprende() { return }
+    let pesa: Map<i64, f64> = Map.new()
+    for s in senales(ahora_ms)? { pesa.insert(s.id, s.peso) }
+    let suma: Map<str, (f64, i64, str)> = Map.new()
+    for r in sql"SELECT b.id AS enlace, 'coleccion|' || c.id AS clave, c.name AS nombre FROM breves b JOIN collections c ON c.id = b.collection WHERE c.name <> 'X' AND c.name NOT LIKE 'Nueva colección%' UNION ALL SELECT bt.bookmark_id AS enlace, 'etiqueta|' || t.name AS clave, t.name AS nombre FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id UNION ALL SELECT id AS enlace, 'web|' || site AS clave, site AS nombre FROM breves WHERE site <> '' AND site NOT IN ('x.com', 'twitter.com')".query_as<Rasgo>()? {
+        let p = pesa.lookup(r.enlace) ?? continue
+        let (a, n, _) = suma.lookup(r.clave) ?? (0.0, 0, "")
+        suma.insert(r.clave.clone(), (a + p, n + (if p > 0.0 { 1 } else { 0 }), r.nombre.clone()))
+    }
+    let hay: Vec<(str, f64, i64, str)> = [(k.clone(), x.0, x.1, x.2.clone()) for (k, x) in suma.entries() if x.0 >= GUSTO_PESO && x.1 >= GUSTO_ENLACES && !es_delicado(x.2)]
+    hay.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { std.text.cmp(a.0, b.0) } }
+    let van: Vec<str> = []
+    let dichos: Vec<str> = []
+    for (clave, _, n, nombre) in hay {
+        // Una colección «Cocina» y una etiqueta «cocina» son lo mismo dicho dos veces.
+        if van.len() == GUSTOS || dichos.contains(library.sin_tildes(nombre)) { continue }
+        // Las etiquetas las pone un modelo que lee páginas: una que parezca una frase no se le vuelve a contar como si fuera de ella.
+        if clave.starts_with("etiqueta|") && (nombre.split(" ").len() > 3 || nombre.contains(".")) { continue }
+        let tema = tema_de("gusto|$clave")
+        let texto = if clave.starts_with("web|") { "Vuelve mucho a $nombre" } else { "Le interesa «$nombre»" }
+        if apuntar_recuerdo(Nuevo { tipo: "gusto", texto, tema: tema.clone(), origen: "visto", dato: clave.clone(), veces: n }, ahora_ms)? == 0 { continue }
+        // El número es cuántas cosas lo dicen hoy, no cuántas veces se ha mirado.
+        let _ = sql"UPDATE recuerdos SET veces = $n WHERE tema = $tema AND tipo = 'gusto'".exec()?
+        dichos.push(library.sin_tildes(nombre))
+        van.push(tema)
+    }
+    for r in recuerdos()? { if r.tipo == "gusto" && !r.fijo && !van.contains(r.tema) { let _ = sql"DELETE FROM recuerdos WHERE id = ${r.id}".exec()? } }
+}

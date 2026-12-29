@@ -1,0 +1,205 @@
+/// «Lo que sé de ti»: todo lo que el asistente recuerda, en lenguaje llano, con de dónde sale cada cosa. Se corrige, se fija o se olvida; y se olvida entero.
+namespace bloodmarq
+
+pub struct Lo_que_se {
+    pub filas: Vec<Recuerdo> = []
+    /// De las que han cambiado, cómo eran la última vez.
+    pub antes: Map<i64, str> = Map.new()
+    pub chocan: Vec<Choque> = []
+    /// La que se está escribiendo de otra manera, y lo escrito.
+    pub editando: i64 = 0
+    pub escrito: str = ""
+    pub preguntando: bool = false
+}
+
+pub enum Que_memoria { Corregir(i64), Escribe(str), Guardar, Fijar(i64, bool), Olvidar(i64), Sigue(i64), Vale(Choque, i64), Vaciar(bool), Vaciada }
+
+pub fn leer_memoria() -> Lo_que_se needs { sql.Db } {
+    let out = Lo_que_se { filas: recuerdos() ?? [], chocan: choques() ?? [] }
+    // Lo último que se ha visto, delante.
+    out.filas.sort_by { a, b => if a.fijo != b.fijo { if a.fijo { .Less } else { .Greater } } else if a.visto_ms != b.visto_ms { b.visto_ms.cmp(a.visto_ms) } else { b.id.cmp(a.id) } }
+    for r in out.filas { let h = historia_de(r.id) ?? []; if !h.is_empty() { out.antes.insert(r.id, h[0].texto.clone()) } }
+    out
+}
+
+pub fn atender_memoria(mut s: Estado, move que: Que_memoria, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let era = std.mem.take(mut s.sabe) ?? return
+    let t = ahora()
+    let (editando, escrito, preguntando) = (0i64, "", false)
+    let bien = match que {
+        .Corregir(id) => { for r in era.filas { if r.id == id { editando = id; escrito = decir_recuerdo(r, s.colecciones, Idioma.de(s.idioma)) } }; cmds.focus(id_corregir()); true }
+        .Escribe(x) => { s.sabe = .Some(Lo_que_se { escrito: x, ..era }); return }
+        .Guardar => {
+            // Darle a guardar sin tocar nada no la hace suya.
+            let igual = era.filas.any({ r => r.id == era.editando && decir_recuerdo(r, s.colecciones, Idioma.de(s.idioma)) == era.escrito.trim() })
+            cmds.focus(ui.Id.none())
+            igual || (try corregir_recuerdo(era.editando, era.escrito, t)) is .Ok(_)
+        }
+        .Fijar(id, si) => (try fijar_recuerdo(id, si)) is .Ok(_)
+        .Olvidar(id) => { let hecho = (try olvidar_recuerdo(id, t)) is .Ok(_); if hecho { avisar(mut s, "Olvidado", mut cmds) }; hecho }
+        .Sigue(id) => (try sigue_valiendo(id, t)) is .Ok(_)
+        .Vale(c, id) => (try resolver_choque(c, id, t)) is .Ok(_)
+        .Vaciar(si) => { preguntando = si; cmds.focus(if si { id_cancelar() } else { ui.Id.none() }); true }
+        .Vaciada => { let hecho = (try olvidar_todo(t)) is .Ok(_); if hecho { s.vuelve = .None; avisar(mut s, "Ya no sé nada de ti", mut cmds) }; cmds.focus(ui.Id.none()); hecho }
+    }
+    if !bien { fallar(mut s, "No se ha podido cambiar", mut cmds) }
+    s.sabe = .Some(Lo_que_se { editando, escrito, preguntando, ..leer_memoria() })
+}
+
+/// La app cuenta lo que acaba de aprender de una corrección repetida, y deja a mano dónde quitarlo.
+priv fn contar_regla(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    let r = (recuerdo(id) ?? .None) ?? return
+    avisar(mut s, "Aprendido: ${decir_recuerdo(r, s.colecciones, Idioma.de(s.idioma))}", mut cmds)
+    ofrecer(mut s, "Ver lo que sé de ti", .VerMemoria, mut cmds)
+}
+
+/// Una frase de la app con lo que es de ella dentro, que no se traduce: su colección «Notas» no pasa a llamarse «Notes». Los huecos van como «①» y «②».
+priv fn decir_con(l: Idioma, frase: str, uno: str, otro: str = "") -> str { decir_en(l, frase).replace("②", otro).replace("①", uno) }
+
+/// Cómo se le dice a ella. Lo que ha dicho o contado va con sus palabras; lo que ha deducido la app, en el idioma de la ventana.
+pub fn decir_recuerdo(r: Recuerdo, cs: [library.Collection], l: Idioma) -> str {
+    let i = r.tema.find("|") ?? r.tema.len()
+    let resto = if i < r.tema.len() { r.tema[i + 1..r.tema.len()].clone() } else { "" }
+    if r.tipo == "gusto" {
+        let k = r.dato.find("|") ?? return r.texto.clone()
+        let (clase, cual) = (r.dato[0..k].clone(), r.dato[k + 1..r.dato.len()].clone())
+        if clase == "web" { return decir_con(l, "Vuelves mucho a ①", cual) }
+        let nombre = cual.clone()
+        if clase == "coleccion" { for c in cs { if "${c.id}" == cual { nombre = c.name.clone() } } }
+        return decir_con(l, "Te interesa «①»", nombre)
+    }
+    if r.tipo != "regla" { return r.texto.clone() }
+    if r.tema.starts_with("sitio|") { for c in cs { if "${c.id}" == r.dato { return decir_con(l, "Lo de ① va a «②»", resto, c.name) } } }
+    if r.tema.starts_with("gota|") { return decir_con(l, "No te ofrezco guardar lo que copias de ①", resto) }
+    if r.tema.starts_with("etiqueta|") { return if r.dato.is_empty() { decir_con(l, "No uso la etiqueta «①»", resto) } else { decir_con(l, "En vez de «①», pongo «②»", resto, r.dato) } }
+    r.texto.clone()
+}
+
+/// De dónde sale, en una frase.
+pub fn de_donde_sale(r: Recuerdo, desfase: i64, ahora_ms: i64, l: Idioma) -> str {
+    let cuando = dia_dicho_de(r.creado_ms + desfase * 1000, ahora_ms + desfase * 1000, l)
+    match r.origen {
+        "dicho" => decir_con(l, "Me lo dijiste ①", cuando)
+        "hablado" => decir_con(l, "Salió al hablar conmigo ①", cuando)
+        "corregido" => decir_en(l, if r.tema.starts_with("gota|") { "Las descartaste ${r.veces} veces" } else { "Lo has corregido ${r.veces} veces" })
+        _ => decir_en(l, "Por ${r.veces} cosas que has guardado, abierto o leído")
+    }
+}
+/// «ayer», «el 19 de noviembre», «on November 19»: sin la hora.
+priv fn dia_dicho_de(t: i64, local: i64, l: Idioma) -> str {
+    let x = decir_fecha(t, local)
+    let dia = x[0..x.find(" a la") ?? x.len()].clone()
+    if !dia.starts_with("el ") || l == .Es { return decir_en(l, dia) }
+    "${if l == .En { "on " } else { "" }}${decir_en(l, dia[3..dia.len()].clone())}"
+}
+
+priv const GRUPOS: [(str, str); 4] = [("Lo que me has dicho", "dicho dato"), ("En qué andas", "proyecto busca pendiente"), ("Cómo lo ordenas", "regla"), ("Lo que te interesa ahora", "gusto")]
+priv fn icono_de_tipo(tipo: str) -> Icono { match tipo { "regla" => .Coleccion, "gusto" => .Favorito, "proyecto" => .Marca, "busca" => .Busqueda, "pendiente" => .Reloj, _ => .Agente } }
+
+fn id_corregir() -> ui.Id { ui.key("raiz").child("memoria").child("hoja").child("marco").child("lista").child("corregir").child("texto") }
+
+fn ver_memoria(s: Estado, t: Tema, p: Pulso, ahora_ms: i64, mut v: ui.View<Msg>) {
+    let .Some(m) = s.sabe else { return }
+    let vacia = m.filas.is_empty()
+    v.col("tras-memoria", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(t.fondo.with_alpha(0.62)), animate: true, fade_enter: true }) }) { mut _v => }
+    v.on_click(.VerMemoria)
+    v.on_input { move e => match e.kind { .Wheel { .. } => .Take, _ => .Pass } }
+    v.decorative()
+    v.col("memoria", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: CORNISA, right: 0.0, bottom: 20.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, if m.editando != 0 { .DeMemoria(.Corregir(0)) } else { .VerMemoria })
+        v.col("hoja", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: std.num.min<f32>(if vacia { 380.0 } else { 620.0 }, s.alto - CORNISA - 40.0) }, gap: 10.0, pad: ui.Insets { left: 24.0, top: 14.0, right: 16.0, bottom: 12.0 }, style: v.style(ui.Style { overlay: true, clip_children: true, radius: 20.0, ..hoja_flotante(t) }) }) { mut v =>
+            v.row("cabeza", ui.Box { h: .Fixed { pt: 38.0 }, gap: 10.0, align: .Center }) { mut v =>
+                icono(mut v, p, "icono", .Memoria, 27.0)
+                v.text_box("titulo", di(t, "Lo que sé de ti"), .Fill, .Fixed { pt: 25.0 }, v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
+                v.describe_heading()
+                boton_rotulo(s, mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .VerMemoria, 1.0, "Esc")
+            }
+            v.row("aprende", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+                v.col("textos", ui.Box { gap: 1.0 }) { mut v =>
+                    v.text_box("titulo", di(t, "Aprender de lo que hago"), .Fill, .Hug, v.style(t.texto(13.5, ui.FACE_MEDIUM, t.tinta)))
+                    v.text_box("detalle", di(t, if s.aprende { "Todo se queda en tu biblioteca. Salud, dinero y creencias, solo si me lo dices tú" } else { "Apagado: solo recuerdo lo que me pidas" }), .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave)))
+                }
+                interruptor(mut v, t, p, "si", di(t, "Aprender de lo que hago"), s.aprende, .Aprender(!s.aprende))
+            }
+            if vacia {
+                v.col("nada", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { left: 40.0, top: 0.0, right: 48.0, bottom: 20.0 } }) { mut v =>
+                    icono(mut v, p, "icono", .Memoria, 58.0, 0.25, 0.06)
+                    v.text("titulo", di(t, "Aún no sé nada de ti"), v.style(t.texto(15.0, ui.FACE_SEMIBOLD, t.tinta)))
+                    v.text_box("como", di(t, "Dime cómo te gustan las cosas, o usa la biblioteca unos días. Lo que aprenda saldrá aquí."), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(13.0, 0u8, t.media) }))
+                }
+                return
+            }
+            v.stack("marco", ui.Box { h: .Fill }) { mut v =>
+                v.scroll("lista", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 22.0 } }) { mut v =>
+                    if !m.chocan.is_empty() {
+                        epigrafe_ajuste(mut v, t, "g-chocan", "No me cuadran: ¿cuál vale?")
+                        for c in m.chocan { ver_choque(m, c, t, p, mut v) }
+                    }
+                    for k in 0..GRUPOS.len() {
+                        let suyas: Vec<Recuerdo> = [r.clone() for r in m.filas if GRUPOS[k].1.split(" ").any({ x => x == r.tipo }) && !m.chocan.any({ c => c.uno == r.id || c.otro == r.id })]
+                        if suyas.is_empty() { continue }
+                        v.spacer("aire$k", .Fill, .Fixed { pt: 7.0 })
+                        epigrafe_ajuste(mut v, t, "g$k", GRUPOS[k].0)
+                        for r in suyas { if r.id == m.editando { ver_corregir(m, t, p, mut v) } else { ver_recuerdo(s, m, r, t, p, ahora_ms, mut v) } }
+                    }
+                }
+                // La última asoma bajo un fundido: así se sabe que hay más.
+                v.col("fin", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v => v.rect("velo", ui.Box { h: .Fixed { pt: 24.0 }, style: v.style(ui.Style { blocks_input: false, gradient: .Some(ui.Gradient { from: t.elevada.with_alpha(0.0), to: t.elevada, vertical: true }) }) }) }
+            }
+            v.row("pie", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => enlace_borrar(mut v, t, p, "vaciar", di(t, "Olvidarlo todo"), .DeMemoria(.Vaciar(true))) }
+        }
+    }
+    if m.preguntando {
+        dialogo(mut v, t, p, .Memoria, di(t, "¿Olvido todo lo que sé de ti?"), [di(t, if m.filas.len() == 1 { "Es 1 cosa, y no se puede deshacer." } else { "Son ${m.filas.len()} cosas, y no se puede deshacer." }), di(t, "Tus enlaces, tus colecciones y tus conversaciones siguen igual. Si vuelves a una copia de seguridad, tampoco lo traigo de vuelta.")], di(t, "Olvidarlo todo"), .DeMemoria(.Vaciada), .DeMemoria(.Vaciar(false)), true)
+    }
+}
+
+priv fn ver_recuerdo(s: Estado, m: Lo_que_se, r: Recuerdo, t: Tema, p: Pulso, ahora_ms: i64, mut v: ui.View<Msg>) {
+    let dice = decir_recuerdo(r, s.colecciones, t.idioma)
+    let de = de_donde_sale(r, s.desfase, ahora_ms, t.idioma)
+    let antes = m.antes.lookup(r.id) ?? ""
+    let duerme = r.dormido(ahora_ms)
+    let duda = !duerme && r.por_repasar(ahora_ms) && r.tipo != "gusto"
+    v.row("r${r.id}", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+        icono(mut v, p, "icono", if r.fijo { .Chincheta } else { icono_de_tipo(r.tipo) }, 22.0, if encima(mut v) { 0.6 } else { 0.0 }, if duerme { 0.15 } else { 1.0 })
+        v.col("textos", ui.Box { gap: 1.0 }) { mut v =>
+            v.text_box("dice", dice, .Fill, .Hug, v.style(t.texto(13.5, ui.FACE_MEDIUM, if duerme { t.suave } else { t.tinta })))
+            v.text_box("de", "$de${if antes.is_empty() { "" } else { " · ${decir_con(t.idioma, "Antes: «①»", una_linea(antes, 90))}" }}${if duerme { " · ${di(t, "Hace tiempo que no sale: ya no lo tengo en cuenta")}" } else { "" }}", .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave)))
+            if duda || duerme {
+                v.row("repaso", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    v.text("pregunta", di(t, "¿Sigue valiendo?"), v.style(t.texto(12.5, ui.FACE_SEMIBOLD, t.tinta)))
+                    hacer_con(mut v, t, "si", "Sí", "${di(t, "¿Sigue valiendo?")} $dice", t.acento_texto, .Sigue(r.id))
+                }
+            }
+        }
+        v.row("hacer", ui.Box { w: .Hug }) { mut v =>
+            hacer_con(mut v, t, "corregir", "Corregir", dice, t.media, .Corregir(r.id))
+            hacer_con(mut v, t, "fijar", if r.fijo { "Soltar" } else { "Fijar" }, dice, if r.fijo { t.acento_texto } else { t.media }, .Fijar(r.id, !r.fijo))
+            hacer_con(mut v, t, "olvidar", "Olvidar", dice, t.media, .Olvidar(r.id))
+        }
+    }
+}
+
+/// Con VoiceOver hay tres por renglón: cada uno dice de qué.
+priv fn hacer_con(mut v: ui.View<Msg>, t: Tema, key: str, dicho: str, dice: str, tinta: ui.Color, move que: Que_memoria) {
+    enlace_texto(mut v, t, key, di(t, dicho), tinta, .DeMemoria(move que))
+    al_oido(mut v, "${di(t, dicho)}: $dice")
+}
+
+priv fn ver_corregir(m: Lo_que_se, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    v.row("corregir", ui.Box { h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(marco_campo(t)) }) { mut v =>
+        icono(mut v, p, "icono", .Nota, 17.0, 0.6)
+        v.field("texto", pista(di(t, "Dilo con tus palabras")), m.escrito, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(campo(t, 13.5, m.escrito.is_empty())) }) { move x => .DeMemoria(.Escribe(move x)) }
+        v.on_key(.Enter, ui.Mods {}, .DeMemoria(.Guardar))
+        v.on_key(.Escape, ui.Mods {}, .DeMemoria(.Corregir(0)))
+        enlace_texto(mut v, t, "guardar", di(t, "Guardar"), if m.escrito.trim().is_empty() { t.suave } else { t.acento_texto }, if m.escrito.trim().is_empty() { .Nada } else { .DeMemoria(.Guardar) })
+        enlace_texto(mut v, t, "no", di(t, "Cancelar"), t.media, .DeMemoria(.Corregir(0)))
+    }
+}
+
+priv fn ver_choque(m: Lo_que_se, c: Choque, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    v.col("c${c.uno}-${c.otro}", ui.Box { gap: 3.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+        for r in m.filas { if r.id == c.uno || r.id == c.otro { boton(mut v, t, p, "v${r.id}", icono_de_tipo(r.tipo), una_linea(r.texto, 90), .DeMemoria(.Vale(c, r.id))) } }
+        enlace_texto(mut v, t, "las-dos", di(t, "Valen las dos"), t.media, .DeMemoria(.Vale(c, 0)))
+    }
+}

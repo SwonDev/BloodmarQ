@@ -1,0 +1,121 @@
+/// Lo que la persona cuenta al conversar: en qué anda, qué buscaba, qué se quedó pendiente. Lo que escribe se aparta un momento, y cuando el modelo ya está
+/// despierto por otra cosa saca de ello hechos cortos y lo apartado se borra. Solo se mira lo que ha tecleado ella: ni lo que contesta el asistente, ni lo que
+/// pega, ni las propuestas que pulsa, que las escribe el modelo.
+namespace bloodmarq
+
+pub fn hablado_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS por_recordar(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL, texto TEXT NOT NULL);")? }
+
+/// Lo más que se aparta sin resumir: con el modelo dormido semanas, lo viejo se va.
+priv const APARTADOS: i64 = 40
+priv const TROZO_SUYO: u64 = 400
+
+/// De lo que ha escrito, lo que es suyo: sin lo que va entre comillas o en un bloque, sin direcciones y sin lo pegado detrás.
+pub fn lo_suyo(t: str) -> str {
+    let x = t.trim().clone()
+    // Lo pegado suele venir en otro párrafo o ser largo.
+    for corte in ["```", "\n\n", "\n>", "<"] { if (try x.find(corte)) is .Ok(i) { x = x[0..i].trim().clone() } }
+    for (a, b) in [("«", "»"), ("“", "”"), ("\"", "\""), ("「", "」"), ("『", "』")] {
+        for _ in 0..12u64 {
+            let i = x.find(a) ?? break
+            let j = x.find_from(b, i + a.len()) ?? { x = x[0..i].clone(); break }
+            x = "${x[0..i]}${x[j + b.len()..x.len()]}"
+        }
+    }
+    let ps: Vec<str> = [p.clone() for p in x.replace("\n", " ").split(" ") if !p.is_empty() && !p.contains("://") && !p.contains("www.")]
+    // Dos puntos y mucho detrás es «resume esto: …».
+    let y = std.text.join(ps, " ")
+    if y.len() > TROZO_SUYO { if (try y.find(": ")) is .Ok(i) { y = y[0..std.num.min<u64>(i, TROZO_SUYO)].clone() } }
+    recortar(y, TROZO_SUYO)
+}
+
+/// Aparta lo que acaba de escribirle al asistente.
+pub fn apartar_dicho(texto: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if !aprende() { return }
+    let t = lo_suyo(texto)
+    if palabras_que_dicen(t).len() < 2 { return }
+    let _ = sql"INSERT INTO por_recordar(ms, texto) VALUES($ahora_ms, $t)".exec()?
+    let _ = sql"DELETE FROM por_recordar WHERE id NOT IN (SELECT id FROM por_recordar ORDER BY id DESC LIMIT $APARTADOS)".exec()?
+}
+
+@derive(sql.Row)
+pub struct Apartado { pub id: i64, pub texto: str }
+
+/// Lo que se le pide. Con pocas palabras: es un modelo pequeño y son pocas líneas. La frase va en el idioma en que habla ella: traducida no se podría comprobar que lo
+/// ha dicho.
+priv const ENCARGO_HABLADO: str = "Lees lo que una persona le ha escrito a su asistente y apuntas lo que convenga recordar de ella dentro de un mes. Responde solo con líneas así, o con NADA:
+tipo|tema|frase|número
+tipo es: dicho (cómo quiere las cosas de ahora en adelante), proyecto (en qué anda: hacer, montar, organizar, aprender), busca (algo que quiere conseguir o encontrar fuera), pendiente (algo que dice que hará) o dato (algo estable sobre ella).
+tema son dos o tres palabras que lo nombran. frase tiene menos de quince palabras, en el mismo idioma en que lo ha escrito ella y con sus palabras, sin nombrarla: «Montar un huerto en la terraza», «Resúmenes cortos».
+número: 0 si es algo nuevo. Si cambia o corrige algo de lo que ya se sabía, su número. Si ella misma duda de cuál vale, ese número y un ?.
+Apunta solo lo que ha dicho de sí misma o de lo que hace; no deduzcas nada. Una orden suelta —resume esto, abre aquello, ordena la bandeja— y una pregunta por lo que tiene guardado no son nada que recordar. Salud, dinero, creencias, política e intimidad, nunca. Lo normal es que salga una línea, y muchas veces ninguna."
+
+/// Lo que ha contestado el modelo, con lo que vale: que lo haya dicho ella, que sea corto y que no sea delicado.
+pub fn leer_hechos(t: str, dichos: [str]) -> Vec<Nuevo> {
+    let suyas = raices(junto(dichos))
+    let out: Vec<Nuevo> = []
+    for l in t.split("\n") {
+        let p = l.trim().split("|")
+        if p.len() < 3 || out.len() == 4 { continue }
+        let (dicho, frase) = (std.text.lower(p[0].trim()), p[2].trim().clone())
+        // A veces escribe «busco» donde se le pide «busca».
+        let tipo = if dicho.starts_with("busc") { "busca" } else { dicho }
+        if !["dicho", "proyecto", "busca", "pendiente", "dato"].any({ x => x == tipo }) || frase.len() < 8 || frase.len() > 160 || es_delicado(l) { continue }
+        if apoyo(frase, suyas) < 0.6 || frase.contains("://") { continue }
+        let duda = p.len() > 3 && p[3].contains("?")
+        let cual = if p.len() > 3 { std.num.parse_i64(p[3].replace("?", "").trim()) ?? 0 } else { 0 }
+        out.push(Nuevo { tipo, texto: frase, tema: p[1].trim().clone(), origen: "hablado", sustituye: if duda { 0 } else { cual }, choca: if duda { cual } else { 0 } })
+    }
+    out
+}
+
+/// Qué parte de lo que dice una frase está en estas palabras, de 0 a 1. Con el chino, que se parte por parejas de letras, basta la mitad.
+pub fn apoyo(frase: str, suyas: [str]) -> f64 {
+    let ps = raices(frase)
+    if ps.is_empty() { return 0.0 }
+    let (n, chinas): (u64, u64) = (0, 0)
+    for p in ps { if p.byte(0) >= 0xE3 { chinas += 1 }; if suyas.any({ s => s == p || (p.len() >= 4 && s.len() >= 4 && p.byte(0) < 128 && (s.starts_with(p[0..4]) || p.starts_with(s))) }) { n += 1 } }
+    std.f64.min(1.0, n.to_f64() / ps.len().to_f64() * (if chinas * 2 > ps.len() { 1.6 } else { 1.0 }))
+}
+
+/// Cuánto se espera desde lo último que ha escrito: puede seguir contando.
+priv const CALLA_MS: i64 = 90_000
+
+/// Saca los hechos de lo apartado si el modelo ya está despierto; no lo despierta por esto. Dice cuántos ha apuntado.
+pub fn resumir_hablado() -> i64 needs { sql.Db, std.sys.Clock, http.Client, std.sys.Process } {
+    if !aprende() { return 0 }
+    let hay = sql"SELECT id, texto FROM por_recordar WHERE ms < ${ahora() - CALLA_MS} ORDER BY id LIMIT 12".query_as<Apartado>() ?? []
+    if hay.is_empty() { return 0 }
+    let cfg = modelo_despierto() ?? return 0
+    apuntar_hechos(cfg, hay, ahora())
+}
+
+pub fn apuntar_hechos(cfg: agent.Config, hay: [Apartado], ahora_ms: i64) -> i64 needs { sql.Db, std.sys.Clock, http.Client } {
+    let suyos: Vec<str> = [x.texto.clone() for x in hay]
+    let sabe: Vec<str> = [r.para_el_modelo() for r in lo_que_viene_al_caso(std.text.join(suyos, " "), [], ahora_ms) ?? [] if r.tipo != "gusto" && r.tipo != "regla"]
+    let t = consultar(agent.Config { effort: "low", ..cfg.clone() }, ENCARGO_HABLADO, "Ya se sabía:\n${if sabe.is_empty() { "nada" } else { std.text.join(sabe, "\n") }}\n\nHa escrito:\n- ${std.text.join(suyos, "\n- ")}") ?? return 0
+    let n: i64 = 0
+    for h in leer_hechos(t, suyos) {
+        // Solo puede cambiar algo que se le ha enseñado.
+        let cual = if sabe.any({ s => s.starts_with("${h.sustituye}. ") }) { h.sustituye } else { 0 }
+        let otra = if sabe.any({ s => s.starts_with("${h.choca}. ") }) { h.choca } else { 0 }
+        let id = apuntar_recuerdo(Nuevo { sustituye: cual, ..h.clone() }, ahora_ms) ?? 0
+        if id != 0 { n += 1; if otra != 0 { apuntar_choque(id, otra, ahora_ms) ?? () } }
+    }
+    // De lo que ha escrito no queda nada: solo lo que se ha sacado.
+    for x in hay { let _ = sql"DELETE FROM por_recordar WHERE id = ${x.id}".exec() ?? 0 }
+    n
+}
+
+/// El modelo, solo si ya está en marcha por otra cosa.
+priv fn modelo_despierto() -> Option<agent.Config> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Process } {
+    if hace_falta() && ((ajuste("motor_sano") ?? "").is_empty() || !(ajuste("motor_dormido") ?? "").is_empty()) { return .None }
+    let cfg = localizar_modelo(true) ?? return .None
+    if hace_falta() || (ya_en_memoria(cfg.base_url, cfg.model) ?? false) { .Some(cfg) } else { .None }
+}
+
+/// Lo que se sabe y viene al caso de lo que acaba de decir, listo para acompañarlo.
+pub fn lo_que_sabe(texto: str) -> Vec<str> needs { sql.Db, std.sys.Clock, http.Client } {
+    if (sql"SELECT count(*) FROM recuerdos".scalar<i64>() ?? 0) == 0 { return [] }
+    entender_recuerdos()
+    [r.para_el_modelo() for r in lo_que_viene_al_caso(texto, pregunta_de(recortar(texto, 600)), ahora()) ?? []]
+}

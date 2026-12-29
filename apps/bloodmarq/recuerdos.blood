@@ -1,0 +1,401 @@
+/// Lo que el asistente sabe de la persona: conclusiones cortas, cada una con su tipo, su tema y de dónde sale. Viven en la biblioteca, van en sus copias y
+/// vuelven con ellas.
+///
+/// La forma es la de Engram (https://github.com/Gentleman-Programming/engram, MIT, © 2026 Alan Buscaglia), leída en su 3.9.0 y escrita aquí de nuevo: lo nuevo
+/// de un tema sustituye a lo viejo y lo deja como historia, lo repetido solo cuenta, lo que se parece se mira por si choca, y cada tipo se repasa a su tiempo.
+/// `recuerdos_tests.blood` lleva lo que contesta el Engram de verdad a los mismos casos. Lo que se busca se busca además por lo que significa.
+namespace bloodmarq
+
+/// `tipo`: dicho, una preferencia que ha dicho ella; dato, proyecto, busca o pendiente, algo que ha contado; regla, una corrección que ha repetido; gusto, lo que
+/// se nota por lo que hace. `origen`: dicho, hablado, corregido o visto. `dato` es lo que usa la app de una regla o de un gusto; `revisar_ms`, cuándo toca
+/// preguntarse si sigue valiendo.
+@derive(sql.Row, Eq, Show)
+pub struct Recuerdo { pub id: i64, pub tipo: str, pub tema: str, pub texto: str, pub origen: str, pub dato: str, pub veces: i64, pub creado_ms: i64, pub visto_ms: i64, pub revisar_ms: i64, pub fijo: bool }
+priv const DE_RECUERDO: str = "id, tipo, tema, texto, origen, dato, veces, creado_ms, visto_ms, revisar_ms, fijo"
+
+/// Lo que se quiere apuntar. Con `sustituye`, ocupa el sitio de ese otro; con `choca`, no se sabe cuál de los dos vale.
+pub struct Nuevo { pub tipo: str, pub texto: str, pub tema: str = "", pub origen: str = "dicho", pub dato: str = "", pub sustituye: i64 = 0, pub choca: i64 = 0, pub veces: i64 = 1 }
+
+/// Los meses que tarda cada tipo en pedir un repaso. Los de lo dicho son los de Engram para una preferencia; lo que se busca o queda pendiente se pasa antes.
+priv const REPASO_MESES: [(str, i64); 6] = [("dicho", 3), ("dato", 6), ("regla", 6), ("proyecto", 3), ("busca", 1), ("pendiente", 1)]
+priv const MES_MS: i64 = 2_592_000_000
+/// Lo que cada tipo aguanta sin volver a salir una vez pasado su repaso. Lo que ha dicho ella, sus reglas y sus datos no caducan nunca: se le pregunta.
+priv const CADUCAN: [str; 3] = ["proyecto", "busca", "pendiente"]
+/// Lo que se guarda de cómo era antes.
+priv const HISTORIA: i64 = 5
+/// Más no es una conclusión.
+pub const MAX_RECUERDO: u64 = 600
+priv const MAX_RECUERDOS: i64 = 1000
+
+pub fn recuerdos_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS recuerdos(id INTEGER PRIMARY KEY AUTOINCREMENT, tipo TEXT NOT NULL, tema TEXT NOT NULL DEFAULT '', texto TEXT NOT NULL, origen TEXT NOT NULL, dato TEXT NOT NULL DEFAULT '', veces INTEGER NOT NULL DEFAULT 1, creado_ms INTEGER NOT NULL, visto_ms INTEGER NOT NULL, revisar_ms INTEGER NOT NULL DEFAULT 0, fijo INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL DEFAULT x''); CREATE TABLE IF NOT EXISTS recuerdos_antes(id INTEGER PRIMARY KEY, recuerdo INTEGER NOT NULL, texto TEXT NOT NULL, hasta_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS recuerdos_chocan(uno INTEGER NOT NULL, otro INTEGER NOT NULL, visto_ms INTEGER NOT NULL, PRIMARY KEY(uno, otro)); CREATE TABLE IF NOT EXISTS olvidados(huella TEXT PRIMARY KEY, ms INTEGER NOT NULL);")?
+    // Lo que se recordaba antes de que hubiera nada de esto, también al volver a una copia de entonces.
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'preferencias'".scalar<i64>()? == 0 { return }
+    for p in sql"SELECT id, texto, creada_ms AS ms FROM preferencias ORDER BY id".query_as<De_antes>()? {
+        let _ = apuntar_recuerdo(Nuevo { tipo: "dicho", texto: p.texto.clone() }, p.ms)?
+        let _ = sql"DELETE FROM preferencias WHERE id = ${p.id}".exec()?
+    }
+}
+@derive(sql.Row)
+priv struct De_antes { id: i64, texto: str, ms: i64 }
+
+// Las reglas
+
+/// El mismo texto, aunque cambien los espacios y las mayúsculas.
+pub fn llano(t: str) -> str { std.text.join([p.clone() for p in std.text.lower(t.replace("\n", " ").replace("\t", " ")).split(" ") if !p.is_empty()], " ") }
+
+/// El nombre de un tema: «Idioma de los Resúmenes» e «idioma  de los resumenes» son el mismo.
+pub fn tema_de(t: str) -> str { recortar(library.sin_tildes(llano(t)).replace(" ", "-"), 120) }
+
+/// Las palabras que unen y los verbos de siempre: compartirlas no es hablar de lo mismo. Las inglesas son las de Engram, y por eso las suyas dan lo mismo aquí.
+priv const NO_DICEN: str = "a an the and or for to of in on with from by at as is are be was were we it this that use used using add added update updated fix fixed implement implemented el la los las un una unos unas y e o u de del al en con sin por para que se su sus lo le les me mi mis te tu tus es son esta este esto estos estas como mas muy ya no si"
+/// Al buscar tampoco ayudan: todo lo que quiere una persona «lo quiere».
+priv const NI_AYUDAN: str = "quiere quiero prefiere prefiero gusta gustan tiene tengo hay ha he va van cuando donde cual sobre entre ser cuanto quien sabe sabes know recuerda recuerdas remember dime tell i my me she he they their her his wants want likes like prefers prefer not do does did what which when where how who about any some have has been can you your should would"
+
+/// Las palabras que dicen algo, cada una una vez y sin tildes: «C++» y «C#» son dos. El chino, que no las separa, va de dos en dos letras.
+pub fn palabras_que_dicen(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let unen = NO_DICEN.split(" ")
+    for p in en_trozos(t) { if !unen.any({ n => n == p }) && !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+priv fn en_trozos(t: str) -> Vec<str> {
+    let x = library.sin_tildes(t)
+    let out: Vec<str> = []
+    let p = ""
+    let previa = ""
+    let i: u64 = 0
+    while i < x.len() {
+        let c = std.text.decode_char(x, i)
+        let letra = x[i..i + c.len].clone()
+        i += c.len
+        let china = c.c >= 0x3040 && c.c <= 0x9FFF
+        if china { if !previa.is_empty() { out.push("$previa$letra") }; previa = letra.clone() } else { previa = "" }
+        if !china && ((c.c >= 'a' && c.c <= 'z') || (c.c >= '0' && c.c <= '9') || c.c == '+' || c.c == '#' || c.c == '~' || (c.c >= 0xC0 && c.c < 0x2000)) { p.push(letra) } else if !p.is_empty() { if tiene_letra(p) { out.push(std.mem.take(mut p)) } else { p = "" } }
+    }
+    if tiene_letra(p) { out.push(p) }
+    out
+}
+priv fn tiene_letra(p: str) -> bool { std.bytes.of_str(p).any({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 }) }
+
+/// Si dos cosas hablan de lo mismo y hay que mirar si chocan: tienen el mismo tema, o dos palabras en común de las que dicen algo; si una solo tiene una, tiene que
+/// ser la única de la otra.
+pub fn del_mismo_asunto(a: str, b: str, tema_a: str = "", tema_b: str = "") -> bool {
+    if !tema_a.is_empty() && tema_a == tema_b { return true }
+    let (x, y) = (palabras_que_dicen(a), palabras_que_dicen(b))
+    if x.is_empty() || y.is_empty() { return false }
+    // Quien pregunta es el segundo, como en Engram.
+    if y.len() == 1 { return x.len() == 1 && x[0] == y[0] }
+    let n: u64 = 0
+    for p in x { if y.contains(p) { n += 1 } }
+    n >= 2
+}
+
+pub fn repaso_de(tipo: str, desde_ms: i64) -> i64 { for (t, m) in REPASO_MESES { if t == tipo { return desde_ms + m * MES_MS } }; 0 }
+
+/// Lo que ya nadie ha vuelto a nombrar: a su tiempo deja de contársele al modelo, y pasado otro tanto se olvida.
+pub fn Recuerdo.dormido(r: Recuerdo, ahora_ms: i64) -> bool { !r.fijo && r.revisar_ms != 0 && ahora_ms > r.revisar_ms && CADUCAN.any({ c => c == r.tipo }) }
+/// Si toca preguntarle si sigue valiendo.
+pub fn Recuerdo.por_repasar(r: Recuerdo, ahora_ms: i64) -> bool { !r.fijo && r.revisar_ms != 0 && ahora_ms > r.revisar_ms }
+
+/// Lo que ella dice manda sobre lo que ha contado de paso, eso sobre lo que ha corregido, y todo sobre lo que solo se nota.
+priv fn manda(origen: str) -> i64 { match origen { "dicho" => 3, "hablado" => 2, "corregido" => 1, _ => 0 } }
+
+// Lo delicado
+
+/// Principios de palabra de la salud, el dinero, las creencias, la política, la sexualidad y el origen, en los tres idiomas. Con que asome uno, la app no saca
+/// ninguna conclusión por su cuenta. Que sobren no importa: solo se deja de deducir algo.
+priv const DELICADO: str = "salud enferm medic diagnos sintoma cancer tumor diabet depres ansiedad autis trastorn terapi psicolog psiquiat embaraz fertil aborto adicc alcoholi hospital vih discapac farmac adelgaz dieta bulimi anorexi health disease illness medicat symptom depression anxiety therap psychia pregnan fertility abortion addict hiv disab pharma weight-loss dinero deuda hipotec prestamo sueldo salari nomina banco bancari inversion inversor impuest ahorr divorci herencia embargo money debt mortgage loan salary wage payroll bank invest taxes savings divorce bankrupt relig iglesia cristian catolic evangel musulm islam judi~ judio budis ateo ateis biblia coran oracion politic partido eleccion votar sindicat ideolog comunis fascis church christian muslim jewish buddhis atheis bible quran prayer politics election voting union-dues ideolog homosex gay lesbian bisex transex transgen lgtb lgbt sexual porno etnia racial raza inmigra asilo ethnic racial immigra asylum"
+priv const DELICADO_ZH: [str; 40] = ["健康", "疾病", "生病", "医院", "医疗", "治疗", "药物", "癌", "糖尿", "抑郁", "焦虑", "怀孕", "流产", "心理咨询", "残疾", "债务", "贷款", "房贷", "工资", "薪水", "银行", "投资", "税务", "存款", "离婚", "破产", "宗教", "教会", "基督", "天主", "佛教", "伊斯兰", "穆斯林", "圣经", "政治", "选举", "同性恋", "性取向", "移民", "种族"]
+
+pub fn es_delicado(t: str) -> bool {
+    if DELICADO_ZH.any({ z => t.contains(z) }) { return true }
+    let suyas = DELICADO.split(" ")
+    en_trozos(t).any({ p => suyas.any({ d => p.starts_with(d) }) })
+}
+
+// Guardar
+
+/// Si aprende por su cuenta. Lo que se le pide que recuerde se recuerda siempre.
+pub fn aprende() -> bool needs { sql.Db } { (ajuste("aprender") ?? "") != "no" }
+
+priv fn sena_de(que: str) -> str { let h = std.crypto.Sha256.new(); h.update(std.bytes.of_str(que)); std.enc.hex_str(h.finish())[0..24].clone() }
+priv fn olvidado(tema: str, texto: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM olvidados WHERE huella IN (${sena_de("t $tema")}, ${sena_de("x ${llano(texto)}")})".scalar<i64>()? > 0
+}
+
+pub fn recuerdos() -> Vec<Recuerdo> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos ORDER BY id".query_as<Recuerdo>()? }
+pub fn recuerdo(id: i64) -> Option<Recuerdo> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos WHERE id = $id".query_opt<Recuerdo>()? }
+pub fn recuerdo_de(tema: str) -> Option<Recuerdo> needs { sql.Db } fails { sql.Error } { if tema.is_empty() { .None } else { sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos WHERE tema = $tema".query_opt<Recuerdo>()? } }
+
+/// Apunta una conclusión y devuelve su número; 0 si no se apunta. Lo mismo dicho otra vez solo cuenta; lo nuevo de un tema sustituye a lo viejo, salvo que lo
+/// viejo lo dijera ella y lo nuevo no.
+pub fn apuntar_recuerdo(n: Nuevo, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let texto = recortar(n.texto.trim(), MAX_RECUERDO)
+    let tema = tema_de(n.tema)
+    if texto.is_empty() { return 0 }
+    if n.origen != "dicho" { if es_delicado("$texto ${n.tema}") || olvidado(tema, texto)? { return 0 } }
+    let revisar = repaso_de(n.tipo, ahora_ms)
+    let era = if n.sustituye != 0 { recuerdo(n.sustituye)? } else { Option<Recuerdo>.None }
+    if era is .None { era = recuerdo_de(tema)? }
+    if era is .Some(x) {
+        if llano(x.texto) == llano(texto) && x.dato == n.dato {
+            let _ = sql"UPDATE recuerdos SET veces = max(veces + 1, ${n.veces}), visto_ms = $ahora_ms, revisar_ms = $revisar WHERE id = ${x.id}".exec()?
+            return x.id
+        }
+        if manda(n.origen) < manda(x.origen) || (x.fijo && n.origen != "dicho") { return x.id }
+        sustituir_recuerdo(x, Nuevo { tipo: n.tipo.clone(), texto, tema: if tema.is_empty() { x.tema.clone() } else { tema }, origen: n.origen.clone(), dato: n.dato.clone(), veces: n.veces }, ahora_ms)?
+        return x.id
+    }
+    for x in recuerdos()? {
+        if llano(x.texto) != llano(texto) || x.tipo != n.tipo { continue }
+        let _ = sql"UPDATE recuerdos SET veces = veces + 1, visto_ms = $ahora_ms, revisar_ms = $revisar WHERE id = ${x.id}".exec()?
+        return x.id
+    }
+    let id = sql"INSERT INTO recuerdos(tipo, tema, texto, origen, dato, veces, creado_ms, visto_ms, revisar_ms) VALUES(${n.tipo}, $tema, $texto, ${n.origen}, ${n.dato}, ${n.veces}, $ahora_ms, $ahora_ms, $revisar) RETURNING id".scalar<i64>()?
+    // Muchos no caben ni se leen: se va lo que menos se ha visto de lo que la app ha deducido.
+    if sql"SELECT count(*) FROM recuerdos".scalar<i64>()? > MAX_RECUERDOS { let _ = sql"DELETE FROM recuerdos WHERE id = (SELECT id FROM recuerdos WHERE fijo = 0 AND origen <> 'dicho' AND id <> $id ORDER BY visto_ms LIMIT 1)".exec()? }
+    id
+}
+
+priv fn sustituir_recuerdo(x: Recuerdo, n: Nuevo, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if x.texto != n.texto { let _ = tx.exec(sql"INSERT INTO recuerdos_antes(recuerdo, texto, hasta_ms) VALUES(${x.id}, ${x.texto}, $ahora_ms)")? }
+        let _ = tx.exec(sql"DELETE FROM recuerdos_antes WHERE recuerdo = ${x.id} AND id NOT IN (SELECT id FROM recuerdos_antes WHERE recuerdo = ${x.id} ORDER BY id DESC LIMIT $HISTORIA)")?
+        let _ = tx.exec(sql"DELETE FROM recuerdos_chocan WHERE uno = ${x.id} OR otro = ${x.id}")?
+        let _ = tx.exec(sql"UPDATE recuerdos SET tipo = ${n.tipo}, tema = ${n.tema}, texto = ${n.texto}, origen = ${n.origen}, dato = ${n.dato}, veces = ${n.veces}, visto_ms = $ahora_ms, revisar_ms = ${repaso_de(n.tipo, ahora_ms)}, v = x'' WHERE id = ${x.id}")?
+    })?
+}
+
+@derive(sql.Row)
+pub struct Antes { pub texto: str, pub hasta_ms: i64 }
+/// Cómo era, lo último primero.
+pub fn historia_de(id: i64) -> Vec<Antes> needs { sql.Db } fails { sql.Error } { sql"SELECT texto, hasta_ms FROM recuerdos_antes WHERE recuerdo = $id ORDER BY id DESC".query_as<Antes>()? }
+
+/// La persona lo escribe de otra manera: desde ahora es suyo. Si lo había deducido la app, no volverá a deducirlo.
+pub fn corregir_recuerdo(id: i64, texto: str, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let x = recuerdo(id)? ?? return false
+    let t = recortar(texto.trim(), MAX_RECUERDO)
+    if t.is_empty() { return false }
+    if t == x.texto { return true }
+    let suyo = x.tipo == "regla" || x.tipo == "gusto"
+    if suyo { no_volver(x.tema, x.texto, ahora_ms)? }
+    sustituir_recuerdo(x, Nuevo { tipo: if suyo { "dicho" } else { x.tipo.clone() }, texto: t, tema: if suyo { "" } else { x.tema.clone() } }, ahora_ms)?
+    true
+}
+
+pub fn fijar_recuerdo(id: i64, si: bool) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE recuerdos SET fijo = $si WHERE id = $id".exec()? }
+/// Sigue valiendo: vuelve a contar desde hoy.
+pub fn sigue_valiendo(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { if recuerdo(id)? is .Some(x) { let _ = sql"UPDATE recuerdos SET visto_ms = $ahora_ms, revisar_ms = ${repaso_de(x.tipo, ahora_ms)} WHERE id = $id".exec()? } }
+
+/// De lo que se olvida solo queda una seña que no se puede leer, para no volver a deducirlo ni traerlo con una copia.
+priv fn no_volver(tema: str, texto: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let senas: Vec<str> = [sena_de("x ${llano(texto)}")]
+    if !tema.is_empty() { senas.push(sena_de("t $tema")) }
+    for s in senas { let _ = sql"INSERT OR REPLACE INTO olvidados(huella, ms) VALUES($s, $ahora_ms)".exec()? }
+}
+
+/// Lo borra de verdad. El motor de la base deja lo borrado en su hueco hasta que lo ocupa otra cosa: antes de quitarlo se tacha con otro texto igual de largo, y
+/// después se vacía el diario, que guarda cómo estaba cada hoja.
+priv fn borrar_del_todo(de: [(str, str)], donde: str = "1 = 1") needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for (tabla, columnas) in de { for c in columnas.split(" ") {
+            if c.is_empty() { continue }
+            for x in tx.query_as<Que_mide>(sql.frag("SELECT DISTINCT length(CAST($c AS BLOB)) AS mide FROM $tabla WHERE $donde AND length($c) > 0"))? { let _ = tx.exec(sql.frag("UPDATE $tabla SET $c = '${std.text.join(["x" for _ in 0..x.mide], "")}' WHERE $donde AND length(CAST($c AS BLOB)) = ${x.mide}"))? }
+        } }
+    })?
+    sql.tx_write(|mut tx: sql.Tx| -> () { for (tabla, _) in de { let _ = tx.exec(sql.frag("DELETE FROM $tabla WHERE $donde"))? } })?
+    // Con alguien leyendo no se puede vaciar ahora; se vacía solo al seguir usándose.
+    let _ = sql"PRAGMA wal_checkpoint(TRUNCATE)".scalar_opt<i64>() ?? .None
+}
+@derive(sql.Row, Copy)
+priv struct Que_mide { mide: i64 }
+
+priv fn borrar_recuerdo(id: i64) needs { sql.Db } fails { sql.Error } {
+    borrar_del_todo([("recuerdos_antes", "texto")], "recuerdo = $id")?
+    let _ = sql"DELETE FROM recuerdos_chocan WHERE uno = $id OR otro = $id".exec()?
+    borrar_del_todo([("recuerdos", "texto tema dato")], "id = $id")?
+}
+
+/// Olvida una y dice cuál era.
+pub fn olvidar_recuerdo(id: i64, ahora_ms: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let x = recuerdo(id)? ?? return .None
+    no_volver(x.tema, x.texto, ahora_ms)?
+    borrar_recuerdo(id)?
+    .Some(x.texto)
+}
+
+/// Olvida todo lo que sabe y todo lo que ha apuntado para aprender. Lo de antes de hoy ya no cuenta, ni aunque se vuelva a una copia.
+pub fn olvidar_todo(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    borrar_del_todo([("recuerdos", "texto tema dato"), ("recuerdos_antes", "texto"), ("recuerdos_chocan", ""), ("olvidados", ""), ("gestos", "dato"), ("puestos_solos", ""), ("por_recordar", "texto"), ("vueltas", "")])?
+    ajustar("olvido_total", "$ahora_ms")?
+    ajustar("vuelve_por", "")?
+}
+pub fn desde_que_sabe() -> i64 needs { sql.Db } { std.num.parse_i64(ajuste("olvido_total") ?? "") ?? 0 }
+
+/// Tras volver a una copia de otro día: lo que se ha olvidado después no vuelve con ella.
+pub fn respetar_olvidos() needs { sql.Db } fails { sql.Error } {
+    recuerdos_migrar()?
+    let total = desde_que_sabe()
+    for x in recuerdos()? { if x.creado_ms <= total || olvidado(x.tema, x.texto)? { let _ = sql"DELETE FROM recuerdos WHERE id = ${x.id}".exec()? } }
+    let _ = sql"DELETE FROM recuerdos_antes WHERE recuerdo NOT IN (SELECT id FROM recuerdos)".exec()?
+    let _ = sql"DELETE FROM gestos WHERE ms <= $total".exec()?
+    let _ = sql"DELETE FROM por_recordar WHERE ms <= $total".exec()?
+}
+
+/// Quita lo que lleva dormido el doble de su tiempo.
+pub fn caducar_recuerdos(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    for x in recuerdos()? { if x.dormido(ahora_ms) && ahora_ms - x.revisar_ms > x.revisar_ms - x.visto_ms { borrar_recuerdo(x.id)? } }
+}
+
+// Las que chocan
+
+/// Con qué puede chocar lo que se acaba de apuntar: lo que habla de lo mismo, por sus palabras o por lo que significa.
+pub fn con_que_choca(id: i64) -> Vec<Recuerdo> needs { sql.Db } fails { sql.Error } {
+    let yo = recuerdo(id)? ?? return []
+    let hay: Vec<Recuerdo> = [x.clone() for x in recuerdos()? if x.id != id && x.tipo != "gusto" && x.tipo != "regla"]
+    let cerca = parecidos_en_sentido(id)?
+    let out: Vec<Recuerdo> = [x.clone() for x in hay if cerca.contains(x.id) || del_mismo_asunto(x.texto, yo.texto, x.tema, yo.tema)]
+    out.truncate(3)
+    out
+}
+
+/// Desde aquí dos conclusiones pueden hablar de lo mismo aunque no compartan una palabra. Quien decide si chocan es el modelo, que está delante, así que es mejor que sobre:
+/// de 36 cambios de idea dichos con otras palabras se le enseñan 23, y sobran 9 de 36; de esos arregla 20 y no cambia ninguno que valiera. Engram ve 2.
+priv const MISMO_ASUNTO: f64 = 0.30
+priv fn entendidos_() -> Vec<Entendido> needs { sql.Db } fails { sql.Error } { sql"SELECT id, v FROM recuerdos WHERE length(v) > 0".query_as<Entendido>()? }
+priv fn parecidos_en_sentido(id: i64) -> Set<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Set<i64> = Set.new()
+    let todos = entendidos_()?
+    for yo in todos { if yo.id == id { for (x, p) in puntuar(yo.v, todos) { if p < MISMO_ASUNTO { break }; if x != id { out.insert(x) } } } }
+    out
+}
+
+/// Dos que no pueden ser verdad a la vez y no se sabe cuál vale: se le pregunta a ella, en su pantalla.
+pub fn apuntar_choque(uno: i64, otro: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { if uno != otro { let _ = sql"INSERT OR IGNORE INTO recuerdos_chocan(uno, otro, visto_ms) VALUES(${std.num.min<i64>(uno, otro)}, ${std.num.max<i64>(uno, otro)}, $ahora_ms)".exec()? } }
+@derive(sql.Row, Copy)
+pub struct Choque { pub uno: i64, pub otro: i64 }
+pub fn choques() -> Vec<Choque> needs { sql.Db } fails { sql.Error } { sql"SELECT uno, otro FROM recuerdos_chocan WHERE uno IN (SELECT id FROM recuerdos) AND otro IN (SELECT id FROM recuerdos) ORDER BY visto_ms".query_as<Choque>()? }
+/// Vale esta: la otra se olvida y queda como su historia. Con 0, valen las dos.
+pub fn resolver_choque(c: Choque, vale: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM recuerdos_chocan WHERE uno = ${c.uno} AND otro = ${c.otro}".exec()?
+    if vale == 0 { return }
+    let fuera = if vale == c.uno { c.otro } else { c.uno }
+    if recuerdo(fuera)? is .Some(x) {
+        let _ = sql"INSERT INTO recuerdos_antes(recuerdo, texto, hasta_ms) VALUES($vale, ${x.texto}, $ahora_ms)".exec()?
+        let _ = sql"DELETE FROM recuerdos WHERE id = $fuera".exec()?
+        let _ = sql"DELETE FROM recuerdos_chocan WHERE uno = $fuera OR otro = $fuera".exec()?
+    }
+    sigue_valiendo(vale, ahora_ms)?
+}
+
+// Buscar
+
+/// Lo que empujan, a igualdad de lo demás, estar fijado, ser reciente y haberse repetido. Las medidas son las de Engram.
+pub fn Recuerdo.empuje(r: Recuerdo, ahora_ms: i64) -> f64 {
+    let dias = std.f64.max(0.0, (ahora_ms - r.visto_ms).to_f64() / 86_400_000.0)
+    let veces = std.num.max<i64>(0, r.veces).to_f64()
+    1.0 + (if r.fijo { 0.10 } else { 0.0 }) + 0.06 / (1.0 + dias / 30.0) + 0.04 * veces / (veces + 4.0)
+}
+
+/// La raíz de una palabra: «recetas» y «receta», «cocinar» y «cocina».
+priv fn raiz(p: str) -> str {
+    if p.byte(0) >= 128 { return p.clone() }
+    let x = if p.len() > 5 && p.ends_with("es") { p[0..p.len() - 2].clone() } else if p.len() > 3 && p.ends_with("s") { p[0..p.len() - 1].clone() } else { p.clone() }
+    if x.len() > 6 { x[0..x.floor_char_boundary(6)].clone() } else { x }
+}
+priv fn raices(t: str) -> Vec<str> { let sobran = NI_AYUDAN.split(" "); [raiz(p) for p in palabras_que_dicen(t) if !sobran.any({ n => n == p })] }
+
+/// Cuánto pesa lo que significa frente a lo que dice con las mismas palabras, y desde dónde cuenta. Medido con doscientas conclusiones y cien preguntas en los tres
+/// idiomas, y comprobado con otras cien: la que toca sale entre las tres primeras en 80 de las que preguntan con otras palabras; en Engram, en 13.
+priv const PESA_SENTIDO: f64 = 3.0
+priv const ALGO_COMUN: f64 = 0.05
+
+/// Lo que viene al caso de `texto`, lo mejor primero. `pregunta` es ese texto en números, si hay quien lo haga; sin él deciden las palabras. Son pocos cientos:
+/// se recorren enteros en lo que tarda un índice en abrirse, y no queda nada de ellos en otra tabla que haya que borrar.
+pub fn buscar_recuerdos(texto: str, pregunta: [u8], cuantos: u64, ahora_ms: i64) -> Vec<(Recuerdo, f64)> needs { sql.Db } fails { sql.Error } {
+    let todos = recuerdos()?
+    let pide = raices(texto)
+    let temas: Vec<Vec<str>> = [raices(r.tema.replace("-", " ").replace("|", " ")) for r in todos]
+    let suyas: Vec<Vec<str>> = [raices("${r.tema.replace("-", " ").replace("|", " ")} ${r.texto}") for r in todos]
+    let en_cuantos: Vec<f64> = []
+    for p in pide { let n: u64 = 0; for s in suyas { if s.contains(p) { n += 1 } }; en_cuantos.push(n.to_f64()) }
+    let sentido: Map<i64, f64> = Map.new()
+    if !pregunta.is_empty() { for (id, p) in puntuar(pregunta, entendidos_()?) { sentido.insert(id, p) } }
+    let largo: f64 = 0.0
+    for s in suyas { largo += s.len().to_f64() }
+    largo = if todos.is_empty() { 1.0 } else { std.f64.max(1.0, largo / todos.len().to_f64()) }
+    let total = todos.len().to_f64()
+    let out: Vec<(Recuerdo, f64)> = []
+    for i in 0..todos.len() {
+        let dice: f64 = 0.0
+        for k in 0..pide.len() {
+            if !suyas[i].contains(pide[k]) { continue }
+            let rareza = std.f64.ln(1.0 + (total - en_cuantos[k] + 0.5) / (en_cuantos[k] + 0.5))
+            // Lo que está en su tema cuenta doble.
+            let veces: f64 = if temas[i].contains(pide[k]) { 2.0 } else { 1.0 }
+            dice += rareza * veces * 2.2 / (veces + 1.2 * (0.25 + 0.75 * suyas[i].len().to_f64() / largo))
+        }
+        // De 0 a 1 según lo que llega a decir de lo que se pide; y si se pregunta por su tema con todas sus letras, es ese.
+        let nombrado = !temas[i].is_empty() && temas[i].all({ x => pide.contains(x) })
+        let palabras_ = dice / (dice + 6.0) + (if nombrado { 1.0 } else { 0.0 })
+        let significa = std.f64.max(0.0, (sentido.lookup(todos[i].id) ?? 0.0) - ALGO_COMUN)
+        let nota = (palabras_ + PESA_SENTIDO * significa) * todos[i].empuje(ahora_ms)
+        if nota > 0.0 { out.push((todos[i].clone(), nota)) }
+    }
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    out.truncate(cuantos)
+    out
+}
+
+/// Pone en números lo que falte, si el modelo que lo hace ya contesta. No lo despierta.
+pub fn entender_recuerdos() needs { sql.Db, http.Client } {
+    let faltan = sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos WHERE length(v) = 0 ORDER BY id LIMIT 48".query_as<Recuerdo>() ?? []
+    if faltan.is_empty() { return }
+    let vs = sentidos([r.texto.clone() for r in faltan]) ?? return
+    for i in 0..faltan.len() { let _ = sql"UPDATE recuerdos SET v = ${vs[i]} WHERE id = ${faltan[i].id} AND texto = ${faltan[i].texto}".exec() ?? 0 }
+}
+
+// Lo que se le cuenta al modelo
+
+/// Lo que cabe: unas pocas líneas por mensaje.
+priv const LINEAS: u64 = 12
+priv const LETRAS: u64 = 1100
+/// Desde aquí, algo que ha contado viene al caso; sin nadie que entienda el sentido, basta con menos. Medido: con esto entran tres de cada cuatro de las que tocan, y tres más.
+priv const VIENE: f64 = 0.60
+priv const VIENE_POR_PALABRAS: f64 = 0.32
+/// Cuántas van, como mucho, de lo que no ha pedido ella.
+priv const DE_LO_DEMAS: u64 = 5
+
+/// De todo lo que sabe, lo que sirve para contestar a esto: lo fijado y lo que ha dicho ella que quiere siempre; de lo demás, lo que viene al caso. Si no cabe todo
+/// lo que ha dicho, lo que más se acerca y después lo último.
+pub fn lo_que_viene_al_caso(texto: str, pregunta: [u8], ahora_ms: i64) -> Vec<Recuerdo> needs { sql.Db } fails { sql.Error } {
+    let notas: Map<i64, f64> = Map.new()
+    for (r, n) in buscar_recuerdos(texto, pregunta, 200, ahora_ms)? { notas.insert(r.id, n) }
+    let ordena = pide_ordenar(texto)
+    let viene = if pregunta.is_empty() { VIENE_POR_PALABRAS } else { VIENE }
+    let van: Vec<(Recuerdo, f64)> = []
+    for r in recuerdos()? {
+        if r.dormido(ahora_ms) { continue }
+        let n = notas.lookup(r.id) ?? 0.0
+        // Lo último de lo que anda haciendo sirve aunque no lo nombre: «¿por dónde íbamos?».
+        let reciente = ahora_ms - r.visto_ms < 7 * 86_400_000
+        let puesto = if r.fijo { 10.0 } else if r.tipo == "dicho" { 5.0 } else if r.tipo == "gusto" { if n >= viene || r.veces >= 8 { 1.0 } else { continue } } else if r.tipo == "regla" { if ordena || n >= viene { 2.0 } else { continue } } else if n >= viene { 3.0 } else if reciente && r.tipo != "dato" { 0.5 } else { continue }
+        van.push((r.clone(), puesto + n + 0.001 * r.empuje(ahora_ms)))
+    }
+    van.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0.visto_ms > b.0.visto_ms { .Less } else { .Greater } }
+    let out: Vec<Recuerdo> = []
+    let (letras, demas): (u64, u64) = (0, 0)
+    for (r, _) in van { if !r.fijo && r.tipo != "dicho" { if demas == DE_LO_DEMAS { continue }; demas += 1 }; if out.len() >= LINEAS || letras + r.texto.len() > LETRAS { continue }; letras += r.texto.len(); out.push(r.clone()) }
+    out
+}
+
+/// Si se habla de colocar cosas, valen también sus reglas de colocar.
+priv fn pide_ordenar(t: str) -> bool { let x = raices(t); ["orden", "colec", "coloca", "etique", "mueve", "mover", "guarda", "organi", "clasif", "sort", "collec", "tag", "move", "tidy", "file", "整理", "收藏", "标签", "移动"].any({ p => x.any({ y => y.starts_with(p) }) || (p.byte(0) >= 128 && t.contains(p)) }) }
+
+/// Cómo se le cuenta: con su número, para poder cambiarlo u olvidarlo, y si no lo ha dicho ella, de dónde sale.
+pub fn Recuerdo.para_el_modelo(r: Recuerdo) -> str {
+    let de = match r.tipo { "gusto" => " (se nota por lo que guarda y lee)", "regla" => " (lo ha corregido ella ${r.veces} veces)", "proyecto" => " (en qué anda)", "busca" => " (lo buscaba)", "pendiente" => " (se quedó pendiente)", _ => "" }
+    "${r.id}. ${r.texto}$de"
+}

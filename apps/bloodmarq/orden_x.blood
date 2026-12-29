@@ -3,7 +3,7 @@
 namespace bloodmarq
 
 pub fn orden_migrar() needs { sql.Db } fails { sql.Error } {
-    // `indice`: el número con que se le dio sitio aquí. Si después se vuelve a guardar en X y aquí no se mueve, no cambia.
+    // `indice`: el número con que se le dio sitio aquí.
     sql.exec_script("CREATE TABLE IF NOT EXISTS x_orden(tuit TEXT PRIMARY KEY, indice INTEGER NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS x_orden_indice ON x_orden(indice);")?
 }
 
@@ -15,12 +15,90 @@ pub fn apuntar_puestos(orden: [x.Puesto]) needs { sql.Db } fails { sql.Error } {
     }
 }
 
+/// El sitio de las que ya lo tienen, para buscar por su número las que van al lado de otra.
+priv const VECINA: str = "SELECT CASE WHEN v.cuando > 0 THEN v.cuando ELSE b.created_ms END FROM x_orden o CROSS JOIN x_vistos v ON v.tuit = o.tuit CROSS JOIN bookmarks b ON b.id = v.marcador AND b.deleted_ms = 0 AND v.tuit NOT IN (SELECT post FROM tossed)"
+
+@derive(sql.Row)
+priv struct En_lista { pub cuando: i64 }
+
+/// Pone como en X las que trae una página y ya se tienen: las que se cargaron en varias veces, y las que se han vuelto a guardar allí. `encima` es la que va
+/// justo antes en la lista, ya en su sitio, y `ahora_ms`, la hora de lo más nuevo, para las que suben arriba del todo. Se mueven las menos posibles: se queda quieta la mayor tanda que ya estaba en orden.
+pub fn ordenar_como_x(orden: [x.Puesto], encima: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let (ids, sitios): (Vec<str>, Vec<i64>) = ([], [])
+    for o in orden {
+        let .Some(c) = sql"SELECT CASE WHEN v.cuando > 0 THEN v.cuando ELSE b.created_ms END AS cuando FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = ${o.id}".query_opt<En_lista>()? else { continue }
+        ids.push(o.id.clone())
+        sitios.push(c.cuando)
+        let i = std.num.parse_i64(o.indice) ?? 0
+        if i > 0 { let _ = sql"INSERT INTO x_orden(tuit, indice) VALUES(${o.id}, $i) ON CONFLICT(tuit) DO UPDATE SET indice = excluded.indice WHERE indice <> excluded.indice".exec()? }
+    }
+    if ids.is_empty() { return }
+    // La de encima puede estar aún colgando: entonces vale la primera de más arriba que ya esté colocada. Y por debajo, lo mismo.
+    let primero = sql"SELECT indice FROM x_orden WHERE tuit = ${ids[0]}".scalar_opt<i64>()? ?? std.i64.MAX
+    // Si X da la vuelta o repite una página, la que acaba de pasar no va encima: lo dice su número.
+    let vale = !ids.contains(encima) && (primero == std.i64.MAX || (sql"SELECT indice FROM x_orden WHERE tuit = $encima".scalar_opt<i64>()? ?? std.i64.MAX) > primero)
+    let arriba: Option<i64> = if vale { puesto_de_x(encima)? } else { .None }
+    let techo = arriba ?? sql"${sql.frag(VECINA)} WHERE o.indice > $primero ORDER BY o.indice LIMIT 1".scalar_opt<i64>()? ?? ahora_ms + 1
+    let ultimo = sql"SELECT indice FROM x_orden WHERE tuit = ${ids[ids.len() - 1]}".scalar_opt<i64>()? ?? 0
+    let suelo = sql"${sql.frag(VECINA)} WHERE o.indice < $ultimo ORDER BY o.indice DESC LIMIT 1".scalar_opt<i64>()? ?? std.i64.MIN
+    if suelo >= techo { suelo = std.i64.MIN }
+    if suelo != std.i64.MIN && techo - suelo <= ids.len().to_i64() {
+        let baja = ids.len().to_i64() + 1
+        hacer_sitio(suelo, baja)?
+        sitios = [if s <= suelo { s - baja } else { s } for s in sitios]
+        suelo -= baja
+    }
+    let nuevos = bajar_en_orden(sitios, techo, suelo)
+    for i in 0..ids.len() { if nuevos[i] != sitios[i] { let _ = sql"UPDATE x_vistos SET cuando = ${nuevos[i]} WHERE tuit = ${ids[i]}".exec()? } }
+}
+
+/// Entre dos muy juntas no caben las que van en medio: bajan las de `desde` y las que lleven pegadas, hasta dar con un claro.
+priv fn hacer_sitio(desde: i64, baja: i64) needs { sql.Db } fails { sql.Error } {
+    let ultima = desde
+    for p in sql"SELECT v.tuit AS tuit, CASE WHEN v.cuando > 0 THEN v.cuando ELSE b.created_ms END AS cuando FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador ORDER BY cuando DESC".query_as<En_su_sitio>()? {
+        if p.cuando > desde { continue }
+        if ultima - p.cuando > baja { break }
+        ultima = p.cuando
+        let _ = sql"UPDATE x_vistos SET cuando = ${p.cuando - baja} WHERE tuit = ${p.tuit}".exec()?
+    }
+}
+@derive(sql.Row)
+priv struct En_su_sitio { pub tuit: str, pub cuando: i64 }
+
+/// Los mismos sitios, de mayor a menor, por debajo de `techo` y por encima de `suelo`, cambiando los menos posibles. Entre los dos tienen que caber.
+pub fn bajar_en_orden(sitios: [i64], techo: i64, suelo: i64 = std.i64.MIN) -> Vec<i64> {
+    // La tanda más larga que ya baja: `larga[i]`, cuántas hay desde la `i` incluida, y `luego[i]`, cuál le sigue.
+    let n = sitios.len()
+    let (larga, luego): (Vec<u64>, Vec<u64>) = ([0 for _ in 0..n], [n for _ in 0..n])
+    let primera = n
+    for k in 0..n {
+        let i = n - 1 - k
+        // Quieta solo puede quedarse la que deja sitio a las que lleva encima y debajo.
+        if techo - sitios[i] <= i.to_i64() || (suelo != std.i64.MIN && sitios[i] - suelo < (n - i).to_i64()) { continue }
+        larga[i] = 1
+        for j in i + 1..n { if larga[j] > 0 && sitios[i] - sitios[j] >= (j - i).to_i64() && larga[j] + 1 > larga[i] { larga[i] = larga[j] + 1; luego[i] = j } }
+        if primera == n || larga[i] >= larga[primera] { primera = i }
+    }
+    let out: Vec<i64> = []
+    let (arriba, fija) = (techo, primera)
+    while out.len() < n {
+        let i = out.len()
+        if i == fija { arriba = sitios[i]; out.push(arriba); fija = luego[i]; continue }
+        // Las que hay que mover se reparten el sitio que haya: entre medias pueden faltar otras que aún no han entrado.
+        let k = (fija - i).to_i64()
+        let de_abajo = if fija < n { sitios[fija] } else { suelo }
+        let paso = if de_abajo == std.i64.MIN { 1000 } else { std.num.max<i64>(1, (arriba - de_abajo) / (k + 1)) }
+        for m in 1..k + 1 { out.push(if de_abajo == std.i64.MIN { arriba - paso * m } else { de_abajo + paso * (k - m + 1) }) }
+        arriba = out[out.len() - 1]
+    }
+    out
+}
+
 /// La hora con la que queda entre la que X tiene justo encima y la de justo debajo, si se tienen; si no estorban, la suya.
 pub fn sitio_en_la_lista(tuit: str, suya: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let i = sql"SELECT indice FROM x_orden WHERE tuit = $tuit".scalar_opt<i64>()? ?? return suya
-    let vecina = sql.frag("SELECT CASE WHEN v.cuando > 0 THEN v.cuando ELSE b.created_ms END FROM x_orden o CROSS JOIN x_vistos v ON v.tuit = o.tuit CROSS JOIN bookmarks b ON b.id = v.marcador AND b.deleted_ms = 0 AND v.tuit NOT IN (SELECT post FROM tossed)")
-    let encima = sql"$vecina WHERE o.indice > $i ORDER BY o.indice LIMIT 1".scalar_opt<i64>()?
-    let debajo = sql"$vecina WHERE o.indice < $i ORDER BY o.indice DESC LIMIT 1".scalar_opt<i64>()?
+    let encima = sql"${sql.frag(VECINA)} WHERE o.indice > $i ORDER BY o.indice LIMIT 1".scalar_opt<i64>()?
+    let debajo = sql"${sql.frag(VECINA)} WHERE o.indice < $i ORDER BY o.indice DESC LIMIT 1".scalar_opt<i64>()?
     let baja = debajo ?? std.i64.MIN
     if suya > baja && (encima is .None || encima is .Some(e) && suya < e) { return suya }
     let .Some(e) = encima else { return baja + 1000 }

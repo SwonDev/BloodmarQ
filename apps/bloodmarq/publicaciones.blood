@@ -94,7 +94,7 @@ pub fn tuit_de_marcador(id: i64) -> str needs { sql.Db } fails { sql.Error } { s
 
 /// La publicación por la que se guardó un enlace, si aún no se tiene su detalle ni se sabe por qué falta.
 pub fn sin_detalle(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT v.tuit FROM x_vistos v WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) AND v.tuit NOT IN (SELECT tuit FROM x_posts) AND v.tuit NOT IN (SELECT tuit FROM x_ausentes WHERE motivo NOT IN ('falta', 'rara', 'fuera') OR luego > 0) LIMIT 1".scalar_opt<str>()?
+    sql"SELECT v.tuit FROM x_vistos v WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) AND v.tuit NOT IN (SELECT tuit FROM x_posts) AND v.tuit NOT IN (SELECT tuit FROM x_ausentes WHERE motivo NOT IN ('falta', 'rara', 'duda') OR luego > 0) LIMIT 1".scalar_opt<str>()?
 }
 
 /// Si la nota es la que apuntó la app al traer la publicación, sin que la persona haya escrito en ella.
@@ -307,16 +307,31 @@ pub fn guardar_hilo(ts: [x.Tuit], foco: str) -> bool needs { sql.Db, std.sys.Clo
             if recomponer(f.marcador)? { cambia = true }
         }
         if t.id == foco || !hilo.is_empty() {
-            // Ya se ha ido a mirar: o está el hilo entero o no lo era.
+            // Ya se ha ido a mirar: o está el hilo entero o no lo era. Si su autor las numeró y no están todas, se vuelve al cabo de una semana.
             if library.shortfall_of(f.marcador)? is .Some(x) && x.reason == SOLO_EL_PRIMERO { library.set_shortfall(f.marcador, "", false)? }
-            let _ = sql"UPDATE x_posts SET mirado = 2 WHERE tuit = ${t.id}".exec()? }
+            let son: u64 = 0
+            for y in hilo { son = std.num.max<u64>(son, de_cuantas(y.texto)) }
+            let faltan = std.num.max<u64>(son, de_cuantas(t.texto)) > std.num.max<u64>(1, hilo.len())
+            let _ = if faltan { sql"UPDATE x_posts SET mirado = 1, veces = veces + 1, luego = ${ahora() + SEMANA_X} WHERE tuit = ${t.id}".exec()? } else { sql"UPDATE x_posts SET mirado = 2 WHERE tuit = ${t.id}".exec()? }
+        }
     }
     cambia
 }
 
-/// Los hilos de los que solo se tiene la primera: los que esperan turno y los que se fue a buscar y no llegaron.
+/// Los hilos de los que solo se tiene la primera. Son los mismos que lo dicen en su ficha, y todos esperan turno.
 pub fn hilos_por_traer() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.hilo = '' AND p.mirado <> 0 AND b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.tuit NOT IN (SELECT post FROM tossed) AND ((p.mirado = 1 AND v.marcador NOT IN (SELECT id FROM fallidas WHERE motivo = ${DE_MENOS[0]})) OR v.marcador IN (SELECT id FROM fallidas WHERE motivo = $SOLO_EL_PRIMERO))".scalar<i64>()?
+    sql"SELECT count(*) FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.hilo = '' AND p.mirado = 1 AND b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.tuit NOT IN (SELECT post FROM tossed) AND v.marcador NOT IN (SELECT id FROM fallidas WHERE motivo = ${DE_MENOS[0]})".scalar<i64>()?
+}
+
+/// Los que una versión anterior no reconoció, o dejó de buscar, vuelven a esperar turno.
+pub fn volver_a_los_hilos() needs { sql.Db } fails { sql.Error } {
+    let sin: Vec<str> = []
+    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE p.hilo = '' AND p.mirado <> 1".query_as<FilaPost>()? {
+        let .Some(p) = f.leer() else { continue }
+        if if f.mirado == 0 { p.post.parece_hilo() } else { de_cuantas(p.post.texto) > 1 || library.shortfall_of(f.marcador)? is .Some(x) && x.reason == SOLO_EL_PRIMERO } { sin.push(f.tuit.clone()) }
+    }
+    for t in sin { let _ = sql"UPDATE x_posts SET mirado = 1, veces = 0, luego = 0 WHERE tuit = $t".exec()? }
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'por_fichar'".scalar<i64>()? > 0 { let _ = sql"INSERT OR REPLACE INTO por_fichar(tuit, n) SELECT tuit, 1 FROM x_posts WHERE mirado <> 0".exec()? }
 }
 
 /// El siguiente hilo que hay que ir a leer, y su dirección.
@@ -325,10 +340,10 @@ pub fn siguiente_hilo(ahora_ms: i64) -> Option<(str, str)> needs { sql.Db } fail
     .Some((f.nombre.clone(), x.Tuit { id: f.nombre.clone(), usuario: f.usuario.clone() }.url()))
 }
 
-/// Se ha ido a leer y no ha llegado: se prueba más tarde y, a la tercera, se deja como está.
+/// Se ha ido a leer y no ha llegado: se prueba más tarde. A la tercera se dice, y se vuelve una vez por semana.
 pub fn hilo_sin_leer(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE p.tuit = $tuit AND p.mirado <> 2 AND p.veces >= 2 AND p.hilo = ''".query_as<FilaPost>()? { if f.marcador != 0 && f.leer() is .Some(p) && p.post.parece_hilo() { library.set_shortfall(f.marcador, SOLO_EL_PRIMERO, true)? } }
-    let _ = sql"UPDATE x_posts SET veces = veces + 1, luego = $ahora_ms + 21600000 * (veces + 1), mirado = CASE WHEN veces >= 2 THEN 2 ELSE 1 END WHERE tuit = $tuit AND mirado <> 2".exec()?
+    let _ = sql"UPDATE x_posts SET veces = veces + 1, luego = $ahora_ms + CASE WHEN veces >= 2 THEN $SEMANA_X ELSE 21600000 * (veces + 1) END, mirado = 1 WHERE tuit = $tuit AND mirado <> 2".exec()?
 }
 
 // Lo que se trae detrás

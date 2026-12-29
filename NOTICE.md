@@ -11,6 +11,8 @@ BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, co
 pi-blood se compila de sus fuentes con [un parche mínimo](empaquetado/pi-blood.patch) para la versión de Blood de este proyecto; los demás van sin modificar.
 Quien prefiera [omp](https://github.com/can1357/oh-my-pi) (MIT) para mover al asistente lo elige en el menú, y entonces se descarga.
 
+La app lleva además la [lista pública de sufijos](https://publicsuffix.org) de Mozilla, con licencia [MPL 2.0](https://mozilla.org/MPL/2.0/), para saber de quién es cada sitio antes de proponer una contraseña. Va en `pkg/claves/sufijos.blood`, que conserva esa licencia: es la lista sin comentarios y sin las reglas de una sola palabra, hecha con `herramientas/sufijos.py`.
+
 ## Lo que se descarga al usar el navegador
 
 No viaja dentro de la app: cada Mac lo trae de su sitio, y solo si hace falta.

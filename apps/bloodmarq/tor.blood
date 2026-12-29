@@ -1,0 +1,112 @@
+/// La conexión privada: el programa `tor` del Tor Project. Se baja la primera vez que se enciende, en la versión y con la suma que trae la app;
+/// vive mientras haya una pestaña privada y se apaga con ella. Aquí solo se arranca y se escucha lo que cuenta: por dónde va y en qué puerto atiende.
+namespace bloodmarq
+
+@derive(Eq, Show)
+pub enum Estado_tor { Apagado, Bajando(u64), Arrancando(u64), Listo(u64), Caido(str) }
+
+@derive(Copy, Eq)
+pub enum Pide_tor { Enciende, Apaga }
+
+pub fn Estado_tor.puerto(e: Estado_tor) -> Option<u64> { if e is .Listo(p) { .Some(p) } else { .None } }
+
+/// Lo que ocupa al bajar, para decir por dónde va.
+priv const TOR_PESA: u64 = 19_130_658
+priv const NO_BAJA: str = "No se ha podido traer Tor. Comprueba la conexión y vuelve a probar"
+priv const NO_VA: str = "Tor no ha arrancado"
+priv const SE_CORTA: str = "Tor se ha cortado"
+
+/// Como `VIDA_ATADA`, pero dejando oír lo que dice: si muere la app, muere él.
+priv const TOR_ATADO: str = r#"s=$1; shift; "$s" "$@" 2>/dev/null & p=$!; (while kill -0 $p 2>/dev/null; do sleep 1; done; kill $$) >/dev/null 2>&1 & cat >/dev/null; kill $p"#
+
+/// Lo que cambia con un renglón de los suyos.
+pub fn oir_a_tor(e: Estado_tor, puerto: u64, renglon: str) -> (Estado_tor, u64) {
+    if renglon.contains("Opened Socks listener") {
+        let i = renglon.find("127.0.0.1:") ?? return (e.clone(), puerto)
+        let n = ""
+        for b in std.bytes.of_str(renglon[i + 10..renglon.len()]) { if b >= '0' && b <= '9' { n.push_byte(b) } else { break } }
+        return (e.clone(), std.num.parse_u64(n) ?? puerto)
+    }
+    let i = renglon.find("Bootstrapped ") ?? return (e.clone(), puerto)
+    let n = ""
+    for b in std.bytes.of_str(renglon[i + 13..renglon.len()]) { if b >= '0' && b <= '9' { n.push_byte(b) } else { break } }
+    let van = std.num.parse_u64(n) ?? return (e.clone(), puerto)
+    (if van >= 100 && puerto > 0 { .Listo(puerto) } else { .Arrancando(std.num.min<u64>(van, 99)) }, puerto)
+}
+
+/// El programa suelto que publica el Tor Project llega con la firma de código deshecha, y macOS no lo deja arrancar. Una vez comprobada su suma, se firma aquí.
+priv fn firmar_aqui(ruta: str) -> bool needs { std.sys.Process } { correr("/usr/bin/codesign", ["--force", "--sign", "-", ruta.clone()], 20) is .Some(_) }
+
+/// Lo trae si falta. El programa, o nada si no se ha podido.
+priv fn traer_tor(datos: str, canal: std.sync.Channel<Resultado>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let f = pieza_fijada("tor") ?? return .None
+    let sitio = std.path.join(datos, "motor/tor")
+    let programa = "$sitio/tor/tor"
+    if version_puesta(datos, "tor", f.version) && (std.sys.Fs.exists(programa) ?? false) { return .Some(programa) }
+    let _ = canal.try_send(.Tor(.Bajando(0)))
+    let obra = std.path.join(datos, "motor/obra-tor")
+    std.sys.Fs.remove_tree(obra) ?? ()
+    std.sys.Fs.make_dir_all("$obra/dentro") catch { _ => return .None }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", ESPERA_ATADA.clone(), "sh", "/usr/bin/curl", "-sSfL", "--proto", "=https", "--retry", "3", "--speed-limit", "1000", "--speed-time", "40", "-o", "$obra/tor.tgz", "https://archive.torproject.org/tor-package-archive/torbrowser/${f.version}/${f.archivo}"] { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let hijo = std.sys.spawn_stdin(cmd) catch { _ => return .None }
+    let nada = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.PipeChild.read_within(mut hijo, mut nada, 300_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+        if (try std.sys.Fs.stat("$obra/tor.tgz")) is .Ok(x) { let _ = canal.try_send(.Tor(.Bajando(std.num.min<u64>(99, x.len * 100 / TOR_PESA)))) }
+        if n == 0 { break }
+    }
+    let bajado = bien(std.sys.PipeChild.close_exit(move hijo) catch { _ => return .None })
+    let puesto = bajado && (correr("/usr/bin/shasum", ["-a", "256", "$obra/tor.tgz"], 60) ?? "").starts_with(f.suma) && correr("/usr/bin/tar", ["xzf", "$obra/tor.tgz", "-C", "$obra/dentro"], 60) is .Some(_) && firmar_aqui("$obra/dentro/tor/tor") && correr("$obra/dentro/tor/tor", ["--version"], 20) is .Some(_)
+    if puesto {
+        // Para saltarse una censura harían falta sus transportes; esto no lo ofrece, así que no se guardan.
+        std.sys.Fs.remove_tree("$obra/dentro/tor/pluggable_transports") ?? ()
+        cambiar_pieza(datos, "$obra/dentro", "tor", f.version)
+    }
+    std.sys.Fs.remove_tree(obra) ?? ()
+    if puesto { .Some(programa) } else { .None }
+}
+
+/// Espera a que se pida, y mientras se use lo tiene en marcha. Si se cae, lo dice y no lo levanta solo: con Tor caído no sale nada.
+pub fn tor_siempre(datos: str, pide: std.sync.Channel<Pide_tor>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    while true {
+        // Apagado no hace nada: espera a que se le pida.
+        let quiere = (pide.recv() catch { _ => return }) == .Enciende
+        while pide.try_recv() is .Ok(p) { quiere = p == .Enciende }
+        if !quiere { continue }
+        // En un ensayo se puede dar otro proxy, para ver qué le llega y qué no.
+        let p = if en_ensayo() { std.num.parse_u64(std.sys.Env.var("BLOODMARQ_PROXY") ?? "") ?? 0 } else { 0 }
+        if p != 0 { let _ = canal.try_send(.Tor(.Listo(p))); continue }
+        let .Some(programa) = traer_tor(datos, canal) else { let _ = canal.try_send(.Tor(.Caido(NO_BAJA))); continue }
+        let casa = std.path.join(datos, "motor/datos-tor")
+        let cmd = std.sys.command("/bin/sh")
+        // Nada de control desde fuera, nada que sirva a otros y lo menos posible en el disco. Cada sitio va con su usuario, y `IsolateSOCKSAuth` le da su circuito.
+        for a in ["-c", TOR_ATADO.clone(), "sh", programa, "--ignore-missing-torrc", "-f", "$casa/ninguno", "--defaults-torrc", "$casa/ninguno", "--DataDirectory", casa, "--SocksPort", "127.0.0.1:auto IsolateSOCKSAuth KeepAliveIsolateSOCKSAuth", "--ControlPort", "0", "--ClientOnly", "1", "--AvoidDiskWrites", "1", "--SafeLogging", "1", "--Log", "notice stdout"] { std.sys.arg(mut cmd, a) }
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        let hijo = std.sys.spawn_stdin(cmd) catch { _ => { let _ = canal.try_send(.Tor(.Caido(NO_VA))); continue } }
+        let e = Estado_tor.Arrancando(0)
+        let puerto: u64 = 0
+        let _ = canal.try_send(.Tor(e.clone()))
+        let oido = std.bytes.Bytes.new()
+        let apaga = false
+        while !apaga {
+            let n = std.sys.PipeChild.read_within(mut hijo, mut oido, 300_000_000) catch { x => if x.kind is .TimedOut { 1u64 } else { 0u64 } }
+            let todo = std.text.from_utf8_lossy(oido.view_of()).clone()
+            let fin: u64 = 0
+            for i in 0..todo.len() { if todo.byte(i) == '\n' { fin = i + 1 } }
+            for l in todo[0..fin].clone().split("\n") {
+                let (nuevo, p) = oir_a_tor(e, puerto, l)
+                puerto = p
+                if nuevo != e { e = nuevo.clone(); let _ = canal.try_send(.Tor(nuevo)) }
+            }
+            if fin > 0 { let resto = todo[fin..todo.len()].clone(); oido = std.bytes.Bytes.new(); oido.push_str(resto) }
+            while pide.try_recv() is .Ok(p) { apaga = p == .Apaga }
+            if n == 0 { break }
+        }
+        std.sys.PipeChild.abort(move hijo)
+        let _ = canal.try_send(.Tor(if apaga { .Apagado } else { .Caido(if puerto == 0 { NO_VA } else { SE_CORTA }) }))
+    }
+}

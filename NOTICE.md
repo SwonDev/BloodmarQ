@@ -11,6 +11,13 @@ BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, co
 pi-blood se compila de sus fuentes con [un parche mínimo](empaquetado/pi-blood.patch) para la versión de Blood de este proyecto; los demás van sin modificar.
 Quien prefiera [omp](https://github.com/can1357/oh-my-pi) (MIT) para mover al asistente lo elige en el menú, y entonces se descarga.
 
+## Lo que se descarga al usar el navegador
+
+No viaja dentro de la app: cada Mac lo trae de su sitio, y solo si hace falta.
+
+- Las listas para parar anuncios, rastreo y avisos de cookies son [EasyList, EasyPrivacy y EasyList Cookie List](https://easylist.to), de sus autores, con licencia [GPL 3 o CC BY-SA 3.0, a elegir](https://easylist.to/pages/licence.html). BloodmarQ las usa con la segunda y las traduce en el propio Mac a las reglas de WebKit; el traductor es suyo.
+- La pestaña privada usa [Tor](https://www.torproject.org), del Tor Project (BSD de 3 cláusulas), en la versión y con la suma de `empaquetado/piezas.lock`. Llega con sus licencias en `docs/`. BloodmarQ no tiene relación con el Tor Project ni es Tor Browser.
+
 Está escrita en [Blood](https://github.com/anomalyco/blood) (MIT) y el vídeo está hecho con [bloodshot](https://github.com/anomalyco/bloodshot) (MIT).
 La forma de admitir lo que se suelta en la ventana (`pkg/macos/soltar.blood`) parte de la de [Vein](https://github.com/AidenGeunGeun/Vein) (MIT, © 2026 Aiden Kim).
 La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/habla`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) (MIT, © 2026 Navendu Pottekkat).

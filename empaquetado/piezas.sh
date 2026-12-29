@@ -24,12 +24,17 @@ if [ "${1:-}" = actualizar ]; then
   # La estable de llama.cpp apunta a la compilación que le corresponde.
   e=$(ultima ggml-org/llama.cpp); v=$(curl -sfL "https://github.com/ggml-org/llama.cpp/releases/download/$e/nightly-tag.txt" || echo "$e")
   apunta llama ggml-org/llama.cpp "$v" "llama-$v-bin-macos-arm64.tar.gz" >> $L.nuevo
+  # Tor lo publica el Tor Project, con sus sumas al lado. No va en la app: se la baja quien enciende la conexión privada.
+  T=https://dist.torproject.org/torbrowser; v=$(curl -sfL $T/ | sed -n 's/.*href="\([0-9][0-9.]*\)\/".*/\1/p' | sort -V | tail -1); a="tor-expert-bundle-macos-aarch64-$v.tar.gz"
+  suma=$(curl -sfL "$T/$v/sha256sums-signed-build.txt" | awk -v a="$a" '$2==a{print $1}'); [ ${#suma} = 64 ] || { echo "sin suma publicada: $a" >&2; exit 1; }
+  echo "tor torproject.org $v $a $suma" >> $L.nuevo
   mv $L.nuevo $L; fijar; cat $L; exit
 fi
 
 fijar
 while read -r pieza repo v archivo suma; do
   [ "$pieza" != omp ] || [ "${1:-}" = con-omp ] || continue
+  [ "$pieza" != tor ] || continue
   # Lo que ya está vale si se instaló desde un archivo con esta misma suma.
   [ "$(cat "$M/$pieza.suma" 2>/dev/null)" = "$suma" ] && [ -e "$M/$pieza" ] && continue
   rm -f "$M/$pieza.suma"

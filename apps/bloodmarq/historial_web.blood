@@ -1,0 +1,77 @@
+/// Lo que el navegador recuerda, en la biblioteca y en ninguna otra parte: por dónde se ha pasado, para ofrecerlo al escribir, y cómo se quiere cada sitio.
+/// De una pestaña privada no llega nada hasta aquí.
+namespace bloodmarq
+
+priv const RECUERDA_WEB: i64 = 6000
+
+@derive(sql.Row, Eq)
+pub struct Paso_web { pub url: str, pub titulo: str }
+
+@derive(sql.Row, Eq)
+pub struct Sitio_web { pub servidor: str, pub zoom: i64 = 100, pub filtro: bool = true, pub https: bool = true }
+
+pub fn navegador_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS web_historial(url TEXT PRIMARY KEY, titulo TEXT NOT NULL, veces INTEGER NOT NULL, ultima INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS web_historial_ultima ON web_historial(ultima); CREATE TABLE IF NOT EXISTS web_sitios(servidor TEXT PRIMARY KEY, zoom INTEGER NOT NULL DEFAULT 100, filtro INTEGER NOT NULL DEFAULT 1, https INTEGER NOT NULL DEFAULT 1);")?
+}
+
+/// Una puerta de entrada lleva claves en la dirección y no es un sitio al que volver.
+pub fn se_recuerda(url: str) -> bool { es_enlace(url) && !es_reservado(url) && !un_solo_uso(url) && url.len() < 1500 }
+
+pub fn apuntar_paso(url: str, titulo: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if !se_recuerda(url) { return }
+    let _ = sql"INSERT INTO web_historial(url, titulo, veces, ultima) VALUES($url, $titulo, 1, $ahora_ms) ON CONFLICT(url) DO UPDATE SET titulo = CASE WHEN excluded.titulo = '' THEN titulo ELSE excluded.titulo END, veces = veces + 1, ultima = excluded.ultima".exec()?
+    if ahora_ms % 50 == 0 { let _ = sql"DELETE FROM web_historial WHERE url NOT IN (SELECT url FROM web_historial ORDER BY ultima DESC LIMIT $RECUERDA_WEB)".exec()? }
+}
+/// El título llega después que la página.
+pub fn titular_paso(url: str, titulo: str) needs { sql.Db } fails { sql.Error } { if !titulo.is_empty() { let _ = sql"UPDATE web_historial SET titulo = $titulo WHERE url = $url".exec()? } }
+
+pub fn olvidar_historial() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_historial".exec()? }
+
+/// Por donde más se pasa, contando más lo de hace poco: una portada por sitio.
+pub fn frecuentes(cuantos: i64, ahora_ms: i64) -> Vec<Paso_web> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Paso_web> = []
+    let vistos: Vec<str> = []
+    for p in sql"SELECT url, titulo FROM web_historial ORDER BY veces * 1.0 / (1 + ($ahora_ms - ultima) / 86400000.0) DESC, ultima DESC LIMIT 60".query_as<Paso_web>()? {
+        let h = library.site_of(p.url)
+        if vistos.contains(h) { continue }
+        vistos.push(h)
+        out.push(p.clone())
+        if out.len().to_i64() >= cuantos { break }
+    }
+    out
+}
+
+/// Lo que ofrece la barra mientras se escribe. `de` dice de dónde sale.
+@derive(Copy, Eq, Show)
+pub enum De_sugerencia { Pestana, Guardado, Historial, Busca }
+pub struct Sugerida { pub de: De_sugerencia, pub titulo: str, pub url: str, pub id: i64 = 0 }
+
+/// Primero lo que ya está abierto; después lo guardado y por donde se ha pasado; al final, buscarlo.
+pub fn sugerir_web(escrito: str, abiertas: [Pestana]) -> Vec<Sugerida> needs { sql.Db } {
+    let q = std.text.lower(escrito.trim())
+    let out: Vec<Sugerida> = []
+    if q.is_empty() { return out }
+    let vistos: Vec<str> = []
+    for p in abiertas { if !p.privada && out.len() < 3 && (std.text.lower(p.titulo).contains(q) || std.text.lower(p.url).contains(q)) { vistos.push(library.duplicate_key(p.url)); out.push(Sugerida { de: .Pestana, titulo: p.titulo.clone(), url: p.url.clone(), id: p.id }) } }
+    let como = "%${q.replace("\\", "").replace("%", "\\%").replace("_", "\\_")}%"
+    let empieza = "https://${q.replace("%", "").replace("_", "\\_")}%"
+    let pasos = sql"SELECT url, titulo FROM web_historial WHERE url LIKE $como ESCAPE '\\' OR titulo LIKE $como ESCAPE '\\' ORDER BY (url LIKE $empieza ESCAPE '\\' OR url LIKE ${empieza.replace("https://", "https://www.")} ESCAPE '\\') DESC, veces DESC, ultima DESC LIMIT 8".query_as<Paso_web>() ?? []
+    let guardados = library.list_sorted(.All, escrito.trim(), .Relevance, true, 5, 0) ?? []
+    let sumar: Vec<Sugerida> = [Sugerida { de: .Historial, titulo: p.titulo.clone(), url: p.url.clone() } for p in pasos]
+    let k: u64 = 0
+    for b in guardados { if b.file.is_empty() { sumar.insert(std.num.min<u64>(sumar.len(), 2 + k * 2), Sugerida { de: .Guardado, titulo: titulo_de(b), url: b.url.clone(), id: b.id }) ?? (); k += 1 } }
+    for x in sumar { let c = library.duplicate_key(x.url); if out.len() < 9 && !vistos.contains(c) { vistos.push(c); out.push(x.clone()) } }
+    out.push(Sugerida { de: .Busca, titulo: escrito.trim().clone(), url: direccion_o_busqueda(escrito) })
+    out
+}
+
+pub fn sitio_web(servidor: str) -> Sitio_web needs { sql.Db } { (sql"SELECT servidor, zoom, filtro, https FROM web_sitios WHERE servidor = $servidor".query_opt<Sitio_web>() ?? .None) ?? Sitio_web { servidor: servidor.clone() } }
+pub fn poner_sitio(x: Sitio_web) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO web_sitios(servidor, zoom, filtro, https) VALUES(${x.servidor}, ${x.zoom}, ${x.filtro}, ${x.https}) ON CONFLICT(servidor) DO UPDATE SET zoom = excluded.zoom, filtro = excluded.filtro, https = excluded.https".exec()?
+    let _ = sql"DELETE FROM web_sitios WHERE zoom = 100 AND filtro = 1 AND https = 1".exec()?
+}
+/// Los que van sin cifrar y los que van sin bloquear, como los quiere `Web.excepciones`.
+pub fn excepciones_web() -> (str, str) needs { sql.Db } {
+    let todos = sql"SELECT servidor, zoom, filtro, https FROM web_sitios WHERE filtro = 0 OR https = 0".query_as<Sitio_web>() ?? []
+    (std.text.join([x.servidor.clone() for x in todos if !x.https], " "), std.text.join([x.servidor.clone() for x in todos if !x.filtro], " "))
+}

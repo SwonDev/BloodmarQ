@@ -56,8 +56,8 @@ mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 .tools/blood/bin/blood build bloodmarq.barra.main -o "$B/Contents/MacOS/BloodmarQ Barra"
 sed -e 's#<string>es.bloodmarq.app</string>#<string>es.bloodmarq.barra</string>#' -e 's#<key>CFBundleExecutable</key><string>BloodmarQ</string>#<key>CFBundleExecutable</key><string>BloodmarQ Barra</string>#' -e 's#<key>NSHighResolutionCapable</key>#<key>LSUIElement</key><true/>\
   <key>NSHighResolutionCapable</key>#' empaquetado/Info.plist > "$B/Contents/Info.plist"
-# El menú Servicios es cosa de la app: si no, saldría dos veces.
-plutil -remove NSServices "$B/Contents/Info.plist"
+# El menú Servicios y los permisos del navegador son cosa de la app, no de la barra.
+for k in NSServices NSCameraUsageDescription NSMicrophoneUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 codesign --sign "$F" --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
@@ -65,10 +65,10 @@ cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Cont
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
   mkdir -p "$A/Contents/Resources/${x%%:*}.lproj"; printf '"Guardar en BloodmarQ" = "%s";\n' "${x#*:}" > "$A/Contents/Resources/${x%%:*}.lproj/ServicesMenu.strings"
 done
-# Para qué pide permiso al leer las pestañas y al buscar tus otros Mac; en español ya lo dice Info.plist.
-permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n' "$2" "$3" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
-permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network."
-permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。"
+# Para qué pide cada permiso; en español ya lo dice Info.plist.
+permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n"NSCameraUsageDescription" = "%s";\n"NSMicrophoneUsageDescription" = "%s";\n"NSLocationUsageDescription" = "%s";\n' "$2" "$3" "$4" "$4" "$5" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
+permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network." "For the pages you allow in the browser. BloodmarQ uses it for nothing else." "For the pages you allow in the browser. BloodmarQ doesn't keep it."
+permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。" "供你在浏览器中允许的网页使用。BloodmarQ 不作其他用途。" "供你在浏览器中允许的网页使用。BloodmarQ 不会保存位置。"
 codesign --sign "$F" --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT

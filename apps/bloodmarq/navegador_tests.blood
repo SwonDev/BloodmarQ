@@ -25,3 +25,150 @@ test "un enlace se completa con su página o con aquella a la que lleva, nunca c
     for (url, vale) in [("https://a.com/x/", true), ("https://m.a.com/es/x", true), ("https://www.a.com/x/?js_challenge=1", true), ("https://b.org/", false), ("https://a.com/login?next=x", false), ("", false)] { std.test.assert_msg(sirve_para_completar(Navegador { url: url.clone(), ..w.clone() }) == vale, url) }
     assert !sirve_para_completar(Navegador { url: "https://a.com/x", cargando: true, ..w.clone() }) && !sirve_para_completar(Navegador { url: "https://a.com/x", completa: 0, ..w.clone() })
 }
+
+priv fn con_pestanas_de(cuales: [(i64, str, bool)]) -> Estado { let s = Estado {}; for (id, u, privada) in cuales { s.web.pestanas.push(Pestana { id, url: u.clone(), privada }); s.web.siguiente = id + 1 }; s.web.activa = cuales[0].0; s }
+
+test "una pestaña se abre al lado de la que se ve, y al cerrarla se vuelve a la que la abrió" {
+    let s = con_pestanas_de([(1, "https://a.es/", false), (2, "https://b.es/", false)])
+    let n = abrir_pestana(mut s, "https://c.es/", false, false)
+    assert s.web.donde(n) is .Some(1) && s.web.activa == n
+    let d = abrir_pestana(mut s, "https://d.es/", false, true)
+    assert s.web.activa == n && s.web.donde(d) is .Some(2)
+    s.web.pestanas[1].madre = 2
+    quitar_pestana(mut s, n)
+    assert s.web.activa == 2 && s.web.cerradas == ["https://c.es/"]
+}
+
+test "la primera privada enciende Tor y la última lo apaga; de ella no queda nada que reabrir" {
+    let s = con_pestanas_de([(1, "https://a.es/", false)])
+    let p = abrir_pestana(mut s, "", true, false)
+    assert s.web.pide_tor.len() == 1 && s.web.pide_tor[0] == .Enciende && s.con_pestanas()
+    s.web.tor = .Listo(9050)
+    s.web.pestanas[1].url = "https://secreto.es/"
+    let q = abrir_pestana(mut s, "", true, false)
+    quitar_pestana(mut s, p)
+    assert s.web.pide_tor.len() == 1 && s.web.cerradas.is_empty()
+    quitar_pestana(mut s, q)
+    assert s.web.pide_tor.len() == 2 && s.web.pide_tor[1] == .Apaga && s.web.tor == .Apagado
+}
+
+test "lo que se copia en una privada no se guarda solo, y lo de las demás sí" {
+    let s = con_pestanas_de([(1, "https://publico.es/", false), (2, "https://secreto.es/", true)])
+    s.delante = true
+    s.web.viendo = true
+    s.web.activa = 1
+    assert !s.copia_privada()
+    s.web.activa = 2
+    assert s.copia_privada()
+    // Con otra app delante, lo copiado es de la otra; en su propia ventana, sigue siendo de la privada.
+    s.delante = false
+    assert !s.copia_privada()
+    s.web.suya = true
+    assert s.copia_privada()
+}
+
+test "una privada no se recuerda, no se ofrece y no la ve el asistente" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = con_pestanas_de([(1, "https://publico.es/", false), (2, "https://secreto.es/", true)])
+        s.web.recordadas = true
+        s.web.pestanas[1].titulo = "Secreto"
+        apuntar_pestanas(s)
+        let dicho = ajuste("web_pestanas")?
+        assert dicho.contains("publico.es") && !dicho.contains("secreto")
+        assert !sugerir_web("secreto", s.web.pestanas).any({ x => x.de == .Pestana })
+        s.web.viendo = true
+        s.web.activa = 2
+        s.web.titulo = "Secreto"
+        s.web.url = "https://secreto.es/"
+        assert !en_pantalla(s).contains("ecreto.es") && !en_pantalla(s).contains("Secreto")
+    }
+}
+
+test "lo guardado desde una privada no lo visita, copia, retrata ni comprueba nadie" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (t, _) = library.add(library.NewBookmark { url: "https://secreto.es/a", source: DE_TOR }, 10)?
+        let (n, _) = library.add(library.NewBookmark { url: "https://publico.es/a" }, 20)?
+        for i in [t, n] { apuntar_visita(i)?; encargar_copia(i, true)?; apuntar_retrato(i, 0, 0, true)? }
+        let tarde: i64 = 9_000_000_000_000
+        assert siguiente_visita(tarde)? is .Some(v) && v.id == n
+        visita_hecha(n)?
+        assert siguiente_visita(tarde)? is .None
+        assert por_copiar(tarde)? is .Some(c) && c.id == n
+        assert tomar_retrato(tarde)? is .Some(r) && r.id == n
+        assert solo_por_tor(t) && !solo_por_tor(n)
+        // Se completa con lo que ya se tenía delante, y solo si es la misma página.
+        let pagina = "<title>El título</title><article><p>${relleno_de(80)}</p></article>"
+        completar_sin_ir(n, "https://publico.es/a", pagina, 30)?
+        completar_sin_ir(t, "https://otro.es/", pagina, 30)?
+        assert (library.get(t)? ?? { assert false; return }).title.is_empty() && (library.get(n)? ?? { assert false; return }).title.is_empty()
+        completar_sin_ir(t, "https://secreto.es/a", pagina, 30)?
+        assert (library.get(t)? ?? { assert false; return }).title == "El título" && library.body_of(t)?.len() > 100
+    }
+}
+
+test "la barra ofrece primero lo abierto, luego lo guardado y por donde se ha pasado, y al final buscar" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = library.add(library.NewBookmark { url: "https://pan.es/receta", title: "Pan de masa madre" }, 10)?
+        for i in 0..3i64 { apuntar_paso("https://panaderia.es/", "", 100 + i)? }
+        titular_paso("https://panaderia.es/", "La panadería")?
+        let xs = sugerir_web("pan", [Pestana { id: 4, url: "https://pan.org/", titulo: "Pan" }])
+        assert xs[0].de == .Pestana && xs[0].id == 4 && xs[xs.len() - 1].de == .Busca
+        assert xs.any({ x => x.de == .Guardado && x.titulo == "Pan de masa madre" }) && xs.any({ x => x.de == .Historial && x.titulo == "La panadería" })
+        assert frecuentes(5, 200)?[0].url == "https://panaderia.es/"
+        // Una puerta de entrada lleva claves: ni se apunta ni se ofrece.
+        apuntar_paso("https://a.es/reset-password/abc123", "", 300)?
+        assert !sugerir_web("reset", []).any({ x => x.de == .Historial })
+        olvidar_historial()?
+        assert frecuentes(5, 200)?.is_empty()
+    }
+}
+
+test "lo que se quiere de cada sitio se guarda, y como viene no ocupa" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        poner_sitio(Sitio_web { servidor: "a.es", filtro: false })?
+        poner_sitio(Sitio_web { servidor: "b.es", https: false, zoom: 150 })?
+        assert excepciones_web() == ("b.es", "a.es") && sitio_web("b.es").zoom == 150
+        poner_sitio(Sitio_web { servidor: "a.es" })?
+        assert excepciones_web().1.is_empty() && sitio_web("a.es").filtro
+    }
+}
+
+test "X se abre por donde se iba, salvo que fuera una puerta" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado {}
+        assert x_por_donde_iba(mut s) == "https://x.com/home"
+        apuntar_sitio_x("SITIO\n9007\n-93\nhttps://x.com/i/bookmarks", mut s)
+        assert x_por_donde_iba(mut s) == "https://x.com/i/bookmarks" && s.web.sitio_x.post == "9007" && s.web.sitio_x.alto == -93
+        // Ni lo que diga otra página ni lo que no sea un número.
+        apuntar_sitio_x("SITIO\n9\n0\nhttps://malo.es/", mut s)
+        apuntar_sitio_x("SITIO\n9');robar('\n0\nhttps://x.com/home", mut s)
+        assert s.web.sitio_x.post == "9007"
+        s.web.sitio_x.url = "https://x.com/i/flow/login"
+        assert x_por_donde_iba(mut s) == "https://x.com/home"
+    }
+}
+
+test "el nombre de una descarga no sale de su carpeta ni se esconde" {
+    for (de, a) in [("informe.pdf", "informe.pdf"), ("../../.zshrc", "zshrc"), ("a/b\\c:d.zip", "a-b-c-d.zip"), ("...", "descarga"), ("", "descarga")] { std.test.assert_msg(nombre_de_descarga(de) == a, nombre_de_descarga(de)) }
+}
+
+test "el zum va por sus niveles y vuelve a cien" { assert otro_zoom(100, 1) == 110 && otro_zoom(100, -1) == 90 && otro_zoom(400, 1) == 400 && otro_zoom(50, -1) == 50 && otro_zoom(175, 0) == 100 }
+
+test "los atajos con números van a su pestaña y el nueve a la última" {
+    let s = con_pestanas_de([(5, "https://a.es/", false), (6, "https://b.es/", false), (7, "https://c.es/", false)])
+    for (k, id) in [("1", 5i64), ("3", 7), ("9", 7)] { let l = de_atajo(k, s); std.test.assert_msg(l.len() == 2 && l[0] is .MandoWeb(.Elegir(i)) && i == id, k) }
+    assert de_atajo("8", s).is_empty()
+    // Con X delante, cerrar no cierra una pestaña que no se ve.
+    s.equis.viendo = true
+    assert de_atajo("w", s).is_empty()
+}

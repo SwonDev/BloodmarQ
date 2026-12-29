@@ -320,6 +320,17 @@ pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channe
     true
 }
 
+/// Lo guardado desde una pestaña privada: entra con lo que ya se sabe de la página, y nada de la app irá a buscar el resto por fuera de Tor.
+priv fn guardar_privado(mut s: Estado, texto: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let url = library.canonical_url(texto.trim()) catch { _ => { fallar(mut s, "Esa dirección no es válida", mut cmds); return } }
+    let es_esta = library.duplicate_key(url) == library.duplicate_key(s.web.url)
+    let (id, nuevo) = library.add(library.NewBookmark { url, title: if es_esta { recortar(s.web.titulo, 300) } else { "" }, source: DE_TOR }, ahora()) catch { _ => { fallar(mut s, "No se ha podido guardar el enlace", mut cmds); return } }
+    if nuevo { if library.record_added("Guardar un enlace", id, 0, ahora()) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    if nuevo && es_esta { s.web.completa_privada = id; s.web.pides.push(.Fuente) }
+    avisar(mut s, if nuevo { "Guardado con lo que se ve, sin visitarlo fuera de Tor" } else { "Ya lo tenías guardado" }, mut cmds)
+    recargar(mut s)
+}
+
 /// Guarda lo pegado o escrito si no es más que una o varias direcciones, sin pasar por el modelo. Falso si es otra cosa.
 priv fn guardar_direcciones(mut s: Estado, texto: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
     let (us, etiquetas) = direcciones_y_etiquetas(texto)
@@ -358,6 +369,7 @@ priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) n
 
 /// Lo que la persona tiene delante, en pocas líneas, para que el asistente entienda «este» y «estos».
 pub fn en_pantalla(s: Estado) -> str {
+    if s.web.viendo && s.web.privada() { return "Una pestaña privada del navegador: no se ve desde aquí" }
     if s.web.viendo { return "Navegador de la app: ${recortar(s.web.titulo, 120)} — ${recortar(s.web.url, 200)}" }
     if s.equis.viendo { return "Sección de X (donde: «x»). ${s.equis.dicho(0)}" }
     let l: Vec<str> = ["Ámbito: ${s.titulo_alcance()} (${s.total} enlaces)"]
@@ -674,6 +686,8 @@ pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos
     let asiento = s.asiento_nav()
     let leia = s.leyendo
     let repetida = if s.publicacion is .Some(x) && x.marcador == abierta && s.fila(abierta) is .Some(b) { s.portada_repetida(b) } else { false }
+    // Antes de atender nada: el mensaje puede ser justo que se deja de ver esa pestaña o la ventana.
+    if s.copia_privada() { apartar_copia(mut s, mut cmds) }
     apuntar_y_atender(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
     // «Ir al principio» solo sirve mientras se lee.
     if leia != 0 && s.leyendo != leia && s.aviso is .Some(a) && a.hacer is .Some((_, .AlPrincipio)) { s.aviso = .None }
@@ -786,6 +800,15 @@ pub fn contar_paso(que: str, atras: bool) -> str {
     "${if atras { "Deshecho" } else { "Rehecho" }}: $que"
 }
 
+/// Lo copiado en una pestaña privada no lo coge nadie solo, ni esta ventana ni la miniapp.
+priv fn apartar_copia(mut s: Estado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    let n = macos.cambios_portapapeles()
+    if n == s.cambios_portapapeles || macos.quien_esta_delante() != macos.yo() { return }
+    s.cambios_portapapeles = n
+    let _ = tomar_copia(n)
+    if s.capturar && macos.texto_portapapeles() is .Some(t) { if t.len() < 4096 && es_enlace(t) { avisar(mut s, "Lo que copias en una pestaña privada no se guarda solo", mut cmds) } }
+}
+
 /// Lo menos que pasa entre dos lecturas de la biblioteca por algo que nadie ha pedido.
 priv const CADA_LECTURA: i64 = 2500
 
@@ -865,7 +888,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .DeGota(que) => atender_gota(mut s, move que, trabajos, mut cmds)
         .Ventana(i) => {
             if i.focused && !s.delante { encargar(mut s, trabajos, .Despertar); s.equis.vuelve = true }
-            if i.focused != s.delante { avisar_de_delante(i.focused) }
+            // Con las pestañas en su propia ventana, la app sigue delante aunque esta no lo esté.
+            if i.focused != s.delante { avisar_de_delante(i.focused || s.web.suya) }
             s.delante = i.focused
             // Al volver, las que enseñaba la miniapp se ven aquí por donde iban.
             if i.focused { s.gotas_solas = false; let _ = leer_gotas(mut s, ahora()) } else { for k in 0..s.gotas.len() { s.gotas[k].encima = false } }
@@ -1091,11 +1115,45 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .CaraX(true) => { s.navega_x = true; s.entrando_x = false; s.copia = 0; s.web.viendo = false; s.equis.viendo = true; s.equis.vuelve = true; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
         .CaraX(_) => atender_guardados(mut s, .CaraX(false), mut cmds)
         .VerWeb => { s.copia = 0; s.web.viendo = true; s.equis.viendo = false; s.elegido = 0; s.leyendo = 0; desmarcar(mut s); s.ordenes = false; s.menu = false; s.editando_coleccion = false; if s.lateral == .Ficha { s.lateral = .Nada } }
-        .AbrirAqui(url) => { s.web.completa = 0; s.web.pide = .Ir(direccion_o_busqueda(url)); s.web.url = direccion_o_busqueda(url); s.web.escrito = ""; cmds.send(.VerWeb) }
-        .EscribirWeb(x) => s.web.escrito = move x
-        .IrWeb => if !s.web.escrito.trim().is_empty() { s.web.completa = 0; s.web.pide = .Ir(direccion_o_busqueda(s.web.escrito)); s.web.escrito = "" }
-        .MandoWeb(p) => s.web.pide = p.clone()
-        .GuardarWeb => if es_enlace(s.web.url) { let _ = guardar(mut s, s.web.url.clone(), "navegador", trabajos, mut cmds) }
+        .AbrirAqui(url) => {
+            s.web.completa = 0
+            let u = direccion_o_busqueda(url)
+            // Lo que se abre desde la biblioteca no se lleva por delante la página que hubiera, ni entra en una privada.
+            if s.web.pestanas.is_empty() && !s.web.recordadas { recordar_pestanas(mut s) }
+            if s.web.actual() is .Some(x) && x.url.is_empty() && !x.privada { s.web.pides.push(.Ir(u)) } else if s.web.pestanas.is_empty() { let _ = abrir_pestana(mut s, u, false, false) } else { s.web.pides.push(.Nueva { url: u, privada: false, detras: false }) }
+            s.web.escrito = ""
+            s.web.sugeridas = []
+            cmds.send(.VerWeb)
+        }
+        .EscribirWeb(x) => { s.web.escrito = move x; s.web.sugerida = -1; s.web.sugeridas = if s.web.privada() { [] } else { sugerir_web(s.web.escrito, s.web.pestanas) } }
+        .MoverSugeridaWeb(d) => { let n = s.web.sugeridas.len().to_i64(); if n > 0 { s.web.sugerida = std.num.clamp(s.web.sugerida + d, -1, n - 1) } }
+        .IrSugerida(i) => if i < s.web.sugeridas.len() {
+            let x = s.web.sugeridas[i].clone()
+            s.web.escrito = ""
+            s.web.sugeridas = []
+            s.web.completa = 0
+            s.web.pides.push(if x.de == .Pestana { .Elegir(x.id) } else { .Ir(x.url.clone()) })
+        }
+        .IrWeb => if s.web.sugerida >= 0 { cmds.send(.IrSugerida(s.web.sugerida.to_u64())) } else if !s.web.escrito.trim().is_empty() { s.web.completa = 0; s.web.pides.push(.Ir(direccion_o_busqueda(s.web.escrito))); s.web.escrito = ""; s.web.sugeridas = [] }
+        .MandoWeb(p) => s.web.pides.push(p.clone())
+        .AbrirPestana(privada) => { s.web.pides.push(.Nueva { url: "", privada, detras: false }); cmds.send(.VerWeb); cmds.send(.EnfocarDireccion) }
+        .ElegirPestana(id) => { s.web.pides.push(.Elegir(id)); if !s.web.viendo && !s.web.suya { cmds.send(.VerWeb) } }
+        .EnfocarDireccion => { macos.enfocar_interfaz(if s.web.suya { s.web.ventana.numero } else { 0 }); cmds.focus(id_direccion(s)) }
+        .SoltarFoco => cmds.focus(ui.Id.none())
+        .CajonWeb(c) => {
+            s.web.cajon = if s.web.cajon == c { .Nada } else { c }
+            if s.web.cajon == .Buscar { macos.enfocar_interfaz(if s.web.suya { s.web.ventana.numero } else { 0 }); cmds.focus(id_halla(s)) }
+            if s.web.cajon == .Mandos { let h = servidor(s.web.url); s.sitio_suelto = !h.is_empty() && !s.web.privada() && !sitio_web(h).filtro }
+        }
+        .TextoHalla(x) => { s.web.halla = Halla { texto: move x }; if !s.web.halla.texto.is_empty() { s.web.pides.push(.Halla(false)) } }
+        .RespuestaWeb(x) => s.web.respuesta = move x
+        .AvisadaX => s.web.avisada_x = true
+        .EnsenarRuta(r) => { let _ = macos.ensenar(r) }
+        .Revisar => recargar(mut s)
+        .OlvidarHistorial => { olvidar_historial() ?? (); s.web.por_aqui = []; s.web.cerradas = []; avisar(mut s, "Historial del navegador borrado", mut cmds) }
+        .BloquearWeb(si) => { s.sin_bloquear = !si; ajustar("web_filtros", if si { "" } else { "no" }) ?? () }
+        .GuardarWeb => if es_enlace(s.web.url) { cmds.send(.GuardarDeWeb(s.web.url.clone(), s.web.privada())) }
+        .GuardarDeWeb(u, privada) => if !privada { let _ = guardar(mut s, u.clone(), "navegador", trabajos, mut cmds) } else { guardar_privado(mut s, u, mut cmds) }
         .VerPaleta => { s.paleta = .Some(Paleta {}); llenar_paleta(mut s); cmds.focus(id_paleta()) }
         .CerrarPaleta => { s.paleta = .None; cmds.focus(ui.Id.none()) }
         .TextoPaleta(q) => { s.paleta = .Some(Paleta { texto: move q }); llenar_paleta(mut s) }
@@ -1207,11 +1265,14 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             library.mark_opened([id], ahora()) ?? ()
             if !b.file.is_empty() { cmds.send(.Leer(id)); return }
             let motivo = motivo_de(id) ?? ""
+            // Lo que se guardó desde una pestaña privada solo se vuelve a ver en otra.
+            if b.source == DE_TOR { s.web.completa = 0; s.web.pides.push(.Nueva { url: b.url.clone(), privada: true, detras: false }); cmds.send(.VerWeb); return }
             s.web.antes = s.web.url.clone()
             s.web.quieta = ahora()
-            s.web.pide = .Ir(b.url.clone())
+            s.web.pides.push(if s.web.actual() is .Some(x) && x.url.is_empty() && !x.privada { .Ir(b.url.clone()) } else { .Nueva { url: b.url.clone(), privada: false, detras: false } })
             s.web.url = b.url.clone()
             s.web.escrito = ""
+            s.web.sugeridas = []
             // Lo que no se dejó leer se completa con lo que enseñe aquí. Si la página ya no existe, no hay con qué.
             s.web.completa = if (!motivo.is_empty() && motivo != NO_ESTA) || b.title.is_empty() { id } else { 0 }
             s.web.de = b.url.clone()
@@ -1258,6 +1319,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Abrir(id) => if s.fila(id) is .Some(b) {
             library.mark_opened([id], ahora()) ?? ()
             if !b.file.is_empty() { if macos.abrir_ruta(ruta_archivo(s.datos, b.file)) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { fallar(mut s, "Ese archivo no está en su sitio", mut cmds) }; return }
+            if b.source == DE_TOR { cmds.send(.VerAqui(id)); return }
             if macos.abrir(if s.porque(id) is .Some(x) && x.origin == .Body { direccion_hasta(b.url, x.phrase) } else { b.url.clone() }) { if !b.read { gotear(mut s, id) }; let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
         }
         .Favorito(id) => if s.fila(id) is .Some(b) { if !b.favorite { hacer_sonar(s, .Encaja); verter(mut s, id, "favoritos") }; let _ = cambiar(mut s, mut cmds, try library.set_favorite(id, !b.favorite, ahora())) }
@@ -1480,7 +1542,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .AbrirYa(ids) => {
             s.aviso = .None
             let abiertos: Vec<i64> = []
-            for i in ids { if (library.get(i) ?? .None) is .Some(b) { if s.ensayando || (if b.file.is_empty() { macos.abrir(b.url) } else { macos.abrir_ruta(ruta_archivo(s.datos, b.file)) }) { abiertos.push(i) } } }
+            for i in ids { if (library.get(i) ?? .None) is .Some(b) { if b.source == DE_TOR { cmds.send(.VerAqui(i)); continue }; if s.ensayando || (if b.file.is_empty() { macos.abrir(b.url) } else { macos.abrir_ruta(ruta_archivo(s.datos, b.file)) }) { abiertos.push(i) } } }
             library.mark_opened(abiertos, ahora()) ?? ()
             let _ = cambiar(mut s, mut cmds, try library.read_many(abiertos, true, ahora()))
             if abiertos.len() < ids.len() { fallar(mut s, "No se han podido abrir ${ids.len() - abiertos.len()} de ${ids.len()}", mut cmds) }
@@ -1675,6 +1737,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Serif => { s.serif = !s.serif; ajustar("serif", if s.serif { "si" } else { "no" }) ?? () }
         .Revisitar(id) => if s.fila(id) is .Some(b) {
             if !b.file.is_empty() { return }
+            if b.source == DE_TOR { avisar(mut s, "Se guardó desde una pestaña privada y no se visita fuera de Tor", mut cmds); ofrecer(mut s, "Verla en privado", .VerAqui(id), mut cmds); return }
             s.lectura_de = 0
             avisar(mut s, "Visitando ${b.site}", mut cmds)
             encargar(mut s, trabajos, .Visitar { id, url: b.url.clone() })
@@ -2012,6 +2075,8 @@ priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql
         .Semejantes { consulta, ids, sobran } => if consulta == s.consulta { s.buscando = false; if s.quiso.is_empty() { s.afines = ids.clone(); s.sobran = sobran.clone(); s.afines_de = consulta.clone(); relistar(mut s) } }
         .DeX { avance, leidos, raros, carpetas } => s.pagina_guardada(avance, leidos, raros, carpetas, ahora())
         .Modelos { hay, usa, fijo } => { s.motor_propio = hace_falta(); s.modelos_vistos = true; s.modelos = hay.clone(); s.modelo_fijo = fijo.clone(); s.modelo_usado = usa.clone() }
+        .Filtros(hay) => s.web.filtros = hay.clone()
+        .Tor(e) => s.web.tor = e.clone()
         .Fin => if s.trabajos > 0 { s.trabajos -= 1 }
     }
 }

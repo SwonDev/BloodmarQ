@@ -12,6 +12,14 @@ pub const VACIA: str = "La página ha llegado vacía"
 pub const CON_PROGRAMAS: str = "La página se dibuja con programas y sin ellos no enseña nada"
 pub const HAY_QUE_ENTRAR: str = "Para verla hay que entrar en el sitio"
 pub const DE_PAGO: str = "Es de pago: solo tengo lo que enseña sin cuenta"
+/// De X llega primero lo justo; lo demás, después. Mientras, se dice qué hay y qué no.
+pub const SOLO_EL_TEXTO: str = "Solo tengo el texto; si llevaba fotos, vídeo o citas, están por llegar"
+pub const TEXTO_Y_FOTO: str = "Solo tengo el texto y una imagen; el resto está por llegar"
+pub const QUIEN_LO_CONTO: str = "La página está guardada, pero de la publicación solo tengo el texto"
+pub const SIN_SUS_FOTOS: str = "No he podido traer alguna de sus fotos o de sus enlaces"
+pub fn es_de_su_detalle(motivo: str) -> bool { [SOLO_EL_TEXTO, TEXTO_Y_FOTO, QUIEN_LO_CONTO, SIN_SUS_FOTOS].any({ x => x == motivo }) }
+pub const HILO_A_MEDIAS: str = "Es un hilo y aún le faltan publicaciones"
+pub fn es_de_hilo(motivo: str) -> bool { motivo == SOLO_EL_PRIMERO || motivo == HILO_A_MEDIAS }
 pub const SOLO_EL_PRIMERO: str = "Es un hilo y solo tengo su primer mensaje"
 pub const SIN_LETRA: str = "Está guardado, pero dentro no hay texto que buscar ni leer"
 pub const NO_SE_LEE_DENTRO: str = "Está guardado, pero no he podido leer lo que pone dentro"
@@ -60,13 +68,32 @@ pub fn captura_de(b: library.Bookmark) -> Captura needs { sql.Db } fails { sql.E
     if hilo_por_leer(b.id)? { return Captura { quedo: .AMedias, motivo: SOLO_EL_PRIMERO.clone(), insiste: true } }
     if se_lee(b.id)? && sql"SELECT count(*) FROM por_mirar WHERE id = ${b.id}".scalar<i64>()? > 0 { return Captura { quedo: .EnCamino } }
     if !b.file.is_empty() { return Captura { quedo: .Entero } }
+    let de_x = detalle_de_x(b)?
+    if es_tuit(b.url) && de_x is .Some(c) { return c.clone() }
     let copias = library.copies_of(b.id)?
     let falta = copia_pendiente(b.id)? ?? ""
     if copias.is_empty() && !falta.is_empty() && no_copiable(b.url).is_empty() { return Captura { quedo: .AMedias, motivo: "No tengo la copia de la página: $falta" } }
     if !copias.is_empty() && copias[0].partial { return Captura { quedo: .AMedias, motivo: SIN_ALGUNA_IMAGEN.clone() } }
+    if de_x is .Some(c) && c.quedo != .Entero { return c.clone() }
     // Lo que aún no se ha visitado no está entero ni a medias.
-    let mirado = b.source == "x" || sql"SELECT count(*) FROM portadas WHERE id = ${b.id}".scalar<i64>()? > 0
+    let mirado = de_x is .Some(_) || sql"SELECT count(*) FROM portadas WHERE id = ${b.id}".scalar<i64>()? > 0
     Captura { quedo: if mirado { .Entero } else { .SinMirar } }
+}
+
+@derive(sql.Row)
+priv struct De_x { sin: i64, por_traer: i64, agotadas: i64 }
+
+/// Cómo están las publicaciones por las que se guardó un enlace; nada, si no vino de X.
+priv fn detalle_de_x(b: library.Bookmark) -> Option<Captura> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM x_vistos WHERE marcador = ${b.id}".scalar<i64>()? == 0 { return .None }
+    let d = sql"SELECT coalesce(sum(p.tuit IS NULL), 0) AS sin, coalesce(sum(p.falta = 1), 0) AS por_traer, coalesce(sum(p.falta = 0 AND p.intentos >= 4), 0) AS agotadas FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = ${b.id}".query_one<De_x>()?
+    if d.sin > 0 { return .Some(Captura { quedo: .AMedias, motivo: if !es_tuit(b.url) { QUIEN_LO_CONTO.clone() } else if b.cover.is_empty() { SOLO_EL_TEXTO.clone() } else { TEXTO_Y_FOTO.clone() }, insiste: true }) }
+    // Su autor las numeró: se sabe que no están todas aunque X no las haya dado.
+    let p = leer_publicacion(b.id)?
+    if p is .Some(p) && p.faltan_del_hilo(false) is .Some(_) { return .Some(Captura { quedo: .AMedias, motivo: if p.hilo.is_empty() { SOLO_EL_PRIMERO.clone() } else { HILO_A_MEDIAS.clone() } }) }
+    // Sin fotos ni enlaces no hay nada que esperar.
+    let trae = if p is .Some(p) { !p.imagenes().is_empty() || !p.lleva_a().is_empty() } else { false }
+    .Some(if d.por_traer > 0 && trae { Captura { quedo: .EnCamino } } else if d.agotadas > 0 { Captura { quedo: .AMedias, motivo: SIN_SUS_FOTOS.clone() } } else { Captura { quedo: .Entero } })
 }
 
 /// Si es una publicación de X que sigue en otras y aún no se ha ido a por ellas.
@@ -83,6 +110,7 @@ pub fn reintentar_captura(datos: str, id: i64) needs { sql.Db, std.sys.Process, 
         abrir_por_dentro(datos, id)
         return
     }
+    let _ = sql"UPDATE x_posts SET falta = 1, intentos = 0, despues = 0 WHERE falta = 0 AND intentos >= 4 AND tuit IN (SELECT tuit FROM x_vistos WHERE marcador = $id)".exec()?
     let _ = sql"UPDATE x_posts SET mirado = 1, veces = 0, luego = 0 WHERE hilo = '' AND mirado <> 0 AND tuit IN (SELECT tuit FROM x_vistos WHERE marcador = $id)".exec()?
     let de_hilo = library.shortfall_of(id)? is .Some(f) && f.reason == SOLO_EL_PRIMERO
     if !(copia_pendiente(id)? ?? "").is_empty() && no_copiable(b.url).is_empty() || library.copies_of(id)?.any({ c => c.partial }) { encargar_copia(id, true)? }
@@ -128,21 +156,22 @@ fn ver_captura(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View
     }
     let no_esta = c.motivo == NO_ESTA
     // Lo que se arregla abriendo la página como una persona: lo que el sitio no enseña a un programa.
-    let de_visita = b.file.is_empty() && c.motivo != SOLO_EL_PRIMERO && s.motivo == c.motivo
+    let de_su_detalle = es_de_su_detalle(c.motivo) && c.motivo != SIN_SUS_FOTOS
+    let de_visita = b.file.is_empty() && !es_de_hilo(c.motivo) && s.motivo == c.motivo
     v.col("motivo", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 11.0 }, style: v.style(ui.Style { bg: .Some(t.velo(0.06)), radius: 12.0, squircle: true }) }) { mut v =>
         v.row("que", ui.Box { gap: 9.0, align: .Center }) { mut v =>
             icono(mut v, p, "icono", .Roto, 22.0, 0.4)
             v.col("textos", ui.Box { gap: 2.0 }) { mut v =>
-                v.text_box("quedo", di(t, if c.quedo == .AMedias { "Guardado a medias" } else { "No se ha podido guardar" }), .Fill, .Hug, v.style(t.texto(13.0, ui.FACE_SEMIBOLD, t.tinta)))
+                v.text_box("quedo", di(t, if es_de_su_detalle(c.motivo) { "Guardada en parte" } else if c.quedo == .AMedias { "Guardado a medias" } else { "No se ha podido guardar" }), .Fill, .Hug, v.style(t.texto(13.0, ui.FACE_SEMIBOLD, t.tinta)))
                 v.text_box("texto", di(t, c.motivo), .Fill, .Hug, v.style(t.texto(13.0, 0u8, t.media)))
                 v.describe_live_polite()
             }
         }
-        let como = if c.motivo == SOLO_EL_PRIMERO { if s.equis.conectada { "Traeré los demás al abrirla o cuando pulses «Mirar ahora» en X." } else { "Entra en X y traeré los demás." } } else if de_visita && !no_esta { "Si lo abres en el navegador de la app se completa solo." } else if c.insiste { "Volveré a intentarlo en un rato." } else { "" }
+        let como = if es_de_hilo(c.motivo) { if s.equis.conectada { "Traeré los demás al abrirla o cuando pulses «Mirar ahora» en X." } else { "Entra en X y traeré los demás." } } else if de_su_detalle { if !s.equis.conectada { "Entra en X y la completo." } else if s.equis.solos { "Llegará sola en unos días. Si no quieres esperar, la traigo ahora." } else { "No miro tu lista de X, así que no llegará sola. Si quieres, la traigo ahora." } } else if de_visita && !no_esta { "Si lo abres en el navegador de la app se completa solo." } else if c.insiste { "Volveré a intentarlo en un rato." } else { "" }
         if !como.is_empty() { v.text_box("como", di(t, como), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.suave))) }
         v.row("hacer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if c.motivo == SOLO_EL_PRIMERO && !s.equis.conectada { boton(mut v, t, p, "x", .X, di(t, "Entrar en X"), .VerX) }
-            else { boton(mut v, t, p, "otra", .Restaurar, di(t, "Reintentar"), .Reintentar([b.id])) }
+            if (es_de_hilo(c.motivo) || de_su_detalle) && !s.equis.conectada { boton(mut v, t, p, "x", .X, di(t, "Entrar en X"), .VerX) }
+            else { boton(mut v, t, p, "otra", .Restaurar, di(t, if de_su_detalle { "Traerla entera" } else { "Reintentar" }), .Reintentar([b.id])) }
             if de_visita { enlace_texto(mut v, t, "abrir", di(t, if no_esta { "Abrirlo aquí" } else { "Abrir y completar" }), t.media, .VerAqui(b.id)) }
         }
     }

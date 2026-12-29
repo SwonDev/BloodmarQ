@@ -63,26 +63,69 @@ pub fn posts_of(ids: [i64]) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
 
 /// Quien firma lo que cumple una consulta, primero de quien más hay. El nombre y la cara son los de su última publicación.
 pub fn post_authors(query: str) -> Vec<Author> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT author, name, face, count FROM (SELECT author, name, face, count(*) OVER (PARTITION BY lower(author)) AS count, row_number() OVER (PARTITION BY lower(author) ORDER BY face = '', name = '', length(post) DESC, post DESC) AS puesto FROM posts WHERE author <> '' AND bookmark IN (${que_cumplen(query)?})) WHERE puesto = 1 ORDER BY count DESC, lower(author)".query_as<Author>()?
+    sql"SELECT author, name, face, count FROM (SELECT author, name, face, count(*) OVER (PARTITION BY lower(author)) AS count, row_number() OVER (PARTITION BY lower(author) ORDER BY face = '', name = '', length(post) DESC, post DESC) AS puesto FROM posts WHERE author <> '' AND ${las_que_cumplen(query)?}) WHERE puesto = 1 ORDER BY count DESC, lower(author)".query_as<Author>()?
 }
 
-/// De lo que cumple una consulta, cuántos enlaces traen cada cosa.
+/// De lo que cumple una consulta, cuántas publicaciones traen cada cosa.
 pub fn post_contents(query: str) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } {
-    // En una pasada: un enlace al que llevaron varias publicaciones cuenta una vez.
     let sumas = std.text.join(["sum(instr(has, ' $x ') > 0)" for x in CONTENIDOS], " || ' ' || ")
-    let juntas = sql"SELECT coalesce(${sql.frag(sumas)}, '') FROM (SELECT group_concat(has, '') AS has FROM posts WHERE bookmark IN (${que_cumplen(query)?}) GROUP BY bookmark)".scalar<str>()?.split(" ")
+    let juntas = sql"SELECT coalesce(${sql.frag(sumas)}, '') FROM posts WHERE ${las_que_cumplen(query)?}".scalar<str>()?.split(" ")
     [TagCount { name: CONTENIDOS[i].clone(), count: if i < juntas.len() { std.num.parse_i64(juntas[i]) ?? 0 } else { 0 } } for i in 0..CONTENIDOS.len()]
 }
 
 pub const CONTENIDOS: [str; 7] = ["photo", "video", "thread", "article", "link", "quote", "poll"]
 
 /// Las carpetas en que estaban, y los meses en que se publicaron, el último primero: «2026-12».
-pub fn post_folders(query: str) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } { sql"SELECT folder AS name, count(DISTINCT bookmark) AS count FROM posts WHERE folder <> '' AND bookmark IN (${que_cumplen(query)?}) GROUP BY folder ORDER BY lower(folder)".query_as<TagCount>()? }
-pub fn post_months(query: str) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } { sql"SELECT strftime('%Y-%m', published_ms / 1000 + ${sql.frag(ZONA)}, 'unixepoch') AS name, count(DISTINCT bookmark) AS count FROM posts WHERE published_ms > 0 AND bookmark IN (${que_cumplen(query)?}) GROUP BY 1 ORDER BY 1 DESC".query_as<TagCount>()? }
+pub fn post_folders(query: str) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } { sql"SELECT folder AS name, count(*) AS count FROM posts WHERE folder <> '' AND ${las_que_cumplen(query)?} GROUP BY folder ORDER BY lower(folder)".query_as<TagCount>()? }
+pub fn post_months(query: str) -> Vec<TagCount> needs { sql.Db } fails { sql.Error } { sql"SELECT strftime('%Y-%m', published_ms / 1000 + ${sql.frag(ZONA)}, 'unixepoch') AS name, count(*) AS count FROM posts WHERE published_ms > 0 AND ${las_que_cumplen(query)?} GROUP BY 1 ORDER BY 1 DESC".query_as<TagCount>()? }
 
-priv fn que_cumplen(query: str) -> sql.Query needs { sql.Db } fails { sql.Error } {
+/// Cuántas publicaciones cumplen una consulta. Dos que llevan al mismo enlace son dos.
+pub fn count_posts(query: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM posts WHERE ${las_que_cumplen(query)?}".scalar<i64>()? }
+
+@derive(sql.Row)
+priv struct Fila_post { pub id: i64, pub turn: i64 }
+
+/// Los mismos enlaces, cada uno tantas veces como publicaciones suyas cumplan la consulta: seguidas, y primero la más nueva.
+pub fn one_per_post(query: str, bs: [Bookmark]) -> Vec<Bookmark> needs { sql.Db } fails { sql.Error } {
+    if bs.is_empty() { return [] }
+    let (suyo, _) = de_publicacion(ya_en_numeros(query)?)
+    let turnos: Map<i64, Vec<i64>> = Map.new()
+    for f in sql"SELECT bookmark AS id, turn FROM (SELECT *, row_number() OVER (PARTITION BY bookmark ORDER BY length(post) DESC, post DESC) - 1 AS turn FROM posts WHERE bookmark IN (${lista_ids([b.id for b in bs])})) WHERE $suyo ORDER BY bookmark, turn".query_as<Fila_post>()? {
+        let suyos: Vec<i64> = turnos.lookup(f.id) ?? []
+        suyos.push(f.turn)
+        turnos.insert(f.id, suyos)
+    }
+    let out: Vec<Bookmark> = []
+    for b in bs { for k in turnos.lookup(b.id) ?? [] { out.push(Bookmark { turn: k, ..b.clone() }) } }
+    out
+}
+
+/// Las que cumplen una consulta, como condición sobre `posts`.
+priv fn las_que_cumplen(query: str) -> sql.Query needs { sql.Db } fails { sql.Error } {
     let q = parse_query(query)
-    sql"SELECT id FROM ${tabla(q)} WHERE ${seleccion(.Posts, q, true)?}"
+    let (suyo, _) = de_publicacion(ya_en_numeros(query)?)
+    sql"$suyo AND bookmark IN (SELECT id FROM ${tabla(q)} WHERE ${seleccion(.Posts, q, true)?})"
+}
+priv fn ya_en_numeros(query: str) -> ParsedQuery needs { sql.Db } fails { sql.Error } { let q = parse_query(query); ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, ..q.clone() } }
+
+/// Aparta de una consulta lo que se le pide a la propia publicación, como condición sobre `posts`, y deja lo que se le pide al enlace. Si vale cualquiera
+/// de las cosas pedidas no se puede separar, y todo se le pide al enlace.
+priv fn de_publicacion(q: ParsedQuery) -> (sql.Query, ParsedQuery) {
+    if q.or_mode || !q.dudas.is_empty() { return (sql"1 = 1", q.clone()) }
+    let suyo: Vec<sql.Query> = [sql"1 = 1"]
+    let resto = ParsedQuery { exige: [], excluye: [], ..q.clone() }
+    for (c, v) in q.exige { if condicion_post(c, v) is .Some(x) { suyo.push(x) } else { resto.exige.push((c.clone(), v.clone())) } }
+    for (c, v) in q.excluye { if condicion_post(c, v) is .Some(x) { suyo.push(sql"NOT (${x})") } else { resto.excluye.push((c.clone(), v.clone())) } }
+    (sql.and_all(suyo), resto)
+}
+priv fn condicion_post(columna: str, v: str) -> Option<sql.Query> {
+    match columna {
+        "author" => .Some(firmada_por(v))
+        "has" => .Some(sql"instr(has, ${" ${contenido(v)} "}) > 0")
+        "published" => .Some(sql"((published_ms <> 0 AND ${condicion_fecha("de la publicación", v)}) OR (published_ms = 0 AND bookmark IN (SELECT id FROM breves WHERE ${condicion_fecha(columna, v)})))")
+        "folder" => { let i = v.find("|") ?? 0; .Some(sql"(folder = ${v[i + 1..v.len()]} COLLATE NOCASE OR (folder = '' AND bookmark IN (SELECT id FROM breves WHERE ${condicion("en", v[0..i])})))") }
+        _ => .None
+    }
 }
 
 /// Lo que se pide con «con:», en cualquiera de los idiomas; vacío si no es nada de eso.
@@ -98,7 +141,5 @@ priv fn contenido(v: str) -> str {
 priv fn llano(s: str) -> str { sin_tildes(s).replace("n~", "n") }
 
 /// «@pepa» es esa cuenta y ninguna otra; «pepa» o «Pepa Flores», quien lleve eso en su nombre o en su cuenta.
-priv fn condicion_autor(v: str) -> sql.Query {
-    if v.starts_with("@") { return sql"id IN (SELECT bookmark FROM posts WHERE author = ${v[1..v.len()]} COLLATE NOCASE)" }
-    sql"id IN (SELECT bookmark FROM posts WHERE instr(who, ${" ${llano(v.trim())}"}) > 0)"
-}
+priv fn firmada_por(v: str) -> sql.Query { if v.starts_with("@") { sql"author = ${v[1..v.len()]} COLLATE NOCASE" } else { sql"instr(who, ${" ${llano(v.trim())}"}) > 0" } }
+priv fn condicion_autor(v: str) -> sql.Query { sql"id IN (SELECT bookmark FROM posts WHERE ${firmada_por(v)})" }

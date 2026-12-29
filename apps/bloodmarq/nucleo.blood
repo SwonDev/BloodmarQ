@@ -38,6 +38,7 @@ pub fn recargar(mut s: Estado) needs { sql.Db } {
         s.cuenta_por_leer = s.resumen.unread
         s.cuenta_papelera = s.resumen.trash
         s.cuenta_x = cuantos_de_x()?
+        s.preparando = std.num.max<i64>(0, s.cuenta_x - library.count_posts("")?)
         s.cuenta_descartes = library.discards_count()?
         s.fichas = library.enrichment_progress(s.idioma)?.0
         s.ordenando = importados_por_ordenar()?
@@ -158,7 +159,7 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
             s.filas = [b.clone() for b in s.filas if !sueltas.contains(b.id)]
             s.total -= (antes - s.filas.len()).to_i64()
         }
-        library.localize(mut s.filas, s.idioma)?
+        en_su_idioma(mut s.filas, s.idioma, s.alcance is .Posts)?
         s.en_media = library.media_matches(s.filas, busca)?
         s.literales = Set.new()
         for b in s.filas { s.literales.insert(b.id) }
@@ -204,8 +205,13 @@ priv fn relistar(mut s: Estado) needs { sql.Db } {
             s.frases = 0
             if s.hay_mas && s.consulta.is_empty() { s.frases = s.subrayadas } else { for hs in s.pasajes { s.frases += hs.len().to_i64() } }
         }
+        s.enlaces_x = s.filas.len()
         if !(s.alcance is .Posts) { s.firmas = firmas([b.id for b in s.filas])? }
-        else { traer_publicadas(mut s, s.filas)?; s.contenidos_x = library.post_contents(sin_filtro(s.consulta, "has"))?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
+        else {
+            // Aquí cada publicación es la suya, aunque dos lleven al mismo enlace.
+            s.filas = library.one_per_post(busca, s.filas)?
+            s.total = if s.hay_mas { library.count_posts(busca)? } else { s.filas.len().to_i64() }
+            traer_publicadas(mut s, s.filas)?; s.contenidos_x = library.post_contents(sin_filtro(s.consulta, "has"))?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
         traer_publicacion(mut s)
         if s.elegido != 0 { s.etiquetas_elegido = library.tags_of(s.elegido)?; s.colecciones_elegido = library.collections_of(s.elegido)?; s.suelto = library.get_localized(s.elegido, s.idioma)?; s.habla = habla_de(s.elegido)?; s.motivo = motivo_de(s.elegido)? }
         // Lo que se lee puede no ser lo elegido: sus partes y cómo quedó guardado son los del que se tiene delante.
@@ -220,16 +226,17 @@ priv fn alargar(mut s: Estado) needs { sql.Db } {
     s.tope += pide
     if s.corregida || s.alcance is .WithHighlights { relistar(mut s); return }
     try {
-        let (nuevas, _) = library.list_counted(s.alcance, s.consulta, s.orden, true, pide + 1, s.filas.len())?
+        let (nuevas, _) = library.list_counted(s.alcance, s.consulta, s.orden, true, pide + 1, if s.alcance is .Posts { s.enlaces_x } else { s.filas.len() })?
         let estaban: Set<i64> = Set.new()
         for b in s.filas { estaban.insert(b.id) }
         // Si ha entrado o salido alguno, las páginas ya no casan: se lee todo otra vez.
         if nuevas.is_empty() || nuevas.any({ b => estaban.contains(b.id) }) { relistar(mut s); return }
         s.hay_mas = nuevas.len() > pide
         if s.hay_mas { let _ = nuevas.pop() ?? nuevas[0].clone() }
-        library.localize(mut nuevas, s.idioma)?
+        en_su_idioma(mut nuevas, s.idioma, s.alcance is .Posts)?
         for (id, x) in library.media_matches(nuevas, s.consulta)?.entries() { s.en_media.insert(id, x.clone()) }
-        if s.alcance is .Posts { traer_publicadas(mut s, nuevas)? }
+        s.enlaces_x += nuevas.len()
+        if s.alcance is .Posts { nuevas = library.one_per_post(s.consulta, nuevas)?; traer_publicadas(mut s, nuevas)? }
         if s.ve(.Etiquetas) || s.vista == .Seguida { for (id, x) in library.tags_by_id([b.id for b in nuevas])?.entries() { s.etiquetas_de.insert(id, x.clone()) } }
         if !(s.alcance is .Posts) { for (id, x) in firmas([b.id for b in nuevas])?.entries() { s.firmas.insert(id, x.clone()) } }
         for b in nuevas { s.literales.insert(b.id); if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) } }
@@ -692,6 +699,7 @@ pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos
     // «Ir al principio» solo sirve mientras se lee.
     if leia != 0 && s.leyendo != leia && s.aviso is .Some(a) && a.hacer is .Some((_, .AlPrincipio)) { s.aviso = .None }
     if !asiento.igual(s.asiento_nav()) { enfocar_nav(mut s) }
+    if s.recogida && s.desplazado <= 0.0 { s.recogida = false }
     if s.lateral != .Nada { s.lateral_era = s.lateral }
     if s.elegido != 0 { s.ficha_era = s.elegido }
     if antes is .Some(p) { asentar(mut s, p, abierta, teclado, repetida) }
@@ -811,6 +819,8 @@ priv fn apartar_copia(mut s: Estado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, mac
 
 /// Lo menos que pasa entre dos lecturas de la biblioteca por algo que nadie ha pedido.
 priv const CADA_LECTURA: i64 = 2500
+/// Recién actualizada, entre una tanda de publicaciones preparadas y la siguiente.
+priv const CADA_PREPARADAS: i64 = 400
 
 /// Si ha pasado algo que haya que atender. Lo que hacen los hilos por su cuenta se apunta aquí mismo y solo se repinta si cambia algo de lo que
 /// se está viendo: un repintado por segundo basta para que la gráfica no suelte nunca sus doscientos megas.
@@ -823,7 +833,7 @@ pub fn Estado.novedad(mut s: Estado, resultados: std.sync.Channel<Resultado>) ->
     let t = ahora()
     // Leer la huella recorre la biblioteca: cada tres segundos basta. Si ha escrito otro agente por el servidor MCP, lo que haya guardado se visita.
     if t - s.huella_mirada > 2900 { s.huella_mirada = t; if (huella() ?? s.huella) != s.huella { s.novedades = true; let _ = apuntar_ajenos() ?? 0 } }
-    if s.novedades && s.por_partes == 0 && t - s.leida_ms > CADA_LECTURA {
+    if s.novedades && s.por_partes == 0 && t - s.leida_ms > (if s.preparando > 0 { CADA_PREPARADAS } else { CADA_LECTURA }) {
         s.novedades = false
         let antes = s.a_la_vista()
         let plano: Option<Plano> = if s.lienzo == 0 { .None } else { .Some(plano(s, ui.WindowHost.now_ns())) }
@@ -871,7 +881,7 @@ priv fn Estado.a_la_vista(s: Estado) -> A_la_vista {
             let f = s.filas[col[k].i].clone()
             // Cuándo se tocó por última vez no se enseña.
             f.updated_ms = 0
-            filas.push(Fila_vista { y: col[k].y.to_i64(), portada: s.portadas.lookup(f.id) ?? (0, 0), firma: s.firmas.lookup(f.id), publicada: if s.publicadas.lookup(f.id) is .Some(x) { x.sello.clone() } else { "" }, interior: s.interiores.lookup(f.id), etiquetas: s.etiquetas_de.lookup(f.id) ?? [], dicho: s.en_media.lookup(f.id), pasajes: if col[k].i < s.pasajes.len() { s.pasajes[col[k].i].clone() } else { [] }, enlace: f })
+            filas.push(Fila_vista { y: col[k].y.to_i64(), portada: s.portadas.lookup(f.id) ?? (0, 0), firma: s.firmas.lookup(f.row()), publicada: if s.publicadas.lookup(f.row()) is .Some(x) { x.sello.clone() } else { "" }, interior: s.interiores.lookup(f.id), etiquetas: s.etiquetas_de.lookup(f.id) ?? [], dicho: s.en_media.lookup(f.id), pasajes: if col[k].i < s.pasajes.len() { s.pasajes[col[k].i].clone() } else { [] }, enlace: f })
         }
     }
     A_la_vista {
@@ -946,6 +956,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if dy > 0.0 && s.con_trozo < s.filas.len() { traer_trozos(mut s, s.filas.len()) ?? () }
             let fondo = s.fondo(repartir(s))
             s.desplazado = std.f32.clamp(s.desplazado + dy, 0.0, fondo)
+            recoger_cabecera(mut s, dy)
             // Cerca del final se piden más, para que la lista parezca entera.
             if s.hay_mas && s.desplazado > fondo - 3.0 * s.alto { alargar(mut s); medir_titulos(mut s) }
         }
@@ -985,7 +996,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             let orden = s.orden
             recordar_aspecto(mut s, v, orden)
             s.desplazado = 0.0
-            if s.elegido != 0 { mostrar(mut s, s.elegido) }
+            if s.elegido != 0 { let f = s.fila_puesta(); mostrar(mut s, f) }
         }
         .VerOrdenes => { s.ordenes = !s.ordenes; s.menu = false }
         .VerBiblioteca => { s.menu = !s.menu; s.ordenes = false }
@@ -1081,10 +1092,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Elegir(id) => {
             s.busca_abierta = false
             elegir(mut s, id)
+            id = library.bookmark_of(id)
             // La publicación que se mira va por delante de las demás que no han llegado enteras.
             if s.alcance is .Posts && s.equis.conectada && s.equis.solos && id != 0 { if (sin_detalle(id) ?? .None) is .Some(x) { s.equis.hilo_pedido = x } }
         }
-        .CerrarLateral => if s.por_guardar is .Some(_) { s.por_guardar = .None } else if s.editor is .Some(_) { s.editor = .None } else if s.busca_abierta && s.consulta.is_empty() && s.apretada() { s.busca_abierta = false } else if s.eleccion.de != 0 && s.lateral == .Ficha && s.arrastre is .None { s.eleccion = Eleccion {} } else if s.arrastre is .Some(_) { s.arrastre = .None } else if s.copia != 0 { s.copia = 0 } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto > 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.equipaje = .None; s.por_importar = [] } else { s.lateral = .Nada; s.elegido = 0 }
+        .CerrarLateral => if s.por_guardar is .Some(_) { s.por_guardar = .None } else if s.editor is .Some(_) { s.editor = .None } else if s.busca_abierta && s.consulta.is_empty() && s.apretada() { s.busca_abierta = false } else if s.eleccion.de != 0 && s.lateral == .Ficha && s.arrastre is .None { s.eleccion = Eleccion {} } else if s.arrastre is .Some(_) { s.arrastre = .None } else if s.copia != 0 { s.copia = 0 } else if !s.marcados.is_empty() { desmarcar(mut s) } else if s.leyendo != 0 && s.sub_abierto > 0 { s.sub_abierto = 0 } else if s.leyendo != 0 { s.leyendo = 0 } else if s.editando_coleccion { s.editando_coleccion = false } else if s.ordenes || s.menu || s.vaciando || s.importacion is .Some(_) { s.vaciando = false; s.ordenes = false; s.menu = false; s.importacion = .None; s.equipaje = .None; s.por_importar = [] } else if s.entrando_x { s.entrando_x = false } else { if s.lateral == .Nada && s.elegido == 0 && s.en_busqueda { s.busca_abierta = false; cmds.focus(ui.Id.none()) }; s.lateral = .Nada; s.elegido = 0 }
         .VerAgente => {
             s.lateral = if s.lateral == .Agente { .Nada } else { .Agente }
             // El modelo se va despertando mientras se escribe.
@@ -1286,6 +1298,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .VerFicha(id) => { s.copia = 0; s.web.viendo = false; s.equis.viendo = false; s.leyendo = 0; elegir(mut s, id) }
         .CerrarTodo => { s.copia = 0; s.leyendo = 0; s.sub_abierto = 0; s.elegido = 0; s.equis.viendo = false; s.web.viendo = false; s.ordenes = false; s.menu = false; s.editando_coleccion = false; desmarcar(mut s) }
         .IconoDe(id, i) => for c in s.colecciones { if c.id == id { let _ = cambiar(mut s, mut cmds, try library.set_collection_look(id, "$i", c.view, c.sort, c.hide)); break } }
+        .EntendidoX => atender_guardados(mut s, .EntendidoX, mut cmds)
         .PedirX => { s.equis.pide = true; if s.equis.fase != .Limitada { s.equis.hasta = 0 } }
         .CompletarX => { s.equis.pide = true; s.equis.todo = true; if s.equis.fase != .Limitada { s.equis.hasta = 0 } }
         .ModoX(solos) => { s.elegir_modo_x(solos); if s.entrando_x { atender_guardados(mut s, .ModoX(solos), mut cmds) } }
@@ -1328,7 +1341,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if s.elegido == id { s.elegido = 0; s.lateral = .Nada }
             avisar(mut s, if cual.is_empty() { "En la papelera" } else { "A la papelera: $cual" }, mut cmds)
         } }
-        .Deshacer => volver_atras(mut s, true, trabajos, mut cmds)
+        .Deshacer => if !descancelar(mut s, ahora()) { volver_atras(mut s, true, trabajos, mut cmds) }
         .Rehacer => volver_atras(mut s, false, trabajos, mut cmds)
         .Restaurar(ids) => if cambiar(mut s, mut cmds, try library.restore_many(ids, ahora())) { s.aviso = .None }
         .EditarTitulo(si) => { s.editando_titulo = si; s.linea_nota = -1; cmds.focus(if si { id_titulo() } else { ui.Id.none() }) }
@@ -1495,7 +1508,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .MarcarTodo => {
             // Todo es todo: también lo que aún no se ha cargado.
             if s.hay_mas { s.tope = s.total.to_u64() + 1; relistar(mut s) }
-            s.marcados = [b.id for b in s.filas]
+            s.marcados = sin_repetir([b.id for b in s.filas])
             s.elegido = 0
             s.lateral = .Nada
         }
@@ -1559,7 +1572,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             let n = if ids.is_empty() { s.resumen.incomplete } else { ids.len().to_i64() }
             avisar(mut s, if n == 1 { "Volviendo a intentarlo" } else { "Volviendo a intentarlo con ${n_enlaces(n.to_u64())}" }, mut cmds)
             // Lo de una publicación de X está en su página: se va a por ella.
-            if ids.len() == 1 && s.equis.conectada && (s.captura.motivo == SOLO_EL_PRIMERO || es_motivo_de_x(s.captura.motivo)) { s.equis.hilo_pedido = tuit_de_marcador(ids[0]) ?? "" }
+            if ids.len() == 1 && s.equis.conectada && (es_de_hilo(s.captura.motivo) || es_motivo_de_x(s.captura.motivo) || es_de_su_detalle(s.captura.motivo)) { s.equis.hilo_pedido = (sin_detalle(ids[0]) ?? .None) ?? tuit_de_marcador(ids[0]) ?? "" }
             encargar(mut s, trabajos, .Reintentar(move ids))
             encargar(mut s, trabajos, .Despertar)
         }
@@ -1578,8 +1591,8 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if s.alcance is .Tag(x) { if x == e { s.alcance = .All; relistar(mut s) } }
             avisar(mut s, "Etiqueta «$e» borrada. Sus enlaces siguen aquí", mut cmds)
         }
-        .AbrirMenu(de, x, y) => { s.arrastre = .None; abrir_menu(mut s, de, x, y, false, ahora()); cmds.focus(ui.Id.none()) }
-        .MenuTeclado(de) => { let (x, y) = donde_esta(s, de); abrir_menu(mut s, de, x, y, true, ahora()); cmds.focus(foco_menu(s)) }
+        .AbrirMenu(de, x, y) => { s.arrastre = .None; let de = sin_fila(mut s, de); abrir_menu(mut s, de, x, y, false, ahora()); cmds.focus(ui.Id.none()) }
+        .MenuTeclado(de) => { let de = sin_fila(mut s, de); let (x, y) = donde_esta(s, de); abrir_menu(mut s, de, x, y, true, ahora()); cmds.focus(foco_menu(s)) }
         .MenuDeAhora => cmds.send(.MenuTeclado(sujeto_de_ahora(s)))
         .CerrarMenu => if std.mem.take(mut s.menu_ctx) is .Some(m) { cmds.focus(if m.teclado { foco_de(s, m.de) } else { ui.Id.none() }) }
         .MoverMenu(d) => { mover_menu(mut s, d); cmds.focus(foco_menu(s)) }
@@ -1962,6 +1975,10 @@ priv fn poner_nota(mut s: Estado, n: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db
     if s.suelto is .Some(b) { if b.id == s.elegido { s.suelto = .Some(library.Bookmark { note: queda.clone(), ..b.clone() }) } }
 }
 
+/// El menú se abre sobre una fila y actúa sobre su enlace; de quién es la publicación se sabe por la fila.
+priv fn sin_fila(mut s: Estado, de: Sujeto) -> Sujeto { if de is .Enlace(f) { s.fila_menu = f; .Enlace(library.bookmark_of(f)) } else { de.clone() } }
+pub fn sin_repetir(ids: [i64]) -> Vec<i64> { let ya: Set<i64> = Set.new(); let out: Vec<i64> = []; for i in ids { if ya.insert(i) { out.push(i) } }; out }
+
 priv fn desmarcar(mut s: Estado) { s.marcados = []; s.etiqueta_lote = "" }
 
 /// Aplica algo a varios y dice a cuántos.
@@ -1975,7 +1992,10 @@ priv fn lote(mut s: Estado, ids: Vec<i64>, x: Lote, mut cmds: ui.Cmds<Msg>) need
     if x is .Tirar | .TirarRepetidos(_) | .Restaurar { desmarcar(mut s) } else { s.etiqueta_lote = "" }
 }
 
-priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
+/// Abre la ficha de una fila de la lista, o de un enlace esté o no en ella.
+priv fn elegir(mut s: Estado, fila: i64) needs { sql.Db } {
+    let id = library.bookmark_of(fila)
+    s.fila_elegida = fila
     s.suelto = library.get_localized(id, s.idioma) ?? .None
     traer_guardado(mut s, id)
     if id != s.elegido { s.abiertos = []; s.otra_direccion = "" }
@@ -2000,7 +2020,7 @@ priv fn elegir(mut s: Estado, id: i64) needs { sql.Db } {
     s.motivos_ficha = Map.new()
     s.pide_motivos = !s.parecidos.is_empty()
     // Abrir la ficha estrecha la lista y puede sacarlo de la vista.
-    mostrar(mut s, id)
+    mostrar(mut s, fila)
 }
 
 /// La publicación de lo que se tiene abierto, si vino de X.
@@ -2009,14 +2029,14 @@ priv fn dejar_de_oir(mut s: Estado) { if s.oyendo { s.oyendo = false; s.lectura_
 
 priv fn traer_publicacion(mut s: Estado) needs { sql.Db } {
     let id = if s.leyendo != 0 { s.leyendo } else { s.elegido }
-    // Al cerrarse, la ficha se va con lo que enseñaba.
-    if id != 0 { s.publicacion = leer_publicacion(id) ?? .None }
+    // Al cerrarse, la ficha se va con lo que enseñaba. Si a su enlace llevan varias, la que se pulsó.
+    if id != 0 { s.publicacion = publicacion_abierta(id, if library.bookmark_of(s.fila_elegida) == id && s.publicadas.get_view(s.fila_elegida) is .Some(q) { q.x.id.clone() } else { "" }) ?? .None }
 }
 
 /// Quien abre una publicación para leerla la quiere entera: si aún no se ha mirado su hilo, o falta su detalle, es la siguiente.
 priv fn pedir_hilo(mut s: Estado, id: i64) needs { sql.Db } {
     if !s.equis.conectada || id == 0 { return }
-    if s.publicacion is .Some(p) { if !p.mirada && (p.post.parece_hilo() || p.lleva_a().is_empty()) { s.equis.hilo_pedido = p.post.id.clone() } }
+    if s.publicacion is .Some(p) && p.entera { if !p.mirada && (p.post.parece_hilo() || p.lleva_a().is_empty()) { s.equis.hilo_pedido = p.post.id.clone() } }
     else if (sin_detalle(id) ?? .None) is .Some(t) { s.equis.hilo_pedido = t }
 }
 

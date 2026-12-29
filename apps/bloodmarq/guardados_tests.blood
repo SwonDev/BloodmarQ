@@ -63,22 +63,76 @@ test "un filtro se pone, se cambia y se quita sin tocar lo demás de la búsqued
     assert decir_mes("2026-11", .Es) == "nov. 2026" && decir_mes("2026", .Es) == "2026"
 }
 
-test "dos publicaciones con el mismo enlace se ven una vez, y se dice quién más lo contó" {
+test "en «Guardados» salen todas, una por una, y en «Todos», un enlace; las cifras cuentan lo que se ve" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         library.migrate()?
         memoria_migrar()?
         let uno = x.Tuit { id: "50000000001", usuario: "ana", nombre: "Ana", texto: "mirad", enlaces: ["https://ejemplo.org/a"] }
         let dos = x.Tuit { id: "50000000002", usuario: "beto", nombre: "Beto", texto: "esto también", enlaces: ["https://ejemplo.org/a?utm_source=x"] }
-        let _ = guardar_tuits([uno.clone(), dos.clone()], "", 1_000_000)?
+        let tres = x.Tuit { id: "50000000003", usuario: "ana", nombre: "Ana", texto: "y esto", enlaces: ["https://ejemplo.org/b"] }
+        let _ = guardar_tuits([tres, uno.clone(), dos.clone()], "", 1_000_000)?
         let _ = guardar_tuits([dos, uno], "", 2_000_000)?
         let s = Estado { alcance: .Posts, vista_x: .Seguida }
         recargar(mut s)
-        assert s.filas.len() == 1 && s.vista == .Seguida && s.publicadas.len() == 1
-        let p = s.publicadas.lookup(s.filas[0].id) ?? { assert false; return }
-        assert p.x.usuario == "beto" && p.ademas == ["ana"] && p.entera
-        assert leer_publicacion(s.filas[0].id)? is .Some(q) && q.otras.len() == 1 && q.otras[0].usuario == "ana"
-        // Se encuentra por cualquiera de los dos.
-        for q in ["de:@ana", "de:@beto", "con:enlaces"] { assert library.count_matching(.Posts, q, true)? == 1 }
+        assert [s.publicadas.get(b.row())?.x.texto.clone() for b in s.filas] == ["y esto", "esto también", "mirad"]
+        assert s.total == 3 && s.cuenta_x == 3 && cuentas_x()?.tengo == 3 && s.cuenta_todos == 2
+        let p = s.publicadas.get(s.filas[1].row())?
+        assert p.iguales == 1 && p.entera && pie_de_publicada(s, p, s.filas[1]) == "Otra publicación lleva al mismo enlace"
+        // Elegir una es elegir esa: el enlace es el mismo, pero la ficha empieza por ella, y la flecha sigue desde ella.
+        elegir(mut s, s.filas[2].row())
+        assert s.elegido == s.filas[1].id && !s.es_elegida(s.filas[1]) && s.es_elegida(s.filas[2]) && s.publicacion is .Some(q) && q.post.usuario == "ana" && q.otras.len() == 1
+        assert vecino(s, 0, -1) == s.filas[1].row()
+        // Marcar el enlace lo marca una vez.
+        s.marcados = sin_repetir([b.id for b in s.filas])
+        assert s.marcados.len() == 2 && s.cuantos_marcados() == 3 && sujetos(s, s.filas[1].id).len() == 2
+        for (q, n) in [("de:@ana", 2i64), ("de:@beto", 1), ("con:enlaces", 3), ("de:@beto con:enlaces", 1)] { assert "$q ${library.count_posts(q)?}" == "$q $n" }
+        s.alcance = .All
+        recargar(mut s)
+        assert s.filas.len() == 2 && s.total == 2
+        // De veinte en veinte tampoco se salta ni se repite ninguna.
+        for i in 0..70i64 { let _ = guardar_tuits([x.Tuit { id: "${60000000000 + i}", usuario: "eva", texto: "t$i", enlaces: ["https://ejemplo.org/n${i / 2}"] }], "", 3_000_000 + i)? }
+        s.alcance = .Posts
+        s.tope = 10
+        recargar(mut s)
+        while s.hay_mas { alargar(mut s) }
+        let vistas: Set<str> = Set.new()
+        for b in s.filas { vistas.insert(s.publicadas.get(b.row())?.x.id.clone()) }
+        assert s.filas.len() == 73 && vistas.len() == 73 && s.total == 73
+    }
+}
+
+test "en X se lee a su autor: el resumen del asistente no sale con su nombre" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let suyo = "Películas que nadie recomienda y deberían."
+        let id = library.add(library.NewBookmark { url: "https://x.com/marta/status/50000000009", title: "Marta: $suyo", description: suyo.clone(), source: "x" }, 5)?.0
+        let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES('50000000009', $id, 1)".exec()?
+        library.set_enrichment(id, "es", library.Enrichment { title: "Cine poco recomendado", summary: "Películas que nadie recomienda y deberían verse.", uses: "" }, 6)?
+        let s = Estado { alcance: .Posts, vista_x: .Seguida, idioma: "es" }
+        recargar(mut s)
+        let p = s.publicadas.get(id)?
+        assert p.x.texto == suyo && p.x.nombre == "Marta" && s.filas[0].title == "Marta: $suyo" && !p.entera
+        // Fuera de X sigue sirviendo.
+        s.alcance = .All
+        recargar(mut s)
+        assert s.filas[0].title == "Cine poco recomendado"
+    }
+}
+
+test "lo que falla de la página se dice en su tarjeta, y lo que falta de la publicación, en ella" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = guardar_tuits([x.Tuit { id: "50000000001", usuario: "ana", texto: "mirad", enlaces: ["https://ejemplo.org/a"] }], "", 1_000_000)?
+        let id = library.ids()?[0]
+        library.set_shortfall(id, VACIA, false)?
+        let s = Estado { alcance: .Posts }
+        recargar(mut s)
+        assert s.publicadas.get(id)?.falta == "" && s.publicadas.get(id)?.sin_pagina == VACIA
+        library.set_shortfall(id, "Quien la publicó la ha borrado de X", true)?
+        recargar(mut s)
+        assert s.publicadas.get(id)?.falta == "Quien la publicó la ha borrado de X" && s.publicadas.get(id)?.sin_pagina == ""
     }
 }
 
@@ -111,4 +165,39 @@ test "quien no la ve oye quién la escribió, qué dice, qué trae y qué le fal
     let q = Publicada { sello: "", x: x.Tuit { id: "1", usuario: "pepa", nombre: "Pepa", texto: "Un mapa\nviejo", medios: [foto.clone(), foto.clone(), x.Medio { video: true, ..foto.clone() }] } }
     assert anunciar_publicada(b, q, .Es, 0) == "Pepa: Un mapa viejo, 2 fotos, 1 vídeo, por leer, favorito"
     assert anunciar_publicada(b, Publicada { ida: true, x: x.Tuit { medios: [], ..q.x.clone() }, ..q.clone() }, .En, 0) == "Pepa: Un mapa viejo, unread, favourite, No longer on X"
+}
+
+test "lo que falta se dice con cuántas, qué va a pasar y cuánto se tarda; y nadie dice que completa si nadie completa" {
+    let e = Equis { fase: .AlDia, conectada: true, decidido: true, solos: true, cuentas: Cuentas { tengo: 3655, enteras: 300, repasa: true, no_da: 29, descartadas: 2 } }
+    assert e.falta_dicho(0, .Es) == "Faltan 3355 por completar. Sigo solo cuando vuelvas · 29 no las enseña X" && minutos_en_completar(3355) == 10
+    assert e.falta_dicho(0, .Es, true) == "Faltan 3355 por completar · 29 no las enseña X"
+    assert Equis { solos: false, ..e.clone() }.falta_dicho(0, .Es) == "3355 sin su detalle · 29 no las enseña X"
+    assert Equis { empezada: 1, etapa: .Guardados, tanda: Tanda { repasa: true }, ..e.clone() }.falta_dicho(0, .Es).starts_with("Completando: 300 de 3655")
+    let bien = Equis { cuentas: Cuentas { tengo: 9, enteras: 9, descartadas: 2, recorrida: 1 }, ..e.clone() }
+    assert bien.falta_dicho(0, .Es) == "" && !Estado { alcance: .Posts, equis: bien }.falta_en_x() && Estado { alcance: .Posts, equis: e.clone() }.falta_en_x()
+}
+
+/// Dónde cae en la ventana lo que está en el punto 1000 de la lista.
+priv fn donde(s: Estado) -> f32 { s.alto_cabecera() + 1000.0 - s.desplazado }
+
+test "al bajar, la cabecera de X se recoge sin mover lo que se lee, y arriba del todo está siempre entera" {
+    let s = Estado { alcance: .Posts, vista: .Seguida, desplazado: 40.0 }
+    let alto = s.alto_recogible()
+    recoger_cabecera(mut s, 40.0)
+    assert !s.recogida
+    s.desplazado = alto + 60.0
+    let y = donde(s)
+    recoger_cabecera(mut s, 60.0)
+    assert s.recogida && donde(s) == y && s.alto_cabecera() == 76.0
+    // Un temblor del dedo no la trae de vuelta; subir de verdad, sí.
+    s.desplazado = 400.0
+    for dy in [-30.0f32, 4.0, -30.0, 4.0, -80.0] { recoger_cabecera(mut s, dy); assert s.recogida }
+    y = donde(s)
+    recoger_cabecera(mut s, -20.0)
+    assert !s.recogida && donde(s) == y
+    // La tecla Inicio va arriba del todo.
+    s.recogida = true
+    s.desplazado = 0.0
+    recoger_cabecera(mut s, -1.0e7)
+    assert !s.recogida && s.desplazado == 0.0
 }

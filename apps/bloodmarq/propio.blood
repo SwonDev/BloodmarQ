@@ -28,7 +28,7 @@ pub const RECETAS: [Receta; 5] = [
 ]
 
 /// El que entiende de qué trata cada enlace, para buscar por lo que significa. Es pequeño y solo está en marcha mientras hace falta.
-priv const RECETA_SENTIDO: Receta = Receta { id: "embeddinggemma-2", nombre: "EmbeddingGemma 2", archivos: "ggml-org/embeddinggemma-2-GGUF@6ea3e3a309d12a4779cfda98b8c19800d2d5da71:embeddinggemma-2-Q8_0.gguf=2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135", gb: 0.31, desde: 0 }
+const RECETA_SENTIDO: Receta = Receta { id: "embeddinggemma-2", nombre: "EmbeddingGemma 2", archivos: "ggml-org/embeddinggemma-2-GGUF@6ea3e3a309d12a4779cfda98b8c19800d2d5da71:embeddinggemma-2-Q8_0.gguf=2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135", gb: 0.31, desde: 0 }
 pub const PUERTO_SENTIDO: u64 = 18798
 
 /// Un archivo de una receta: de dónde sale y cómo se llama aquí.
@@ -132,8 +132,9 @@ pub fn receta_lista(dir: str, r: Receta) -> bool needs { std.sys.Fs } { r.partes
 
 priv fn entero(ruta: str, suma: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$ruta.sha256") ?? "").trim() == suma && (std.sys.Fs.exists(ruta) ?? false) }
 
-/// Descarga un archivo de Hugging Face. Sigue donde se quedó, y solo vale si su suma es la que se espera.
-priv fn bajar(url: str, suma: str, ruta: str, canal: std.sync.Channel<Resultado>, nombre: str, antes: u64, total: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// Descarga un archivo de Hugging Face. Sigue donde se quedó, y solo vale si su suma es la que se espera. Se corta si la persona la para o si, siendo
+/// mucho, la red pasa a ser de las que se pagan.
+priv fn bajar(url: str, suma: str, ruta: str, canal: std.sync.Channel<Resultado>, b: Bajada, antes: u64, total: u64) -> bool needs { sql.Db, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let cab = correr("/usr/bin/curl", ["-sIL", "--max-time", "40", url.clone()], 50) ?? return false
     for _ in 0..2u64 {
         let tiene = if (try std.sys.Fs.stat("$ruta.parte")) is .Ok(x) { x.len } else { 0 }
@@ -145,14 +146,17 @@ priv fn bajar(url: str, suma: str, ruta: str, canal: std.sync.Channel<Resultado>
         cmd.stderr = .Null
         let hijo = std.sys.spawn_stdin(cmd) catch { _ => return false }
         let nada = std.bytes.Bytes.new()
+        let mirada = ahora()
         while true {
             let n = std.sys.PipeChild.read_within(mut hijo, mut nada, 1_000_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
             let lleva = antes + (if (try std.sys.Fs.stat("$ruta.parte")) is .Ok(x) { x.len } else { 0 })
-            let _ = canal.try_send(.Motor { texto: "Descargando $nombre", parte: lleva.to_f64() / std.num.max<u64>(1, total).to_f64() })
+            if en_pausa() { std.sys.PipeChild.abort(move hijo); return false }
+            if b.gb >= ES_MUCHO && ahora() - mirada > 60_000 { mirada = ahora(); if !red_sin_limite() { std.sys.PipeChild.abort(move hijo); return false } }
+            let _ = canal.try_send(.Bajada(Bajada { parte: lleva.to_f64() / std.num.max<u64>(1, total).to_f64(), como: .Baja, ..b.clone() }))
             if n == 0 { break }
         }
         if !bien(std.sys.PipeChild.close_exit(move hijo) catch { _ => return false }) { return false }
-        let _ = canal.try_send(.Motor { texto: "Comprobando $nombre", parte: 1.0 })
+        let _ = canal.try_send(.Bajada(Bajada { parte: 1.0, como: .Comprueba, ..b.clone() }))
         if (correr("/usr/bin/shasum", ["-a", "256", "$ruta.parte"], 900) ?? "").starts_with(suma) {
             std.sys.Fs.rename("$ruta.parte", ruta) catch { _ => return false }
             std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str(suma)) catch { _ => return false }
@@ -165,22 +169,20 @@ priv fn bajar(url: str, suma: str, ruta: str, canal: std.sync.Channel<Resultado>
 }
 
 /// Trae una receta entera. Falso si no ha podido: se volverá a intentar y seguirá por donde iba.
-priv fn traer_receta(dir: str, r: Receta, canal: std.sync.Channel<Resultado>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn traer_receta(dir: str, r: Receta, b: Bajada, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     std.sys.Fs.make_dir_all("$dir/${r.id}") catch { _ => return false }
     let total = (r.gb * 1.0e9).to_u64()
     // Tiene que quedar sitio de sobra para que el Mac no se resienta.
     let libre = (std.num.parse_u64((correr("/bin/sh", ["-c", "df -k \"$1\" | awk 'NR==2{print $4}'", "sh", dir.clone()], 10) ?? "0").trim().clone()) ?? 0) * 1024
     let falta = le_falta(dir, r) + 15_000_000_000
-    if libre < falta { let _ = canal.try_send(.Motor { texto: "Faltan ${(falta - libre) / 1_000_000_000 + 1} GB libres para ${r.nombre}", parte: -1.0 }); return false }
-    // Cuánto es, para que nadie se encuentre con una descarga de decenas de gigas sin saberlo.
-    let nombre = if r.gb < 1.0 { r.nombre.clone() } else { "${r.nombre} (${(r.gb + 0.5).to_u64()} GB)" }
+    if libre < falta { let _ = canal.try_send(.Bajada(Bajada { como: .SinSitio((falta - libre) / 1_000_000_000 + 1), ..b.clone() })); return false }
     let antes: u64 = 0
     for a in r.partes() {
         let ruta = "$dir/${r.id}/${a.nombre}"
         std.sys.Fs.make_dir_all(std.path.parent(ruta) ?? dir) ?? ()
         // Lo que bajó otra versión de la app sin apuntar esta suma se comprueba en vez de volver a traerlo.
         if !entero(ruta, a.suma) && (std.sys.Fs.exists(ruta) ?? false) && (correr("/usr/bin/shasum", ["-a", "256", ruta.clone()], 900) ?? "").starts_with(a.suma) { std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str(a.suma)) ?? () }
-        if !entero(ruta, a.suma) { if !bajar(a.url, a.suma, ruta, canal, nombre, antes, total) { return false } }
+        if !entero(ruta, a.suma) { if !bajar(a.url, a.suma, ruta, canal, b, antes, total) { return false } }
         if (try std.sys.Fs.stat(ruta)) is .Ok(x) { antes += x.len }
     }
     true
@@ -209,13 +211,15 @@ priv fn le_falta(dir: str, r: Receta) -> u64 needs { std.sys.Fs } {
 }
 
 /// Trae lo que falte: primero una pequeña, para poder conversar en minutos, y después la buena. Además pone las piezas que tocan a esta versión de la app.
-pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let dir = carpeta_modelos(datos)
     let ram = memoria_gb()
     let espera: u64 = 20
     let avisado = false
     let al_dia = false
     let mirado: i64 = 0
+    let dicho = ""
+    let ensena = false
     std.sys.Clock.sleep(std.time.seconds(6))
     while true {
         // omp ya no viene con la app: se trae si la persona lo elige y no lo tiene.
@@ -223,18 +227,27 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
             if !avisado { avisado = true; let _ = canal.try_send(.Nota("Estoy descargando omp. Mientras, sigo con el motor de BloodmarQ")) }
             if traer_omp(datos) { let _ = canal.try_send(.Nota("omp ya está listo")) } else { std.sys.Clock.sleep(std.time.seconds(300)); continue }
         }
-        if !hace_falta() { std.sys.Clock.sleep(std.time.seconds(15)); continue }
+        if !hace_falta() { if ensena { ensena = false; dicho = ""; for r in RECETAS { let _ = canal.try_send(.FinBajada(r.id.clone())) } }; std.sys.Clock.sleep(std.time.seconds(15)); continue }
         let meta = receta_buscada(ram)
         ajustar("motor_meta", meta.id) ?? ()
         let chica = RECETAS[RECETAS.len() - 1].clone()
         let alguna = RECETAS.any({ r => receta_lista(dir, r) })
         let falta: Option<Receta> = if !alguna && le_falta(dir, meta) > le_falta(dir, chica) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
         if falta is .Some(r) {
-            if traer_receta(dir, r, canal) {
+            let falta_suya = le_falta(dir, r)
+            let luego = if r.id == meta.id { 0.0 } else { le_falta(dir, meta).to_f64() / 1.0e9 }
+            let sentido = if receta_lista(dir, RECETA_SENTIDO) { 0.0 } else { RECETA_SENTIDO.gb }
+            let b = Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb, luego, quedan: falta_suya.to_f64() / 1.0e9 + luego + sentido, parte: 1.0 - falta_suya.to_f64() / (r.gb * 1.0e9), alguna }
+            ensena = true
+            if !puede_bajar(b, falta_suya < (r.gb * 1.0e9).to_u64(), canal, mut dicho) { continue }
+            if traer_receta(dir, r, b, canal) {
                 espera = 20
-                let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
-                let _ = canal.try_send(.Nota(if r.id == meta.id { "${r.nombre} está listo. Es el mejor para este Mac" } else { "Ya puedes conversar. Mientras, descargo el modelo ideal para este Mac" }))
-            } else { std.sys.Clock.sleep(std.time.seconds(espera.to_i64())); espera = std.num.min<u64>(espera * 2, 1800) }
+                let _ = canal.try_send(.FinBajada(r.id.clone()))
+                let _ = canal.try_send(.Nota(if r.id == meta.id { "El asistente ya está completo" } else { "Ya puedes conversar con el asistente" }))
+            } else if en_pausa() || (r.gb >= ES_MUCHO && !red_sin_limite()) { continue } else {
+                // Si no es por el sitio, que ya se ha dicho, es por la red.
+                if correr("/usr/bin/curl", ["-sI", "--max-time", "8", "https://huggingface.co"], 10) is .None { let _ = canal.try_send(.Bajada(Bajada { como: .SinRed, ..b.clone() })) }
+                std.sys.Clock.sleep(std.time.seconds(espera.to_i64())); espera = std.num.min<u64>(espera * 2, 1800) }
             continue
         }
         // Las piezas cambian con la app: una vez puestas las suyas no hay nada que mirar hasta la versión siguiente.
@@ -297,11 +310,13 @@ priv fn orden_servidor(datos: str, dir: str, r: Receta, ram: u64, caidas: u64) -
 }
 
 /// Pone en marcha el modelo del sentido; si aún no está, lo trae. Nada si no se puede.
-pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Option<std.sys.PipeChild> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Option<std.sys.PipeChild> needs { sql.Db, macos.Sys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let dir = carpeta_modelos(datos)
     if !receta_lista(dir, RECETA_SENTIDO) {
-        let hecho = traer_receta(dir, RECETA_SENTIDO, canal)
-        let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
+        // La pausa es de todo lo que se descarga, y se sigue enseñando: es donde se quita.
+        let b = Bajada { de: RECETA_SENTIDO.id.clone(), nombre: RECETA_SENTIDO.nombre.clone(), gb: RECETA_SENTIDO.gb, quedan: le_falta(dir, RECETA_SENTIDO).to_f64() / 1.0e9 }
+        let hecho = !en_pausa() && traer_receta(dir, RECETA_SENTIDO, b, canal)
+        let _ = canal.try_send(if en_pausa() { .Bajada(Bajada { como: .Pausa, parte: 1.0 - b.quedan / b.gb, ..b.clone() }) } else { .FinBajada(b.de.clone()) })
         if !hecho { return .None }
     }
     let s = pieza(datos, "llama/llama-server") ?? return .None

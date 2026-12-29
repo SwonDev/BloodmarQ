@@ -5,97 +5,294 @@ namespace library
 @derive(Copy, Eq, Show)
 pub enum Origin { Summary, Note, Highlight, Body, Known }
 
-/// `word` es lo que coincide, entero; `before` y `after`, lo que lo rodea en una línea. `phrase` es cómo sigue tal cual en el texto, para volver a encontrarlo.
+/// `word` es lo que coincide, entero; `before` y `after`, lo que lo rodea en una línea. Sin `word`, la frase entera es lo que se busca. `phrase` es cómo
+/// sigue tal cual en el texto, para volver a encontrarlo. Con `weak` solo lo nombra la bibliografía: no explica nada, y vale más cualquier otra frase.
 @derive(Eq)
-pub struct Passage { pub before: str, pub word: str, pub after: str, pub origin: Origin, pub phrase: str = "" }
+pub struct Passage { pub before: str, pub word: str, pub after: str, pub origin: Origin, pub phrase: str = "", pub weak: bool = false }
 
-/// Lo que se enseña antes de la palabra, para que se vea aunque el renglón sea corto.
+/// Hasta dónde puede quedar la palabra para que la frase se enseñe desde su principio; más lejos, solo lo que se ve delante de ella. La que ya se ha
+/// escogido por lo que dice se lee desde el principio casi siempre.
+priv const CABE_ENTERA: u64 = 70
+priv const CABE_ESCOGIDA: u64 = 180
 priv const DELANTE: u64 = 42
 priv const DETRAS: u64 = 280
+/// Una frase con menos que esto detrás de la palabra sigue con la siguiente.
+priv const CORTA: u64 = 90
+/// Lo más largo que se toma por una frase, y las veces que se mira cada palabra en un texto.
+priv const FRASE_MAX: u64 = 600
+priv const VECES: u64 = 60
 
 @derive(sql.Row)
 priv struct Trozo { pub id: i64, pub texto: str }
 
-/// Las que unen a las demás: solas no son lo que se busca.
-priv const NEXOS: [str; 34] = ["que", "del", "las", "los", "una", "uno", "unos", "unas", "con", "por", "para", "como", "sin", "sobre", "entre", "este", "esta", "son", "sus", "the", "and", "for", "with", "that", "this", "from", "are", "was", "how", "what", "into", "about", "your", "you"]
+/// Las que unen a las demás o preguntan: solas no son lo que se busca. Sin tildes.
+priv const NEXOS: [str; 58] = ["que", "del", "las", "los", "una", "uno", "unos", "unas", "con", "por", "para", "como", "sin", "sobre", "entre", "este", "esta", "son", "sus", "quien", "quienes", "cual", "cuales", "cuando", "cuanto", "cuantos", "cuanta", "cuantas", "donde", "porque", "hay", "muy", "mas", "ser", "fue", "the", "and", "for", "with", "that", "this", "from", "are", "was", "how", "what", "into", "about", "your", "you", "who", "which", "when", "where", "why", "does", "can", "its"]
 
 /// Las palabras de una consulta, cada una con sus otras formas, de la más larga a la más corta, que suele decir menos. Con una o dos letras casi todo
 /// casa: no hay nada que explicar.
 priv fn buscadas(query: str) -> Vec<Vec<str>> {
     let todas: Vec<Vec<str>> = [formas(t) for t in parse_query(query).palabras if !es_corto(t)]
-    let dicen: Vec<Vec<str>> = [p.clone() for p in todas if !NEXOS.any({ n => n == minusculas(p[0]) })]
+    let dicen: Vec<Vec<str>> = [p.clone() for p in todas if !NEXOS.any({ n => n == sin_tildes(p[0]) })]
     let out = if dicen.is_empty() { todas } else { dicen }
     out.sort_by { a, b => if a[0].len() > b[0].len() { .Less } else if a[0].len() < b[0].len() { .Greater } else { .Equal } }
     out
 }
 
-/// Dónde sale alguna de estas formas: mejor la palabra tal cual que otra más larga que empieza igual. Dentro de una dirección no cuenta: eso no lo ha
-/// escrito nadie para que se lea.
-priv fn primera_de(t: str, formas: [str]) -> Option<(u64, u64)> {
-    let empieza: Option<(u64, u64)> = .None
-    for f in formas {
-        let desde: u64 = 0
-        while desde < t.len() {
-            let (a, b) = hallar_en(t[desde..t.len()], f) ?? break
-            let (i, j) = (desde + a, desde + b)
-            let fin = j
-            while fin < t.len() && t.byte(fin) > 32 { fin += 1 }
-            desde = fin
-            if es_de_direccion(t, i, fin) { continue }
-            if !letra_en(t, j) { return .Some((i, j)) }
-            if empieza is .None { empieza = .Some((i, j)) }
+/// Terminaciones que cambian sin que cambie lo que se dice: «comen» y «comiendo», «invented» e «inventing».
+priv const FINALES: [str; 27] = ["aciones", "amente", "mente", "iendo", "ando", "ados", "idos", "adas", "idas", "aban", "ado", "ido", "ada", "ida", "ing", "ed", "es", "an", "en", "as", "os", "ar", "er", "ir", "a", "o", "e"]
+
+/// Lo que queda de una palabra sin su final; vacío si no queda bastante para reconocerla.
+priv fn raiz(palabra: str) -> str {
+    let p = sin_tildes(palabra)
+    for b in std.bytes.of_str(p) { if !std.text.is_ascii_alpha(b) { return "" } }
+    for f in FINALES { if p.ends_with(f) && p.len() >= f.len() + 4 { return p[0..p.len() - f.len()].clone() } }
+    ""
+}
+
+/// Las de la consulta y, de cada una, las que comparten su raíz: para escoger la frase, no para decir qué enlaces salen.
+priv fn emparentadas(query: str) -> Vec<Vec<str>> {
+    let out = buscadas(query)
+    for k in 0..out.len() { let r = raiz(out[k][0]); if !r.is_empty() { out[k].push(r) } }
+    out
+}
+
+/// Una de las palabras en el texto: de dónde a dónde y cuál es. `justa` si no sigue en otra más larga.
+@derive(Copy)
+priv struct Toque { i: u64, j: u64, k: u64, justa: bool }
+
+/// Todas las veces que salen, de una pasada, y cuántas son de cada una. Dentro de una dirección no cuentan: eso no lo ha escrito nadie para que se lea.
+priv fn toques(t: str, palabras: [Vec<str>]) -> (Vec<Toque>, Vec<u64>) {
+    let buscan: Vec<(u64, Vec<u32>)> = []
+    for k in 0..palabras.len() { for f in palabras[k] {
+        let letras: Vec<u32> = []
+        let x: u64 = 0
+        while x < f.len() { let d = std.text.decode_char(f, x); letras.push(plana(d.c)); x += d.len }
+        if !letras.is_empty() { buscan.push((k, letras)) }
+    } }
+    let out: Vec<Toque> = []
+    let veces: Vec<u64> = [0 for _ in palabras]
+    let i: u64 = 0
+    let dentro = false
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        if !dentro {
+            let empieza = plana(d.c)
+            for (k, letras) in buscan {
+                if letras[0] != empieza { continue }
+                let j = i + d.len
+                let n: u64 = 1
+                while n < letras.len() && j < t.len() {
+                    let x = std.text.decode_char(t, j)
+                    if plana(x.c) != letras[n] && !(x.c == 10 && letras[n] == 32) { break }
+                    j += x.len
+                    n += 1
+                }
+                if n < letras.len() || es_de_direccion(t, i, j) { continue }
+                veces[k] += 1
+                if veces[k] <= VECES { out.push(Toque { i, j, k, justa: !letra_en(t, j) }) }
+                break
+            }
         }
+        dentro = std.text.is_alphanumeric(d.c) && !suelto(d.c)
+        i += d.len
     }
-    empieza
+    (out, veces)
+}
+
+/// Dónde sale alguna de estas formas: mejor la palabra tal cual que otra más larga que empieza igual.
+priv fn primera_de(t: str, formas: [str]) -> Option<(u64, u64)> {
+    let (ts, _) = toques(t, [[f.clone() for f in formas]])
+    for x in ts { if x.justa { return .Some((x.i, x.j)) } }
+    if ts.is_empty() { .None } else { .Some((ts[0].i, ts[0].j)) }
 }
 
 /// Si la palabra va dentro de una dirección o de un nombre de archivo larguísimo.
-priv fn es_de_direccion(t: str, i: u64, fin: u64) -> bool {
+priv fn es_de_direccion(t: str, i: u64, j: u64) -> bool {
     let k = i
     while k > 0 && t.byte(k - 1) > 32 { k -= 1 }
+    let fin = j
+    while fin < t.len() && t.byte(fin) > 32 { fin += 1 }
     let entera = t[k..fin]
     entera.contains("://") || entera.contains("%2") || entera.contains("%C") || (entera.len() > 60 && (entera.contains("_") || entera.contains("/")))
 }
 
-/// El trozo de `t` que reúne más de esas palabras, y cuántas.
-priv fn mejor_trozo(t: str, palabras: [Vec<str>], origin: Origin) -> Option<(Passage, u64)> {
-    let mejor: Option<(Passage, u64)> = .None
-    let puntos: u64 = 0
-    for p in palabras {
-        let (i, j) = primera_de(t, p) ?? continue
-        let hasta = t.floor_char_boundary(std.num.min<u64>(t.len(), i + DETRAS))
-        let cerca = t[t.floor_char_boundary(i.saturating_sub(DELANTE))..hasta]
-        let n: u64 = 0
-        for q in palabras { if primera_de(cerca, q) is .Some(_) { n += 1 } }
-        if n > puntos { puntos = n; mejor = .Some((recortado(t, i, j, hasta, origin), n)) }
-        if n == palabras.len() { break }
+/// Si la letra que hay en `i` acaba una frase. No la acaban un punto sin hueco detrás ni el de una abreviatura: «Dr. Caligari», «p. 354».
+pub fn ends_sentence(t: str, i: u64) -> bool {
+    let b = t.byte(i)
+    if b == '\n' { return true }
+    if b >= 0xE3 { let c = std.text.decode_char(t, i).c; return c == 0x3002 || c == 0xff01 || c == 0xff1f }
+    if b != '.' && b != '!' && b != '?' { return false }
+    if i + 1 >= t.len() { return true }
+    let sigue = t.byte(i + 1)
+    // «…al año.[7]Puede transmitir…»: la llamada a una nota va pegada al punto.
+    if sigue == '[' { return true }
+    if sigue != ' ' && sigue != '\n' { return false }
+    if b != '.' { return true }
+    let a = i
+    while a > 0 && (t.byte(a - 1) >= 128 || std.text.is_ascii_alnum(t.byte(a - 1))) { a -= 1 }
+    let abrevia = i > a && !(t.byte(a) >= '0' && t.byte(a) <= '9') && (i - a < 3 || (i - a == 3 && t.byte(a) >= 'A' && t.byte(a) <= 'Z'))
+    !abrevia && !(i + 2 < t.len() && t.byte(i + 2) >= 'a' && t.byte(i + 2) <= 'z')
+}
+
+/// De dónde a dónde va la frase en la que cae `i`.
+priv fn frase_en(t: str, i: u64) -> (u64, u64) {
+    let a = i
+    while a > 0 && i - a < FRASE_MAX && !(t.is_char_boundary(a - 1) && ends_sentence(t, a - 1)) && !(a > 2 && t.byte(a - 3) >= 0xE3 && t.is_char_boundary(a - 3) && ends_sentence(t, a - 3)) { a -= 1 }
+    a = t.floor_char_boundary(a)
+    // Las llamadas de la frase anterior y los huecos no son suyos.
+    while a < i && (t.byte(a) == ' ' || t.byte(a) == '[') { if t.byte(a) == ' ' { a += 1; continue }; let c = t.find_from("]", a) ?? break; if c >= i || c - a > 14 { break }; a = c + 1 }
+    let b = i
+    while b < t.len() && b - i < FRASE_MAX { let largo = if t.byte(b) < 128 { 1 } else { std.text.decode_char(t, b).len }; let fin = ends_sentence(t, b); b += largo; if fin { break } }
+    (a, b)
+}
+
+/// Si es algo que alguien ha escrito para que se lea: ni una dirección ni una ristra de cifras y signos.
+pub fn is_prose(x: str) -> bool {
+    if x.contains("://") || x.contains("www.") || x.starts_with("(Redirigido desde") || x.starts_with("(Redirected from") { return false }
+    let letras: u64 = 0
+    let todo: u64 = 0
+    let i: u64 = 0
+    while i < x.len() {
+        let d = std.text.decode_char(x, i)
+        if d.c != ' ' { todo += 1; if std.text.is_alphanumeric(d.c) && !(d.c >= '0' && d.c <= '9') { letras += 1 } }
+        i += d.len
     }
-    mejor
+    // Una palabra más larga que cualquiera es una clave o una ruta.
+    letras * 10 >= todo * 6 && x.split(" ").all({ p => p.len() < 48 || p.byte(0) >= 0xE3 })
+}
+
+/// Lo que lleva la ficha de un libro o de un artículo citado, y no una frase.
+priv const DE_FICHA: [str; 14] = ["ISBN", "ISSN", "DOI", "doi:", "OCLC", "Consultado el", "Archivado desde", "Retrieved", "Archived from", "University Press", "↑", "ed.)", "eds.)", "et al."]
+
+pub fn is_citation(x: str) -> bool {
+    if DE_FICHA.any({ c => x.contains(c) }) { return true }
+    // «p. 354», «pp. 12-14».
+    for c in ["p. ", "pp. ", "pág. ", "págs. "] { let i = x.find(c) ?? continue; let j = i + c.len(); if (i == 0 || t_hueco(x.byte(i - 1))) && j < x.len() && x.byte(j) >= '0' && x.byte(j) <= '9' { return true } }
+    // «1 2 Hanák, V. y Mazák, V. (1991).»: apellido e inicial.
+    let k: u64 = 0
+    while k < x.len() && (x.byte(k) == ' ' || (x.byte(k) >= '0' && x.byte(k) <= '9')) { k += 1 }
+    let coma = x.find(", ") ?? return false
+    coma > k && coma - k < 24 && !x[k..coma].contains(" ") && coma + 4 <= x.len() && x.byte(coma + 2) >= 'A' && x.byte(coma + 2) <= 'Z' && x.byte(coma + 3) == '.'
+}
+
+priv fn t_hueco(b: u8) -> bool { b == ' ' || b == '(' || b == ',' || b == '\n' }
+
+/// Los títulos tras los que un artículo ya solo da sus fuentes.
+priv const COLAS: [str; 12] = ["Referencias", "Notas y referencias", "Bibliografía", "Notas", "Enlaces externos", "Véase también", "References", "Bibliography", "Notes", "External links", "See also", "参考文献"]
+
+/// Dónde acaba lo escrito y empiezan las fuentes. Solo cuentan los títulos de la segunda mitad: antes pueden ser parte del índice.
+priv fn donde_acaba(t: str) -> u64 {
+    let out = t.len()
+    let mitad = t.floor_char_boundary(t.len() / 3)
+    for c in COLAS { let i = t.find_from("\n$c\n", mitad) ?? continue; if i < out { out = i } }
+    out
+}
+
+/// Una frase del texto que dice algo de lo buscado: cuánto lo dice, cuántas de las palabras lleva y dónde conviene empezar a enseñarla.
+@derive(Copy)
+priv struct Dicha { a: u64, b: u64, i: u64, j: u64, puntos: f64, cuantas: u64, floja: bool }
+
+/// Las frases de `t` que llevan alguna de las palabras. Vale más la que reúne las que menos se repiten, si es prosa, no se alarga y está al principio.
+priv fn dichas(t: str, palabras: [Vec<str>]) -> Vec<Dicha> {
+    let (ts, veces) = toques(t, palabras)
+    let out: Vec<Dicha> = []
+    if ts.is_empty() { return out }
+    let frases = std.num.max<u64>(1, t.len() / 120).to_f64()
+    let peso: Vec<f64> = [std.f64.ln(1.0 + frases / (1.0 + n.to_f64())) + 0.2 for n in veces]
+    let acaba = donde_acaba(t)
+    let k: u64 = 0
+    while k < ts.len() {
+        let (a, b) = frase_en(t, ts[k].i)
+        let z = k
+        while z < ts.len() && ts[z].i < b { z += 1 }
+        let suma = [0.0f64 for _ in palabras]
+        for x in ts[k..z] { suma[x.k] = std.f64.max(suma[x.k], peso[x.k] * (if x.justa { 1.0 } else { 0.8 })) }
+        let puntos: f64 = 0.0
+        let cuantas: u64 = 0
+        for s in suma { if s > 0.0 { puntos += s; cuantas += 1 } }
+        let frase = t[a..b].clone()
+        puntos /= 1.0 + 0.0025 * (b - a).saturating_sub(72).to_f64()
+        puntos *= 1.0 + 0.15 / (1.0 + a.to_f64() / 900.0)
+        if es_rotulo(frase) { puntos *= 0.5 }
+        // Se enseña desde donde más dice en lo que se alcanza a leer.
+        let mejor = k
+        let dice: f64 = 0.0
+        for y in k..z {
+            let cerca = [false for _ in palabras]
+            let n: f64 = 0.0
+            for x in ts[y..z] { if x.i < ts[y].i + 110 && !cerca[x.k] { cerca[x.k] = true; n += peso[x.k] * (if x.justa { 1.0 } else { 0.8 }) } }
+            if n > dice + 0.001 { dice = n; mejor = y }
+        }
+        out.push(Dicha { a, b, i: ts[mejor].i, j: ts[mejor].j, puntos, cuantas, floja: a >= acaba || !is_prose(frase) || is_citation(frase) })
+        k = z
+    }
+    out
+}
+
+/// Un título o un botón, y no una frase: corto y sin punto final.
+pub fn es_rotulo(x: str) -> bool {
+    let t = x.trim()
+    t.len() < 45 && !(t.ends_with(".") || t.ends_with("!") || t.ends_with("?") || t.ends_with("。") || t.ends_with("！") || t.ends_with("？"))
+}
+
+/// El trozo de `t` que mejor dice lo que se busca, y cuántas de las palabras reúne.
+priv fn mejor_trozo(t: str, palabras: [Vec<str>], origin: Origin, cabe: u64 = CABE_ENTERA) -> Option<(Passage, u64)> {
+    let mejor: Option<Dicha> = .None
+    // Lo que ha escrito la persona o el resumen es suyo: aunque sea una cita, vale.
+    let del_texto = origin == .Body
+    for d in dichas(t, palabras) {
+        if mejor is .Some(m) { let (f, g) = (d.floja && del_texto, m.floja && del_texto); if (f && !g) || (f == g && d.puntos <= m.puntos) { continue } }
+        mejor = .Some(d)
+    }
+    let d = mejor ?? return .None
+    .Some((Passage { weak: d.floja && del_texto, ..recortado(t, d.a, d.i, d.j, d.b, origin, cabe) }, d.cuantas))
 }
 
 priv fn letra_en(t: str, i: u64) -> bool { i < t.len() && std.text.is_alphanumeric(std.text.decode_char(t, i).c) && !suelto(std.text.decode_char(t, i).c) }
 
-priv fn recortado(t: str, i: u64, fin: u64, hasta: u64, origin: Origin) -> Passage {
+/// La frase que va de `a` a `b`, con la palabra que empieza en `i` y casa hasta `fin`.
+priv fn recortado(t: str, a: u64, i: u64, fin: u64, b: u64, origin: Origin, cabe: u64) -> Passage {
     // La palabra entera, aunque solo se haya escrito su principio.
     let j = fin
     while letra_en(t, j) { j += std.text.decode_char(t, j).len }
-    let desde = t.floor_char_boundary(i.saturating_sub(DELANTE))
-    // Se empieza donde empieza la frase, si es ahí cerca; si no, en una palabra entera.
-    let frase = desde
-    let k = desde
-    while k < i { if t.byte(k) == '\n' || (t.byte(k) == ' ' && k > 0 && (t.byte(k - 1) == '.' || t.byte(k - 1) == '?' || t.byte(k - 1) == '!')) { frase = k + 1 }; k += 1 }
-    let entera = desde == 0 || frase > desde
-    if entera { desde = frase } else { while desde < i && t.byte(desde) != ' ' { desde += std.text.decode_char(t, desde).len } }
-    let cola = std.num.max<u64>(hasta, j)
+    let desde = a
+    if j - a > cabe { desde = t.floor_char_boundary(i - std.num.min<u64>(DELANTE, i - a)); while desde < i && t.byte(desde) != ' ' { desde += std.text.decode_char(t, desde).len } }
+    let hasta = std.num.max<u64>(b, j)
+    if hasta - j < CORTA { while hasta < t.len() && hasta > 0 && t.byte(hasta - 1) != '\n' && hasta - j < DETRAS { hasta += std.text.decode_char(t, hasta).len; if ends_sentence_at(t, hasta) && hasta - j >= CORTA { break } } }
+    hasta = std.num.max<u64>(j, t.floor_char_boundary(std.num.min<u64>(hasta, j + DETRAS)))
     let renglon = j
-    while renglon < cola && t.byte(renglon) != '\n' { renglon += 1 }
+    while renglon < t.len() && renglon - j < DETRAS && t.byte(renglon) != '\n' { renglon += std.text.decode_char(t, renglon).len }
+    let sigue = hasta < t.len() && !ends_sentence_at(t, hasta)
     Passage {
-        before: "${if entera { "" } else { "…" }}${en_linea(t[desde..i]).trim_start()}"
+        before: "${if desde > a { "…" } else { "" }}${en_linea(t[desde..i]).trim_start()}"
         word: t[i..j].clone()
-        after: "${en_linea(t[j..cola]).trim_end()}${if cola < t.len() { "…" } else { "" }}"
+        after: "${en_linea(t[j..hasta]).trim_end()}${if sigue { "…" } else { "" }}"
         origin
         phrase: primeras(t[i..renglon].clone(), 7)
     }
+}
+
+/// Si justo antes de `i` acaba una frase.
+priv fn ends_sentence_at(t: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let a = t.floor_char_boundary(i - 1)
+    ends_sentence(t, a)
+}
+
+/// Una frase, y cuánto dice de lo que se busca según las palabras que comparten.
+pub struct Telling { pub text: str, pub points: f64 }
+
+/// Las `n` frases de un texto que más comparten con lo que se busca, contando las palabras de la misma raíz. Ni direcciones ni bibliografía.
+pub fn telling_sentences(text: str, query: str, n: u64) -> Vec<Telling> {
+    let ds: Vec<Dicha> = [d for d in dichas(text, emparentadas(query)) if !d.floja && d.b - d.a >= 28]
+    ds.sort_by { a, b => if a.puntos > b.puntos { .Less } else if a.puntos < b.puntos { .Greater } else { .Equal } }
+    [Telling { text: text[d.a..d.b].trim().clone(), points: d.puntos } for d in ds.slice(0, std.num.min<u64>(n, ds.len()))]
+}
+
+/// Una frase ya escogida como se enseña: con lo que comparte con la consulta señalado o, si no comparten nada, entera.
+pub fn passage_of(sentence: str, query: str, origin: Origin) -> Passage {
+    if mejor_trozo(sentence, emparentadas(query), origin, CABE_ESCOGIDA) is .Some((p, _)) { return Passage { weak: false, ..p } }
+    Passage { before: "", word: "", after: en_linea(sentence).trim().clone(), origin, phrase: primeras(sentence, 7) }
 }
 
 /// Los saltos de línea y los huecos dobles, en un solo espacio.
@@ -114,8 +311,14 @@ priv fn primeras(t: str, n: u64) -> str {
 /// El trozo de un texto que dice lo que se busca; nada si no lo dice.
 pub fn passage_in(text: str, query: str, origin: Origin = .Body) -> Option<Passage> { if mejor_trozo(text, buscadas(query), origin) is .Some((p, _)) { .Some(p) } else { .None } }
 
-/// De estos enlaces, los que no llevan en el título todo lo que se busca, con el trozo que lo dice. Vienen como se enseñan, ya en el idioma de la persona.
-/// Se mira primero lo que se tiene delante; al texto de la página solo se va por lo que falte, y lo busca SQLite.
+/// Lo que se lee de un texto larguísimo para escoger su frase.
+pub const TEXTO_MAX: u64 = 200_000
+
+/// Lo escrito en un artículo, sin las fuentes que lleva detrás.
+pub fn without_sources(text: str) -> str { text[0..donde_acaba(text)].clone() }
+
+/// De estos enlaces, los que no llevan en el título todo lo que se busca, con la frase que mejor lo dice. Vienen como se enseñan, ya en el idioma de la
+/// persona. Se mira primero lo que se tiene delante; al texto de la página solo se va por lo que falte.
 pub fn passages(rows: [Bookmark], query: str) -> Map<i64, Passage> needs { sql.Db } fails { sql.Error } {
     let out: Map<i64, Passage> = Map.new()
     let todas = buscadas(query)
@@ -126,34 +329,22 @@ pub fn passages(rows: [Bookmark], query: str) -> Map<i64, Passage> needs { sql.D
         let titulo = if b.title.is_empty() { name_without_title(b.url, b.site, b.source, b.note) } else { b.title.clone() }
         let suyas: Vec<Vec<str>> = [p.clone() for p in todas if primera_de(titulo, p) is .None]
         if suyas.is_empty() { continue }
-        for (t, de) in [(b.description.clone(), Origin.Summary), (b.note.clone(), .Note)] { if mejor_trozo(t, suyas, de) is .Some((p, n)) { if n > (puntos.lookup(b.id) ?? 0) { puntos.insert(b.id, n); out.insert(b.id, p) } } }
-        if (puntos.lookup(b.id) ?? 0) < suyas.len() { faltan.insert(b.id, suyas) }
+        faltan.insert(b.id, suyas)
+        for (t, de) in [(b.description.clone(), Origin.Summary), (b.note.clone(), .Note)] { sumar(mut out, mut puntos, mut faltan, b.id, t, de) }
     }
     for h in sql"SELECT bookmark AS id, text || ' ' || note AS texto FROM highlights WHERE bookmark IN (${lista_ids([k for (k, _) in faltan.entries()])}) ORDER BY id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, h.id, h.texto, .Highlight) }
-    for p in todas {
-        for forma in enteras_antes(p) {
-            let quedan: Vec<i64> = [k for (k, v) in faltan.entries() if v.contains(p)]
-            if quedan.is_empty() { break }
-            // SQLite encuentra deprisa la palabra escrita igual, primero entera, y trae solo lo que la rodea.
-            for r in sql"SELECT id, substr(body, max(1, instr(lower(body), lower($forma)) - 60), 420) AS texto FROM bookmarks WHERE id IN (${lista_ids(quedan)}) AND instr(lower(body), lower($forma)) > 0".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, r.id, r.texto, .Body) }
-        }
-    }
-    // Lo que no ha salido así lleva otras tildes o está dentro de otra palabra antes que suelta: se mira entero, pero no más de unos cuantos.
+    for r in sql"SELECT id, substr(body, 1, $TEXTO_MAX) AS texto FROM bookmarks WHERE id IN (${lista_ids([k for (k, _) in faltan.entries()])}) AND body <> ''".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, r.id, r.texto, .Body) }
+    // Lo que no dice ni su texto está en lo que la app sabe de él.
     let sin_nada: Vec<i64> = [b.id for b in rows if faltan.contains(b.id) && !out.contains(b.id)]
-    for id in sin_nada.slice(0, std.num.min<u64>(40, sin_nada.len())) {
-        for r in sql"SELECT id, body AS texto FROM bookmarks WHERE id = $id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, id, r.texto, .Body) }
-        if out.contains(id) { continue }
-        for r in sql"SELECT bookmark AS id, title || '. ' || summary || ' ' || uses AS texto FROM enrichments WHERE bookmark = $id".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, id, r.texto, .Known) }
-    }
+    for r in sql"SELECT bookmark AS id, title || '. ' || summary || ' ' || uses AS texto FROM enrichments WHERE bookmark IN (${lista_ids(sin_nada)})".query_as<Trozo>()? { sumar(mut out, mut puntos, mut faltan, r.id, r.texto, .Known) }
     out
 }
 
-priv fn enteras_antes(formas: [str]) -> Vec<str> { let out: Vec<str> = ["$f " for f in formas]; for f in formas { out.push(f.clone()) }; out }
-
-/// Se queda con este trozo si dice más que el que había.
+/// Se queda con este trozo si dice más que el que había. Lo que sale en la bibliografía no cuenta como haberlo dicho.
 priv fn sumar(mut out: Map<i64, Passage>, mut puntos: Map<i64, u64>, mut faltan: Map<i64, Vec<Vec<str>>>, id: i64, texto: str, de: Origin) {
     let suyas = faltan.lookup(id) ?? return
     let (p, n) = mejor_trozo(texto, suyas, de) ?? return
+    if p.weak { if !out.contains(id) { out.insert(id, p) }; return }
     if n <= (puntos.lookup(id) ?? 0) { return }
     puntos.insert(id, n)
     out.insert(id, p)

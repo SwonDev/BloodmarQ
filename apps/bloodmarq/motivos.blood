@@ -4,24 +4,23 @@ namespace bloodmarq
 
 /// Las que se comparan de cada enlace: las de su ficha y el principio de su texto.
 priv const FRASES_POR_ENLACE: u64 = 9
+/// Al buscar: las de su ficha y las que más comparten con lo que se busca.
+priv const DE_FICHA: u64 = 2
+priv const QUE_LO_DICEN: u64 = 6
+/// Si pocas comparten algo, se completa hasta estas con las primeras de su texto; si ninguna comparte nada, porque el artículo está en otro
+/// idioma o lo dice de otra manera, hasta `REPARTIDAS` de todo él.
+priv const AL_MENOS: u64 = 4
+priv const REPARTIDAS: u64 = 18
+/// Lo que lee el modelo de cada una: con esto ya sabe de qué va, y tarda menos.
+priv const LEE: u64 = 340
+/// A cuántos resultados se les escoge: más allá nadie lee.
+priv const CON_PORQUE: u64 = 24
+/// Cuánto pesa que además lo diga con las mismas palabras. Medido con cuarenta y ocho búsquedas de respuesta conocida: la frase buena sale en 38, y
+/// en 25 cuando se elegía solo por las palabras.
+priv const PESAN_PALABRAS: f64 = 0.1
 
 @derive(sql.Row)
-priv struct Con_textos { pub id: i64, pub ficha: str, pub suyo: str, pub cuerpo: str }
-
-/// Si es algo que alguien ha escrito para que se lea: ni una dirección ni una ristra de cifras y signos.
-priv fn es_prosa(x: str) -> bool {
-    if x.contains("://") || x.contains("www.") || x.starts_with("(Redirigido desde") || x.starts_with("(Redirected from") { return false }
-    let letras: u64 = 0
-    let todo: u64 = 0
-    let i: u64 = 0
-    while i < x.len() {
-        let d = std.text.decode_char(x, i)
-        if d.c != ' ' { todo += 1; if std.text.is_alphanumeric(d.c) && !(d.c >= '0' && d.c <= '9') { letras += 1 } }
-        i += d.len
-    }
-    // Una palabra más larga que cualquiera es una clave o una ruta.
-    letras * 10 >= todo * 6 && x.split(" ").all({ p => p.len() < 48 || p.byte(0) >= 0xE3 })
-}
+priv struct Con_textos { pub id: i64, pub titulo: str, pub ficha: str, pub suyo: str, pub cuerpo: str }
 
 /// Un texto en frases que se entienden solas; las muy cortas no dicen nada.
 pub fn en_frases(t: str) -> Vec<str> {
@@ -29,13 +28,11 @@ pub fn en_frases(t: str) -> Vec<str> {
     let desde: u64 = 0
     let i: u64 = 0
     while i < t.len() {
-        let d = std.text.decode_char(t, i)
-        let sigue = i + d.len
-        // Un punto acaba la frase si detrás hay un hueco; el chino no lo lleva.
-        let fin = d.c == 10 || d.c == 0x3002 || d.c == 0xff01 || d.c == 0xff1f || ((d.c == '.' || d.c == '!' || d.c == '?') && (sigue >= t.len() || t.byte(sigue) == ' ' || t.byte(sigue) == '\n'))
+        let sigue = i + std.text.decode_char(t, i).len
+        let fin = library.ends_sentence(t, i)
         if fin || sigue >= t.len() {
             let x = t[desde..sigue].trim().clone()
-            if x.len() >= 28 && x.len() <= 420 && es_prosa(x) && !out.contains(x) { out.push(x) }
+            if x.len() >= 28 && x.len() <= 420 && library.is_prose(x) && !out.contains(x) { out.push(x) }
             desde = sigue
         }
         i = sigue
@@ -45,7 +42,7 @@ pub fn en_frases(t: str) -> Vec<str> {
 
 priv fn candidatas_de(x: Con_textos) -> Vec<str> {
     let out: Vec<str> = en_frases(x.ficha)
-    for f in en_frases("${x.suyo}\n${x.cuerpo}") { if out.len() < FRASES_POR_ENLACE && !out.contains(f) { out.push(f.clone()) } }
+    for f in en_frases("${x.suyo}\n${recortar(x.cuerpo, 2400)}") { if out.len() < FRASES_POR_ENLACE && !out.contains(f) { out.push(f.clone()) } }
     out
 }
 
@@ -63,43 +60,71 @@ pub fn la_que_mas_comparte(frases: [str], con: str) -> str {
     mejor
 }
 
-/// La frase de cada uno de `ids` que más se acerca a `pregunta`, ya resumida en números. `con` es lo mismo en palabras.
-priv fn frases_cercanas(pregunta: [u8], con: str, ids: [i64], idioma: str) -> Map<i64, str> needs { sql.Db, http.Client } {
+/// Una frase que se compara: lo que se enseña, lo que lee el modelo y lo que lleva ganado por sus palabras.
+priv struct Aspirante { de: i64, texto: str, lee: str, puntos: f64 }
+
+/// Las de un enlace al buscar. El modelo las lee con su título delante, que es como se le presenta un texto: suelta, «el mayor es el Mauna Loa» no dice de qué.
+priv fn al_buscar(x: Con_textos, consulta: str) -> Vec<Aspirante> {
+    let suyo = "${x.suyo}\n${x.cuerpo}"
+    let dicen = library.telling_sentences(suyo, consulta, QUE_LO_DICEN)
+    let tope: f64 = if dicen.is_empty() { 1.0 } else { dicen[0].points }
+    let out: Vec<Aspirante> = []
+    let de_ficha = en_frases(x.ficha)
+    for f in de_ficha.slice(0, std.num.min<u64>(DE_FICHA, de_ficha.len())) { let suyas = library.telling_sentences(f, consulta, 1); out.push(Aspirante { de: x.id, texto: f.clone(), lee: "", puntos: if suyas.is_empty() { 0.0 } else { std.f64.min(1.0, suyas[0].points / tope) } }) }
+    for d in dicen { if !out.any({ y => y.texto == d.text }) { out.push(Aspirante { de: x.id, texto: d.text.clone(), lee: "", puntos: d.points / tope }) } }
+    let a_ciegas = dicen.is_empty()
+    if a_ciegas || out.len() < AL_MENOS {
+        let todas: Vec<str> = [f.clone() for f in en_frases(if a_ciegas { library.without_sources(suyo) } else { recortar(suyo, 2400) }) if !library.is_citation(f) && !library.es_rotulo(f) && !out.any({ y => y.texto == f })]
+        let caben = std.num.min<u64>(todas.len(), (if a_ciegas { REPARTIDAS } else { AL_MENOS }).saturating_sub(out.len()))
+        // Más juntas al principio, que es donde un artículo dice lo que es.
+        for k in 0..caben { let van = (k * k + k) / 2; let j = if todas.len() <= caben { k } else { std.num.max<u64>(k, van * todas.len() / ((caben * caben + caben) / 2)) }; out.push(Aspirante { de: x.id, texto: todas[j].clone(), lee: "", puntos: 0.0 }) }
+    }
+    for i in 0..out.len() { if library.es_rotulo(out[i].texto) { out[i].puntos -= 2.0 }; out[i].lee = "title: ${x.titulo} | text: ${recortar(reader.without_notes(out[i].texto), LEE)}" }
+    out
+}
+
+priv fn traer_textos(id: i64, idioma: str) -> Option<Con_textos> needs { sql.Db } {
+    sql"SELECT b.id AS id, b.title AS titulo, coalesce((SELECT e.summary FROM enrichments e WHERE e.bookmark = b.id AND e.lang = $idioma), '') AS ficha, b.description || char(10) || b.note AS suyo, substr(b.body, 1, ${library.TEXTO_MAX}) AS cuerpo FROM bookmarks b WHERE b.id = $id".query_opt<Con_textos>() ?? .None
+}
+
+/// De cada enlace, la que más se acerca a `pregunta`, ya resumida en números; sin modelo, la que más comparte.
+priv fn escoger(pregunta: [u8], hay: [Aspirante]) -> Map<i64, str> needs { http.Client } {
     let out: Map<i64, str> = Map.new()
-    let todas: Vec<str> = []
-    let de: Vec<(i64, bool)> = []
-    let propias: Map<i64, Vec<str>> = Map.new()
-    for id in ids {
-        let x = (sql"SELECT b.id AS id, coalesce((SELECT e.summary FROM enrichments e WHERE e.bookmark = b.id AND e.lang = $idioma), '') AS ficha, b.description || char(10) || b.note AS suyo, substr(b.body, 1, 2400) AS cuerpo FROM bookmarks b WHERE b.id = $id".query_opt<Con_textos>() ?? .None) ?? continue
-        let fs = candidatas_de(x)
-        // De algunos solo se tiene el título: no hay porqué que enseñar.
-        if fs.is_empty() { continue }
-        for f in fs { todas.push(f.clone()); de.push((id, x.ficha.contains(f))) }
-        propias.insert(id, fs)
+    if hay.is_empty() { return out }
+    let vs: Vec<Vec<u8>> = if pregunta.is_empty() { [] } else { sentidos([x.lee.clone() for x in hay]) ?? [] }
+    let mejores: Map<i64, f64> = Map.new()
+    for i in 0..hay.len() {
+        let p = (if vs.len() == hay.len() { parecido(pregunta, vs[i]) } else { 0.0 }) + PESAN_PALABRAS * hay[i].puntos
+        if p > (mejores.lookup(hay[i].de) ?? -2.0) { mejores.insert(hay[i].de, p); out.insert(hay[i].de, hay[i].texto.clone()) }
     }
-    if todas.is_empty() { return out }
-    let vs: Vec<Vec<u8>> = if pregunta.is_empty() { [] } else { sentidos(todas) ?? [] }
-    if vs.len() == todas.len() {
-        let mejores: Map<i64, f64> = Map.new()
-        for i in 0..todas.len() {
-            // A igualdad, la de la ficha: está en el idioma de la persona.
-            let p = parecido(pregunta, vs[i]) + (if de[i].1 { 0.03 } else { 0.0 })
-            if p > (mejores.lookup(de[i].0) ?? -2.0) { mejores.insert(de[i].0, p); out.insert(de[i].0, todas[i].clone()) }
-        }
-        return out
-    }
-    for (id, fs) in propias.entries() { if !fs.is_empty() { out.insert(id, la_que_mas_comparte(fs, con)) } }
     out
 }
 
 /// Un porqué, como se enseña.
 fn decir_motivo(x: str, tope: u64) -> str { if x.is_empty() { "" } else { "«${una_linea(x, tope)}»" } }
 
+/// Lo que se busca, resumido en números; vacío si el modelo no contesta.
+pub fn pregunta_de(consulta: str) -> Vec<u8> needs { http.Client } { let q = sentidos(["task: search result | query: $consulta"]) ?? []; if q.is_empty() { Vec.new() } else { q[0].clone() } }
+
 /// Para una búsqueda.
-pub fn motivos_de_busqueda(consulta: str, ids: [i64], idioma: str) -> Map<i64, str> needs { sql.Db, http.Client } {
-    let q = sentidos(["task: search result | query: $consulta"]) ?? []
-    let v: Vec<u8> = if q.is_empty() { Vec.new() } else { q[0].clone() }
-    frases_cercanas(v, consulta, ids, idioma)
+pub fn motivos_de_busqueda(consulta: str, pregunta: [u8], ids: [i64], idioma: str) -> Map<i64, str> needs { sql.Db, http.Client } {
+    let hay: Vec<Aspirante> = []
+    for id in ids { if traer_textos(id, idioma) is .Some(x) { hay.append_move(al_buscar(x, consulta)) } }
+    escoger(pregunta, hay)
+}
+
+/// Qué resultados necesitan que se escoja su frase, los primeros delante: los que solo se parecen; en una frase, también los que llevan sus palabras; y
+/// aquellos a los que solo nombra la bibliografía.
+pub fn sin_porque(consulta: str, afines: [i64], idioma: str) -> Vec<i64> needs { sql.Db } {
+    let literales = library.list(.All, consulta, 40, 0) ?? []
+    library.localize(mut literales, idioma) ?? ()
+    let dicen = library.passages(literales, consulta) ?? Map.new()
+    let frase = es_frase(consulta)
+    let suyos: Vec<i64> = [b.id for b in literales if dicen.lookup(b.id) is .Some(p) && (frase || p.weak)]
+    let otros: Vec<i64> = [id for id in afines if !literales.any({ b => b.id == id }) || suyos.contains(id)]
+    let orden = if frase { mezclar_ordenes(suyos, otros) } else { let out = suyos.clone(); for id in otros { if !out.contains(id) { out.push(id) } }; out }
+    orden.truncate(CON_PORQUE)
+    orden
 }
 
 /// Para los parecidos de una ficha.
@@ -107,5 +132,13 @@ pub fn motivos_de_enlace(id: i64, ids: [i64], idioma: str) -> Map<i64, str> need
     let b = (library.get_localized(id, idioma) ?? .None) ?? return Map.new()
     let suyo: Option<Entendido> = sql"SELECT id, v FROM vectores WHERE id = $id".query_opt<Entendido>() ?? .None
     let v: Vec<u8> = if suyo is .Some(x) { x.v.clone() } else { Vec.new() }
-    frases_cercanas(v, "${b.title} ${b.description}", ids, idioma)
+    let hay: Vec<Aspirante> = []
+    for otro in ids {
+        let x = traer_textos(otro, idioma) ?? continue
+        let fs = candidatas_de(x)
+        // Sin modelo decide lo que comparten; a igualdad con él, la de la ficha: está en el idioma de la persona.
+        let mejor = la_que_mas_comparte(fs, "${b.title} ${b.description}")
+        for f in fs { hay.push(Aspirante { de: otro, texto: f.clone(), lee: f.clone(), puntos: if v.is_empty() { if f == mejor { 1.0 } else { 0.0 } } else if x.ficha.contains(f) { 0.3 } else { 0.0 } }) }
+    }
+    escoger(v, hay)
 }

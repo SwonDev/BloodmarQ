@@ -1,0 +1,149 @@
+/// Lo que se descarga para el asistente, contado para quien no sabe qué es un modelo: para qué sirve, cuánto es en total, si va o espera, y cómo pararlo.
+namespace bloodmarq
+
+@derive(Copy, Eq, Show)
+pub enum Como_baja { Anuncia, Baja, Comprueba, Pausa, EsperaRed, SinRed, SinSitio(u64) }
+
+/// `gb` es lo que ocupa esta y `luego`, lo que vendrá detrás; `quedan`, lo que falta de todo. Con `alguna` ya hay con qué conversar.
+pub struct Bajada { pub de: str, pub nombre: str, pub gb: f64, pub luego: f64 = 0.0, pub quedan: f64 = 0.0, pub parte: f64 = 0.0, pub alguna: bool = false, pub como: Como_baja = .Baja }
+
+/// Desde aquí una descarga es demasiado para una red de pago o con los datos limitados.
+priv const ES_MUCHO: f64 = 10.0
+/// Lo que se tiene a la vista lo que va a bajar antes de que empiece, para poder decir que no.
+priv const AVISA_S: u64 = 12
+
+/// La pausa se guarda: al volver a abrir la app sigue puesta.
+pub fn en_pausa() -> bool needs { sql.Db } { (ajuste("bajada") ?? "") == "pausa" }
+pub fn poner_pausa(si: bool) needs { sql.Db } { ajustar("bajada", if si { "pausa" } else { "" }) ?? () }
+
+/// «3 GB»; por debajo de uno, con un decimal.
+fn gigas(x: f64, l: Idioma) -> str { if x < 0.95 { let d = std.num.max<u64>(1, (x * 10.0 + 0.5).to_u64()); "0${if l == .Es { "," } else { "." }}$d GB" } else { "${(x + 0.5).to_u64()} GB" } }
+
+fn Bajada.porcentaje(b: Bajada) -> u64 { std.num.min<u64>(99, (std.f64.max(0.0, b.parte) * 100.0).to_u64()) }
+
+pub fn titulo_bajada(b: Bajada) -> str {
+    match b.como {
+        .Anuncia => "Voy a preparar el asistente"
+        .Baja | .Comprueba => if b.de == RECETA_SENTIDO.id { "Preparando la búsqueda por significado" } else if b.alguna { "Mejorando el asistente" } else { "Preparando el asistente" }
+        .Pausa => "Asistente en pausa"
+        .EsperaRed => "El asistente mejorará luego"
+        .SinRed => "El asistente espera a internet"
+        .SinSitio(_) => "No cabe el asistente"
+    }
+}
+
+/// En una o dos líneas, para la navegación.
+pub fn detalle_bajada(b: Bajada, l: Idioma) -> str {
+    let suyo = gigas(b.gb, l)
+    match b.como {
+        .Anuncia => "Son ${gigas(b.quedan, l)} en total, una sola vez"
+        .Baja => if b.luego > 0.5 { "${b.porcentaje()} % de $suyo; después, ${gigas(b.luego, l)} más" } else { "${b.porcentaje()} % de $suyo, solo esta vez" }
+        .Comprueba => "Comprobando lo descargado"
+        .Pausa => "Quedan ${gigas(b.quedan, l)} por bajar"
+        .EsperaRed => "$suyo, cuando haya una red sin límite de datos"
+        .SinRed => "Seguirá solo cuando vuelva"
+        .SinSitio(n) => "Libera $n GB y seguirá solo"
+    }
+}
+
+/// Entero, para la conversación.
+pub fn explicar_bajada(b: Bajada, l: Idioma) -> str {
+    let suyo = gigas(b.gb, l)
+    match b.como {
+        .Pausa => "No baja nada hasta que tú quieras. Quedan ${gigas(b.quedan, l)} y seguirá por donde iba."
+        .EsperaRed => "Ya puedes conversar. Uno más listo son $suyo, y no baja con los datos del móvil ni con una red limitada."
+        .SinRed => "No hay conexión. En cuanto vuelva, seguirá por donde iba."
+        .SinSitio(n) => "Hacen falta $n GB libres más en el disco. En cuanto los haya, seguirá solo."
+        _ => if b.de == RECETA_SENTIDO.id { "Sirve para encontrar enlaces por lo que significan, aunque no recuerdes sus palabras. Son $suyo, una sola vez." }
+            else if b.alguna { "Ya puedes conversar. Este es más listo: $suyo, una sola vez." }
+            else if b.luego > 0.5 { "Contesta y ordena tus enlaces sin salir de este Mac. Son ${gigas(b.gb + b.luego, l)} en total, una sola vez: $suyo para empezar y ${gigas(b.luego, l)} de uno más listo, que esperan a una red sin límite de datos. Mientras, ya puedes guardar enlaces." }
+            else { "Contesta y ordena tus enlaces sin salir de este Mac. Son $suyo, una sola vez. Mientras, ya puedes guardar enlaces." }
+    }
+}
+
+/// Si se puede bajar mucho: macOS no deja pedir nada por una red de pago ni con los datos reducidos.
+pub fn red_sin_limite() -> bool needs { macos.Sys, std.sys.Clock } { (try macos.obtener("https://captive.apple.com/hotspot-detect.html", 10_000, 8_000, false, "0-99")) is .Ok(_) }
+
+/// Espera `s` segundos, o menos si la persona cambia de idea.
+fn esperar_a(s: u64) needs { sql.Db, std.sys.Clock } { let era = en_pausa(); for _ in 0..s { std.sys.Clock.sleep(std.time.seconds(1)); if en_pausa() != era { return } } }
+
+/// Si puede empezar o seguir una descarga; si no, lo dice y espera. `dicho` es lo último que se ha contado, para no repetirlo.
+fn puede_bajar(b: Bajada, empezada: bool, canal: std.sync.Channel<Resultado>, mut dicho: str) -> bool needs { sql.Db, macos.Sys, std.sys.Clock } {
+    let como: Option<Como_baja> = if en_pausa() { .Some(.Pausa) } else if b.gb >= ES_MUCHO && !red_sin_limite() { .Some(.EsperaRed) } else if !empezada && (ajuste("bajada_dicha") ?? "") != "si" { .Some(.Anuncia) } else { .None }
+    let c = como ?? { dicho = ""; return true }
+    if dicho != "${b.de} $c" { dicho = "${b.de} $c"; let _ = canal.try_send(.Bajada(Bajada { como: c, ..b.clone() })) }
+    if c is .Anuncia { esperar_a(AVISA_S); if !en_pausa() { ajustar("bajada_dicha", "si") ?? () }; return false }
+    esperar_a(if c is .Pausa { 1 } else { 30 })
+    false
+}
+
+/// Lo que ocupa en la navegación.
+pub const ALTO_BAJADA: f32 = 82.0
+/// Y en la conversación.
+pub const ALTO_PUESTA: f32 = 178.0
+priv const ALTO_PUESTA_ANCHA: f32 = 132.0
+
+/// Con la conversación abierta ya se ve allí: dos barras de lo mismo sobran.
+pub fn Estado.baja_en_nav(s: Estado) -> bool { (s.bajada is .Some(_) || s.falta_motor()) && s.lateral != .Agente }
+fn Estado.falta_motor(s: Estado) -> bool { !s.motor.is_empty() && !s.motor.starts_with("Despertando") }
+
+/// Lo que ocupa lo que se está preparando, arriba en la conversación.
+fn Estado.alto_puesta(s: Estado) -> f32 { if s.bajada is .Some(_) { if s.estrecha() { ALTO_PUESTA_ANCHA } else { ALTO_PUESTA } } else if s.motor.is_empty() { 0.0 } else if s.motor_parte < 0.0 { 58.0 } else { 70.0 } }
+
+fn bajada_nav(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let (titulo, detalle) = if s.bajada is .Some(b) { (di(t, titulo_bajada(b)), di(t, detalle_bajada(b, t.idioma))) } else { (di(t, s.motor), "") }
+    v.col("bajada", ui.Box { h: .Fixed { pt: ALTO_BAJADA }, gap: 5.0, justify: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 5.0, bottom: 0.0 }, style: v.style(ui.Style { fade_enter: true, animate: true, ..t.control(false) }) }) { mut v =>
+        v.text_box("que", titulo, .Fill, .Fixed { pt: 16.0 }, v.style(t.texto(12.0, ui.FACE_SEMIBOLD, if s.falta_motor() { t.acento_texto } else { t.tinta })))
+        if !detalle.is_empty() { v.text_box("detalle", detalle, .Fill, .Hug, v.style(t.texto(11.5, 0u8, t.media))) }
+        if s.bajada is .Some(b) {
+            v.row("marcha", ui.Box { h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.col("barra", ui.Box { w: .Fixed { pt: s.nav - 112.0 } }) { mut v => vena(b, s.nav - 112.0, 6.0, t, p, mut v) }
+                v.space()
+                mando_bajada(s, t, b, mut v)
+            }
+        }
+    }
+    v.on_click(.VerAgente)
+    nombrar_abre(mut v, t.idioma, "$titulo. $detalle", false)
+    if s.bajada is .Some(b) { con_rotulo(mut v, s, b.nombre) }
+}
+
+/// Parar o seguir.
+priv fn mando_bajada(s: Estado, t: Tema, b: Bajada, mut v: ui.View<Msg>) {
+    let para = !(b.como is .Pausa)
+    let dice = di(t, if para { "Pausar" } else { "Seguir" })
+    v.row("mando", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: v.style(t.control(false)) }) { mut v => v.text("texto", dice, v.style(t.texto(11.5, ui.FACE_SEMIBOLD, t.acento_texto))) }
+    v.on_click(.PausarBajada(para))
+    al_oido(mut v, di(t, if para { "Pausar la descarga" } else { "Seguir con la descarga" }))
+    con_rotulo(mut v, s, di(t, if para { "Pausar la descarga" } else { "Seguir con la descarga" }))
+}
+
+/// La vena que se va llenando. En pausa se queda como estaba.
+priv fn vena(b: Bajada, ancho: f32, alto: f32, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    v.stack("vena", ui.Box { h: .Fixed { pt: alto }, style: v.style(ui.Style { bg: .Some(t.velo(0.08)), radius: alto / 2.0, clip_children: true }) }) { mut v =>
+        let lleno = v.spring("lleno", ui.clamp01(b.parte.to_f32()), motion.REFLOW) * ancho
+        if lleno > 3.0 { piel(mut v, p, ui.Rect.new(0.0, 0.0, lleno, alto), alto / 2.0, 0.4, if b.como is .Pausa { 0.3 } else { 0.7 }, 0.0) }
+    }
+}
+
+/// Lo que se está preparando, en la conversación: qué es, cuánto falta y cómo pararlo.
+fn puesta_a_punto(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let hoja = ui.Style { bg: .Some(t.velo(0.055)), radius: 12.0, squircle: true, animate: true, fade_enter: true, enter_dy: 6.0 }
+    let ancho = (if s.estrecha() { s.ancho - s.nav - 10.0 } else { ANCHO_LATERAL }) - 59.0
+    if s.bajada is .Some(b) {
+        v.col("puesta", ui.Box { h: .Fixed { pt: s.alto_puesta() - 10.0 }, gap: 7.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 }, style: v.style(hoja) }) { mut v =>
+            v.row("cabeza", ui.Box { h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("que", "${di(t, titulo_bajada(b))}${if b.como is .Baja | .Pausa { " · ${b.porcentaje()} %" } else { "" }}", .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.5, ui.FACE_SEMIBOLD, t.tinta)))
+                mando_bajada(s, t, b, mut v)
+            }
+            v.text_box("explica", di(t, explicar_bajada(b, t.idioma)), .Fill, .Fill, v.style(t.texto(12.5, 0u8, t.media)))
+            v.text_box("nombre", b.nombre, .Fill, .Fixed { pt: 15.0 }, v.style(t.texto(11.5, 0u8, t.suave)))
+            vena(b, ancho, 8.0, t, p, mut v)
+        }
+        return
+    }
+    v.col("puesta", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 12.0 }, style: v.style(hoja) }) { mut v =>
+        v.text_box("que", di(t, s.motor), .Fill, .Hug, v.style(t.texto(13.0, ui.FACE_MEDIUM, if s.motor_parte < 0.0 { t.acento_texto } else { t.media })))
+        if s.motor_parte >= 0.0 { vena(Bajada { de: "", nombre: "", gb: 0.0, parte: s.motor_parte.to_f64() }, ancho, 10.0, t, p, mut v) }
+    }
+}

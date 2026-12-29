@@ -1,6 +1,7 @@
 #!/bin/sh
 # Compila la app optimizada y monta empaquetado/salida/BloodmarQ.app con firma local.  Uso: empaquetado/empaquetar.sh [publicar] [con-omp]
-# Con `publicar` prepara además lo que se sube a cada versión: el DMG completo y la app ligera con la que se actualizan las que ya hay.
+# Con `publicar` prepara además lo que se sube a cada versión: el DMG, la app sin el motor, con la que se actualizan las que ya hay, y para las 0.2.0, que
+# buscan otro nombre, la app completa. Las dos últimas, con su firma al lado.
 # Con `con-omp` mete también omp (350 MB). Sin él, quien lo elija en el menú se lo descarga.
 set -eu
 PUBLICAR= OMP=
@@ -60,8 +61,8 @@ find "$M" -type d -name __pycache__ -prune -exec rm -rf {} +
 B="$A/Contents/Library/LoginItems/BloodmarQ Barra.app"
 mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 .tools/blood/bin/blood build bloodmarq.barra.main -o "$B/Contents/MacOS/BloodmarQ Barra"
-sed -e 's#<string>es.bloodmarq.app</string>#<string>es.bloodmarq.barra</string>#' -e 's#<key>CFBundleExecutable</key><string>BloodmarQ</string>#<key>CFBundleExecutable</key><string>BloodmarQ Barra</string>#' -e 's#<key>NSHighResolutionCapable</key>#<key>LSUIElement</key><true/>\
-  <key>NSHighResolutionCapable</key>#' empaquetado/Info.plist > "$B/Contents/Info.plist"
+cp empaquetado/Info.plist "$B/Contents/"
+plutil -replace CFBundleIdentifier -string es.bloodmarq.barra "$B/Contents/Info.plist"; plutil -replace CFBundleExecutable -string "BloodmarQ Barra" "$B/Contents/Info.plist"; plutil -replace LSUIElement -bool true "$B/Contents/Info.plist"
 # El menú Servicios y los permisos del navegador son cosa de la app, no de la barra.
 for k in NSServices NSCameraUsageDescription NSMicrophoneUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
@@ -82,16 +83,21 @@ codesign --sign "$F" --force "$B"
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
   mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" $R --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
-  tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$L/ligera" BloodmarQ.app
-  # Firmada con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
-  (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
-  /usr/bin/openssl dgst -sha256 -sign "$L/clave" -out "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"; rm "$L/clave"
-  /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"
+  tar czf "$S/BloodmarQ-actualizacion.tar.gz" -C "$L/ligera" BloodmarQ.app
 }
 codesign --sign "$F" $R --force "$A"; codesign --verify --deep "$A"
 [ -z "$PUBLICAR" ] || {
   mkdir "$L/dmg"; cp -Rc "$A" "$L/dmg/"; ln -s /Applications "$L/dmg/Applications"
-  hdiutil create -quiet -ov -fs APFS -format ULFO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"
+  # ULMO comprime una quinta parte más que ULFO; se abre en cualquier macOS desde el 10.15.
+  hdiutil create -quiet -ov -fs APFS -format ULMO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"
+  # La completa va con el nombre que busca la 0.2.0. A una sin motor se lo pondría ella y la firmaría en local: adiós al certificado y a «runtime».
+  tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$(dirname "$A")" BloodmarQ.app
+  # Firmadas con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
+  (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
+  for x in ligera actualizacion; do
+    /usr/bin/openssl dgst -sha256 -sign "$L/clave" -out "$S/BloodmarQ-$x.tar.gz.firma" "$S/BloodmarQ-$x.tar.gz"
+    /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-$x.tar.gz.firma" "$S/BloodmarQ-$x.tar.gz"
+  done; rm "$L/clave"
   ls -lh "$S"/BloodmarQ*.dmg "$S"/BloodmarQ*.gz
 }
 du -sh "$A"

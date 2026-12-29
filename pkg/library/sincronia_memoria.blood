@@ -1,0 +1,358 @@
+/// Lo que el asistente sabe de la persona, para que la conozca igual en todos sus Mac, y para que lo que olvida en uno se olvide en los demás.
+///
+///   recuerdo   «dice»: su vuelta, cuánto manda y lo que dice, que viaja entero y aquí solo deja su seña: así no hay otra copia que borrar al olvidarlo
+///   olvido     «olvido», la seña de algo que se ha olvidado y cuándo; vacía si ha vuelto a decirlo ella
+///   y uno solo, «todo»: cuándo se olvidó todo por última vez, si fue teniendo ya otros Mac
+/// El nombre de un recuerdo sale de su tema o, si no tiene, de lo que dice: si los dos Mac aprenden lo mismo por su cuenta, es el mismo desde el principio.
+/// Lo que ha dicho ella manda sobre lo que otro Mac haya deducido, aunque sea más nuevo. Los gustos no viajan: cada Mac los saca de lo que ella hace en él, y
+/// lo guardado, lo marcado y lo subrayado ya está en todos. Las tablas son de la app (`recuerdos.blood`); sin ellas, nada de esto existe.
+namespace library
+
+priv const DE_MEMORIA: [(str, str); 7] = [
+    ("m_alta", "AFTER INSERT ON recuerdos WHEN NEW.tipo <> 'gusto' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('m', NEW.id, 'dice'); END")
+    ("m_cambio", "AFTER UPDATE OF tipo, tema, texto, origen, dato, veces, creado_ms, visto_ms, revisar_ms, fijo ON recuerdos WHEN NEW.tipo <> 'gusto' OR OLD.tipo <> 'gusto' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('m', NEW.id, 'dice'); END")
+    ("m_baja", "AFTER DELETE ON recuerdos WHEN OLD.tipo <> 'gusto' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('m', OLD.id, 'dice'); END")
+    ("o_alta", "AFTER INSERT ON olvidados BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('o', 0, NEW.huella); END")
+    ("o_baja", "AFTER DELETE ON olvidados BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('o', 0, OLD.huella); END")
+    ("o_todo", "AFTER INSERT ON ajustes WHEN NEW.clave = 'olvido_total' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('o', 0, 'todo'); END")
+    ("o_todo_otra", "AFTER UPDATE OF valor ON ajustes WHEN NEW.clave = 'olvido_total' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('o', 0, 'todo'); END")
+]
+/// La celda de haberlo olvidado todo.
+priv const OLVIDO_TOTAL: str = "o000000000000000000000000"
+/// Lo que se guarda de cómo era antes un recuerdo.
+pub const MEMORY_HISTORY: i64 = 5
+
+/// El mismo texto, aunque cambien los espacios y las mayúsculas.
+pub fn flat_text(t: str) -> str { std.text.join([p.clone() for p in std.text.lower(t.replace("\n", " ").replace("\t", " ")).split(" ") if !p.is_empty()], " ") }
+priv fn sena_larga(t: str) -> str { let h = std.crypto.Sha256.new(); h.update(std.bytes.of_str(t)); std.enc.hex_str(h.finish())[0..24].clone() }
+/// Las señas de un recuerdo: no se pueden leer, y bastan para reconocerlo.
+pub fn topic_mark(topic: str) -> str { sena_larga("t $topic") }
+pub fn text_mark(text: str) -> str { sena_larga("x ${flat_text(text)}") }
+
+/// Lo que ella dice manda sobre lo que ha contado de paso, eso sobre lo que ha corregido, y todo sobre lo que solo se nota.
+pub fn memory_rank(origin: str) -> i64 { match origin { "dicho" => 3, "hablado" => 2, "corregido" => 1, _ => 0 } }
+
+priv fn es_de_memoria(uid: str) -> bool { uid.starts_with("m") || (uid.starts_with("o") && uid != ORDEN) }
+priv fn hay_memoria(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('recuerdos', 'recuerdos_antes', 'recuerdos_chocan', 'olvidados', 'gestos', 'puestos_solos', 'por_recordar', 'ajustes')")? == 8 }
+
+@derive(sql.Row)
+priv struct Fila_recuerdo { pub id: i64, pub tipo: str, pub tema: str, pub texto: str, pub origen: str, pub dato: str, pub veces: i64, pub creado_ms: i64, pub visto_ms: i64, pub revisar_ms: i64, pub fijo: bool }
+priv const COLUMNAS_M: str = "id, tipo, tema, texto, origen, dato, veces, creado_ms, visto_ms, revisar_ms, fijo"
+/// Como viaja. `dato` es una colección en lo que se ha aprendido de una página, y va con el nombre que vale en todos.
+@derive(std.Json)
+priv struct Recuerdo_en_viaje { tipo: str, tema: str, texto: str, origen: str, dato: str, veces: i64, creado: i64, visto: i64, revisar: i64, fijo: bool }
+
+priv fn poner_disparadores_m(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, que) in DE_MEMORIA { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? } }
+fn atender_memoria(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { if hay_memoria(mut tx)? { poner_disparadores_m(mut tx)? } }
+fn desatender_memoria(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, _) in DE_MEMORIA { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? } }
+
+/// Todo por contar, y también lo que otros creen que sigue y aquí ya no está.
+fn apuntar_memoria(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !hay_memoria(mut tx)? { return }
+    // Lo que se olvidó y ella ha vuelto a decir ya no está olvidado: una versión anterior no lo quitaba de ahí, y otro Mac lo borraría.
+    for r in tx.query_as<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos")? { let _ = tx.exec(sql"DELETE FROM olvidados WHERE huella IN (${topic_mark(r.tema)}, ${text_mark(r.texto)})")? }
+    // Haberlo olvidado todo antes de conocerse no se cuenta: juntarlos no le quita nada a ninguno.
+    let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'o', 0, huella FROM olvidados UNION SELECT 'o', 0, substr(uid, 2) FROM sinc_celdas WHERE campo = 'olvido' AND valor <> ''")?
+    let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'm', id, 'dice' FROM recuerdos WHERE tipo <> 'gusto' UNION SELECT 'm', id, 'dice' FROM sinc_entes WHERE tipo = 'm'")?
+}
+
+/// La app acaba de crear las tablas de los recuerdos, o las tiene de una versión que aún no los contaba a los demás Mac.
+pub fn memory_attend() needs { sql.Db } fails { sql.Error } {
+    if !sync_on() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if !hay_memoria(mut tx)? || tx.scalar<i64>(sql"SELECT pausa OR EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'sinc_m_alta') FROM sinc_yo")? != 0 { return }
+        apuntar_memoria(mut tx)?
+        poner_disparadores_m(mut tx)?
+    })?
+}
+
+// Lo que vale una celda de estas
+
+/// «vuelta|manda|tras|seña»: sin seña, ya no está. La vuelta sube cuando algo que manda menos ocupa, a sabiendas, el sitio de algo que mandaba más y se quitó.
+/// `tras` es el último olvido total que conocía quien lo contó: lo que se dice sabiéndolo se queda, aunque el reloj de ese Mac vaya atrasado.
+priv struct Dice { vuelta: i64 = 0, manda: i64 = 0, tras: i64 = 0, resto: str = "" }
+priv fn leer_dice(v: str) -> Dice {
+    let n: Vec<i64> = []
+    let va: u64 = 0
+    for _ in 0..3u64 {
+        let i = v[va..v.len()].clone().find("|") ?? return Dice {}
+        n.push(std.num.parse_i64(v[va..va + i]) ?? 0)
+        va += i + 1
+    }
+    Dice { vuelta: n[0], manda: n[1], tras: n[2], resto: v[va..v.len()].clone() }
+}
+priv fn escribir_dice(d: Dice) -> str { "${d.vuelta}|${d.manda}|${d.tras}|${d.resto}" }
+/// Un orden entre todas las que puede haber: en cualquier Mac, y lleguen como lleguen, gana la misma.
+priv fn gana_dice(x: Celda, y: Celda) -> bool {
+    let (a, b) = (leer_dice(x.valor), leer_dice(y.valor))
+    if a.vuelta != b.vuelta { return a.vuelta > b.vuelta }
+    if a.manda != b.manda { return a.manda > b.manda }
+    gana(x, y)
+}
+
+priv const TIPOS_M: [str; 6] = ["dicho", "dato", "proyecto", "busca", "pendiente", "regla"]
+fn vale_memoria(c: Cell) -> bool {
+    if !c.b.is_empty() { return false }
+    if es_uid(c.u, "o") { return (if c.u == OLVIDO_TOTAL { c.c == "todo" && !c.v.is_empty() } else { c.c == "olvido" }) && (c.v.is_empty() || (es_numero(c.v) && c.v.byte(0) != '-')) }
+    if !es_uid(c.u, "m") || c.c != "dice" || c.v.len() > 40_000 { return false }
+    let d = leer_dice(c.v)
+    if d.vuelta < 0 || d.vuelta > SALTO || d.manda < 0 || d.manda > 3 || d.tras < 0 || d.tras >= TOPE_HORA || escribir_dice(d) != c.v { return false }
+    if d.resto.is_empty() { return true }
+    let r = std.json.decode<Recuerdo_en_viaje>(d.resto) catch { _ => return false }
+    TIPOS_M.any({ t => t == r.tipo }) && memory_rank(r.origen) == d.manda && d.manda > 0 && !r.texto.trim().is_empty() && r.texto.len() <= 8000 && es_llano(r.tema, 2000) && r.dato.len() <= 2000 && [r.creado, r.visto, r.revisar].all({ n => n >= 0 && n < TOPE_HORA }) && r.veces >= 0 && r.veces < SALTO && (!de_pagina(r.tipo, r.tema) || r.dato.is_empty() || es_uid(r.dato, "c"))
+}
+/// «Lo de tal página va a tal colección».
+priv fn de_pagina(tipo: str, tema: str) -> bool { tipo == "regla" && tema.starts_with("sitio|") }
+
+// Contarlo
+
+/// Lo que dice ahora un recuerdo. Nada si no se cuenta: lo que va a una colección que solo tiene cosas privadas la nombra.
+priv fn dice_ahora(mut tx: sql.Tx, id: i64) -> Option<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let r = tx.query_opt<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = $id AND tipo <> 'gusto'")? ?? return .None
+    let dato = r.dato.clone()
+    if de_pagina(r.tipo, r.tema) && !es_uid(dato, "c") {
+        let c = std.num.parse_i64(dato) ?? 0
+        dato = ""
+        if tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = $c")? is .Some(_) {
+            dato = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'c' AND id = $c AND muerto = 0")?.map({ move e => e.uid.clone() }) ?? return .None
+            if !viva_en(celdas_de(mut tx, dato)?) { return .None }
+        }
+    }
+    .Some((memory_rank(r.origen), std.json.encode(Recuerdo_en_viaje { tipo: r.tipo.clone(), tema: r.tema.clone(), texto: r.texto.clone(), origen: r.origen.clone(), dato, veces: r.veces, creado: r.creado_ms, visto: r.visto_ms, revisar: r.revisar_ms, fijo: r.fijo })))
+}
+
+/// El nombre de un recuerdo. Si el que le toca ya lo lleva otro, porque aquel se corrigió y dice ahora otra cosa, va con uno cualquiera.
+priv fn nombre_de_recuerdo(mut tx: sql.Tx, id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'm' AND id = $id")? is .Some(e) { return e.uid.clone() }
+    let r = tx.query_one<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = $id")?
+    let uid = "m${if r.tema.is_empty() { text_mark(r.texto) } else { topic_mark(r.tema) }}"
+    if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE uid = $uid")? is .Some(_) { return nombre_de(mut tx, "m", id)?.0 }
+    let _ = tx.exec(sql"INSERT INTO sinc_entes(uid, tipo, id) VALUES($uid, 'm', $id)")?
+    uid
+}
+
+fn sellar_memoria(mut tx: sql.Tx, mut o: Obra, f: Sucio) needs { sql.Db } fails { sql.Error } {
+    if !hay_memoria(mut tx)? { return }
+    if f.tipo == "o" {
+        let todo = f.campo == "todo"
+        let uid = if todo { OLVIDO_TOTAL } else { "o${f.campo}" }
+        let campo = if todo { "todo" } else { "olvido" }
+        // Cada olvido total va por delante del anterior, aunque lo pulse en el Mac del reloj atrasado.
+        let valor = if todo { "${std.num.max<i64>(total_aqui(mut tx)?, olvido_total(mut tx)? + 1)}" } else { tx.query_opt<Id>(sql"SELECT ms AS id FROM olvidados WHERE huella = ${f.campo}")?.map({ move x => "${x.id}" }) ?? "" }
+        if !es_uid(uid, "o") || valor_en(celdas_de(mut tx, uid)?, campo) == valor { return }
+        apuntar_celda(mut tx, mut o, uid, campo, valor)?
+        return
+    }
+    if tx.query_opt<Id>(sql"SELECT id FROM recuerdos WHERE id = ${f.id} AND tipo <> 'gusto'")? is .None {
+        if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'm' AND id = ${f.id}")? is .Some(e) { ya_no_esta(mut tx, mut o, e.uid)? }
+        return
+    }
+    let (manda, dice) = dice_ahora(mut tx, f.id)? ?? return
+    let uid = nombre_de_recuerdo(mut tx, f.id)?
+    let nueva = Dice { manda, tras: olvido_total(mut tx)?, resto: sena(dice) }
+    if celdas_de(mut tx, uid)?.lookup("dice") is .Some(c) {
+        let d = leer_dice(c.valor)
+        nueva.vuelta = if manda < d.manda { d.vuelta + 1 } else { d.vuelta }
+        if d.vuelta == nueva.vuelta && d.manda == manda && d.resto == nueva.resto { return }
+    }
+    apuntar_celda(mut tx, mut o, uid, "dice", escribir_dice(nueva))?
+}
+priv fn apuntar_celda(mut tx: sql.Tx, mut o: Obra, uid: str, campo: str, valor: str) needs { sql.Db } fails { sql.Error } {
+    o.turno += 1
+    escribir(mut tx, mut o, uid, Celda { campo: campo.clone(), valor: valor.clone(), hora: o.turno, autor: o.autor.clone(), base: "" })?
+}
+/// Se ha quitado de aquí: su celda lo dice, con lo mismo que mandaba, y su nombre queda libre.
+priv fn ya_no_esta(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM sinc_entes WHERE uid = $uid")?
+    let .Some(c) = celdas_de(mut tx, uid)?.lookup("dice") else { return }
+    let d = leer_dice(c.valor)
+    if !d.resto.is_empty() { apuntar_celda(mut tx, mut o, uid, "dice", escribir_dice(Dice { resto: "", ..d }))? }
+}
+
+/// Lo que se manda en lugar de la seña. Nada si aquí ya no está y aún no se ha sellado: se contará enseguida que se fue.
+fn cuerpo_de_memoria(mut tx: sql.Tx, uid: str, valor: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !uid.starts_with("m") { return .Some(valor.clone()) }
+    let d = leer_dice(valor)
+    if d.resto.is_empty() { return .Some(valor.clone()) }
+    let (manda, dice) = dice_ahora(mut tx, id_de(mut tx, uid)?)? ?? return .None
+    if manda == d.manda { .Some(escribir_dice(Dice { resto: dice, ..d })) } else { .None }
+}
+
+// Juntarlo
+
+/// Junta lo que llega de lo que se sabe de ella y lo lleva a sus tablas. Primero lo olvidado: lo que se vuelve a decir va después de haberlo perdonado.
+fn recibir_memoria(mut tx: sql.Tx, mut o: Obra, llegan: [Cell]) needs { sql.Db } fails { sql.Error } {
+    if llegan.is_empty() || !hay_memoria(mut tx)? { return }
+    for c in llegan { if c.u.starts_with("o") { recibir_olvido(mut tx, mut o, c)? } }
+    for c in llegan { if c.u.starts_with("m") { recibir_recuerdo(mut tx, mut o, c)? } }
+    barrer_olvidados(mut tx, mut o)?
+    fundir_recuerdos(mut tx, mut o)?
+}
+
+priv fn recibir_olvido(mut tx: sql.Tx, mut o: Obra, c: Cell) needs { sql.Db } fails { sql.Error } {
+    o.turno = std.num.max<i64>(o.turno, c.h)
+    let hay = celdas_de(mut tx, c.u)?
+    let z = Celda { campo: c.c.clone(), valor: c.v.clone(), hora: c.h, autor: c.a.clone(), base: "" }
+    if c.c == "todo" {
+        // La última vez que se olvidó todo, la contara quien la contara.
+        let ms = std.num.parse_i64(c.v) ?? 0
+        if hay.lookup("todo") is .Some(a) && (std.num.parse_i64(a.valor) ?? 0) >= ms { return }
+        escribir(mut tx, mut o, c.u, z)?
+        o.cambios += 1
+        // Aquí se apunta con la hora de aquí: con la de un Mac adelantado, este tardaría en volver a aprender.
+        olvidar_hasta(mut tx, mut o, std.num.min<i64>(ms, tx.scalar<i64>(sql"SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 999")?))?
+        return
+    }
+    let z = elegir(hay.lookup("olvido"), z) ?? return
+    escribir(mut tx, mut o, c.u, z)?
+    o.cambios += 1
+    let huella = c.u[1..25].clone()
+    let _ = if c.v.is_empty() { tx.exec(sql"DELETE FROM olvidados WHERE huella = $huella")? } else { tx.exec(sql"INSERT OR REPLACE INTO olvidados(huella, ms) VALUES($huella, ${std.num.parse_i64(c.v) ?? 0})")? }
+}
+/// El último olvido total que se han contado los Mac; 0 si ninguno.
+priv fn olvido_total(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } { entero_en(celdas_de(mut tx, OLVIDO_TOTAL)?, "todo") }
+priv fn total_aqui(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } { tx.query_opt<Id>(sql"SELECT CAST(valor AS INTEGER) AS id FROM ajustes WHERE clave = 'olvido_total'")?.map({ move x => x.id }) ?? 0 }
+
+/// Lo que se apuntó para aprender hasta entonces. Los recuerdos los quita `barrer_olvidados`.
+priv fn olvidar_hasta(mut tx: sql.Tx, mut o: Obra, ms: i64) needs { sql.Db } fails { sql.Error } {
+    if ms <= total_aqui(mut tx)? { return }
+    let _ = tx.exec(sql"INSERT INTO ajustes(clave, valor) VALUES('olvido_total', ${"$ms"}) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor")?
+    let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = 'vuelve_por'")?
+    tachar_en(mut tx, "gestos", "dato", "ms <= $ms")?
+    tachar_en(mut tx, "por_recordar", "texto", "ms <= $ms")?
+    tachar_en(mut tx, "recuerdos_antes", "texto", "hasta_ms <= $ms")?
+    let _ = tx.exec(sql"DELETE FROM puestos_solos")?
+    // Los que no se cuentan a nadie no tienen celda que mirar.
+    for x in tx.query_as<Id>(sql"SELECT id FROM recuerdos WHERE creado_ms <= $ms AND id NOT IN (SELECT id FROM sinc_entes WHERE tipo = 'm')")? { quitar_recuerdo(mut tx, mut o, x.id)? }
+}
+
+/// Borra sin dejar rastro: el motor de la base deja lo borrado en su hueco, así que antes se tacha con otro texto igual de largo.
+priv fn tachar_en(mut tx: sql.Tx, tabla: str, columnas: str, donde: str) needs { sql.Db } fails { sql.Error } {
+    for c in columnas.split(" ") {
+        for x in tx.query_as<Id>(sql.frag("SELECT DISTINCT length(CAST($c AS BLOB)) AS id FROM $tabla WHERE $donde AND length($c) > 0"))? { let _ = tx.exec(sql.frag("UPDATE $tabla SET $c = '${std.text.join(["x" for _ in 0..x.id], "")}' WHERE $donde AND length(CAST($c AS BLOB)) = ${x.id}"))? }
+    }
+    let _ = tx.exec(sql.frag("DELETE FROM $tabla WHERE $donde"))?
+}
+priv fn quitar_recuerdo(mut tx: sql.Tx, mut o: Obra, id: i64) needs { sql.Db } fails { sql.Error } {
+    tachar_en(mut tx, "recuerdos_antes", "texto", "recuerdo = $id")?
+    let _ = tx.exec(sql"DELETE FROM recuerdos_chocan WHERE uno = $id OR otro = $id")?
+    tachar_en(mut tx, "recuerdos", "texto tema dato", "id = $id")?
+    o.olvida = true
+}
+
+/// Lo que dice una celda que llega, si gana a la de aquí.
+priv fn recibir_recuerdo(mut tx: sql.Tx, mut o: Obra, c: Cell) needs { sql.Db } fails { sql.Error } {
+    o.turno = std.num.max<i64>(o.turno, c.h)
+    let d = leer_dice(c.v)
+    let z = Celda { campo: "dice", valor: escribir_dice(Dice { resto: sena(d.resto), ..d }), hora: c.h, autor: c.a.clone(), base: "" }
+    let previa = celdas_de(mut tx, c.u)?.lookup("dice").map({ move x => x.clone() })
+    if previa is .Some(a) && !gana_dice(z, a) { return }
+    escribir(mut tx, mut o, c.u, z)?
+    if previa is .Some(a) && leer_dice(a.valor).resto == sena(d.resto) { return }
+    o.cambios += 1
+    let id = id_de(mut tx, c.u)?
+    if d.resto.is_empty() {
+        if id != 0 { quitar_recuerdo(mut tx, mut o, id)?; let _ = tx.exec(sql"DELETE FROM sinc_entes WHERE uid = ${c.u}")? }
+        return
+    }
+    poner_recuerdo(mut tx, mut o, c.u, id, std.json.decode<Recuerdo_en_viaje>(d.resto) catch { _ => return })?
+}
+
+priv fn poner_recuerdo(mut tx: sql.Tx, mut o: Obra, uid: str, id: i64, r: Recuerdo_en_viaje) needs { sql.Db } fails { sql.Error } {
+    o.sabe = true
+    let dato = r.dato.clone()
+    if de_pagina(r.tipo, r.tema) && !dato.is_empty() { let c = id_de(mut tx, nombre_final(mut tx, dato)?)?; if c != 0 { dato = "$c" } }
+    if tx.query_opt<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = $id")? is .Some(era) {
+        if era.texto != r.texto {
+            let _ = tx.exec(sql"INSERT INTO recuerdos_antes(recuerdo, texto, hasta_ms) VALUES($id, ${era.texto}, ${r.visto})")?
+            let _ = tx.exec(sql"DELETE FROM recuerdos_antes WHERE recuerdo = $id AND id NOT IN (SELECT id FROM recuerdos_antes WHERE recuerdo = $id ORDER BY id DESC LIMIT $MEMORY_HISTORY)")?
+            let _ = tx.exec(sql"DELETE FROM recuerdos_chocan WHERE uno = $id OR otro = $id")?
+            let _ = tx.exec(sql"UPDATE recuerdos SET v = x'' WHERE id = $id")?
+        }
+        let _ = tx.exec(sql"UPDATE recuerdos SET tipo = ${r.tipo}, tema = ${r.tema}, texto = ${r.texto}, origen = ${r.origen}, dato = $dato, veces = ${r.veces}, creado_ms = ${r.creado}, visto_ms = ${r.visto}, revisar_ms = ${r.revisar}, fijo = ${r.fijo} WHERE id = $id")?
+        return
+    }
+    // Una regla de aquí sobre la misma página que no se le había contado a nadie, por la colección a la que iba: vale la que llega.
+    if de_pagina(r.tipo, r.tema) { for x in tx.query_as<Id>(sql"SELECT id FROM recuerdos WHERE tema = ${r.tema} AND id NOT IN (SELECT id FROM sinc_entes WHERE tipo = 'm')")? { quitar_recuerdo(mut tx, mut o, x.id)? } }
+    let nuevo = tx.returning_one<Id>(sql"INSERT INTO recuerdos(tipo, tema, texto, origen, dato, veces, creado_ms, visto_ms, revisar_ms, fijo) VALUES(${r.tipo}, ${r.tema}, ${r.texto}, ${r.origen}, $dato, ${r.veces}, ${r.creado}, ${r.visto}, ${r.revisar}, ${r.fijo}) RETURNING id")?.id
+    let _ = tx.exec(sql"INSERT OR REPLACE INTO sinc_entes(uid, tipo, id) VALUES($uid, 'm', $nuevo)")?
+}
+
+@derive(sql.Row)
+priv struct Suyo_m { pub id: i64, pub tipo: str, pub tema: str, pub texto: str, pub creado_ms: i64, pub uid: str, pub celda: str }
+
+/// Lo que se olvidó en un Mac mientras otro, sin saberlo, seguía usándolo: se olvida también. Hasta lo que solo queda como historia.
+priv fn barrer_olvidados(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { sql.Error } {
+    let total = olvido_total(mut tx)?
+    let olvidos: Set<str> = Set.new()
+    for x in tx.query_as<Nombre>(sql"SELECT huella AS name FROM olvidados")? { olvidos.insert(x.name.clone()) }
+    if total == 0 && olvidos.is_empty() { return }
+    let traida = o.de.clone()
+    o.de = ""
+    for r in tx.query_as<Suyo_m>(sql"SELECT r.id AS id, r.tipo AS tipo, r.tema AS tema, r.texto AS texto, r.creado_ms AS creado_ms, coalesce(e.uid, '') AS uid, coalesce(c.valor, '') AS celda FROM recuerdos r LEFT JOIN sinc_entes e ON e.tipo = 'm' AND e.id = r.id LEFT JOIN sinc_celdas c ON c.uid = e.uid AND c.campo = 'dice'")? {
+        if (r.uid.is_empty() || r.creado_ms > total || leer_dice(r.celda).tras >= total) && !olvidos.contains(text_mark(r.texto)) && (r.tema.is_empty() || !olvidos.contains(topic_mark(r.tema))) { continue }
+        quitar_recuerdo(mut tx, mut o, r.id)?
+        o.cambios += 1
+        if !r.uid.is_empty() { ya_no_esta(mut tx, mut o, r.uid)? }
+    }
+    for x in tx.query_as<Con_nombre>(sql"SELECT id, texto AS name FROM recuerdos_antes")? { if olvidos.contains(text_mark(x.name)) { tachar_en(mut tx, "recuerdos_antes", "texto", "id = ${x.id}")?; o.olvida = true } }
+    o.de = traida
+}
+@derive(sql.Row)
+priv struct Con_nombre { pub id: i64, pub name: str }
+
+/// Dos con distinto nombre que hablan de lo mismo, porque cada Mac llegó a ello por su camino. Se queda siempre el de menor nombre, para que ningún Mac quite el que
+/// otro ha dejado, y con lo mejor de los dos: lo que mande más y, a igualdad, lo último.
+priv fn fundir_recuerdos(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { sql.Error } {
+    let filas = tx.query_as<Suyo_m>(sql"SELECT r.id AS id, r.tipo AS tipo, r.tema AS tema, r.texto AS texto, r.creado_ms AS creado_ms, e.uid AS uid, '' AS celda FROM recuerdos r JOIN sinc_entes e ON e.tipo = 'm' AND e.id = r.id ORDER BY e.uid")?
+    let traida = o.de.clone()
+    o.de = ""
+    let de: Map<str, u64> = Map.new()
+    for i in 0..filas.len() {
+        let f = filas[i]
+        let claves: Vec<str> = ["x ${f.tipo} ${flat_text(f.texto)}"]
+        if !f.tema.is_empty() { claves.push("t ${f.tema}") }
+        let con: Option<u64> = .None
+        for k in claves { if con is .None && de.lookup(k) is .Some(j) { con = .Some(j) } }
+        let .Some(j) = con else { for k in claves { de.insert(k.clone(), i) }; continue }
+        let queda = filas[j]
+        let (a, b) = (celdas_de(mut tx, queda.uid)?.lookup("dice").map({ move x => x.clone() }), celdas_de(mut tx, f.uid)?.lookup("dice").map({ move x => x.clone() }))
+        if a is .Some(x) && b is .Some(y) {
+            let (dx, dy) = (leer_dice(x.valor), leer_dice(y.valor))
+            if dy.manda > dx.manda || (dy.manda == dx.manda && gana(y, x)) {
+                let mejor = tx.query_one<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = ${f.id}")?
+                let _ = tx.exec(sql"UPDATE recuerdos SET tipo = ${mejor.tipo}, tema = ${if mejor.tema.is_empty() { queda.tema.clone() } else { mejor.tema.clone() }}, texto = ${mejor.texto}, origen = ${mejor.origen}, dato = ${mejor.dato}, veces = ${mejor.veces}, creado_ms = ${mejor.creado_ms}, visto_ms = ${mejor.visto_ms}, revisar_ms = ${mejor.revisar_ms}, fijo = ${mejor.fijo}, v = x'' WHERE id = ${queda.id}")?
+                if dice_ahora(mut tx, queda.id)? is .Some((manda, dice)) { apuntar_celda(mut tx, mut o, queda.uid, "dice", escribir_dice(Dice { vuelta: dx.vuelta, manda, tras: std.num.max<i64>(dx.tras, dy.tras), resto: sena(dice) }))? }
+            }
+        }
+        quitar_recuerdo(mut tx, mut o, f.id)?
+        ya_no_esta(mut tx, mut o, f.uid)?
+        o.cambios += 1
+    }
+    o.de = traida
+}
+
+/// Lo de una página que esperaba a su colección, que ya ha llegado. Va detrás de colocarlas.
+fn casar_colecciones(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !hay_memoria(mut tx)? { return }
+    for r in tx.query_as<Con_nombre>(sql"SELECT id, dato AS name FROM recuerdos WHERE tipo = 'regla' AND tema LIKE 'sitio|%' AND dato LIKE 'c%'")? {
+        if !es_uid(r.name, "c") { continue }
+        let c = id_de(mut tx, nombre_final(mut tx, r.name)?)?
+        if c != 0 { let _ = tx.exec(sql"UPDATE recuerdos SET dato = ${"$c"} WHERE id = ${r.id}")? }
+    }
+}
+/// Dos colecciones, o dos enlaces, se han quedado en uno: lo aprendido con el que se va es del que se queda.
+fn memoria_tras_juntar(mut tx: sql.Tx, tipo: str, si: i64, no: i64) needs { sql.Db } fails { sql.Error } {
+    if !hay_memoria(mut tx)? { return }
+    if tipo == "c" {
+        let _ = tx.exec(sql"UPDATE recuerdos SET dato = ${"$si"} WHERE tipo = 'regla' AND tema LIKE 'sitio|%' AND dato = ${"$no"}")?
+        let _ = tx.exec(sql"UPDATE gestos SET dato = ${"$si"} WHERE que IN ('coloca', 'saca') AND dato = ${"$no"}")?
+        let _ = tx.exec(sql"UPDATE puestos_solos SET coleccion = $si WHERE coleccion = $no")?
+    } else if tipo == "b" { let _ = tx.exec(sql"UPDATE gestos SET enlace = $si WHERE enlace = $no")? }
+}
+/// El número de un enlace que se ha ido puede ser mañana de otro: lo que se hizo con aquel no dice nada de este.
+fn memoria_sin_dueno(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() || !hay_memoria(mut tx)? { return }
+    let _ = tx.exec(sql"DELETE FROM gestos WHERE enlace IN (${lista_ids(ids)})")?
+    let _ = tx.exec(sql"DELETE FROM puestos_solos WHERE id IN (${lista_ids(ids)})")?
+}

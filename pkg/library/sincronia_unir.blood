@@ -52,6 +52,7 @@ priv fn vale(c: Cell) -> bool {
     if c.c == "alias" { return c.u.len() == 25 && !es_de_x(c.u) && es_uid(c.u, c.u[0..1].clone()) && es_uid(c.v, c.u[0..1].clone()) && c.u != c.v }
     if c.h <= 0 || c.h >= TOPE_TURNO || !es_hex(c.a, 16) { return false }
     if es_de_x(c.u) { return vale_x(c) }
+    if es_de_memoria(c.u) { return vale_memoria(c) }
     if c.c == "nota" || c.c == "estado" { if !es_de_versiones(c) { return false } }
     else if !c.b.is_empty() && !(c.c == "archivo" && c.b.len() < 4000 && c.b.split(" ").all({ x => es_hex(x, 64) })) { return false }
     if c.u == ORDEN { return (c.c == "enlaces" || c.c == "colecciones") && c.v.len() < 16_000_000 && es_ascii(c.v) && c.v.split(" ").all({ x => x.is_empty() || es_uid(x, "c") || es_uid(x, "b") || (x.len() == 51 && es_uid(x[0..25].clone(), "b") && x.byte(25) == ':' && es_uid(x[26..51].clone(), "c")) }) }
@@ -136,11 +137,15 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
             de_quien.insert(c.u.clone(), suyas)
         }
         for u in orden { if u.starts_with("x") { for c in de_quien.lookup(u) ?? [] { if c.c == "tirada" { recibir_tirada(mut tx, mut o, c)? } } } }
-        for u in orden { if !es_de_x(u) { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }
+        for u in orden { if !es_de_x(u) && !es_de_memoria(u) { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }
         // Lo que no se quiere, antes de poner los enlaces: si no, entrarían para irse.
         for u in orden { if u.starts_with("x") { for c in de_quien.lookup(u) ?? [] { if c.c == "descarte" { recibir_descarte(mut tx, mut o, c)? } } } }
         plasmar_todo(mut tx, mut o)?
         if hay_x(mut tx)? { for u in orden { if es_de_x(u) { recibir_x(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }; plasmar_todo(mut tx, mut o)? }
+        // Lo que se sabe de la persona, con las colecciones ya puestas: hay reglas que hablan de ellas.
+        let suyo: Vec<Cell> = []
+        for u in orden { if es_de_memoria(u) { for c in de_quien.lookup(u) ?? [] { suyo.push(c.clone()) } } }
+        recibir_memoria(mut tx, mut o, suyo)?
         for u in answered { let _ = tx.exec(sql"UPDATE sinc_espera SET pide = 0 WHERE uid = $u")? }
         if last && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_espera LIMIT 1")? is .Some(_) {
             for e in tx.query_as<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid <> $ORDEN")? { o.tocados.push(e.uid.clone()) }
@@ -155,7 +160,8 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
         }
         for t in std.mem.take(mut o.tiradas) { asentar_tirada(mut tx, mut o, t)? }
         plasmar_todo(mut tx, mut o)?
-        if !o.borrados.is_empty() { olvidar_en(mut tx, o.borrados)? }
+        if !o.borrados.is_empty() { olvidar_en(mut tx, o.borrados)?; memoria_sin_dueno(mut tx, o.borrados)? }
+        casar_colecciones(mut tx)?
         // Lo que han apuntado los disparadores al escribir esto ya está contado.
         let _ = tx.exec(sql"DELETE FROM sinc_sucios")?
         // Menos los enlaces que han nacido aquí al partirse un archivo: esos no los conoce nadie.
@@ -163,7 +169,7 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
         let _ = tx.exec(sql"UPDATE sinc_yo SET des_enlaces = 0, des_colecciones = 0")?
         let _ = tx.exec(sql"UPDATE sinc_macs SET recibido = $until WHERE mac = $mac")?
         acabar(mut tx, o)?
-        Merged { ok: true, changed: o.cambios, joined: [x for x in o.fundidos], gone: [x for x in o.borrados], renamed: [(x.0.clone(), x.1.clone()) for x in o.renombrados], split: [x for x in o.partidos] }
+        Merged { ok: true, changed: o.cambios, joined: [x for x in o.fundidos], gone: [x for x in o.borrados], renamed: [(x.0.clone(), x.1.clone()) for x in o.renombrados], split: [x for x in o.partidos], known: o.sabe || o.olvida, forgot: o.olvida }
     })?
 }
 
@@ -283,6 +289,7 @@ priv fn juntar_filas(mut tx: sql.Tx, mut o: Obra, tipo: str, queda: str, va: str
     let (si, no) = (std.num.min<i64>(id_queda, id_va), std.num.max<i64>(id_queda, id_va))
     let _ = tx.exec(sql"DELETE FROM sinc_entes WHERE uid IN ($queda, $va)")?
     let _ = tx.exec(sql"INSERT INTO sinc_entes(uid, tipo, id) VALUES($queda, $tipo, $si)")?
+    memoria_tras_juntar(mut tx, tipo, si, no)?
     match tipo {
         "b" => {
             let _ = tx.exec(sql"UPDATE highlights SET bookmark = $si WHERE bookmark = $no")?
@@ -652,6 +659,8 @@ pub fn sync_resume() needs { sql.Db } fails { sql.Error } {
             let sigue = match e.tipo {
                 "b" => tx.query_opt<Id>(sql"SELECT created_ms AS id FROM bookmarks WHERE id = ${e.id}")? is .Some(x) && (m.lookup("creado") is .None || entero_en(m, "creado") == x.id)
                 "c" => tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = ${e.id}")? is .Some(_)
+                // Los números de los recuerdos no se repiten: el que falte se sella como quitado.
+                "m" => true
                 _ => tx.query_opt<Nombre>(sql"SELECT text AS name FROM highlights WHERE id = ${e.id}")? is .Some(x) && (m.lookup("frase") is .None || valor_en(m, "frase") == x.name)
             }
             if !sigue { let _ = tx.exec(sql"UPDATE sinc_entes SET id = 0, muerto = 1 WHERE uid = ${e.uid}")? }

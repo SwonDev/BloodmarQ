@@ -22,13 +22,15 @@ priv const MES_MS: i64 = 2_592_000_000
 /// Lo que cada tipo aguanta sin volver a salir una vez pasado su repaso. Lo que ha dicho ella, sus reglas y sus datos no caducan nunca: se le pregunta.
 priv const CADUCAN: [str; 3] = ["proyecto", "busca", "pendiente"]
 /// Lo que se guarda de cómo era antes.
-priv const HISTORIA: i64 = 5
+priv const HISTORIA: i64 = library.MEMORY_HISTORY
 /// Más no es una conclusión.
 pub const MAX_RECUERDO: u64 = 600
 priv const MAX_RECUERDOS: i64 = 1000
 
 pub fn recuerdos_migrar() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS recuerdos(id INTEGER PRIMARY KEY AUTOINCREMENT, tipo TEXT NOT NULL, tema TEXT NOT NULL DEFAULT '', texto TEXT NOT NULL, origen TEXT NOT NULL, dato TEXT NOT NULL DEFAULT '', veces INTEGER NOT NULL DEFAULT 1, creado_ms INTEGER NOT NULL, visto_ms INTEGER NOT NULL, revisar_ms INTEGER NOT NULL DEFAULT 0, fijo INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL DEFAULT x''); CREATE TABLE IF NOT EXISTS recuerdos_antes(id INTEGER PRIMARY KEY, recuerdo INTEGER NOT NULL, texto TEXT NOT NULL, hasta_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS recuerdos_chocan(uno INTEGER NOT NULL, otro INTEGER NOT NULL, visto_ms INTEGER NOT NULL, PRIMARY KEY(uno, otro)); CREATE TABLE IF NOT EXISTS olvidados(huella TEXT PRIMARY KEY, ms INTEGER NOT NULL);")?
+    // Si ya hay otros Mac, desde ahora también se les cuenta esto.
+    library.memory_attend()?
     // Lo que se recordaba antes de que hubiera nada de esto, también al volver a una copia de entonces.
     if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'preferencias'".scalar<i64>()? == 0 { return }
     for p in sql"SELECT id, texto, creada_ms AS ms FROM preferencias ORDER BY id".query_as<De_antes>()? {
@@ -42,7 +44,7 @@ priv struct De_antes { id: i64, texto: str, ms: i64 }
 // Las reglas
 
 /// El mismo texto, aunque cambien los espacios y las mayúsculas.
-pub fn llano(t: str) -> str { std.text.join([p.clone() for p in std.text.lower(t.replace("\n", " ").replace("\t", " ")).split(" ") if !p.is_empty()], " ") }
+pub fn llano(t: str) -> str { library.flat_text(t) }
 
 /// El nombre de un tema: «Idioma de los Resúmenes» e «idioma  de los resumenes» son el mismo.
 pub fn tema_de(t: str) -> str { recortar(library.sin_tildes(llano(t)).replace(" ", "-"), 120) }
@@ -99,8 +101,7 @@ pub fn Recuerdo.dormido(r: Recuerdo, ahora_ms: i64) -> bool { !r.fijo && r.revis
 /// Si toca preguntarle si sigue valiendo.
 pub fn Recuerdo.por_repasar(r: Recuerdo, ahora_ms: i64) -> bool { !r.fijo && r.revisar_ms != 0 && ahora_ms > r.revisar_ms }
 
-/// Lo que ella dice manda sobre lo que ha contado de paso, eso sobre lo que ha corregido, y todo sobre lo que solo se nota.
-priv fn manda(origen: str) -> i64 { match origen { "dicho" => 3, "hablado" => 2, "corregido" => 1, _ => 0 } }
+priv fn manda(origen: str) -> i64 { library.memory_rank(origen) }
 
 // Lo delicado
 
@@ -120,10 +121,12 @@ pub fn es_delicado(t: str) -> bool {
 /// Si aprende por su cuenta. Lo que se le pide que recuerde se recuerda siempre.
 pub fn aprende() -> bool needs { sql.Db } { (ajuste("aprender") ?? "") != "no" }
 
-priv fn sena_de(que: str) -> str { let h = std.crypto.Sha256.new(); h.update(std.bytes.of_str(que)); std.enc.hex_str(h.finish())[0..24].clone() }
 priv fn olvidado(tema: str, texto: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM olvidados WHERE huella IN (${sena_de("t $tema")}, ${sena_de("x ${llano(texto)}")})".scalar<i64>()? > 0
+    sql"SELECT count(*) FROM olvidados WHERE huella IN (${library.topic_mark(tema)}, ${library.text_mark(texto)})".scalar<i64>()? > 0
 }
+
+/// Lo vuelve a decir ella: ya no está olvidado, ni aquí ni en sus otros Mac.
+priv fn perdonar(tema: str, texto: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM olvidados WHERE huella IN (${library.topic_mark(tema)}, ${library.text_mark(texto)})".exec()? }
 
 pub fn recuerdos() -> Vec<Recuerdo> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos ORDER BY id".query_as<Recuerdo>()? }
 pub fn recuerdo(id: i64) -> Option<Recuerdo> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(DE_RECUERDO)} FROM recuerdos WHERE id = $id".query_opt<Recuerdo>()? }
@@ -135,7 +138,7 @@ pub fn apuntar_recuerdo(n: Nuevo, ahora_ms: i64) -> i64 needs { sql.Db } fails {
     let texto = recortar(n.texto.trim(), MAX_RECUERDO)
     let tema = tema_de(n.tema)
     if texto.is_empty() { return 0 }
-    if n.origen != "dicho" { if es_delicado("$texto ${n.tema}") || olvidado(tema, texto)? { return 0 } }
+    if n.origen != "dicho" { if es_delicado("$texto ${n.tema}") || olvidado(tema, texto)? { return 0 } } else { perdonar(tema, texto)? }
     let revisar = repaso_de(n.tipo, ahora_ms)
     let era = if n.sustituye != 0 { recuerdo(n.sustituye)? } else { Option<Recuerdo>.None }
     if era is .None { era = recuerdo_de(tema)? }
@@ -164,7 +167,7 @@ priv fn sustituir_recuerdo(x: Recuerdo, n: Nuevo, ahora_ms: i64) needs { sql.Db 
         if x.texto != n.texto { let _ = tx.exec(sql"INSERT INTO recuerdos_antes(recuerdo, texto, hasta_ms) VALUES(${x.id}, ${x.texto}, $ahora_ms)")? }
         let _ = tx.exec(sql"DELETE FROM recuerdos_antes WHERE recuerdo = ${x.id} AND id NOT IN (SELECT id FROM recuerdos_antes WHERE recuerdo = ${x.id} ORDER BY id DESC LIMIT $HISTORIA)")?
         let _ = tx.exec(sql"DELETE FROM recuerdos_chocan WHERE uno = ${x.id} OR otro = ${x.id}")?
-        let _ = tx.exec(sql"UPDATE recuerdos SET tipo = ${n.tipo}, tema = ${n.tema}, texto = ${n.texto}, origen = ${n.origen}, dato = ${n.dato}, veces = ${n.veces}, visto_ms = $ahora_ms, revisar_ms = ${repaso_de(n.tipo, ahora_ms)}, v = x'' WHERE id = ${x.id}")?
+        let _ = tx.exec(sql"UPDATE recuerdos SET tipo = ${n.tipo}, tema = ${n.tema}, texto = ${n.texto}, origen = ${n.origen}, dato = ${n.dato}, veces = ${n.veces}, creado_ms = $ahora_ms, visto_ms = $ahora_ms, revisar_ms = ${repaso_de(n.tipo, ahora_ms)}, v = x'' WHERE id = ${x.id}")?
     })?
 }
 
@@ -191,8 +194,8 @@ pub fn sigue_valiendo(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error
 
 /// De lo que se olvida solo queda una seña que no se puede leer, para no volver a deducirlo ni traerlo con una copia.
 priv fn no_volver(tema: str, texto: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let senas: Vec<str> = [sena_de("x ${llano(texto)}")]
-    if !tema.is_empty() { senas.push(sena_de("t $tema")) }
+    let senas: Vec<str> = [library.text_mark(texto)]
+    if !tema.is_empty() { senas.push(library.topic_mark(tema)) }
     for s in senas { let _ = sql"INSERT OR REPLACE INTO olvidados(huella, ms) VALUES($s, $ahora_ms)".exec()? }
 }
 
@@ -204,11 +207,13 @@ priv fn borrar_del_todo(de: [(str, str)], donde: str = "1 = 1") needs { sql.Db }
             if c.is_empty() { continue }
             for x in tx.query_as<Que_mide>(sql.frag("SELECT DISTINCT length(CAST($c AS BLOB)) AS mide FROM $tabla WHERE $donde AND length($c) > 0"))? { let _ = tx.exec(sql.frag("UPDATE $tabla SET $c = '${std.text.join(["x" for _ in 0..x.mide], "")}' WHERE $donde AND length(CAST($c AS BLOB)) = ${x.mide}"))? }
         } }
+        for (tabla, _) in de { let _ = tx.exec(sql.frag("DELETE FROM $tabla WHERE $donde"))? }
     })?
-    sql.tx_write(|mut tx: sql.Tx| -> () { for (tabla, _) in de { let _ = tx.exec(sql.frag("DELETE FROM $tabla WHERE $donde"))? } })?
-    // Con alguien leyendo no se puede vaciar ahora; se vacía solo al seguir usándose.
-    let _ = sql"PRAGMA wal_checkpoint(TRUNCATE)".scalar_opt<i64>() ?? .None
+    vaciar_diario()
 }
+/// Con alguien leyendo no se puede vaciar ahora; se vacía solo al seguir usándose.
+pub fn vaciar_diario() needs { sql.Db } { let _ = sql"PRAGMA wal_checkpoint(TRUNCATE)".scalar_opt<i64>() ?? .None }
+
 @derive(sql.Row, Copy)
 priv struct Que_mide { mide: i64 }
 

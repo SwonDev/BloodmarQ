@@ -119,7 +119,7 @@ priv fn leer_ficha(lang: str, v: str) -> Option<Ficha> {
 /// tenía; con `last` no queda más y se coloca lo que esperaba, y `answered` es lo que se había pedido entero y ya ha venido. Lo que no tenga buena forma se deja fuera sin tocar lo demás.
 pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, answered: [str]) -> Merged needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> Merged {
-        let el = tx.query_opt<Mac>(sql"SELECT mac, nombre, huella, epoca, recibido, visto_ms, sabe FROM sinc_macs WHERE mac = $mac")? ?? return Merged {}
+        let el = tx.query_opt<Mac>(sql"SELECT ${sql.frag(DE_MAC)} WHERE mac = $mac")? ?? return Merged {}
         let o = empezar(mut tx)?
         if el.recibido != since || until < since || tx.query_one<Me>(sql.frag(YO))?.pausa { return Merged {} }
         if until - since > SALTO || cells.any({ c => c.h > o.turno + SALTO }) { return Merged { odd: true } }
@@ -363,7 +363,12 @@ priv fn plasmar_coleccion(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db 
     let buscado = minusculas(nombre)
     for c in tx.query_as<FilaColeccion>(sql"SELECT id, name, parent, position, icon, view, sort, hide FROM collections WHERE parent = $en AND id <> $id")? {
         if en == 0 && !suya.is_empty() { break }
-        if minusculas(c.name) == buscado { unir(mut tx, mut o, uid, nombre_de(mut tx, "c", c.id)?.0)?; return }
+        if minusculas(c.name) != buscado { continue }
+        let (suyo, _) = nombre_de(mut tx, "c", c.id)?
+        // La de aquí se callaba: se queda con el nombre que trae la otra, sin decirle que había una igual.
+        if id == 0 && !celdas_de(mut tx, suyo)?.contains("estado") { let _ = tx.exec(sql"UPDATE sinc_entes SET uid = $uid WHERE uid = $suyo")?; o.movidas.push(uid.clone()); o.tocados.push(uid.clone()); for h in tx.query_as<Uid>(sql"SELECT uid FROM sinc_celdas WHERE campo = 'madre' AND valor = $uid")? { o.tocados.push(h.uid.clone()) }; pedir_orden(mut tx)?; return }
+        unir(mut tx, mut o, uid, suyo)?
+        return
     }
     let (icono, vista, orden, oculta) = (valor_en(m, "icono"), valor_en(m, "vista"), valor_en(m, "orden"), valor_en(m, "oculta"))
     if id == 0 {
@@ -387,7 +392,10 @@ priv fn colocar_colecciones(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails 
     let sin_sitio: Set<str> = Set.new()
     for e in tx.query_as<Ente>(sql"SELECT e.uid AS uid, e.tipo AS tipo, e.id AS id, e.muerto AS muerto FROM sinc_entes e JOIN collections c ON c.id = e.id WHERE e.tipo = 'c' ORDER BY e.uid")? { ids.insert(e.uid.clone(), e.id); uids.push(e.uid.clone()) }
     for u in uids {
-        let m = valor_en(celdas_de(mut tx, u)?, "madre")
+        let suyas = celdas_de(mut tx, u)?
+        // Una que se calla no dice dónde está: se queda donde la tenga la persona.
+        if !suyas.contains("estado") { let _ = ids.remove(u); continue }
+        let m = valor_en(suyas, "madre")
         let r = if m.is_empty() { "" } else { nombre_final(mut tx, m)? }
         if !r.is_empty() && !ids.contains(r) && !borrada(mut tx, r)? { sin_sitio.insert(u.clone()) }
         madres.insert(u.clone(), if ids.contains(r) && r != u { r } else { "" })
@@ -404,7 +412,7 @@ priv fn colocar_colecciones(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails 
     }
     let hermanas: Map<str, str> = Map.new()
     for u in uids {
-        let id = ids.lookup(u) ?? 0
+        let id = ids.lookup(u) ?? continue
         let en = ids.lookup(madres.lookup(u) ?? "") ?? 0
         let _ = tx.exec(sql"UPDATE collections SET parent = $en WHERE id = $id AND parent <> $en")?
         if sin_sitio.contains(u) { continue }
@@ -618,7 +626,13 @@ priv fn plasmar_orden(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
     let puestos: Map<str, i64> = Map.new()
     for x in valor_en(m, "colecciones").split(" ") { if !x.is_empty() { let u = nombre_final(mut tx, x)?; if !puestos.contains(u) { puestos.insert(u, puestos.len().to_i64()) } } }
     let todas: Vec<(i64, str, i64)> = []
-    for c in tx.query_as<Ente>(sql"SELECT e.uid AS uid, e.tipo AS tipo, c.id AS id, c.position AS muerto FROM collections c JOIN sinc_entes e ON e.tipo = 'c' AND e.id = c.id")? { todas.push((puestos.lookup(c.uid) ?? 1_000_000_000, c.uid.clone(), c.id)) }
+    // Una que se calla sigue detrás de la que aquí tenía delante.
+    let delante: i64 = -1
+    for c in tx.query_as<Ente>(sql"SELECT coalesce(x.uid, '') AS uid, 'c' AS tipo, c.id AS id, c.position AS muerto FROM collections c LEFT JOIN sinc_entes e ON e.tipo = 'c' AND e.id = c.id LEFT JOIN sinc_celdas x ON x.uid = e.uid AND x.campo = 'estado' ORDER BY c.position, c.id")? {
+        if c.uid.is_empty() { todas.push((delante, "~${1_000_000 + todas.len()}", c.id)); continue }
+        delante = puestos.lookup(c.uid) ?? 1_000_000_000
+        todas.push((delante, c.uid.clone(), c.id))
+    }
     todas.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { a.1.cmp(b.1) } }
     for i in 0..todas.len() { let _ = tx.exec(sql"UPDATE collections SET position = ${i.to_i64()} WHERE id = ${todas[i].2} AND position <> ${i.to_i64()}")? }
     if m.lookup("enlaces") is .None { return }
@@ -679,9 +693,15 @@ pub fn sync_resume() needs { sql.Db } fails { sql.Error } {
 pub fn sync_went_back(mac: str) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_vuelta'".scalar<i64>() ?? 0) > 0 && (sql"SELECT count(*) FROM sinc_vuelta WHERE mac = $mac".scalar<i64>() ?? 0) > 0 }
 pub fn sync_back_told(mac: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_vuelta WHERE mac = $mac".exec()? }
 
+/// Lo que ocupa una pieza, si lo dijo quien la tiene: un archivo, en su nombre; la copia de una página, en su celda, entre la hora y si está entera.
+priv const MIDE: str = "CASE p.que WHEN 'archivo' THEN CAST(p.nombre AS INTEGER) WHEN 'copia' THEN coalesce((SELECT CAST(substr(c.valor, instr(c.valor, '|') + 1) AS INTEGER) FROM sinc_celdas c WHERE c.uid = e.uid AND c.campo = 'k|' || p.nombre), 0) ELSE 0 END"
+priv const DE_PIEZAS: str = "FROM sinc_piezas p JOIN sinc_entes e ON e.tipo = 'b' AND e.id = p.bookmark"
+/// Lo que no cabe espera aparte, sin hora: hasta que quepa.
+priv const APARTE: i64 = 9_000_000_000_000_000
+
 /// Lo siguiente que pedir, primero lo de la persona. Lo que otro Mac no tenía se vuelve a pedir más tarde.
 pub fn sync_missing(howmany: i64, now_ms: i64) -> Vec<Missing> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name FROM sinc_piezas p JOIN sinc_entes e ON e.tipo = 'b' AND e.id = p.bookmark WHERE p.luego <= $now_ms ORDER BY CASE p.que WHEN 'suya' THEN 0 WHEN 'portada' THEN 1 WHEN 'lectura' THEN 2 WHEN 'archivo' THEN 3 ELSE 4 END, p.bookmark DESC LIMIT $howmany".query_as<Missing>()?
+    sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name, ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.luego <= $now_ms ORDER BY CASE p.que WHEN 'suya' THEN 0 WHEN 'portada' THEN 1 WHEN 'lectura' THEN 2 WHEN 'archivo' THEN 3 ELSE 4 END, p.bookmark DESC LIMIT $howmany".query_as<Missing>()?
 }
 pub fn sync_got(m: Missing) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".exec()? }
 /// Se acaba de pedir: pase lo que pase con ella, no se vuelve a pedir antes de veinte segundos.
@@ -692,6 +712,28 @@ pub fn sync_again(m: Missing) needs { sql.Db } fails { sql.Error } { let _ = sql
 pub fn sync_later(m: Missing, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"UPDATE sinc_piezas SET veces = veces + 1, luego = $now_ms + 20000 * (1 << (2 * min(veces, 5))) WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name} RETURNING veces AS id".returning_opt<Id>()?.map({ move x => x.id }) ?? 0
 }
+/// No cabe aquí. Se queda aparte hasta que `sync_fits` diga que hay sitio.
+pub fn sync_aside(m: Missing) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sinc_piezas SET luego = $APARTE WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".exec()? }
+/// Caben hasta `room` bytes más: lo que espere y no pase de ahí se pide ya. Dice si hay algo.
+pub fn sync_fits(room: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let hay = false
+    for m in sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name, ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.luego = $APARTE".query_as<Missing>()? { if m.bytes <= room { sync_again(m)?; hay = true } }
+    hay
+}
+/// Lo que falta de lo que guardó la persona: cuántas cosas y cuánto miden. Con `aside`, solo lo que no cabe.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Owed { pub howmany: i64 = 0, pub bytes: i64 = 0 }
+pub fn sync_owed(aside: bool) -> Owed needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) AS howmany, coalesce(sum(bytes), 0) AS bytes FROM (SELECT ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.que IN ('archivo', 'copia', 'suya') AND (p.luego = $APARTE OR NOT $aside))".query_one<Owed>()? }
+
+/// Los restos de lo que se estaba trayendo cuyo enlace ya no está, o que ya no hace falta: `names`, los de la carpeta, que empiezan por «enlace-qué-».
+pub fn sync_leftovers(names: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let hay: Set<str> = Set.new()
+    if sync_on() { for x in sql"SELECT DISTINCT e.uid || '-' || p.que || '-' AS name ${sql.frag(DE_PIEZAS)}".query_as<Nombre>()? { hay.insert(x.name.clone()) } }
+    for n in names { let p = n.split("-"); if p.len() < 3 || !hay.contains("${p[0]}-${p[1]}-") { out.push(n.clone()) } }
+    out
+}
+
 /// Cuánto falta por traer: con `own`, de lo que guardó la persona; si no, de lo que solo es para verlo.
 pub fn sync_missing_count(own: bool) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sinc_piezas WHERE (que IN ('archivo', 'copia', 'suya')) = $own".scalar<i64>()? }
 pub fn sync_still_missing(m: Missing) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".scalar<i64>() ?? 0) > 0 }

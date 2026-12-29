@@ -233,7 +233,7 @@ test "ningún mensaje de otro Mac cierra la app: miles deformados de cada clase"
                     if i % 10 == 9 { texto = std.text.from_utf8_lossy(std.bytes.of_str(texto)[0..azar(mut n, texto.len())]) }
                     atender_suceso("{\"dice\":\"$el\",\"texto\":${std.json.encode<str>(texto)}}", mut c, mut t, dir, dir, canal)
                     // Lo que ha dicho se suma y se enseña.
-                    let _ = como_van(mut c)
+                    let _ = como_van(mut c, dir)
                 }
             }
             // Y después de todo se le sigue entendiendo.
@@ -298,5 +298,149 @@ test "los textos de otro Mac dejan libre lo mismo que sus archivos" {
         assert correr("/usr/bin/hdiutil", ["detach", "-quiet", "-force", disco], 60) is .Some(_)
         let (queda, en_lleno, recibido, entiende, con_sitio) = sale?
         assert queda > 100_000_000 && !en_lleno && recibido == 0 && entiende && con_sitio
+    }
+}
+
+test "lo que no cabe se dice, con cuánto falta, y llega solo en cuanto se sube el límite o se hace sitio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("cabe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            library.sync_add_mac("bbbbbbbbbbbbbbbb", "B", "")?
+            // Un vídeo de 600 bytes más de lo que deja el límite de un giga, y una nota que sí cabe.
+            ajustar("limite_guardado", "1")?
+            let ids: Vec<i64> = []
+            for (sha, mide) in [("ab", 1_000_000_600i64), ("cd", 400)] {
+                let (id, _) = library.add_file(library.NewFile { sha: repite(sha, 32), name: "$sha.mp4", title: sha.clone(), kind: "video", bytes: mide }, 1)?
+                let _ = sql"DELETE FROM stored_files WHERE bookmark = $id".exec()?
+                let _ = sql"INSERT INTO sinc_piezas(bookmark, que, nombre) VALUES($id, 'archivo', ${"$mide"})".exec()?
+                ids.push(id)
+            }
+            while library.sync_seal(50)? {}
+            let c = cable_mudo()?
+            defer soltar_cable(move c)
+            c.tratos[0].sabe = library.sync_me()?.sec
+            let t = Tus_macs {}
+            for _ in 0..9u64 { let _ = avanzar(mut c, mut t, dir, dir, canal) }
+            assert [p.que.bookmark for p in c.pedidos] == [ids[1]]
+            c.pedidos = []
+            library.sync_file_here(ids[1], 400)?
+            for _ in 0..9u64 { let _ = avanzar(mut c, mut t, dir, dir, canal) }
+            assert c.pedidos.is_empty()
+            let o = como_van(mut c, dir)[0].clone()
+            assert o.archivos == 1 && o.no_caben == 1 && o.limite == 1 && o.faltaria == 1000 && o.parte == -1
+            assert como_esta(o, 0) == ("Casi al día con B", "Falta 1 archivo: no cabe en el límite de 1 GB. Harían falta 1 MB más")
+            // Sin nadie conectado, tampoco se dice que está al día.
+            library.sync_seen("bbbbbbbbbbbbbbbb", c.tratos[0].sabe, 1)?
+            assert como_esta(macs_lejos(dir)[0], 60_001) == ("Casi al día con B, hace 1 min", "Falta 1 archivo: no cabe en el límite de 1 GB. Harían falta 1 MB más")
+            ajustar("limite_guardado", "5")?
+            for _ in 0..3u64 { let _ = avanzar(mut c, mut t, dir, dir, canal) }
+            assert [p.que.bookmark for p in c.pedidos] == [ids[0]]
+            assert como_esta(como_van(mut c, dir)[0], 0) == ("Al día con B, ahora", "Trayendo 1 archivo")
+            // Y si se borra el enlace antes de que llegue, no se queda esperándolo.
+            library.trash(ids[0], 2)?
+            library.erase(ids[0])?
+            assert como_van(mut c, dir)[0].archivos == 0
+        }
+    }
+}
+
+test "quien tiene el archivo sabe que al otro aún no le ha llegado" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("debe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            library.sync_add_mac("bbbbbbbbbbbbbbbb", "B", "")?
+            while library.sync_seal(50)? {}
+            let c = cable_mudo()?
+            defer soltar_cable(move c)
+            c.tratos[0].sabe = library.sync_me()?.sec
+            for (n, dice) in [(1i64, ("Casi al día con B", "En B aún falta 1 archivo por llegar")), (3, ("Casi al día con B", "En B aún faltan 3 archivos por llegar")), (0, ("Al día con B, ahora", "Los dos tienen lo mismo"))] {
+                atender_recado("bbbbbbbbbbbbbbbb", Recado { quedan: n, ..recado("debo") }, mut c, dir, dir, canal)
+                assert como_esta(como_van(mut c, dir)[0], 0) == dice
+            }
+        }
+    }
+}
+
+test "lo que se dice de los archivos que faltan está en los tres idiomas, y quitar un Mac avisa si hay más" {
+    let o = Otro_mac { mac: "a", nombre: "MacBook", visto_ms: 1, archivos: 2 }
+    for t in [Trato.Lejos, .AlDia] { for (no_caben, limite, faltaria, le_faltan) in [(1i64, 5i64, 1i64, 0i64), (2, 5, 2_500_000_000, 0), (1, 0, 3, 0), (2, 0, 3, 0), (0, 0, 0, 1), (0, 0, 0, 7)] {
+        let x = Otro_mac { trato: t, no_caben, limite, faltaria, le_faltan, archivos: if no_caben == 0 { 0 } else { 2 }, ..o.clone() }
+        let (a, b) = como_esta(x, 60_001)
+        assert a.starts_with("Casi al día con MacBook")
+        for l in [Idioma.En, .Zh] { assert decir_en(l, a) != a && decir_en(l, b) != b && !decir_en(l, b).contains("altan") && !decir_en(l, b).contains("alta 1") }
+    } }
+    assert como_esta(Otro_mac { trato: .AlDia, no_caben: 2, limite: 5, faltaria: 2_500_000_000, ..o.clone() }, 0).1 == "Faltan 2 archivos: no caben en el límite de 5 GB. Harían falta 3 GB más"
+    assert decir_en(.En, como_esta(o, 60_001).1) == "2 files still to fetch: they will arrive when both are on the network"
+    assert dicho_quitado("MacBook", true).contains("Quítalo también en tus otros Mac") && !dicho_quitado("MacBook", false).contains("otros")
+    for l in [Idioma.En, .Zh] { for q in [true, false] { let d = dicho_quitado("MacBook", q); assert decir_en(l, d) != d } }
+}
+
+priv fn restos_en(dir: str) -> Vec<str> needs { std.sys.Fs } { let l: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(carpeta_recibidos(dir)) ?? []]; l.sort(); l }
+
+test "los restos de lo que se traía se borran cuando ya no hacen falta, y lo que aún viene sigue por donde iba" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("restos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all(carpeta_recibidos(dir))?
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            for m in ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"] { library.sync_add_mac(m, m, "")? }
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            while library.sync_seal(50)? {}
+            let _ = sql"INSERT INTO sinc_piezas(bookmark, que, nombre) VALUES($id, 'archivo', '9')".exec()?
+            let uid = library.sync_missing(1, 1)?[0].uid.clone()
+            for n in ["$uid-archivo-9.parte", "$uid-copia-5.html.parte", "b${repite("0", 24)}-archivo-9.parte", "x1700-medio-x-1.jpg.parte"] { std.sys.Fs.write(std.path.join(carpeta_recibidos(dir), n), [1])? }
+            quitar_restos(dir)
+            assert restos_en(dir) == ["$uid-archivo-9.parte"]
+            // Con otro Mac todavía, puede venir de él; sin ninguno, no.
+            assert atender_sin_cable(.Quitar("bbbbbbbbbbbbbbbb"), dir) && restos_en(dir).len() == 1
+            assert atender_sin_cable(.Quitar("cccccccccccccccc"), dir) && restos_en(dir).is_empty()
+        }
+    }
+}
+
+test "si la biblioteca es otro archivo, para los demás Mac empieza de nuevo; si es el mismo, no" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("otra")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let base = std.path.join(dir, "biblioteca.sqlite")
+        provide { sql.sqlite.Open(base, .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            for _ in 0..3u64 { mirar_si_es_otra(dir); assert library.sync_me()?.autor == "aaaaaaaaaaaaaaaa" }
+            // Hacerla de nuevo por dentro, como al vaciar la papelera, no la cambia por otra.
+            assert library.forget_erased()
+            mirar_si_es_otra(dir)
+            assert library.sync_me()?.autor == "aaaaaaaaaaaaaaaa"
+        }
+        // Lo que hace Time Machine: el archivo de otro día, en el sitio del de hoy.
+        std.sys.Fs.write("$base.antes", std.sys.Fs.read(base)?)?
+        std.sys.Fs.rename("$base.antes", base)?
+        provide { sql.sqlite.Open(base, .{}) } {
+            mirar_si_es_otra(dir)
+            let yo = library.sync_me()?.autor.clone()
+            assert yo != "aaaaaaaaaaaaaaaa" && yo.len() == 16
+            mirar_si_es_otra(dir)
+            assert library.sync_me()?.autor == yo
+        }
     }
 }

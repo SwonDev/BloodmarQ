@@ -7,11 +7,12 @@
 /// `dice` e `hilo` no tienen turno que valga: se queda el más largo, que es el que sabe más. Las tablas son de la app; sin ellas, nada de esto existe.
 namespace library
 
-priv const DE_X: [(str, str); 5] = [
+priv const DE_X: [(str, str); 6] = [
     ("x_alta", "AFTER INSERT ON x_vistos BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', CAST(NEW.tuit AS INTEGER), 'ahora'; END")
     ("x_cambio", "AFTER UPDATE ON x_vistos WHEN OLD.marcador <> NEW.marcador OR OLD.carpeta <> NEW.carpeta OR OLD.cuando <> NEW.cuando BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', CAST(NEW.tuit AS INTEGER), 'ahora'; END")
     ("x_post", "AFTER INSERT ON x_posts BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', CAST(NEW.tuit AS INTEGER), 'ahora'; END")
     ("x_mejor", "AFTER UPDATE ON x_posts WHEN OLD.datos <> NEW.datos OR OLD.hilo <> NEW.hilo BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', CAST(NEW.tuit AS INTEGER), 'ahora'; END")
+    ("x_origen", "AFTER UPDATE OF source ON bookmarks WHEN OLD.source = 'tor' AND NEW.source <> 'tor' BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'x', CAST(tuit AS INTEGER), 'ahora' FROM x_vistos WHERE marcador = NEW.id; END")
     ("x_enlace", "AFTER INSERT ON x_enlaces BEGIN INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'l', 0, NEW.url; END")
 ]
 
@@ -69,12 +70,16 @@ priv fn vale_x(c: Cell) -> bool {
     }
 }
 
-/// Si una página solo se visitó para publicaciones guardadas en privado. Se mira primero en ellas, que son pocas o ninguna.
-priv fn es_de_privada(mut tx: sql.Tx, url: str) -> bool needs { sql.Db } fails { sql.Error } {
+/// Las publicaciones que se callan, con su número como está en las tablas de la app.
+priv const CALLADAS: str = "SELECT ltrim(substr(uid, 2), '0') FROM sinc_callado WHERE uid >= 'x' AND uid < 'y'"
+/// Si una página solo se visitó para publicaciones guardadas en privado. Se mira primero en ellas, que son pocas o ninguna. Con `a_fondo` cuentan también las
+/// que ya se han borrado, de las que no queda qué enlazaban: si hay alguna, la página tiene que ser de una pública.
+priv fn es_de_privada(mut tx: sql.Tx, url: str, a_fondo: bool) -> bool needs { sql.Db } fails { sql.Error } {
     // Entre comillas, tal como la escribe el JSON: así no la confunde con otra más larga.
     let dicha = std.json.encode(url)
-    if tx.query_opt<Id>(sql"SELECT b.id AS id FROM bookmarks b JOIN x_vistos v ON v.marcador = b.id JOIN x_posts p ON p.tuit = v.tuit WHERE b.source = 'tor' AND (instr(p.datos, $dicha) > 0 OR instr(p.hilo, $dicha) > 0) LIMIT 1")? is .None { return false }
-    tx.query_opt<Id>(sql"SELECT v.marcador AS id FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE v.marcador NOT IN (SELECT id FROM bookmarks WHERE source = 'tor') AND (instr(p.datos, $dicha) > 0 OR instr(p.hilo, $dicha) > 0) LIMIT 1")? is .None
+    let suya = tx.query_opt<Uid>(sql"SELECT tuit AS uid FROM x_posts WHERE tuit IN (${sql.frag(CALLADAS)}) AND (instr(datos, $dicha) > 0 OR instr(hilo, $dicha) > 0) LIMIT 1")? is .Some(_)
+    if !suya && !(a_fondo && tx.scalar<i64>(sql"SELECT EXISTS (${sql.frag(CALLADAS)} EXCEPT SELECT tuit FROM x_posts)")? != 0) { return false }
+    tx.query_opt<Uid>(sql"SELECT tuit AS uid FROM x_posts WHERE tuit NOT IN (${sql.frag(CALLADAS)}) AND (instr(datos, $dicha) > 0 OR instr(hilo, $dicha) > 0) LIMIT 1")? is .None
 }
 
 /// Lo que se manda en lugar de la seña. Vacío si aquí ya no está.
@@ -94,14 +99,14 @@ priv fn sellar_x(mut tx: sql.Tx, mut o: Obra, f: Sucio) needs { sql.Db } fails {
     let uid = if f.tipo == "l" { uid_de_url(f.campo) } else { uid_de_tuit(f.id) }
     let hay = celdas_de(mut tx, uid)?
     if f.tipo == "l" {
-        if !es_web(f.campo) || es_de_privada(mut tx, f.campo)? { return }
+        if !es_web(f.campo) || es_de_privada(mut tx, f.campo, true)? { return }
         valores = [("url", f.campo.clone())]
         if tx.query_opt<Pagina_en_viaje>(sql"SELECT titulo, texto FROM x_enlaces WHERE url = ${f.campo}")? is .Some(p) { valores.push(("dice", medida("${p.titulo}\n${p.texto}"))) } else { return }
     } else {
         let t = "${f.id}"
         let v = tx.query_opt<Visto_x>(sql"SELECT marcador, carpeta, cuando FROM x_vistos WHERE tuit = $t")? ?? return
         // La misma página ya se había guardado aquí en privado: el otro Mac la traerá de X él solo.
-        if es_privado(mut tx, v.marcador)? { return }
+        if callado(mut tx, uid)? || es_privado(mut tx, v.marcador)? { return }
         valores = [("visto", "1"), ("carpeta", v.carpeta.clone())]
         if v.cuando > 0 { valores.push(("puesto", "${v.cuando}")) }
         if v.marcador != 0 && tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = ${v.marcador}")? is .Some(_) {
@@ -119,6 +124,7 @@ priv fn sellar_x(mut tx: sql.Tx, mut o: Obra, f: Sucio) needs { sql.Db } fails {
             else if hay.contains("hilo") { esperar(mut tx, uid)?; let _ = tx.exec(sql"UPDATE sinc_espera SET pide = 1 WHERE uid = $uid")? }
         }
     }
+    despertar(mut tx, mut o, uid)?
     for (campo, valor) in valores {
         let previo = if hay.lookup(campo) is .Some(c) { c.valor.clone() } else { "" }
         if if campo == "dice" || campo == "hilo" { !previo.is_empty() && !sabe_mas(valor, previo) } else { previo == valor } { continue }

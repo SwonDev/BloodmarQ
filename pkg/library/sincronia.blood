@@ -4,7 +4,7 @@
 /// que cada Mac sube al cambiar algo y que se adelanta al del otro cuando se encuentran. Así lo que se cambia sabiendo lo del otro siempre va después, y a
 /// lo que se cambió a la vez le toca siempre el mismo ganador. La hora del Mac no decide nada, que puede estar mal: solo se enseña.
 /// Los disparadores solo apuntan qué se ha tocado, escriba quien escriba; la celda se hace al ir a mandarla («sellar»). Mientras no se empareja ninguno,
-/// nada de esto existe.
+/// nada de esto existe, salvo lo que se calla (`callado.blood`).
 ///
 /// Lo que lleva cada cosa:
 ///   enlace      estado, tocado, url, titulo, descripcion, portada, suya, nota, favorito, leido, aviso, avisado, clase, origen, creado, publicado, archivo, copia,
@@ -31,9 +31,9 @@ pub struct Page { pub cells: Vec<Cell>, pub until: i64, pub more: bool }
 /// sabe de la persona, y `forgot`, que se ha olvidado algo y el diario de la base aún lo recuerda.
 pub struct Merged { pub ok: bool = false, pub changed: u64 = 0, pub joined: Vec<(i64, i64)> = [], pub gone: Vec<i64> = [], pub renamed: Vec<(str, str)> = [], pub split: Vec<(i64, i64)> = [], pub odd: bool = false, pub known: bool = false, pub forgot: bool = false }
 
-/// Un archivo que otro Mac tiene y aquí falta. `what`: archivo, copia, suya, portada, lectura o medio, una imagen de X.
+/// Un archivo que otro Mac tiene y aquí falta. `what`: archivo, copia, suya, portada, lectura o medio, una imagen de X. `bytes`, lo que mide; 0 si no se sabe.
 @derive(sql.Row, Eq, Show)
-pub struct Missing { pub bookmark: i64, pub uid: str, pub what: str, pub name: str }
+pub struct Missing { pub bookmark: i64, pub uid: str, pub what: str, pub name: str, pub bytes: i64 = 0 }
 
 /// Lo que cambia cuando cambia la forma de las celdas. Dos Mac con distinto número no se cuentan nada.
 pub const SYNC_VERSION: i64 = 3
@@ -61,7 +61,10 @@ priv fn disparadores() -> Vec<(str, str)> {
     let vivo = apunta("b", "NEW.id", "estado", "NEW.deleted_ms = 0")
     let out: Vec<(str, str)> = [
         ("b_alta", "AFTER INSERT ON bookmarks BEGIN ${apunta("b", "NEW.id", "*")} ${apunta("c", "NEW.collection", "estado", "NEW.collection <> 0")} END")
-        ("b_baja", "AFTER DELETE ON bookmarks BEGIN DELETE FROM sinc_sucios WHERE tipo = 'b' AND id = OLD.id; UPDATE sinc_entes SET id = 0, muerto = 1 WHERE tipo = 'b' AND id = OLD.id; END")
+        ("b_baja", "AFTER DELETE ON bookmarks BEGIN DELETE FROM sinc_sucios WHERE tipo = 'b' AND id = OLD.id; UPDATE sinc_entes SET id = 0, muerto = 1 WHERE tipo = 'b' AND id = OLD.id; DELETE FROM sinc_piezas WHERE bookmark = OLD.id; END")
+        // Si pasa a ser privado se olvida cómo se llamaba: ni lo que quedara por contar ni que un día se borre sale ya de aquí. Y al revés, se cuenta entero.
+        ("b_calla", "AFTER UPDATE OF source ON bookmarks WHEN OLD.source <> 'tor' AND NEW.source = 'tor' BEGIN DELETE FROM sinc_celdas WHERE uid IN (SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = NEW.id UNION ALL SELECT e.uid FROM highlights h JOIN sinc_entes e ON e.tipo = 'h' AND e.id = h.id WHERE h.bookmark = NEW.id); DELETE FROM sinc_entes WHERE tipo = 'h' AND id IN (SELECT id FROM highlights WHERE bookmark = NEW.id); DELETE FROM sinc_entes WHERE tipo = 'b' AND id = NEW.id; END")
+        ("b_habla", "AFTER UPDATE OF source ON bookmarks WHEN OLD.source = 'tor' AND NEW.source <> 'tor' BEGIN ${apunta("b", "NEW.id", "*")} INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'h', id, '*' FROM highlights WHERE bookmark = NEW.id; INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'c', collection, 'estado' FROM bookmark_collections WHERE bookmark = NEW.id; ${apunta("c", "NEW.collection", "estado", "NEW.collection <> 0")} END")
         ("b_estado", "AFTER UPDATE OF deleted_ms ON bookmarks WHEN OLD.deleted_ms <> NEW.deleted_ms BEGIN ${apunta("b", "NEW.id", "estado")} END")
         ("b_titulo", "AFTER UPDATE OF title, own_title ON bookmarks WHEN OLD.title <> NEW.title OR OLD.own_title <> NEW.own_title BEGIN ${apunta("b", "NEW.id", "titulo")} ${apunta("b", "NEW.id", "estado", "NEW.deleted_ms = 0 AND NEW.own_title = 2")} END")
         ("b_en", "AFTER UPDATE OF collection ON bookmarks WHEN OLD.collection <> NEW.collection BEGIN ${apunta("b", "NEW.id", "en")} ${apunta("b", "NEW.id", "estado", "NEW.deleted_ms = 0 AND NEW.collection <> 0")} ${apunta("c", "NEW.collection", "estado", "NEW.collection <> 0")} END")
@@ -95,6 +98,10 @@ priv fn disparadores() -> Vec<(str, str)> {
 }
 
 priv fn poner_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    // Los de otra versión se cambian por los de esta.
+    let hay: Map<str, str> = Map.new()
+    for x in tx.query_as<Disparador>(sql"SELECT name, sql AS dice FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'sinc_%'")? { hay.insert(x.name.clone(), x.dice.clone()) }
+    for (nombre, que) in disparadores() { if hay.lookup("sinc_$nombre") is .Some(d) && !d.ends_with(que) { let _ = tx.exec(sql.frag("DROP TRIGGER sinc_$nombre"))? } }
     for (nombre, que) in disparadores() { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? }
     atender_descartes(mut tx)?
     atender_tiradas(mut tx)?
@@ -107,6 +114,18 @@ priv fn quitar_disparadores(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error }
     desatender_tiradas(mut tx)?
     desatender_memoria(mut tx)?
     for (nombre, _) in DE_X { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? }
+}
+
+@derive(sql.Row)
+priv struct Disparador { pub name: str, pub dice: str }
+
+/// Pone al día lo que dejó otra versión de la app en una biblioteca que ya se cuenta a otros Mac.
+priv fn sync_refresh() needs { sql.Db } fails { sql.Error } {
+    if !sync_on() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if !tx.query_as<ColInfo>(sql"PRAGMA table_info(sinc_macs)")?.any({ c => c.name == "le_faltan" }) { let _ = tx.exec(sql"ALTER TABLE sinc_macs ADD COLUMN le_faltan INTEGER NOT NULL DEFAULT 0")? }
+        if !tx.query_one<Me>(sql.frag(YO))?.pausa { poner_disparadores(mut tx)? }
+    })?
 }
 
 /// Si esta biblioteca ya apunta sus cambios para otros Mac.
@@ -131,7 +150,7 @@ pub fn sync_start(me: str) needs { sql.Db } fails { sql.Error } {
             // Lo que aún no se puede poner en su sitio. Con `pide`, lo que se había borrado aquí y resulta que sigue: hay que pedirlo entero.
             "CREATE TABLE sinc_espera(uid TEXT PRIMARY KEY, pide INTEGER NOT NULL DEFAULT 0)"
             "CREATE TABLE sinc_piezas(bookmark INTEGER NOT NULL, que TEXT NOT NULL, nombre TEXT NOT NULL, luego INTEGER NOT NULL DEFAULT 0, veces INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(bookmark, que, nombre)) WITHOUT ROWID"
-            "CREATE TABLE sinc_macs(mac TEXT PRIMARY KEY, nombre TEXT NOT NULL, huella TEXT NOT NULL, epoca TEXT NOT NULL DEFAULT '', recibido INTEGER NOT NULL DEFAULT 0, visto_ms INTEGER NOT NULL DEFAULT 0, sabe INTEGER NOT NULL DEFAULT 0)"
+            "CREATE TABLE sinc_macs(mac TEXT PRIMARY KEY, nombre TEXT NOT NULL, huella TEXT NOT NULL, epoca TEXT NOT NULL DEFAULT '', recibido INTEGER NOT NULL DEFAULT 0, visto_ms INTEGER NOT NULL DEFAULT 0, sabe INTEGER NOT NULL DEFAULT 0, le_faltan INTEGER NOT NULL DEFAULT 0)"
         ] { let _ = tx.exec(sql.frag(orden))? }
         let _ = tx.exec(sql"INSERT INTO sinc_yo(id, autor) VALUES(1, $me)")?
         let _ = tx.exec(sql.frag(TABLA_DESCARTES))?
@@ -169,16 +188,20 @@ pub fn sync_stop() needs { sql.Db } fails { sql.Error } {
 // Los Mac emparejados
 
 /// `huella` es la de su certificado: solo se habla con quien lo tenga. `recibido`, hasta dónde ha contado lo suyo; `sabe`, hasta dónde sabía lo de
-/// aquí la última vez que estuvieron al día, que fue en `visto_ms`.
+/// aquí la última vez que estuvieron al día, que fue en `visto_ms`; `le_faltan`, los archivos de la persona que dijo que aún no tenía.
 @derive(sql.Row, Eq, Show)
-pub struct Mac { pub mac: str, pub nombre: str, pub huella: str, pub epoca: str, pub recibido: i64, pub visto_ms: i64, pub sabe: i64 }
+pub struct Mac { pub mac: str, pub nombre: str, pub huella: str, pub epoca: str, pub recibido: i64, pub visto_ms: i64, pub sabe: i64, pub le_faltan: i64 }
+priv const DE_MAC: str = "mac, nombre, huella, epoca, recibido, visto_ms, sabe, le_faltan FROM sinc_macs"
 
-pub fn sync_macs() -> Vec<Mac> needs { sql.Db } fails { sql.Error } { if sync_on() { sql"SELECT mac, nombre, huella, epoca, recibido, visto_ms, sabe FROM sinc_macs ORDER BY nombre, mac".query_as<Mac>()? } else { [] } }
+pub fn sync_macs() -> Vec<Mac> needs { sql.Db } fails { sql.Error } { if sync_on() { sql"SELECT ${sql.frag(DE_MAC)} ORDER BY nombre, mac".query_as<Mac>()? } else { [] } }
 pub fn sync_add_mac(mac: str, name: str, print: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO sinc_macs(mac, nombre, huella) VALUES($mac, $name, $print) ON CONFLICT(mac) DO UPDATE SET nombre = excluded.nombre, huella = excluded.huella".exec()? }
 pub fn sync_drop_mac(mac: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_macs WHERE mac = $mac".exec()? }
 /// Los olvida a todos sin dejar de apuntar: lo que se borró sigue sabiéndose borrado cuando se les vuelva a añadir.
 pub fn sync_forget_macs() needs { sql.Db } fails { sql.Error } { if sync_on() { let _ = sql"DELETE FROM sinc_macs".exec()? } }
 pub fn sync_seen(mac: str, knows: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sinc_macs SET visto_ms = $now_ms, sabe = $knows WHERE mac = $mac".exec()? }
+
+/// Lo que ha dicho ese Mac que aún no tiene.
+pub fn sync_lacks(mac: str, howmany: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sinc_macs SET le_faltan = $howmany WHERE mac = $mac AND le_faltan <> $howmany".exec()? }
 
 /// `autor` es esta biblioteca, y cambia si se sustituye por la de otro día; `sec` es cuánto lleva contado, y `turno`, su contador. Con `pausa` no se cruza
 /// nada: se ha vuelto a una copia y falta saber si vale para todos.
@@ -201,7 +224,7 @@ pub fn sync_meet(mac: str, theirs: str, knows: i64, me: str) -> i64 needs { sql.
         let sec = tx.query_one<Me>(sql.frag(YO))?.sec
         if knows < 0 || knows > sec + SALTO { fail sql.Error.Usage }
         if knows > sec { let _ = tx.exec(sql"UPDATE sinc_yo SET autor = $me, nombres = 0, sec = $knows")? }
-        let el = tx.query_opt<Mac>(sql"SELECT mac, nombre, huella, epoca, recibido, visto_ms, sabe FROM sinc_macs WHERE mac = $mac")? ?? return 0
+        let el = tx.query_opt<Mac>(sql"SELECT ${sql.frag(DE_MAC)} WHERE mac = $mac")? ?? return 0
         if el.epoca == theirs { return el.recibido }
         let _ = tx.exec(sql"UPDATE sinc_celdas SET de = '' WHERE de = $mac")?
         let _ = tx.exec(sql"UPDATE sinc_macs SET epoca = $theirs, recibido = 0 WHERE mac = $mac")?
@@ -325,6 +348,7 @@ priv fn sellar_ente(mut tx: sql.Tx, mut o: Obra, filas: [Sucio]) needs { sql.Db 
     let (tipo, id) = (filas[0].tipo.clone(), filas[0].id)
     let valores = (match tipo { "b" => valores_enlace(mut tx, id)?, "c" => valores_coleccion(mut tx, id)?, _ => valores_subrayado(mut tx, id)? }) ?? return
     let (uid, nuevo) = nombre_de(mut tx, tipo, id)?
+    despertar(mut tx, mut o, uid)?
     let celdas = celdas_de(mut tx, uid)?
     // Lo que se ha dejado de tener: una etiqueta quitada, una colección de la que ha salido.
     for (k, c) in celdas.entries() {
@@ -336,6 +360,8 @@ priv fn sellar_ente(mut tx: sql.Tx, mut o: Obra, filas: [Sucio]) needs { sql.Db 
         valores.push((k.clone(), "0"))
     }
     let nace: bool = nuevo || celdas.lookup("estado") is .None
+    // El orden se cuenta sin las que se callan, y las reglas que hablan de ella, tampoco: a partir de ahora, sí.
+    if tipo == "c" && (nace || filas.any({ f => f.campo == "estado" })) { let _ = tx.exec(sql"UPDATE sinc_yo SET des_colecciones = 1")?; contar_reglas_de(mut tx, id)? }
     // Mientras una colección se calla no se apunta que ha cambiado de nombre: al volver a contarla se mira entera, salvo que aún espere a la de encima.
     let todo: bool = nace || filas.any({ f => f.campo == "*" }) || (tipo == "c" && filas.any({ f => f.campo == "estado" }) && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid = $uid")? is .None)
     // Detrás del estado y delante de la dirección: quien la recibe tiene que saber ya que es una repetida, o la juntaría con la otra.
@@ -420,7 +446,8 @@ priv fn valores_coleccion(mut tx: sql.Tx, id: i64) -> Option<Vec<(str, str)>> ne
     .Some([("estado", "0"), ("madre", madre), ("nombre", c.name.clone()), ("icono", c.icon.clone()), ("vista", c.view.clone()), ("orden", c.sort.clone()), ("oculta", c.hide.clone())])
 }
 
-/// Una colección que solo tiene cosas privadas, en ella o en las de dentro, no se cuenta: su nombre también dice algo. Ni las vacías que cuelgan de una así.
+/// Una colección que solo tiene cosas privadas, en ella o en las de dentro, no se cuenta: su nombre también dice algo. Ni las vacías que cuelgan de una así, ni la
+/// que se queda vacía al borrarlas.
 /// En cuanto entra algo público en cualquiera de ellas, se cuenta entera.
 priv fn solo_privada(mut tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let va = id
@@ -443,7 +470,7 @@ priv fn que_hay_en(mut tx: sql.Tx, id: i64) -> (bool, bool) needs { sql.Db } fai
         let c = todas[i]
         i += 1
         if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE collection = $c AND source <> 'tor' UNION ALL SELECT b.id AS id FROM bookmark_collections n JOIN bookmarks b ON b.id = n.bookmark WHERE n.collection = $c AND b.source <> 'tor' LIMIT 1")? is .Some(_) { return (true, privado) }
-        if !privado { privado = tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE collection = $c UNION ALL SELECT bookmark AS id FROM bookmark_collections WHERE collection = $c LIMIT 1")? is .Some(_) }
+        if !privado { privado = callado(mut tx, "c$c")? || tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE collection = $c UNION ALL SELECT bookmark AS id FROM bookmark_collections WHERE collection = $c LIMIT 1")? is .Some(_) }
         for h in tx.query_as<Id>(sql"SELECT id FROM collections WHERE parent = $c")? { if !todas.contains(h.id) { todas.push(h.id) } }
     }
     (false, privado)
@@ -482,7 +509,8 @@ priv const ORDEN: str = "orden"
 
 priv fn orden_actual(mut tx: sql.Tx, cual: str) -> str needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    if cual == "colecciones" { for c in tx.query_as<Id>(sql"SELECT id FROM collections ORDER BY position, id")? { let (u, _) = nombre_de(mut tx, "c", c.id)?; out.push(u) } }
+    // Las que se callan no tienen todavía nombre fuera de aquí: ni se dice que están.
+    if cual == "colecciones" { for u in tx.query_as<Uid>(sql"SELECT e.uid AS uid FROM collections c JOIN sinc_entes e ON e.tipo = 'c' AND e.id = c.id JOIN sinc_celdas x ON x.uid = e.uid AND x.campo = 'estado' ORDER BY c.position, c.id")? { out.push(u.uid.clone()) } }
     else {
         let uids = uids_por_id(mut tx)?
         for p in plazas(mut tx)? {
@@ -585,13 +613,17 @@ priv const VIAJA: str = "uid AS u, campo AS c, valor AS v, hora AS h, autor AS a
 
 /// Lo siguiente que hay que contarle a `mac`, desde `since`, sin pasar mucho de `max_bytes`. Antes hay que haber sellado.
 pub fn sync_page(mac: str, since: i64, max_bytes: u64) -> Page needs { sql.Db } fails { sql.Error } {
-    sql.tx(|mut tx: sql.Tx| -> Page {
+    let callan: Map<str, bool> = Map.new()
+    let sale = sql.tx(|mut tx: sql.Tx| -> Page {
         let filas = tx.query_as<Suelta>(sql"SELECT ${sql.frag(VIAJA)} FROM sinc_celdas WHERE sec > $since AND de <> $mac ORDER BY sec LIMIT $POR_TROZO")?
         let p = Page { cells: [], until: since, more: false }
         let bytes: u64 = 0
         let vistos: Set<str> = Set.new()
         for f in filas {
             if bytes > max_bytes { p.more = true; break }
+            // Lo que se selló cuando se podía decir puede ser privado ahora.
+            if !callan.contains(f.u) { callan.insert(f.u.clone(), es_mudo(mut tx, f.u)?) }
+            if callan.lookup(f.u) ?? true { p.until = f.sec; continue }
             // Delante de cada cosa va siempre si está o no: sin eso, a quien la borró no le sirve lo demás.
             if f.c != "estado" && f.c != "alias" && f.u != ORDEN && !es_de_x(f.u) && !es_de_memoria(f.u) && !vistos.contains(f.u) {
                 if tx.query_opt<Suelta>(sql"SELECT ${sql.frag(VIAJA)} FROM sinc_celdas WHERE uid = ${f.u} AND campo = 'estado'")? is .Some(e) { p.cells.push(Cell { u: e.u.clone(), c: e.c.clone(), v: e.v.clone(), h: e.h, a: e.a.clone(), b: e.b.clone() }) }
@@ -606,6 +638,9 @@ pub fn sync_page(mac: str, since: i64, max_bytes: u64) -> Page needs { sql.Db } 
         if !p.more { p.until = std.num.max<i64>(p.until, tx.scalar<i64>(sql"SELECT sec FROM sinc_yo")?) }
         p
     })?
+    let mudos: Vec<str> = [x.0.clone() for x in callan.entries() if x.1]
+    if !mudos.is_empty() { sql.tx_write(|mut tx: sql.Tx| -> () { for u in mudos { if es_mudo(mut tx, u)? { apartar(mut tx, u)? } } })? }
+    sale
 }
 
 /// Cuántas celdas le quedan por saber a ese Mac después de `since`, más o menos: lo que aún no se ha sellado se calcula a bulto.

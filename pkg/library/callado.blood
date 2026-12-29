@@ -1,0 +1,104 @@
+/// Lo privado no se le cuenta a otro Mac: ni que está, ni que cambia, ni que se va. Cuando se borra ya no queda dónde mirar si lo era, así que se apunta al
+/// guardarlo, haya otros Mac o no, en `sinc_callado`:
+///   «x…», una publicación guardada en privado; «c12», una colección en la que ha entrado algo privado y nada público después; «o…», la seña de una regla que
+///   no se contaba y se ha olvidado
+/// Se quita en cuanto lo mismo se guarda en público. La tabla es de este Mac: ni viaja ni vuelve con una copia. Todo lo que sale pasa además por `es_mudo`.
+namespace library
+
+priv const ES_PUBLICACION: str = "NEW.url LIKE 'https://x.com/%/status/%'"
+/// El nombre de una publicación, como lo pone `uid_de_tuit`.
+priv fn uid_en_sql(numero: str) -> str { "'x' || substr('000000000000000000000000' || CAST($numero AS INTEGER), -24)" }
+/// Pone o quita una marca, según sea privado. Sin «OR IGNORE», que dentro de un disparador no manda.
+priv fn marca(uid: str, privado: str, cuando: str = "1 = 1") -> str { "INSERT INTO sinc_callado(uid) SELECT $uid WHERE $cuando AND $privado AND NOT EXISTS (SELECT 1 FROM sinc_callado WHERE uid = $uid); DELETE FROM sinc_callado WHERE uid = $uid AND $cuando AND NOT ($privado);" }
+
+priv fn al_guardar() -> Vec<(str, str)> {
+    let suyas = "${marca("'c' || NEW.collection", "NEW.source = 'tor'", "NEW.collection <> 0")} ${marca(uid_en_sql("substr(NEW.url, instr(NEW.url, '/status/') + 8)"), "NEW.source = 'tor'", ES_PUBLICACION)}"
+    [
+        ("b_alta", "AFTER INSERT ON bookmarks BEGIN $suyas END")
+        ("b_cambio", "AFTER UPDATE OF source, collection, url ON bookmarks WHEN OLD.source <> NEW.source OR OLD.collection <> NEW.collection OR OLD.url <> NEW.url BEGIN $suyas INSERT INTO sinc_callado(uid) SELECT 'c' || collection FROM bookmark_collections WHERE bookmark = NEW.id AND NEW.source = 'tor' AND 'c' || collection NOT IN (SELECT uid FROM sinc_callado); DELETE FROM sinc_callado WHERE NEW.source <> 'tor' AND uid IN (SELECT 'c' || collection FROM bookmark_collections WHERE bookmark = NEW.id); END")
+        ("n_alta", "AFTER INSERT ON bookmark_collections BEGIN ${marca("'c' || NEW.collection", "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.bookmark AND source = 'tor')", "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.bookmark)")} END")
+        // Lo que tenía dentro sube a la de encima; y su número puede ser mañana de otra.
+        ("c_baja", "AFTER DELETE ON collections WHEN EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.id) BEGIN INSERT INTO sinc_callado(uid) SELECT 'c' || OLD.parent WHERE EXISTS (SELECT 1 FROM collections WHERE id = OLD.parent) AND NOT EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.parent); DELETE FROM sinc_callado WHERE uid = 'c' || OLD.id; END")
+    ]
+}
+priv fn al_ver_en_x() -> Vec<(str, str)> {
+    let suya = marca(uid_en_sql("NEW.tuit"), "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.marcador AND source = 'tor')", "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.marcador)")
+    let uid = uid_en_sql("tuit")
+    // La carpeta de X en la que está, que aquí es una colección, aunque el enlace se guardara en otra.
+    let carpeta = "INSERT INTO sinc_callado(uid) SELECT 'c' || id FROM collections WHERE name = NEW.carpeta AND EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.marcador AND source = 'tor') AND 'c' || id NOT IN (SELECT uid FROM sinc_callado);"
+    [
+        ("v_alta", "AFTER INSERT ON x_vistos BEGIN $suya $carpeta END")
+        ("v_cambio", "AFTER UPDATE OF marcador, carpeta ON x_vistos WHEN OLD.marcador <> NEW.marcador OR OLD.carpeta <> NEW.carpeta BEGIN $suya $carpeta END")
+        ("v_origen", "AFTER UPDATE OF source ON bookmarks WHEN OLD.source <> NEW.source BEGIN INSERT INTO sinc_callado(uid) SELECT $uid FROM x_vistos WHERE marcador = NEW.id AND NEW.source = 'tor' AND $uid NOT IN (SELECT uid FROM sinc_callado); DELETE FROM sinc_callado WHERE NEW.source <> 'tor' AND uid IN (SELECT $uid FROM x_vistos WHERE marcador = NEW.id); END")
+    ]
+}
+
+/// Pone los disparadores que falten, y lo que ya había cuando no estaban. Dice si faltaban.
+priv fn poner_marcas(mut tx: sql.Tx, cuales: Vec<(str, str)>, habia: str) needs { sql.Db } fails { sql.Error } {
+    if tx.query_opt<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = ${"callado_${cuales[0].0}"}")? is .None { let _ = tx.exec(sql.frag("INSERT OR IGNORE INTO sinc_callado(uid) $habia"))? }
+    for (nombre, que) in cuales { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS callado_$nombre $que"))? }
+}
+priv fn prepare_hushed() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS sinc_callado(uid TEXT PRIMARY KEY) WITHOUT ROWID")?
+        poner_marcas(mut tx, al_guardar(), "SELECT 'c' || collection FROM bookmarks WHERE source = 'tor' AND collection <> 0 UNION SELECT 'c' || n.collection FROM bookmark_collections n JOIN bookmarks b ON b.id = n.bookmark WHERE b.source = 'tor' UNION SELECT ${uid_en_sql("substr(NEW.url, instr(NEW.url, '/status/') + 8)")} FROM bookmarks NEW WHERE NEW.source = 'tor' AND $ES_PUBLICACION")?
+    })?
+}
+/// La app acaba de crear las tablas de lo de X.
+pub fn hush_private_posts() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Sin biblioteca no hay nada que callar.
+        if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE name IN ('sinc_callado', 'bookmarks', 'collections', 'tossed')")? == 4 && hay_x(mut tx)? { poner_marcas(mut tx, al_ver_en_x(), "SELECT ${uid_en_sql("v.tuit")} FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE b.source = 'tor' UNION SELECT ${uid_en_sql("t.post")} FROM tossed t JOIN bookmarks b ON b.id = t.bookmark WHERE b.source = 'tor' UNION SELECT 'c' || c.id FROM collections c JOIN x_vistos v ON v.carpeta = c.name JOIN bookmarks b ON b.id = v.marcador WHERE b.source = 'tor'")? }
+    })?
+}
+
+priv fn callado(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Uid>(sql"SELECT uid FROM sinc_callado WHERE uid = $uid")? is .Some(_) }
+priv fn callar(mut tx: sql.Tx, uid: str, si: bool) needs { sql.Db } fails { sql.Error } { let _ = if si { tx.exec(sql"INSERT OR IGNORE INTO sinc_callado(uid) VALUES($uid)")? } else { tx.exec(sql"DELETE FROM sinc_callado WHERE uid = $uid")? } }
+
+/// Una publicación corregida por su autor se calla como la de antes, si aquí no está guardada también en público.
+priv fn heredar_callado(mut tx: sql.Tx, was: str, now: str) needs { sql.Db } fails { sql.Error } {
+    let (era, es) = (std.num.parse_i64(was) ?? return, std.num.parse_i64(now) ?? return)
+    if !callado(mut tx, uid_de_tuit(era))? { return }
+    if hay_x(mut tx)? && tx.query_opt<Id>(sql"SELECT b.id AS id FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = $now AND b.source <> 'tor'")? is .Some(_) { return }
+    callar(mut tx, uid_de_tuit(es), true)?
+}
+
+/// Se va a olvidar un recuerdo: si no se contaba, tampoco se cuenta que se ha olvidado.
+pub fn hush_forgotten(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let r = tx.query_opt<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = $id")? ?? return
+        // Si el otro ya la conocía, de cuando se podía decir, tiene que saber que se ha olvidado.
+        let dicho = sync_en(mut tx)? && tx.query_opt<Uid>(sql"SELECT c.uid AS uid FROM sinc_entes e JOIN sinc_celdas c ON c.uid = e.uid WHERE e.tipo = 'm' AND e.id = $id LIMIT 1")? is .Some(_)
+        let mudo = !dicho && recuerdo_mudo(mut tx, r)?
+        for s in [topic_mark(r.tema), text_mark(r.texto)] { callar(mut tx, "o$s", mudo)? }
+    })?
+}
+priv fn sync_en(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_celdas'")? > 0 }
+/// La regla que lleva algo a una colección que se calla la nombra. Si esa colección ya no está, no se sabe si se callaba, y la regla tampoco sirve de nada fuera.
+priv fn recuerdo_mudo(mut tx: sql.Tx, r: Fila_recuerdo) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = if de_pagina(r.tipo, r.tema) { std.num.parse_i64(r.dato) ?? 0 } else { 0 }
+    c != 0 && (tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = $c")? is .None || solo_privada(mut tx, c)?)
+}
+
+/// Si de esto no se puede decir nada ahora. Es la última puerta: lo que aquí no se conozca no sale, así que una clase nueva no viaja hasta que se diga cuándo
+/// se calla.
+priv fn es_mudo(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if uid == ORDEN { return false }
+    match uid[0..1] {
+        "b" => es_privado(mut tx, id_de(mut tx, uid)?)?
+        "h" => tx.query_opt<Id>(sql"SELECT h.id AS id FROM sinc_entes e JOIN highlights h ON h.id = e.id JOIN bookmarks b ON b.id = h.bookmark WHERE e.uid = $uid AND b.source = 'tor'")? is .Some(_)
+        "c" => { let id = id_de(mut tx, uid)?; id != 0 && solo_privada(mut tx, id)? }
+        "x" | "o" => callado(mut tx, uid)?
+        "l" => es_de_privada(mut tx, valor_en(celdas_de(mut tx, uid)?, "url"), false)?
+        "m" => if hay_memoria(mut tx)? && tx.query_opt<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos WHERE id = ${id_de(mut tx, uid)?}")? is .Some(r) { recuerdo_mudo(mut tx, r)? } else { false }
+        _ => true
+    }
+}
+
+/// Lo que se calla deja de estar por contar: con `sec` a 0 no sale en ningún trozo.
+priv fn apartar(mut tx: sql.Tx, uid: str) needs { sql.Db } fails { sql.Error } { let _ = tx.exec(sql"UPDATE sinc_celdas SET sec = 0 WHERE uid = $uid")? }
+/// Y al volver a poder decirse, lo que se había apartado se cuenta.
+priv fn despertar(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db } fails { sql.Error } {
+    let dormidas = tx.query_as<Nombre>(sql"SELECT campo AS name FROM sinc_celdas WHERE uid = $uid AND sec = 0 ORDER BY campo <> 'estado', campo <> 'copia', campo <> 'madre', campo <> 'url', campo")?
+    for c in dormidas { o.sec += 1; let _ = tx.exec(sql"UPDATE sinc_celdas SET sec = ${o.sec}, de = '' WHERE uid = $uid AND campo = ${c.name}")? }
+}

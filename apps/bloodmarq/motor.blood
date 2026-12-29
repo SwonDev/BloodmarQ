@@ -35,6 +35,8 @@ pub enum Orden {
 
 /// Tras este rato sin hablar se cierra el arnés. El modelo se suelta un poco después (`vela.blood`).
 priv const DESCANSO: i64 = 240_000
+/// Con una orden larga aún en marcha se le deja más, que cerrarlo sería cortarla.
+priv const DE_FONDO_HASTA: i64 = 1_800_000
 priv const PLAZO_ARRANQUE: i64 = 30_000
 /// Sin una sola señal en este rato, el modelo está colgado: cargar el mayor de ellos lleva bastante menos.
 priv const PLAZO_MUDO: i64 = 240_000
@@ -260,6 +262,8 @@ struct Charla {
     dudas: Vec<str> = []
     sin_dudas: Option<agent.ToolCall> = .None
     antes_dijo: str = ""
+    /// Ha contestado, pero ha dejado una orden larga en segundo plano: cuando acabe lo contará.
+    de_fondo: bool = false
     /// Dónde preguntarle algo suelto al mismo modelo.
     cfg: Option<agent.Config> = .None
     /// Si habla con pi-blood en lugar de con omp.
@@ -533,7 +537,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, e
                 .Cambiar(_, _) => return .Sigue(.Some(o.clone()))
             }
         }
-        if !c.ocupado && ahora() - ultima > DESCANSO { return .Sigue(.None) }
+        if !c.ocupado && ahora() - ultima > (if c.de_fondo { DE_FONDO_HASTA } else { DESCANSO }) { return .Sigue(.None) }
     }
     .Sigue(.None)
 }
@@ -683,6 +687,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 // La terminal y los servidores MCP los lleva el arnés, pero antes de cada orden pregunta aquí.
                 let no = if c.aparte || !c.texto_ajeno { "" } else { orden_del_arnes(q, c) }
                 if !no.is_empty() { c.atascos += 1; let _ = canal.try_send(.Hecho("No lo has pedido tú: no lo ha hecho")) }
+                else { let dicho = lo_que_hace(dato(std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), ["que"]), std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), "con"); if !dicho.is_empty() { let _ = canal.try_send(.Hecho(dicho)) } }
                 contestar(mut hijo, true, q.id, no, false)
             }
             else if pedida_nativa(o) is .Some(q) {
@@ -714,15 +719,19 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             c.pasos += 1
             if c.pasos == 9 || c.pasos == 14 { enviar(mut hijo, "{\"type\":\"steer\",\"message\":${std.json.encode<str>(BASTA)}}") }
             let cual = dato(o, ["toolName"])
-            // Entero, para que quien lo repase vea también a dónde ha ido a parar cada cosa.
-            let args = std.text.from_utf8_slice(((o.get_field("args") ?? .None) ?? o).raw() ?? std.bytes.of_str("")) ?? ""
-            let que = recortar(match cual { "bash" => dato(o, ["args", "command"]), "edit" => { let r = dato(o, ["args", "path"]); if r.is_empty() { dato(o, ["args", "input"]).replace("@@:open ", "").clone() } else { r } }, "read" | "write" | "leer_documento" | "ls" => dato(o, ["args", "path"]), "glob" | "grep" | "find" => "${dato(o, ["args", "pattern"])} ${dato(o, ["args", "path"])}", _ => args }, 20_000).trim().clone()
-            let dicho = match cual { "bash" => "Ha ejecutado: $que", "read" | "leer_documento" => "Ha leído $que", "write" | "edit" => "Ha escrito $que", "glob" | "grep" | "find" => "Ha buscado archivos: $que", "ls" => "Ha mirado la carpeta $que", _ => if cual.starts_with("mcp__") { "Ha usado ${cual[5..cual.len()].clone().replace("__", " · ")}: $que" } else { "" } }
+            // La terminal, los servidores MCP y lo que se lee de internet se cuentan cuando la app los deja pasar (`_orden`): lo parado no se ha hecho.
+            let dicho = if cual == "bash" || cual.starts_with("mcp__") || (cual == "read" && dato(o, ["args", "path"]).contains("://")) { "" } else { lo_que_hace(cual, o, "args") }
             // Con permiso solo para lo de la app, lo demás se le niega: no ha llegado a hacerlo.
-            if !dicho.is_empty() && actua_solo() && !son_tripas(cual, que) { let _ = canal.try_send(.Hecho(dicho)) }
+            if !dicho.is_empty() && actua_solo() { let _ = canal.try_send(.Hecho(dicho)) }
         }
         "host_tool_cancel" => { c.pendiente = .None; c.dudas = []; c.espera = [] }
-        "session_settled" | "agent_settled" => {
+        "session_settled" | "agent_settled" | "prompt_result" => {
+            let fin = como_acaba(o)
+            if fin == .No { return }
+            let ya_habia_acabado = c.de_fondo && !c.ocupado
+            c.de_fondo = fin == .QuedaAlgo
+            // Lo que quedaba en marcha ha terminado sin que el modelo tenga nada que añadir.
+            if ya_habia_acabado && fin == .DelTodo { return }
             c.ocupado = false
             c.en_marcha = 0
             c.parado = c.parando
@@ -750,6 +759,28 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
         }
         _ => {}
     }
+}
+
+@derive(Copy, Eq)
+pub enum Como_acaba { No, DelTodo, QuedaAlgo }
+
+/// Si con eso el arnés da por acabado lo que se le pidió. omp pasa a segundo plano lo que tarda más de un minuto y puede contestar sin esperarlo: entonces no dice
+/// que ha acabado del todo hasta que termine, pero a la persona ya le ha contestado y puede seguir.
+pub fn como_acaba(o: std.json.Cursor) -> Como_acaba {
+    match dato(o, ["type"]) {
+        "session_settled" | "agent_settled" => .DelTodo
+        "prompt_result" => if o.bool_or("sessionSettled", true) ?? true { .No } else { .QuedaAlgo }
+        _ => .No
+    }
+}
+
+/// Cómo se le cuenta a la persona lo que el arnés hace por su cuenta; vacío si no hay nada que contar. `en` es dónde vienen sus argumentos.
+pub fn lo_que_hace(cual: str, o: std.json.Cursor, en: str) -> str {
+    // Entero, para que quien lo repase vea también a dónde ha ido a parar cada cosa.
+    let args = std.text.from_utf8_slice(((o.get_field(en) ?? .None) ?? o).raw() ?? std.bytes.of_str("")) ?? ""
+    let que = recortar(match cual { "bash" => dato(o, [en.clone(), "command"]), "edit" => { let r = dato(o, [en.clone(), "path"]); if r.is_empty() { dato(o, [en.clone(), "input"]).replace("@@:open ", "").clone() } else { r } }, "read" | "write" | "leer_documento" | "ls" => dato(o, [en.clone(), "path"]), "glob" | "grep" | "find" => "${dato(o, [en.clone(), "pattern"])} ${dato(o, [en.clone(), "path"])}", _ => args }, 20_000).trim().clone()
+    if son_tripas(cual, que) { return "" }
+    match cual { "bash" => "Ha ejecutado: $que", "read" | "leer_documento" => "Ha leído $que", "write" | "edit" => "Ha escrito $que", "glob" | "grep" | "find" => "Ha buscado archivos: $que", "ls" => "Ha mirado la carpeta $que", _ => if cual.starts_with("mcp__") { "Ha usado ${cual[5..cual.len()].clone().replace("__", " · ")}: $que" } else { "" } }
 }
 
 /// Lo que el propio asistente se aparta en una carpeta de paso para leerlo por partes: a nadie le dice nada.
@@ -875,6 +906,7 @@ priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> str {
     let en_este: Vec<str> = [x.clone() for x in c.dichos[std.num.min<u64>(c.encargo, c.dichos.len())..c.dichos.len()]]
     let leido = "${c.visto}${c.pagina}"
     let que = dato(o, ["que"])
+    if que == "read" { return lectura_que_saca(dato(o, ["con", "path"]), en_este, c.dichos, leido) }
     if que == "bash" { return orden_que_saca(dato(o, ["con", "command"]), en_este, c.dichos, leido) }
     servidor_que_saca(que, std.text.from_utf8_slice(((o.get_field("con") ?? .None) ?? return "").raw() ?? return "") ?? "", en_este, c.dichos, leido)
 }

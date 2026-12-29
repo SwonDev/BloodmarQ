@@ -1,10 +1,10 @@
 // El cable entre los Mac de una misma persona. Encuentra a los demás en la red local, se asegura de que son ellos y lleva mensajes y archivos cifrados.
 // No sabe qué dicen: de eso se ocupa la app, que lo pone en marcha solo si hay algún Mac emparejado o se está emparejando uno.
 //
-//   bloodmarq-enlace <nombre de este Mac> [clave-nueva]
+//   bloodmarq-enlace <nombre de este Mac> [clave-nueva | pasa <programa nuevo>]
 //
-// La clave solo la puede leer el programa que la guardó. Si uno nuevo ya no puede, lo dice; con «clave-nueva» la cambia por otra, y hay que volver a
-// emparejar.
+// El Llavero solo deja leer la clave al programa exacto que la guardó, así que cada versión guarda la suya: al actualizar, la que hay se la «pasa» a la
+// nueva si la firmó el mismo certificado. Si a uno nuevo no se la han pasado, lo dice; con «clave-nueva» la cambia por otra, y hay que volver a emparejar.
 //
 // Habla con la app por líneas JSON. Le llega:
 //   {"orden":"macs","huellas":[…]}             con quién se puede hablar; ninguno, deja de escuchar
@@ -66,24 +66,89 @@ func certificado(_ k: P256.Signing.PrivateKey) throws -> Data {
     return der(0x30, cuerpo, algoritmo, der(0x03, Data([0]), try k.signature(for: cuerpo).derRepresentation))
 }
 
+/// Este mismo programa, tal como lo ve macOS.
+let mio: SecStaticCode = {
+    var c: SecCode?, s: SecStaticCode?
+    guard SecCodeCopySelf([], &c) == errSecSuccess, let c, SecCodeCopyStaticCode(c, [], &s) == errSecSuccess, let s else { exit(1) }
+    return s
+}()
+
+let deTodas: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "es.bloodmarq.enlace"]
+let deEsta: [CFString: Any] = {
+    var i: CFDictionary?
+    SecCodeCopySigningInformation(mio, [], &i)
+    guard let h = (i as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { exit(1) }
+    return deTodas.merging([kSecAttrAccount: hex(h)]) { $1 }
+}()
+
+func leer() -> (OSStatus, Data?) {
+    var hay: CFTypeRef?
+    let r = SecItemCopyMatching(deEsta.merging([kSecReturnData: true]) { $1 } as CFDictionary, &hay)
+    return (r, hay as? Data)
+}
+
+func guardar(_ clave: Data) -> OSStatus {
+    SecItemAdd(deEsta.merging([kSecValueData: clave, kSecAttrLabel: "BloodmarQ: la clave de este Mac", kSecAttrSynchronizable: false]) { $1 } as CFDictionary, nil)
+}
+
+/// Las claves que han dejado otras versiones de este programa. Se ve que están, no lo que dicen.
+func deOtras() -> [String] {
+    var hay: CFTypeRef?
+    SecItemCopyMatching(deTodas.merging([kSecReturnAttributes: true, kSecMatchLimit: kSecMatchLimitAll]) { $1 } as CFDictionary, &hay)
+    return ((hay as? [[String: Any]]) ?? []).compactMap { $0[kSecAttrAccount as String] as? String }.filter { $0 != deEsta[kSecAttrAccount] as? String }
+}
+
+func quitar(_ cuentas: [String]) { for c in cuentas { SecItemDelete(deTodas.merging([kSecAttrAccount: c]) { $1 } as CFDictionary) } }
+
+/// Le da la clave al programa de la versión nueva. Lo deja parado nada más nacer para mirar quién es: si no cumple lo que macOS exige a este mismo
+/// (identificador y certificado), muere sin haber visto nada.
+func pasar(a ruta: String) -> Bool {
+    guard case let (_, clave?) = leer() else { return false }
+    var exige: SecRequirement?, atributos: posix_spawnattr_t?, archivos: posix_spawn_file_actions_t?, pid = pid_t()
+    var tubo: [Int32] = [0, 0]
+    guard SecCodeCopyDesignatedRequirement(mio, [], &exige) == errSecSuccess, let exige, pipe(&tubo) == 0 else { return false }
+    posix_spawnattr_init(&atributos)
+    posix_spawnattr_setflags(&atributos, Int16(POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT))
+    posix_spawn_file_actions_init(&archivos)
+    posix_spawn_file_actions_adddup2(&archivos, tubo[0], 0)
+    let palabras = [ruta, "", "recibe"].map { strdup($0) } + [nil]
+    let entorno = [strdup("HOME=\(ProcessInfo.processInfo.environment["HOME"] ?? "")"), nil]
+    guard posix_spawn(&pid, ruta, &archivos, &atributos, palabras, entorno) == 0 else { return false }
+    close(tubo[0])
+    var quien: SecCode?
+    let es = SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &quien) == errSecSuccess && quien.map { SecCodeCheckValidity($0, [], exige) } == errSecSuccess
+    if es { try? FileHandle(fileDescriptor: tubo[1]).write(contentsOf: clave) }
+    close(tubo[1])
+    kill(pid, es ? SIGCONT : SIGKILL)
+    var fin: Int32 = 0
+    waitpid(pid, &fin, 0)
+    return es && fin == 0
+}
+
 func identidad() -> Identidad {
     // Un proceso que trabaja de fondo no pone ventanas a pedir la contraseña del Llavero.
     SecKeychainSetUserInteractionAllowed(false)
-    let cual: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "es.bloodmarq.enlace", kSecAttrAccount: "este Mac"]
-    var hay: CFTypeRef?
-    if CommandLine.arguments.count > 2, CommandLine.arguments[2] == "clave-nueva" { SecItemDelete(cual as CFDictionary) }
-    let r = SecItemCopyMatching(cual.merging([kSecReturnData: true]) { $1 } as CFDictionary, &hay)
-    var guardado = hay as? Data
-    if r == errSecItemNotFound {
+    let pide = Array(CommandLine.arguments.dropFirst(2))
+    if pide.first == "pasa", pide.count == 2 { exit(pasar(a: pide[1]) ? 0 : 1) }
+    if pide.first == "recibe" {
+        let clave = FileHandle.standardInput.readDataToEndOfFile()
+        exit(clave.count > 32 && [errSecSuccess, errSecDuplicateItem].contains(guardar(clave)) ? 0 : 1)
+    }
+    if pide.first == "clave-nueva" { quitar(deOtras() + [deEsta[kSecAttrAccount] as! String]) }
+    var (r, guardado) = leer()
+    let otras = deOtras()
+    if r == errSecItemNotFound && otras.isEmpty {
         let k = P256.Signing.PrivateKey()
         guard let c = try? certificado(k) else { di(["fallo": "llavero"]); salida.sync {}; exit(1) }
         guardado = k.rawRepresentation + c
-        let mas: [CFString: Any] = [kSecValueData: guardado!, kSecAttrLabel: "BloodmarQ: la clave de este Mac", kSecAttrSynchronizable: false]
-        if SecItemAdd(cual.merging(mas) { $1 } as CFDictionary, nil) != errSecSuccess { guardado = nil }
+        r = guardar(guardado!)
+        if r != errSecSuccess { guardado = nil }
     }
     guard let g = guardado, g.count > 32, let k = try? P256.Signing.PrivateKey(rawRepresentation: g.prefix(32)), let c = SecCertificateCreateWithData(nil, Data(g.dropFirst(32)) as CFData),
           let s = SecKeyCreateWithData(k.x963Representation as CFData, [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate] as CFDictionary, nil), let i = SecIdentityCreate(nil, c, s)
     else { di(["fallo": "llavero", "estado": Int(r)]); salida.sync {}; exit(1) }
+    // Ya en marcha con la suya, las de versiones anteriores sobran.
+    quitar(otras)
     return Identidad(secreta: i, huella: hex(SHA256.hash(data: g.dropFirst(32))))
 }
 
@@ -145,13 +210,13 @@ final class Hilo {
     let desde = Date()
     var recibe: (Tipo, Data) -> Void = { _, _ in }
     var acaba: () -> Void = {}
-    private var acabado = false
+    private var acabado = false, lista = false
     init(_ c: NWConnection, mia: Bool) { self.c = c; self.mia = mia }
 
-    func empieza(lista: @escaping () -> Void) {
+    func empieza(alAbrir: @escaping () -> Void) {
         c.stateUpdateHandler = { [weak self] e in
             switch e {
-            case .ready: lista(); self?.lee()
+            case .ready: self?.lista = true; alAbrir(); self?.lee()
             // Al otro lado no hay nadie o no nos conoce: ya se volverá a probar.
             case .waiting, .failed, .cancelled: self?.cierra()
             default: break
@@ -159,7 +224,8 @@ final class Hilo {
         }
         c.start(queue: cola)
     }
-    func cierra() { if acabado { return }; acabado = true; c.cancel(); acaba(); recibe = { _, _ in } }
+    /// A la que no llegó a presentarse se la corta en seco. Y se suelta todo lo que la nombra: mientras algo lo haga, macOS la conserva abierta.
+    func cierra() { if acabado { return }; acabado = true; c.stateUpdateHandler = nil; if lista { c.cancel() } else { c.forceCancel() }; acaba(); recibe = { _, _ in }; acaba = {} }
     func manda(_ t: Tipo, _ d: Data, luego: @escaping () -> Void = {}) {
         var cabeza = Data([t.rawValue])
         withUnsafeBytes(of: UInt32(d.count).bigEndian) { cabeza.append(contentsOf: $0) }
@@ -170,25 +236,30 @@ final class Hilo {
             guard let self, e == nil, let d, d.count == 5, let t = Tipo(rawValue: d[d.startIndex]) else { self?.cierra(); return }
             let n = d.dropFirst().reduce(0) { $0 << 8 | Int($1) }
             guard n <= (t == .texto ? maxTexto : trozo + 64) else { self.cierra(); return }
-            if n == 0 { self.recibe(t, Data()); if !self.acabado { self.lee() }; return }
+            if n == 0 { self.recibe(t, Data()); self.sigue(t); return }
             self.c.receive(minimumIncompleteLength: n, maximumLength: n) { d, _, _, e in
                 guard e == nil, let d, d.count == n else { self.cierra(); return }
                 self.recibe(t, d)
-                if !self.acabado { self.lee() }
+                self.sigue(t)
             }
         }
+    }
+    /// Lo siguiente no se lee de la red hasta que la app ha recogido esto, o el disco lo ha guardado: si no, un Mac que mande sin parar llenaría la memoria.
+    private func sigue(_ t: Tipo) {
+        if t == .texto { salida.async { cola.async { if !self.acabado { self.lee() } } } } else if !acabado { lee() }
     }
 }
 
 func json(_ o: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: o)) ?? Data() }
 func objeto(_ d: Data) -> [String: Any] { (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] ?? [:] }
 
-func oyente(_ p: NWParameters, _ servicio: String, _ tipo: String, _ puerto: Int, _ llega: @escaping (NWConnection) -> Void) -> NWListener? {
+func oyente(_ p: NWParameters, _ servicio: String, _ tipo: String, _ puerto: Int, cae: @escaping () -> Void = {}, _ llega: @escaping (NWConnection) -> Void) -> NWListener? {
     if !probando.isEmpty { p.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: probando[0] + UInt16(puerto))!); p.allowLocalEndpointReuse = true }
     guard let l = try? NWListener(using: p) else { return nil }
     // El nombre que se anuncia no dice de quién es: lo ve cualquiera que esté en la red.
     if probando.isEmpty { l.service = .init(name: servicio, type: tipo) }
     l.newConnectionHandler = llega
+    l.stateUpdateHandler = { if case .failed = $0 { l.cancel(); cae() } }
     l.start(queue: cola)
     return l
 }
@@ -220,15 +291,24 @@ var escucha: NWListener?
 var mira: NWBrowser?
 let cada = DispatchSource.makeTimerSource(queue: cola)
 
+/// Las que han entrado y aún no han demostrado de quién son.
+var callados: [Hilo] = []
+
 func acoger(_ c: NWConnection, mia: Bool, con: String?) {
+    // Cualquiera de la red puede llamar y no decir nada: pocos a la vez y poco rato. Si no caben más se suelta al que más lleva callado, que uno de los que
+    // se conocen se presenta en un momento.
+    if !mia, callados.count >= 8 { callados[0].cierra() }
     let h = Hilo(c, mia: mia)
+    if !mia { callados.append(h); cola.asyncAfter(deadline: .now() + 15) { [weak h] in if let h, callados.contains(where: { $0 === h }) { h.cierra() } } }
     var suyo = con ?? ""
     h.acaba = {
+        callados.removeAll { $0 === h }
         if let con { intentando.remove(con) }
         if hilos[suyo] === h { hilos[suyo] = nil; di(["desconectado": suyo]) }
     }
     h.recibe = { t, d in atender(suyo, h, t, d) }
     h.empieza {
+        callados.removeAll { $0 === h }
         let f = huella(de: c)
         guard conocidas.contains(f), con == nil || con == mac(f) else { h.cierra(); return }
         suyo = mac(f)
@@ -258,8 +338,13 @@ func llamar() {
     }
 }
 var espera: [String: Date] = [:]
-cada.setEventHandler { llamar() }
+cada.setEventHandler { escuchar(); llamar() }
 cada.resume()
+
+/// Escucha a los que ya se conocen. Si macOS deja caer la escucha, la vuelve a abrir el siguiente repaso.
+func escuchar() {
+    if escucha == nil, !conocidas.isEmpty { escucha = oyente(parametros(nil) { conocidas.contains($0) }, mac(yo.huella), "_bloodmarq._tcp", 0, cae: { escucha = nil }) { acoger($0, mia: false, con: nil) } }
+}
 
 func ponerMacs(_ huellas: [String]) {
     conocidas = Set(huellas.filter { $0.count == 64 })
@@ -271,7 +356,7 @@ func ponerMacs(_ huellas: [String]) {
         cada.schedule(deadline: .distantFuture)
         return
     }
-    if escucha == nil { escucha = oyente(parametros(nil) { conocidas.contains($0) }, mac(yo.huella), "_bloodmarq._tcp", 0) { acoger($0, mia: false, con: nil) } }
+    escuchar()
     if mira == nil, probando.isEmpty {
         mira = buscador("_bloodmarq._tcp") { sitios in
             alrededor = [:]
@@ -416,7 +501,7 @@ func ensenar() {
         let h = Hilo(c, mia: false), reto = azar()
         p.hilos.append(h)
         h.acaba = { p.hilos.removeAll { $0 === h } }
-        cola.asyncAfter(deadline: .now() + 15) { if !p.hecho { h.cierra() } }
+        cola.asyncAfter(deadline: .now() + 15) { [weak h] in if !p.hecho { h?.cierra() } }
         var suya = "", probado = false
         h.recibe = { t, d in
             guard t == .texto, !p.hecho, d.count < 4096 else { return h.cierra() }

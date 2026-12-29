@@ -12,7 +12,7 @@ test "de cada Mac se dice con quién y desde cuándo, en los tres idiomas" {
     assert como_esta(o, 102 * min) == ("Al día con MacBook, hace 2 min", "Se pondrán al día al coincidir en la red")
     assert como_esta(Otro_mac { por_contar: true, ..o.clone() }, 102 * min).1 == "Hay cambios aquí que aún no sabe"
     assert decir_en(.En, como_esta(o, 102 * min).0) == "Up to date with MacBook, 2 min ago"
-    for t in [Trato.Lejos, .Poniendose, .AlDia, .Viejo, .ViejoAqui] {
+    for t in [Trato.Lejos, .Poniendose, .AlDia, .Viejo, .ViejoAqui, .Raro] {
         for (visto, cambios, archivos) in [(0i64, 0u64, 0i64), (min, 1, 1), (min, 40, 40)] {
             let (a, b) = como_esta(Otro_mac { trato: t, visto_ms: visto, cambios, archivos, ..o.clone() }, 9 * min)
             for l in [Idioma.En, .Zh] { assert (a == "MacBook" || decir_en(l, a) != a) && decir_en(l, b) != b }
@@ -56,6 +56,93 @@ test "al volver a una copia no se cruza nada hasta decir si vale para todos" {
             assert library.count(.All)? == 2 && !library.sync_me()?.pausa
             library.sync_stop()?
             assert !library.sync_on() && library.count(.All)? == 2
+        }
+    }
+}
+
+/// Un cable cuyo programa no contesta: lo que se le manda se queda en él.
+priv fn cable_mudo() -> Cable needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/cat")
+    cmd.stdout = .Capture
+    Cable { hijo: std.sys.spawn_stdin(cmd)?, bufer: std.bytes.Bytes.new(), tratos: [Trance { mac: "bbbbbbbbbbbbbbbb", entiende: true, espera: true, dicho: true, contado: true }] }
+}
+
+priv fn trae(mut e: Encargo_mac, nombre: str, texto: str, suma: str, dir: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, macos.Sys } fails { std.sys.IoError } {
+    e.que.name = nombre.clone()
+    std.sys.Fs.write(e.ruta, std.bytes.of_str(texto))?
+    poner_archivo(e, suma, 5, dir, dir, canal)
+}
+
+test "lo que llega de otro Mac no se guarda si no es de lo que la app guarda, y lo que no cuadra no se pide sin parar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("llega")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let suma = repite("ab", 32)
+            let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            library.sync_add_mac("bbbbbbbbbbbbbbbb", "B", "")?
+            let e = Encargo_mac { id: 1, mac: "bbbbbbbbbbbbbbbb", que: library.Missing { bookmark: x, uid: "", what: "copia", name: "" }, ruta: "$dir/x.parte", desde_ms: 0 }
+            // Una página que pide algo a internet no entra ni se vuelve a pedir; una como las de la app, sí.
+            assert trae(mut e, "1700000000000.html", "<img src=\"https://espia.example/x.png\">", suma, dir, canal)?
+            assert !(std.sys.Fs.exists("$dir/paginas/$x-1700000000000.html")?)
+            assert trae(mut e, "1700000000001.html", "$CIERRE<p>a</p>", suma, dir, canal)?
+            assert std.sys.Fs.exists("$dir/paginas/$x-1700000000001.html")?
+            for (nombre, entra) in [("Factura.terminal", false), ("Factura.pdf", true)] {
+                let _ = sql"UPDATE bookmarks SET file = ${"$suma/$nombre"} WHERE id = $x".exec()?
+                e.que.what = "archivo"
+                assert trae(mut e, "5", "texto", suma, dir, canal)? == entra
+                assert std.sys.Fs.exists("$dir/archivos/$suma/$nombre")? == entra
+            }
+            // Falta un archivo y cada vez que llega está roto.
+            let _ = sql"DELETE FROM stored_files".exec()?
+            let _ = sql"DELETE FROM sinc_piezas".exec()?
+            while library.sync_seal(50)? {}
+            let _ = sql"INSERT INTO sinc_piezas(bookmark, que, nombre) VALUES($x, 'archivo', '0')".exec()?
+            let c = cable_mudo()?
+            defer soltar_cable(move c)
+            c.tratos[0].sabe = library.sync_me()?.sec
+            let t = Tus_macs {}
+            for _ in 0..200u64 { let _ = avanzar(mut c, mut t, dir, dir, canal); atender_suceso("{\"roto\":${c.numero}}", mut c, mut t, dir, dir, canal) }
+            assert c.numero == 1 && c.pedido is .None
+        }
+    }
+}
+
+test "sin poder guardar antes cómo estaba no se junta nada, y al volver el otro a una copia se guarda siempre" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("antes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let _ = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            let c = cable_mudo()?
+            defer soltar_cable(move c)
+            let t = Tus_macs {}
+            // Donde van las copias hay otra cosa: no se puede escribir.
+            std.sys.Fs.write("$dir/copias", std.bytes.of_str("x"))?
+            let huella = repite("ab", 32)
+            atender_suceso("{\"emparejado\":\"bbbbbbbbbbbbbbbb\",\"nombre\":\"B\",\"huella\":\"$huella\"}", mut c, mut t, dir, dir, canal)
+            assert !library.sync_on() && t.fallo.starts_with("No se ha podido guardar antes una copia") && decir_en(.En, t.fallo) != t.fallo && decir_en(.Zh, t.fallo) != t.fallo
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            library.sync_add_mac("bbbbbbbbbbbbbbbb", "B", huella)?
+            let r = Recado { hasta: 5, vuelta: true, ..recado("celdas") }
+            let y = Trance { mac: "bbbbbbbbbbbbbbbb", entiende: true }
+            assert !juntar_por_tandas("bbbbbbbbbbbbbbbb", r, mut y, dir, dir, canal) && library.sync_macs()?[0].recibido == 0
+            std.sys.Fs.remove("$dir/copias")?
+            assert juntar_por_tandas("bbbbbbbbbbbbbbbb", r, mut y, dir, dir, canal) && library.sync_macs()?[0].recibido == 5
+            assert backup.list_before(dir).len() == 1
+            // Unas cuentas imposibles dejan de escucharse, y se dice.
+            assert !juntar_por_tandas("bbbbbbbbbbbbbbbb", Recado { desde: 5, hasta: 9_223_372_036_854_775_807, ..recado("celdas") }, mut y, dir, dir, canal) && y.viejo == .Raro && !y.entiende
         }
     }
 }

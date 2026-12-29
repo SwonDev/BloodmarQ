@@ -24,8 +24,9 @@ pub struct Cell { pub u: str, pub c: str, pub v: str, pub h: i64, pub a: str, pu
 /// Un trozo de lo que falta por mandar. `until` es hasta dónde llega; `more`, si queda.
 pub struct Page { pub cells: Vec<Cell>, pub until: i64, pub more: bool }
 
-/// Lo que ha pasado al juntar un trozo. `joined`: enlaces que eran el mismo, el que se quita y el que se queda; `gone`, los números que ya no son de nadie.
-pub struct Merged { pub ok: bool = false, pub changed: u64 = 0, pub joined: Vec<(i64, i64)> = [], pub gone: Vec<i64> = [] }
+/// Lo que ha pasado al juntar un trozo. `joined`: enlaces que eran el mismo, el que se quita y el que se queda; `gone`, los números que ya no son de nadie;
+/// `renamed`, los archivos que aquí se llamaban de otra manera, con el nombre de antes y el de ahora. `odd`: trae cuentas imposibles y no se ha tocado nada.
+pub struct Merged { pub ok: bool = false, pub changed: u64 = 0, pub joined: Vec<(i64, i64)> = [], pub gone: Vec<i64> = [], pub renamed: Vec<(str, str)> = [], pub odd: bool = false }
 
 /// Un archivo que otro Mac tiene y aquí falta. `what`: archivo, copia, suya, portada, lectura o equis.
 @derive(sql.Row, Eq, Show)
@@ -45,6 +46,9 @@ priv fn sigue(id: str) -> str { "INSERT INTO sinc_sucios(tipo, id, campo) SELECT
 priv const TOPE_HORA: i64 = 253_402_300_800_000
 /// Ningún contador llega aquí.
 priv const TOPE_TURNO: i64 = 4_000_000_000_000_000
+/// Lo más que puede adelantar de una vez cualquier cuenta que traiga otro Mac: ni mil bibliotecas llenas llegan. Más allá está estropeada, y adoptarla
+/// dejaría a este sin sitio para contar lo suyo.
+priv const SALTO: i64 = 1_000_000_000
 
 /// Las columnas de un enlace que son una celda, y si cambiarlas es cosa de la persona.
 priv const DE_ENLACE: [(str, str, bool); 14] = [("url", "url", true), ("description", "descripcion", false), ("cover", "portada", false), ("own_cover", "suya", true), ("note", "nota", true), ("favorite", "favorito", true), ("read", "leido", true), ("reminder_ms", "aviso", true), ("reminded", "avisado", false), ("kind", "clase", false), ("source", "origen", false), ("published_ms", "publicado", false), ("file", "archivo", false), ("body", "texto", false)]
@@ -117,8 +121,13 @@ pub fn sync_start(me: str) needs { sql.Db } fails { sql.Error } {
         let _ = tx.exec(sql"INSERT INTO sinc_yo(id, autor) VALUES(1, $me)")?
         apuntar_todo(mut tx)?
         poner_disparadores(mut tx)?
+        // Lo que se dejó de traer la vez anterior, si ya hubo otro Mac.
+        let _ = tx.exec(sql"INSERT INTO sinc_piezas(bookmark, que, nombre) SELECT id, 'archivo', '0' FROM bookmarks WHERE file <> '' AND id NOT IN (SELECT bookmark FROM stored_files)")?
+        for b in tx.query_as<Portada_suya>(sql"SELECT id, own_cover AS suya FROM bookmarks WHERE own_cover NOT IN ('', 'no')")? { pieza(mut tx, b.id, "suya", archivo_de(b.suya))? }
     })?
 }
+@derive(sql.Row)
+priv struct Portada_suya { pub id: i64, pub suya: str }
 
 priv fn apuntar_todo(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM sinc_sucios")?
@@ -133,7 +142,7 @@ pub fn sync_stop() needs { sql.Db } fails { sql.Error } {
     if !sync_on() { return }
     sql.tx_write(|mut tx: sql.Tx| -> () {
         quitar_disparadores(mut tx)?
-        for t in ["sinc_yo", "sinc_sucios", "sinc_entes", "sinc_celdas", "sinc_espera", "sinc_piezas", "sinc_macs"] { let _ = tx.exec(sql.frag("DROP TABLE $t"))? }
+        for t in ["sinc_yo", "sinc_sucios", "sinc_entes", "sinc_celdas", "sinc_espera", "sinc_piezas", "sinc_macs", "sinc_vuelta"] { let _ = tx.exec(sql.frag("DROP TABLE IF EXISTS $t"))? }
     })?
 }
 
@@ -147,6 +156,8 @@ pub struct Mac { pub mac: str, pub nombre: str, pub huella: str, pub epoca: str,
 pub fn sync_macs() -> Vec<Mac> needs { sql.Db } fails { sql.Error } { if sync_on() { sql"SELECT mac, nombre, huella, epoca, recibido, visto_ms, sabe FROM sinc_macs ORDER BY nombre, mac".query_as<Mac>()? } else { [] } }
 pub fn sync_add_mac(mac: str, name: str, print: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO sinc_macs(mac, nombre, huella) VALUES($mac, $name, $print) ON CONFLICT(mac) DO UPDATE SET nombre = excluded.nombre, huella = excluded.huella".exec()? }
 pub fn sync_drop_mac(mac: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_macs WHERE mac = $mac".exec()? }
+/// Los olvida a todos sin dejar de apuntar: lo que se borró sigue sabiéndose borrado cuando se les vuelva a añadir.
+pub fn sync_forget_macs() needs { sql.Db } fails { sql.Error } { if sync_on() { let _ = sql"DELETE FROM sinc_macs".exec()? } }
 pub fn sync_seen(mac: str, knows: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sinc_macs SET visto_ms = $now_ms, sabe = $knows WHERE mac = $mac".exec()? }
 
 /// `autor` es esta biblioteca, y cambia si se sustituye por la de otro día; `sec` es cuánto lleva contado, y `turno`, su contador. Con `pausa` no se cruza
@@ -164,10 +175,12 @@ pub fn sync_pending(sec: i64) -> bool needs { sql.Db } fails { sql.Error } { sql
 pub fn sync_rename(me: str) needs { sql.Db } fails { sql.Error } { if sync_on() { let _ = sql"UPDATE sinc_yo SET autor = $me, nombres = 0".exec()? } }
 
 /// Lo que se hace al encontrarse con otro Mac, antes de contarse nada. `theirs` es cómo se llama su biblioteca y `knows`, hasta dónde dice que conoce esta.
-/// Si recuerda más de lo que hay, esta es de antes y pasa a llamarse `me`. Devuelve desde dónde pedirle.
+/// Si recuerda más de lo que hay, esta es de antes y pasa a llamarse `me`. Devuelve desde dónde pedirle. Lo que no puede ser no se apunta: falla.
 pub fn sync_meet(mac: str, theirs: str, knows: i64, me: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        if knows > tx.query_one<Me>(sql.frag(YO))?.sec { let _ = tx.exec(sql"UPDATE sinc_yo SET autor = $me, nombres = 0, sec = $knows")? }
+        let sec = tx.query_one<Me>(sql.frag(YO))?.sec
+        if knows < 0 || knows > sec + SALTO { fail sql.Error.Usage }
+        if knows > sec { let _ = tx.exec(sql"UPDATE sinc_yo SET autor = $me, nombres = 0, sec = $knows")? }
         let el = tx.query_opt<Mac>(sql"SELECT mac, nombre, huella, epoca, recibido, visto_ms, sabe FROM sinc_macs WHERE mac = $mac")? ?? return 0
         if el.epoca == theirs { return el.recibido }
         let _ = tx.exec(sql"UPDATE sinc_celdas SET de = '' WHERE de = $mac")?
@@ -178,7 +191,7 @@ pub fn sync_meet(mac: str, theirs: str, knows: i64, me: str) -> i64 needs { sql.
 
 // Sellar: de lo que se ha tocado a celdas con su hora
 
-priv struct Obra { autor: str, turno: i64, sec: i64, de: str = "", tocados: Vec<str> = [], textos: Map<str, str> = Map.new(), fundidos: Vec<(i64, i64)> = [], borrados: Vec<i64> = [], cambios: u64 = 0, ordena: bool = false, movidas: Vec<str> = [], como_sea: bool = false }
+priv struct Obra { autor: str, turno: i64, sec: i64, de: str = "", tocados: Vec<str> = [], textos: Map<str, str> = Map.new(), fundidos: Vec<(i64, i64)> = [], borrados: Vec<i64> = [], renombrados: Vec<(str, str)> = [], cambios: u64 = 0, ordena: bool = false, movidas: Vec<str> = [], como_sea: bool = false }
 
 @derive(sql.Row)
 priv struct Celda { pub campo: str, pub valor: str, pub hora: i64, pub autor: str, pub base: str }
@@ -331,7 +344,12 @@ priv fn valores_enlace(mut tx: sql.Tx, id: i64) -> Option<Vec<(str, str)>> needs
     if b.deleted_ms < 0 && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id")? is .None { return .None }
     let mas = tx.query_one<Dos>(sql"SELECT reminded, body FROM bookmarks WHERE id = $id")?
     let out: Vec<(str, str)> = [("estado", "${b.deleted_ms}"), ("url", b.url.clone()), ("titulo", "${b.own_title}|${b.title}"), ("descripcion", b.description.clone()), ("portada", b.cover.clone()), ("suya", b.own_cover.clone()), ("nota", b.note.clone()), ("favorito", if b.favorite { "1" } else { "0" }), ("leido", if b.read { "1" } else { "0" }), ("aviso", "${b.reminder_ms}"), ("avisado", if mas.reminded != 0 { "${b.reminder_ms}" } else { "0" }), ("clase", b.kind.clone()), ("origen", b.source.clone()), ("creado", "${b.created_ms}"), ("publicado", "${b.published_ms}"), ("archivo", ""), ("texto", sena(mas.body))]
-    if !b.file.is_empty() { out[15] = ("archivo", "${tx.query_opt<Id>(sql"SELECT bytes AS id FROM stored_files WHERE bookmark = $id")?.map({ move x => x.id }) ?? 0}|${b.file}") }
+    if !b.file.is_empty() {
+        // Si aún no ha llegado, mide lo que dijo quien lo tiene.
+        let mide = tx.query_opt<Id>(sql"SELECT bytes AS id FROM stored_files WHERE bookmark = $id")?
+        if mide is .None { mide = tx.query_opt<Id>(sql"SELECT max(CAST(nombre AS INTEGER)) AS id FROM sinc_piezas WHERE bookmark = $id AND que = 'archivo' HAVING count(*) > 0")? }
+        out[15] = ("archivo", "${mide.map({ move x => x.id }) ?? 0}|${b.file}")
+    }
     let primera = ""
     for c in tx.query_as<Id>(sql"SELECT collection AS id FROM bookmarks WHERE id = $id AND collection <> 0 UNION ALL SELECT collection AS id FROM bookmark_collections WHERE bookmark = $id")? {
         if tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = ${c.id}")? is .None { continue }

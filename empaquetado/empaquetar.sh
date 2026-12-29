@@ -6,6 +6,13 @@ set -eu
 PUBLICAR= OMP=
 for a in "$@"; do case $a in publicar) PUBLICAR=1 ;; con-omp) OMP=1 ;; *) echo "No entiendo: $a" >&2; exit 1 ;; esac; done
 cd "$(dirname "$0")/.."
+# Con qué se firma lo que macOS tiene que reconocer de una versión a otra (la app, la barra y el ayudante de red): el certificado propio que hace
+# empaquetado/identidad.sh. Quien compile por su cuenta no lo tiene y firma en local.
+F=$(cat empaquetado/firma.huella 2>/dev/null || true)
+[ -n "$F" ] && security find-identity | grep -q "$F" || {
+  [ -z "$PUBLICAR" ] || { echo "Falta el certificado con que se firma cada versión: mira empaquetado/identidad.sh" >&2; exit 1; }
+  F=-
+}
 [ -f empaquetado/BloodmarQ.icns ] || sh empaquetado/icono.sh
 A=empaquetado/salida/BloodmarQ.app
 rm -rf "$A"; mkdir -p "$A/Contents/MacOS" "$A/Contents/Helpers" "$A/Contents/Resources"
@@ -23,7 +30,8 @@ swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/habla/mai
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-habla"
 # El que habla con los demás Mac de la persona por la red local.
 swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 herramientas/enlace/main.swift -o "$A/Contents/Helpers/bloodmarq-enlace"
-codesign --sign - --force "$A/Contents/Helpers/bloodmarq-enlace"
+# «runtime» cierra la puerta a que otro programa se cuele dentro y lea la clave de este Mac.
+codesign --sign "$F" --options runtime --identifier es.bloodmarq.enlace --force "$A/Contents/Helpers/bloodmarq-enlace"
 # «Compartir › BloodmarQ». Una extensión va siempre en su caja; con la firma local macOS la admite, y la app la enciende si la persona quiere.
 E="$A/Contents/PlugIns/Compartir.appex"; mkdir -p "$E/Contents/MacOS"
 swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name Compartir -target arm64-apple-macosx15.0 herramientas/compartir/main.swift -Xlinker -e -Xlinker _NSExtensionMain -o "$E/Contents/MacOS/Compartir"
@@ -51,7 +59,7 @@ sed -e 's#<string>es.bloodmarq.app</string>#<string>es.bloodmarq.barra</string>#
 # El menú Servicios es cosa de la app: si no, saldría dos veces.
 plutil -remove NSServices "$B/Contents/Info.plist"
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
-codesign --sign - --force "$B"
+codesign --sign "$F" --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
 # Cómo se llama en el menú Servicios, en cada idioma.
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
@@ -61,18 +69,18 @@ done
 permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n' "$2" "$3" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
 permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network."
 permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。"
-codesign --sign - --force "$B"
+codesign --sign "$F" --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
-  mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign - --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
+  mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
   tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$L/ligera" BloodmarQ.app
   # Firmada con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
   (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
   /usr/bin/openssl dgst -sha256 -sign "$L/clave" -out "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"; rm "$L/clave"
   /usr/bin/openssl dgst -sha256 -verify empaquetado/publicar.pub -signature "$S/BloodmarQ-ligera.tar.gz.firma" "$S/BloodmarQ-ligera.tar.gz"
 }
-codesign --sign - --force "$A"; codesign --verify --deep "$A"
+codesign --sign "$F" --force "$A"; codesign --verify --deep "$A"
 [ -z "$PUBLICAR" ] || {
   mkdir "$L/dmg"; cp -Rc "$A" "$L/dmg/"; ln -s /Applications "$L/dmg/Applications"
   hdiutil create -quiet -ov -fs APFS -format ULFO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"

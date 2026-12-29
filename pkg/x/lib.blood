@@ -44,6 +44,8 @@ pub struct Tuit {
     /// Enlaces cortos que siguen en el texto porque la respuesta no decía adónde llevan.
     pub cortos: Vec<str> = []
     pub encuesta: Vec<Opcion> = []
+    /// Si su autor la ha corregido, los números que ha tenido, el suyo incluido: X da uno nuevo a cada versión. Vacío si no consta.
+    pub versiones: Vec<str> = []
 }
 
 pub struct Carpeta { pub id: str, pub nombre: str }
@@ -63,7 +65,7 @@ pub struct Pagina {
     pub raros: u64 = 0
     /// Todas las de la lista, de arriba abajo, también las que no se han podido leer.
     pub orden: Vec<Puesto> = []
-    /// Las que vienen en la lista sin su contenido.
+    /// Las que vienen en la lista sin su contenido. De una que no se entiende puede no saberse ni el número: entonces empieza por «?».
     pub faltas: Vec<(str, Falta)> = []
     /// Con qué se pide la página siguiente.
     pub sigue: str = ""
@@ -88,17 +90,26 @@ pub fn leer(json: str) -> Pagina {
     p
 }
 
+/// El número de una publicación, aunque lo demás no se entienda.
+priv fn numero_en(r: std.json.Cursor) -> str {
+    for n in [dato(r, ["result", "rest_id"]), dato(r, ["result", "tweet", "rest_id"]), dato(r, ["rest_id"])] { if solo_cifras(n) { return n.clone() } }
+    ""
+}
+
 /// Una entrada de la lista: qué publicación es, aunque X no la dé.
-priv fn entrada(c: std.json.Cursor, nombre: str, hondo: u64, mut p: Pagina) {
-    let (antes, raros) = (p.tuits.len(), p.raros)
+priv fn entrada(c: std.json.Cursor, suyo: str, hondo: u64, mut p: Pagina) {
+    let (antes, raros, faltas) = (p.tuits.len(), p.raros, p.faltas.len())
     campos(c, hondo, mut p)
-    let id = nombre[6..nombre.len()].clone()
+    // De lo que falta aquí dentro se habla abajo, una sola vez.
+    p.faltas = [f.clone() for f in p.faltas[0..faltas]]
+    let id = suyo.clone()
     if p.orden.any({ o => o.id == id }) { return }
     let hay = p.tuits.any({ t => t.id == id })
     // De una publicación corregida, X da la última versión, que lleva otro número.
     if !hay && p.tuits.len() == antes + 1 { id = p.tuits[antes].id.clone(); hay = true }
-    p.orden.push(Puesto { id: id.clone(), indice: dato(c, ["sortIndex"]) })
-    if !hay { p.faltas.push((id, if p.raros > raros { .Rara } else { por_que_falta(c) })) }
+    // Sin número no se sabe si ya se ha visto: cuenta, pero no dice nada de su sitio.
+    if !id.starts_with("?") { p.orden.push(Puesto { id: id.clone(), indice: dato(c, ["sortIndex"]) }) }
+    if !hay && !p.faltas.any({ f => f.0 == id }) { p.faltas.push((id, if p.raros > raros { .Rara } else { por_que_falta(c) })) }
 }
 
 /// Lo que dice X en el hueco de una publicación que no enseña.
@@ -133,7 +144,9 @@ priv fn recorrer(c: std.json.Cursor, hondo: u64, mut p: Pagina) {
     match c.kind() catch { _ => return } {
         .Object => {
             let nombre = dato(c, ["entryId"])
-            if nombre.starts_with("tweet-") && solo_cifras(nombre[6..nombre.len()]) { entrada(c, nombre, hondo, mut p); return }
+            if nombre.starts_with("tweet-") && solo_cifras(nombre[6..nombre.len()]) { entrada(c, nombre[6..nombre.len()].clone(), hondo, mut p); return }
+            // Aunque X llame a sus entradas de otra manera, si lleva dentro una publicación es una de la lista.
+            if !nombre.is_empty() && !nombre.starts_with("promoted") { if dentro(c, ["content", "itemContent", "tweet_results"]) is .Some(r) { let n = numero_en(r); entrada(c, if n.is_empty() { "?${recortado(nombre, 60)}" } else { n }, hondo, mut p); return } }
             if dato(c, ["cursorType"]) == "Bottom" { p.sigue = dato(c, ["value"]) }
             campos(c, hondo, mut p)
         }
@@ -147,7 +160,12 @@ priv fn campos(c: std.json.Cursor, hondo: u64, mut p: Pagina) {
     while (std.json.Cursor.next_field(mut it) ?? .None) is .Some(f) {
         let k = std.text.from_utf8_slice(f.key_raw) ?? ""
         if k == "tweet_results" {
-            if (f.value.get_field("result") ?? .None) is .Some(r) { if con_algo(tuit(r, true)) is .Some(t) { sumar(t, mut p) } else if dato(r, ["__typename"]) != "TweetTombstone" && dato(r, ["__typename"]) != "TweetUnavailable" { p.raros += 1 } }
+            if (f.value.get_field("result") ?? .None) is .Some(r) { if con_algo(tuit(r, true)) is .Some(t) { sumar(t, mut p) } else if dato(r, ["__typename"]) != "TweetTombstone" && dato(r, ["__typename"]) != "TweetUnavailable" {
+                p.raros += 1
+                let n = numero_en(f.value)
+                if n.is_empty() { n = "?${p.raros}" }
+                if !p.faltas.any({ x => x.0 == n }) { p.faltas.push((n, .Rara)) }
+            } }
         } else if k == "bookmark_collections_slice" { carpetas(f.value, mut p) }
         else { recorrer(f.value, hondo + 1, mut p) }
     }
@@ -216,6 +234,7 @@ priv fn tuit(r: std.json.Cursor, con_cita: bool) -> Option<Tuit> {
     t.reposts = cuantos(r, "retweet_count")
     t.gustos = cuantos(r, "favorite_count")
     if dentro(r, ["views"]) is .Some(w) { t.vistas = std.num.max<i64>(0, entero(w, "count")) }
+    t.versiones = versiones_de(r)
     t.creado_ms = fecha(dato(viejo, ["created_at"])) ?? 0
     if detalles is .Some(d) { if t.creado_ms == 0 { t.creado_ms = entero(d, "created_at_ms") } }
     let largo = dentro(r, ["note_tweet", "note_tweet_results", "result"])
@@ -258,6 +277,14 @@ priv fn tuit(r: std.json.Cursor, con_cita: bool) -> Option<Tuit> {
         }
     }
     .Some(t)
+}
+
+/// Los números que ha tenido una publicación corregida. En la última versión cuelgan un nivel más adentro.
+priv fn versiones_de(r: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = alguno(r, ["edit_control", "edit_tweet_ids"], ["edit_control", "edit_control_initial", "edit_tweet_ids"]) ?? return out
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) { let n = e.as_str() ?? ""; if solo_cifras(n) && !out.contains(n) && out.len() < 30 { out.push(n) } }
+    if out.len() < 2 { [] } else { out }
 }
 
 priv fn desplegar(urls: Option<std.json.Cursor>, mut out: Vec<(str, str)>) {
@@ -389,7 +416,7 @@ pub fn encadenar(ts: [Tuit], id: str) -> Vec<Tuit> {
 priv fn primero(ts: [Tuit], id: str) -> Option<Tuit> { for t in ts { if t.id == id { return .Some(t.clone()) } }; .None }
 
 /// Los números de X crecen con el tiempo y no llevan ceros delante.
-priv fn mayor(a: str, b: str) -> bool { if a.len() != b.len() { a.len() > b.len() } else { a > b } }
+pub fn mayor(a: str, b: str) -> bool { if a.len() != b.len() { a.len() > b.len() } else { a > b } }
 
 /// La imagen de la tarjeta de un enlace: la mayor que traiga.
 priv fn imagen_tarjeta(valores: Option<std.json.Cursor>) -> str {

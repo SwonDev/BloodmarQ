@@ -1,0 +1,99 @@
+/// Una publicación que su autor corrige sale en X con otro número. Aquí sigue siendo la misma: una sola ficha, con el texto nuevo.
+namespace bloodmarq
+
+pub fn corregidas_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS x_versiones(tuit TEXT PRIMARY KEY, ahora TEXT NOT NULL) WITHOUT ROWID;")? }
+
+/// El número con que se tiene hoy.
+pub fn version_x(tuit: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT ahora FROM x_versiones WHERE tuit = $tuit".scalar_opt<str>()? ?? tuit.clone() }
+
+/// Si es la corrección de una que ya se tenía, pasa a ser ella. Falso si es una versión anterior a la que hay: no aporta nada.
+pub fn poner_version(t: x.Tuit, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if version_x(t.id)? != t.id { return false }
+    for v in t.versiones {
+        if !x.mayor(t.id, v) || sql"SELECT 1 FROM x_versiones WHERE tuit = $v AND ahora = ${t.id}".scalar_opt<i64>()? is .Some(_) { continue }
+        sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { relevar(v, t, ahora_ms)? } })?
+    }
+    true
+}
+
+/// La nueva ocupa el sitio de la anterior en todo lo que se sabía de ella.
+priv fn relevar(v: str, t: x.Tuit, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let antes = publicacion_de(v)?
+    let marcador = sql"SELECT marcador FROM x_vistos WHERE tuit = $v".scalar_opt<i64>()?
+    let _ = sql"INSERT INTO x_versiones(tuit, ahora) VALUES($v, ${t.id}) ON CONFLICT(tuit) DO UPDATE SET ahora = excluded.ahora".exec()?
+    let _ = sql"UPDATE x_versiones SET ahora = ${t.id} WHERE ahora = $v".exec()?
+    let _ = sql"UPDATE OR REPLACE x_firmes SET tuit = ${t.id} WHERE tuit = $v".exec()?
+    let _ = sql"UPDATE x_huecos SET tras = ${t.id} WHERE tras = $v".exec()?
+    let _ = sql"UPDATE x_huecos SET indice = ${"<${t.id}"} WHERE indice = ${"<$v"}".exec()?
+    let _ = sql"DELETE FROM x_ausentes WHERE tuit = $v".exec()?
+    // Lo que no se quería sigue sin quererse.
+    if let_descartado(v)? is .Some(datos) { let _ = library.undiscard(std.num.parse_i64(v) ?? 0)?; library.discard(std.num.parse_i64(t.id) ?? 0, datos, ahora_ms)? }
+    let .Some(m) = marcador else { return }
+    let _ = sql"DELETE FROM x_vistos WHERE tuit = $v AND EXISTS (SELECT 1 FROM x_vistos WHERE tuit = ${t.id})".exec()?
+    // Con su fila nueva, y no con otro número en la de antes: así se entera el otro Mac.
+    if sql"SELECT marcador FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(otro) { m = una_sola(m, otro, t.id, ahora_ms)? }
+    else { let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote, carpeta) SELECT ${t.id}, marcador, lote, carpeta FROM x_vistos WHERE tuit = $v".exec()?; let _ = sql"DELETE FROM x_vistos WHERE tuit = $v".exec()? }
+    let _ = sql"INSERT OR REPLACE INTO por_fichar(tuit, n) VALUES($v, 0)".exec()?
+    if m == 0 { return }
+    // Se descartó con su número nuevo sin saber que era esta: tampoco se quiere, si nadie la ha tocado.
+    if descartado(t.id)? && como_vino(m)? { library.trash(m, ahora_ms)? }
+    let _ = guardar_publicacion(t)?
+    if antes is .Some(a) {
+        // El hilo no se vuelve a leer: solo cambia ella.
+        if !a.hilo.is_empty() { let _ = sql"UPDATE x_posts SET hilo = ${std.json.encode<Vec<x.Tuit>>([if y.id == v { t.clone() } else { y.clone() } for y in a.hilo])}, mirado = 2 WHERE tuit = ${t.id}".exec()? }
+        let _ = sql"DELETE FROM x_posts WHERE tuit = $v".exec()?
+    }
+    let b = library.get(m)? ?? return
+    if es_tuit(b.url) {
+        // Con su dirección nueva también se la encuentra, y así no entra otra vez al pegarla ni desde otro Mac.
+        library.add_address(m, t.url(), "", ahora_ms) catch { _ => {} }
+        let suyo = antes is .None || antes is .Some(a) && b.description == recortar(texto_con_cita(a.post), 4000)
+        library.set_details(m, if b.own_title == 0 { titulo_tuit(t) } else { b.title }, if suyo { recortar(texto_con_cita(t), 4000) } else { b.description }, if antes is .Some(a) && b.cover == a.post.imagen { t.imagen.clone() } else { b.cover }, library.body_of(m)?, ahora_ms)?
+    } else if antes is .Some(a) && b.note == nota_de_tuit(a.post) { library.set_note(m, nota_de_tuit(t), ahora_ms)? }
+    library.set_body(m, cuerpo_con_x(m, b.url, library.body_of(m)?)?, ahora_ms)?
+    // Lo que se resumió decía lo de antes.
+    let _ = sql"UPDATE enrichments SET had_body = 0 WHERE bookmark = $m".exec()?
+    let _ = sql"DELETE FROM vectores WHERE id = $m".exec()?
+}
+
+/// Cada versión se había guardado con un enlace, aquí o en otro Mac: se queda uno. Si alguno se tiró, los dos; el que tenga algo de la persona no se toca.
+priv fn una_sola(m: i64, otro: i64, tuit: str, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if m == otro { return otro }
+    let .Some(x) = library.get(m)? else { return tirar_con_ella(otro, tuit, ahora_ms)? }
+    let .Some(y) = library.get(otro)? else { return tirar_con_ella(m, tuit, ahora_ms)? }
+    if x.deleted_ms > 0 || y.deleted_ms > 0 {
+        let (viva, tirada) = if x.deleted_ms > 0 { (otro, m) } else { (m, otro) }
+        if !como_vino(viva)? { return quedarse(tuit, viva)? }
+        if library.get(viva)? is .Some(z) && z.deleted_ms == 0 { library.trash(viva, ahora_ms)? }
+        return quedarse(tuit, tirada)?
+    }
+    let (queda, va) = if como_vino(otro)? { (m, otro) } else { (otro, m) }
+    if como_vino(va)? { library.trash(va, ahora_ms)? }
+    quedarse(tuit, queda)?
+}
+/// La otra versión se tiró y se borró del todo.
+priv fn tirar_con_ella(id: i64, tuit: str, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if library.get(id)? is .Some(b) && b.deleted_ms == 0 && como_vino(id)? { library.trash(id, ahora_ms)? }
+    quedarse(tuit, id)?
+}
+priv fn quedarse(tuit: str, m: i64) -> i64 needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE x_vistos SET marcador = $m WHERE tuit = $tuit AND marcador <> $m".exec()?; m }
+/// Si sigue como la dejó la app al traerla.
+priv fn como_vino(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let b = library.get(id)? ?? return true
+    b.source == "x" && !b.favorite && !b.read && b.own_title == 0 && (b.note.is_empty() || b.note.starts_with("@")) && sql"SELECT count(*) FROM highlights WHERE bookmark = $id".scalar<i64>()? == 0
+}
+
+@derive(sql.Row)
+priv struct Con_versiones { pub datos: str }
+/// Lo que ha llegado de otro Mac puede traer la corrección de una que aquí se tenía, o la de antes de una que aquí ya está corregida.
+pub fn juntar_versiones(ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    for p in sql"SELECT datos FROM x_posts WHERE datos LIKE '%\"versiones\":[\"%' AND tuit NOT IN (SELECT ahora FROM x_versiones) ORDER BY length(tuit), tuit".query_as<Con_versiones>()? {
+        let t = std.json.decode<x.Tuit>(p.datos) catch { _ => continue }
+        let _ = poner_version(t, ahora_ms)?
+    }
+    for t in ["x_vistos", "x_posts"] { let _ = sql"DELETE FROM ${sql.frag(t)} WHERE tuit IN (SELECT tuit FROM x_versiones WHERE ahora IN (SELECT tuit FROM x_vistos))".exec()? }
+}
+
+@derive(sql.Row)
+priv struct Datos_x { pub data: str }
+priv fn let_descartado(v: str) -> Option<str> needs { sql.Db } fails { sql.Error } { if sql"SELECT data FROM descartes WHERE id = ${std.num.parse_i64(v) ?? 0}".query_opt<Datos_x>()? is .Some(d) { .Some(d.data.clone()) } else { .None } }

@@ -45,7 +45,7 @@ priv fn contar_a(mut a: Mac_que_entra, mut b: Mac_que_entra) -> u64 needs { std.
         desde = p.until
         if p.more { continue }
         // Lo que aquí se había borrado y allí ha seguido se pide entero.
-        pedido = provide { sql.sqlite.Open(en_x(mut b), .{}) } { library.sync_wanted()? }
+        pedido = provide { sql.sqlite.Open(en_x(mut b), .{}) } { juntar_versiones(b.hora)?; library.sync_wanted()? }
         if pedido.is_empty() { return n }
         n += 1
         provide { sql.sqlite.Open(en_x(mut a), .{}) } { library.sync_repeat(pedido)? }
@@ -246,5 +246,92 @@ test "una publicación que aquí ya se había guardado en privado no se cuenta a
         }
         juntarse(mut a, mut b)?
         provide { sql.sqlite.Open(en_x(mut a), .{}) } { assert sql"SELECT count(*) FROM bookmarks WHERE source = 'tor'".scalar<i64>()? == 1 }
+    }
+}
+
+/// La misma publicación tras `v` correcciones de su autor.
+priv fn corregida(n: u64, v: i64) -> x.Tuit {
+    let t = publicada(n, false)
+    let base = std.num.parse_i64(t.id) ?? 0
+    x.Tuit { id: "${base + v}", texto: "Publicación número $n, corregida $v", versiones: ["${base + k}" for k in 0..v + 1], ..t }
+}
+priv fn dos_macs(dir: str) -> (Mac_que_entra, Mac_que_entra) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let (a, b) = (nuevo_mac_x(dir, "a", 1_798_500_000_000)?, nuevo_mac_x(dir, "b", 1_798_500_007_000)?)
+    juntarse(mut a, mut b)?
+    (a, b)
+}
+
+test "una corregida por su autor es una sola en los dos Mac, haya visto cada uno la versión que haya visto" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Lo que había visto el otro cuando el primero ve la corregida: nada, la de antes, la misma o una posterior; y si se habían encontrado ya.
+        for (caso, suya, antes) in [(0u64, -1i64, false), (1, 0, false), (2, 0, true), (3, 1, false), (4, 2, false), (5, 1, true)] {
+            let (a, b) = dos_macs("/c$caso")?
+            provide { sql.sqlite.Open(en_x(mut a), .{}) } { let _ = guardar_tuits([publicada(1, false), publicada(3, false)], "", 5)? }
+            if antes { juntarse(mut a, mut b)? }
+            if suya >= 0 { provide { sql.sqlite.Open(en_x(mut b), .{}) } { let _ = guardar_tuits(if suya == 0 { [publicada(1, false), publicada(3, false)] } else { [corregida(1, suya), corregida(3, suya)] }, "", 6)? } }
+            provide { sql.sqlite.Open(en_x(mut a), .{}) } { let _ = guardar_tuits([corregida(1, 1), corregida(3, 1)], "", 7)? }
+            for _ in 0..2u64 { juntarse(mut a, mut b)? }
+            let ultima = std.num.max<i64>(suya, 1)
+            let fotos: Vec<str> = []
+            for m in [a.copia_x(), b.copia_x()] { let suyo = m.copia_x(); provide { sql.sqlite.Open(en_x(mut suyo), .{}) } {
+                fotos.push(retrato_x()?)
+                std.test.assert_msg(library.count(.All)? == 2 && sql"SELECT count(*) FROM x_vistos".scalar<i64>()? == 2, "caso $caso: ${library.count(.All)?} enlaces\n${retrato_x()?}")
+                assert sql"SELECT count(*) FROM x_vistos WHERE tuit IN (${corregida(1, ultima).id}, ${corregida(3, ultima).id})".scalar<i64>()? == 2
+                assert library.list(.All, "", 5, 0)?.any({ y => y.description == "Publicación número 1, corregida $ultima" })
+                // Volver a entrar en X no trae nada.
+                assert guardar_tuits([corregida(1, ultima), corregida(3, ultima)], "", 900)? == 0
+            } }
+            std.test.assert_msg(fotos[0] == fotos[1], "caso $caso\n${fotos[0]}\n--\n${fotos[1]}")
+        }
+    }
+}
+
+test "lo que se tira o se descarta en un Mac no vuelve porque el otro lo vea corregido" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for (caso, que) in [(0u64, "tirar"), (1, "borrar"), (2, "descartar")] {
+            let (a, b) = dos_macs("/t$caso")?
+            provide { sql.sqlite.Open(en_x(mut a), .{}) } {
+                if que == "descartar" { let _ = dejar_entrar([publicada(1, false)], "", 5, "", 5000, 5)?; assert cancelar_gota(gotas()?[0].id, 6)? }
+                else {
+                    let _ = guardar_tuits([publicada(1, false)], "", 5)?
+                    let m = sql"SELECT marcador FROM x_vistos".scalar<i64>()?
+                    library.trash(m, 6)?
+                    if que == "borrar" { library.erase(m)?; limpiar_restos()? }
+                }
+            }
+            // El otro, sin saberlo, trae la versión nueva.
+            provide { sql.sqlite.Open(en_x(mut b), .{}) } { assert guardar_tuits([corregida(1, 1)], "", 7)? == 1 }
+            for _ in 0..2u64 { juntarse(mut a, mut b)? }
+            for m in [a.copia_x(), b.copia_x()] { let suyo = m.copia_x(); provide { sql.sqlite.Open(en_x(mut suyo), .{}) } {
+                assert guardar_tuits([corregida(1, 1)], "", 900)? == 0
+                std.test.assert_msg(library.count(.All)? == 0, "$que, en ${m.autor[0..1]}: ha vuelto\n${retrato_x()?}")
+            } }
+        }
+    }
+}
+
+test "lo que se vuelve a guardar en X en un Mac vuelve también en el otro" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for (caso, que) in [(0u64, "tirar"), (1, "borrar"), (2, "descartar")] {
+            let (a, b) = dos_macs("/v$caso")?
+            provide { sql.sqlite.Open(en_x(mut a), .{}) } { let _ = guardar_tuits([publicada(1, false), publicada(2, false)], "", 5)? }
+            juntarse(mut a, mut b)?
+            provide { sql.sqlite.Open(en_x(mut a), .{}) } {
+                let m = sql"SELECT marcador FROM x_vistos WHERE tuit = ${tuit_n(1)}".scalar<i64>()?
+                library.trash(m, 6)?
+                if que != "tirar" { library.erase(m)?; limpiar_restos()? }
+                if que == "descartar" { library.discard(std.num.parse_i64(tuit_n(1))?, std.json.encode<x.Tuit>(publicada(1, false)), 7)? }
+            }
+            juntarse(mut a, mut b)?
+            for m in [a.copia_x(), b.copia_x()] { let suyo = m.copia_x(); provide { sql.sqlite.Open(en_x(mut suyo), .{}) } { assert library.count(.All)? == 1 } }
+            // Quien la vuelve a guardar es el otro.
+            provide { sql.sqlite.Open(en_x(mut b), .{}) } { let (ids, busca) = recibir_guardada(x.Pagina { tuits: [publicada(1, false)] }, tuit_n(1), 0, b.hora)?; assert ids.len() == 1 && !busca }
+            for _ in 0..2u64 { juntarse(mut a, mut b)? }
+            for m in [a.copia_x(), b.copia_x()] { let suyo = m.copia_x(); provide { sql.sqlite.Open(en_x(mut suyo), .{}) } {
+                std.test.assert_msg(library.count(.All)? == 2 && library.count(.Trash)? == 0 && library.discards_count()? == 0, "$que, en ${m.autor[0..1]}: no ha vuelto\n${retrato_x()?}")
+                assert leer_publicacion(sql"SELECT marcador FROM x_vistos WHERE tuit = ${tuit_n(1)}".scalar<i64>()?)?.get()?.post.texto == "Publicación número 1"
+            } }
+        }
     }
 }

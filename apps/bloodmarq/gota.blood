@@ -10,7 +10,12 @@ pub struct Gota { pub id: i64, pub que: str, pub url: str, pub titulo: str, pub 
 
 /// Una publicación que espera en la gota, y de qué carpeta de X viene.
 @derive(std.Json, Eq)
-pub struct De_gota { pub tuit: x.Tuit, pub carpeta: str = "" }
+pub struct De_gota {
+    pub tuit: x.Tuit
+    pub carpeta: str = ""
+    /// Está en la papelera y la persona la ha vuelto a guardar en X: si cae, sale de allí.
+    pub vuelve: bool = false
+}
 
 /// Lo que se puede elegir en los ajustes, en segundos; 0, sin espera.
 pub const RESPIROS: [i64; 4] = [3, 5, 10, 0]
@@ -46,15 +51,15 @@ priv struct Con_cuerpo { pub id: i64, pub cuerpo: str, pub lote: i64 }
 priv fn dentro(cuerpo: str) -> Vec<De_gota> { std.json.decode<Vec<De_gota>>(cuerpo) catch { _ => [] } }
 
 /// Separa de lo que ha llegado de X lo que aún no se tiene ni se ha descartado.
-pub fn apartar_nuevos(ts: [x.Tuit]) -> (Vec<x.Tuit>, Vec<x.Tuit>) needs { sql.Db } fails { sql.Error } {
+pub fn apartar_nuevos(ts: [x.Tuit], ahora_ms: i64 = 0) -> (Vec<x.Tuit>, Vec<x.Tuit>) needs { sql.Db } fails { sql.Error } {
     let (viejos, nuevos): (Vec<x.Tuit>, Vec<x.Tuit>) = ([], [])
-    for t in ts { if sql"SELECT 1 FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(_) { viejos.push(t.clone()) } else if !descartado(t.id)? { nuevos.push(t.clone()) } }
+    for t in ts { if !poner_version(t, ahora_ms)? { continue }; if sql"SELECT 1 FROM x_vistos WHERE tuit = ${t.id}".scalar_opt<i64>()? is .Some(_) { viejos.push(t.clone()) } else if !descartado(t.id)? { nuevos.push(t.clone()) } }
     (viejos, nuevos)
 }
 pub fn descartado(tuit: str) -> bool needs { sql.Db } fails { sql.Error } { library.is_discarded(std.num.parse_i64(tuit) ?? 0)? }
 
 /// Cuelga lo nuevo de X, todo en una sola gota. Lo que siga llegando se le suma y le devuelve su tiempo. Dice cuántas publicaciones no colgaban ya.
-pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: i64, vuelve: bool = false) -> i64 needs { sql.Db } fails { sql.Error } {
     if ts.is_empty() { return 0 }
     let estan: Set<str> = Set.new()
     let juntos: Vec<De_gota> = []
@@ -76,7 +81,7 @@ pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: 
         estan.insert(t.id.clone())
         // Colgando ya no falta: no hay que ir a buscarla.
         let _ = sql"DELETE FROM x_ausentes WHERE tuit = ${t.id}".exec()?
-        juntos.push(De_gota { tuit: t.clone(), carpeta: carpeta.clone() })
+        juntos.push(De_gota { tuit: t.clone(), carpeta: carpeta.clone(), vuelve })
         nuevos += 1
     }
     if nuevos == 0 && !cambia { return 0 }
@@ -127,7 +132,7 @@ pub fn gota_guardada(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql
 /// Lo que llega de X: lo que ya se tiene se pone al día, y lo nuevo cuelga `dura` milisegundos. Con 0 entra sin esperar, como la primera vez y lo que se completa.
 pub fn dejar_entrar(ts: [x.Tuit], carpeta: str, lote: i64, tras: str, dura: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     if dura <= 0 { return guardar_lista(ts, carpeta, lote, tras)? }
-    let (viejos, nuevos) = apartar_nuevos(ts)?
+    let (viejos, nuevos) = apartar_nuevos(ts, ahora_ms)?
     let _ = colgar_tuits(nuevos, carpeta, lote, dura, ahora_ms)?
     guardar_lista(viejos, carpeta, lote, tras)?
 }
@@ -137,9 +142,42 @@ pub fn guardar_gota_x(id: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails
     let g = sql"SELECT id, cuerpo, lote FROM gotas WHERE id = $id".query_opt<Con_cuerpo>()? ?? return []
     let n: Vec<i64> = []
     // En el orden en que llegaron, que es el de X.
-    for d in dentro(g.cuerpo) { for i in guardar_lista([d.tuit.clone()], d.carpeta, if g.lote == 0 { ahora_ms } else { g.lote }, "")? { n.push(i) } }
+    for d in dentro(g.cuerpo) { if d.vuelve { if sacar_de_la_papelera(d.tuit, if g.lote == 0 { ahora_ms } else { g.lote })? is .Some(i) { n.push(i); continue } }; for i in guardar_lista([d.tuit.clone()], d.carpeta, if g.lote == 0 { ahora_ms } else { g.lote }, "")? { n.push(i) } }
     gota_guardada(id)?
     n
+}
+
+/// La persona la ha vuelto a guardar en X: que la descartara, o que la tirara y vaciara la papelera, ya no cuenta. Dice si está en la papelera.
+pub fn volver_a_querer(tuit: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = library.undiscard(std.num.parse_i64(tuit) ?? 0)?
+    let m = sql"SELECT marcador FROM x_vistos WHERE tuit = $tuit".scalar_opt<i64>()? ?? return false
+    let tirada = sql"SELECT deleted_ms FROM bookmarks WHERE id = $m".scalar_opt<i64>()? ?? -1
+    if tirada < 0 { let _ = sql"DELETE FROM x_vistos WHERE tuit = $tuit".exec()? }
+    tirada > 0
+}
+
+/// Las que estaban en la papelera y se quieren otra vez: esperan en su gota como cualquier nueva. Con `dura` a 0 salen ya.
+pub fn dejar_volver(ts: [x.Tuit], lote: i64, dura: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let n: Vec<i64> = []
+    if dura > 0 { let _ = colgar_tuits(ts, "", lote, dura, ahora_ms, true)?; return n }
+    for t in ts { if sacar_de_la_papelera(t, lote)? is .Some(i) { n.push(i) } }
+    n
+}
+priv fn sacar_de_la_papelera(t: x.Tuit, lote: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let m = sql"SELECT v.marcador FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = ${t.id} AND b.deleted_ms > 0".scalar_opt<i64>()? ?? return .None
+    let orden = sql"SELECT count(*) FROM x_vistos WHERE lote = $lote".scalar<i64>()?
+    library.restore(m, lote)?
+    library.set_saved(m, lote - orden * 1000)?
+    let _ = sql"UPDATE x_vistos SET lote = $lote WHERE tuit = ${t.id}".exec()?
+    // Puede no saberse de ella más que el número: entonces su detalle sigue faltando.
+    if !t.usuario.is_empty() || !t.texto.is_empty() { guardar_publicacion(t)?; ya_no_falta(t.id, m)? }
+    .Some(m)
+}
+/// Lo último que se supo de una publicación, aunque se tirara o se descartara.
+pub fn lo_que_habia(tuit: str) -> Option<x.Tuit> needs { sql.Db } fails { sql.Error } {
+    if publicacion_de(tuit)? is .Some(p) { return .Some(p.post.clone()) }
+    for t in descartes()? { if t.id == tuit && !t.usuario.is_empty() { return .Some(t.clone()) } }
+    .None
 }
 
 /// Guarda un enlace ya cogido, donde no hay ventana que lo cuente. Dice si es nuevo.
@@ -167,7 +205,7 @@ pub fn colgar_otra_vez(g: Gota_entera, ahora_ms: i64) needs { sql.Db } fails { s
     if g.que != "x" { colgar_enlace(g.url, g.titulo, g.total, ahora_ms)?; return }
     for d in dentro(g.cuerpo) {
         let _ = library.undiscard(std.num.parse_i64(d.tuit.id) ?? 0)?
-        let _ = colgar_tuits([d.tuit.clone()], d.carpeta, g.lote, g.total, ahora_ms)?
+        let _ = colgar_tuits([d.tuit.clone()], d.carpeta, g.lote, g.total, ahora_ms, d.vuelve)?
     }
 }
 

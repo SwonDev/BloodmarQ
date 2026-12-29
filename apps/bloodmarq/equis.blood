@@ -64,6 +64,8 @@ pub struct Equis {
     /// Veces seguidas que se ha encontrado la sesión cerrada, y que no se ha llegado a X.
     pub caidas: u64 = 0
     pub sinred: u64 = 0
+    /// Veces seguidas que X ha dicho que no hay nada guardado, cuando sí lo había.
+    pub vacias: u64 = 0
     /// Ha llegado una lista y no se entiende: queda apuntado, sin nada de la persona, para poder arreglarlo.
     pub cambiada: bool = false
     /// El hilo que se está leyendo, cuándo toca el siguiente y cuántos van.
@@ -256,6 +258,8 @@ pub fn equis_migrar() needs { sql.Db } fails { sql.Error } {
     // Los tuits ya traídos: si la persona borra uno, no vuelve.
     sql.exec_script("CREATE TABLE IF NOT EXISTS x_vistos(tuit TEXT PRIMARY KEY, marcador INTEGER NOT NULL, lote INTEGER NOT NULL, carpeta TEXT NOT NULL DEFAULT '');")?
     publicaciones_migrar()?
+    corregidas_migrar()?
+    carpetas_migrar()?
     tanda_migrar()?
     fichero_migrar()?
     // Lo traído antes de que se guardaran las fechas: están en el propio identificador.
@@ -289,6 +293,11 @@ pub fn titulo_tuit(t: x.Tuit) -> str {
     if linea.is_empty() { if t.video { "Vídeo de $quien" } else { "Publicación de $quien" } } else { "$quien: ${una_linea(linea, 110)}" }
 }
 
+/// Lo que dice, con lo que cita.
+pub fn texto_con_cita(t: x.Tuit) -> str { if t.cita.is_empty() { t.texto.clone() } else { "${t.texto}\n\n${t.cita}".trim().clone() } }
+/// La nota con la que se guarda un enlace que vino en una publicación.
+pub fn nota_de_tuit(t: x.Tuit) -> str { "@${t.usuario}: ${recortar(texto_con_cita(t), 4000)}\n${t.url()}" }
+
 /// Guarda lo que trae una página y dice cuántos eran nuevos. `lote` es cuándo empezó la tanda: X los da del último al primero.
 pub fn guardar_tuits(ts: [x.Tuit], carpeta: str, lote: i64) -> i64 needs { sql.Db } fails { sql.Error } { guardar_lista(ts, carpeta, lote, "")?.len().to_i64() }
 
@@ -310,7 +319,7 @@ pub fn tuit_de(url: str) -> str {
 
 /// El enlace, fuera de la papelera, por el que ya se tiene la publicación a la que lleva una dirección de X.
 pub fn ya_guardada(url: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let t = tuit_de(library.canonical_url(url) ?? "")
+    let t = version_x(tuit_de(library.canonical_url(url) ?? ""))?
     if t.is_empty() { .None } else { sql"SELECT b.id FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = $t AND b.deleted_ms = 0".scalar_opt<i64>()? }
 }
 
@@ -331,10 +340,11 @@ priv fn en_la_papelera(url: str) -> Option<(i64, str)> needs { sql.Db } fails { 
 /// justo encima en la lista, se fechan a su lado, que es lo que toca al dar con una antigua que faltaba.
 pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let nuevos: Vec<i64> = []
-    let destino: i64 = if carpeta.is_empty() { 0 } else { library.ensure_collection(carpeta, library.ensure_collection("X", 0)?)? }
+    let destino: i64 = if carpeta.is_empty() { 0 } else { coleccion_de_carpeta(carpeta)? }
     let suyos: Vec<Suelto> = if ts.is_empty() { [] } else { por_su_cuenta()? }
     let vecino: i64 = if tras.is_empty() { 0 } else { sql"SELECT b.created_ms FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = $tras".scalar_opt<i64>()? ?? 0 }
     for t in ts {
+        if !poner_version(t, lote)? { continue }
         if (sql"SELECT marcador, carpeta FROM x_vistos WHERE tuit = ${t.id}".query_opt<Visto>()?) is .Some(v) {
             if v.marcador == 0 { continue }
             // También las que ya estaban de cuando no se guardaban enteras.
@@ -352,7 +362,7 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
         let orden = sql"SELECT count(*) FROM x_vistos WHERE lote = $lote".scalar<i64>()?
         let cuando = if vecino > 0 { vecino - 1 } else { lote - orden * 1000 }
         vecino = if vecino > 0 { cuando } else { 0 }
-        let texto = if t.cita.is_empty() { t.texto.clone() } else { "${t.texto}\n\n${t.cita}".trim().clone() }
+        let texto = texto_con_cita(t)
         let enlace = if t.enlaces.is_empty() { "" } else { t.enlaces[0].clone() }
         let id: i64 = 0
         let entra = true
@@ -364,7 +374,7 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
             } else if (try library.add(library.NewBookmark { url: enlace, cover: t.imagen.clone(), collection: destino, source: "x" }, cuando)) is .Ok((n, nuevo)) {
                 id = n
                 entra = nuevo
-                if library.get(id)? is .Some(b) { if b.note.is_empty() { library.set_note(id, "@${t.usuario}: ${recortar(texto, 4000)}\n${t.url()}", cuando)? } }
+                if library.get(id)? is .Some(b) { if b.note.is_empty() { library.set_note(id, nota_de_tuit(t), cuando)? } }
             }
         }
         if id == 0 { if en_la_papelera(t.url())? is .Some((tirado, _)) { id = tirado; entra = false } }
@@ -452,11 +462,7 @@ pub fn mover_equis(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<Tra
             match entender(m) {
                 .Sesion(si) => entrar(mut s, si)
                 // Entra con lo que X ya ha enseñado, sin pedirle nada más. Si no se ha visto entera, se va a por ella.
-                .Guardado(id, c) => {
-                    // Guardarla otra vez es quererla, aunque se descartara.
-                    let _ = library.undiscard(std.num.parse_i64(id) ?? 0) ?? false
-                    if !c.is_empty() { let _ = trabajos.try_send(.Equis { cuerpo: c, pedido: "", tanda: .None, cuelga: true }) } else { falta_una(id) ?? (); s.equis.hilo_pedido = id }
-                }
+                .Guardado(id, c) => { let _ = trabajos.try_send(.GuardadaX { tuit: id, cuerpo: c }) }
                 .Bloqueo => s.equis.fase = .Bloqueada
                 .Pista(q) => s.equis.pista = q
                 // Lo que se ve al pasear por los propios guardados también vale.
@@ -474,12 +480,19 @@ pub fn mover_equis(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<Tra
 /// Quien vuelve a la app, a la sección o a encender el Mac espera ver lo último, si hace tiempo que no se mira. Lo que X ha pedido esperar se respeta.
 priv fn mirar_pronto(mut e: Equis, t: i64, margen: i64) {
     if !e.solos || (t < e.hasta && e.fase != .SinRed) { return }
-    let calma = if e.fase == .SinRed { 20_000 } else if e.cuentas.a_medias { A_MEDIAS } else { CADA }
+    let calma = if e.fase == .SinRed { 20_000 } else if e.cuentas.a_medias && t >= e.cuentas.luego { A_MEDIAS } else { CADA }
     let desde = std.num.max<i64>(e.ultima, e.empezada)
     // Un reloj que se ha echado atrás no puede dejarla esperando.
     if desde <= t && t - desde < calma { return }
     e.apura = true
     e.hasta = t + margen
+}
+
+/// Lo que falta por traer o completar sigue cada tres horas mientras la app esté abierta, aunque nadie la mire. Si X no deja hacerlo por partes, no.
+priv fn seguir_solo(mut e: Equis, t: i64) {
+    if e.apura || !((e.cuentas.repasa && !e.cuentas.parado) || e.cuentas.a_medias) { return }
+    let desde = std.num.max<i64>(e.ultima, e.empezada)
+    if desde > t || t - desde >= CADA { mirar_pronto(mut e, t, 0) }
 }
 
 /// Lo que elige la persona: que se traigan solos o solo lo que guarde navegando.
@@ -496,6 +509,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
     if s.equis.latido != 0 && t - s.equis.latido > DORMIDO { s.equis.senal = t; mirar_pronto(mut s.equis, t, DESPEREZO) }
     s.equis.latido = t
     if std.mem.take(mut s.equis.vuelve) { mirar_pronto(mut s.equis, t, 0) }
+    if g.obrero is .None { seguir_solo(mut s.equis, t) }
     let toca_lista = s.equis.pide || s.equis.apura
     let toca_hilo = !s.equis.hilo_pedido.is_empty() && t >= s.equis.hilo_toca
     if g.obrero is .None && s.equis.conectada && t >= s.equis.hasta && (toca_lista || toca_hilo) {
@@ -541,6 +555,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
                 .Basta => lista_acabada(g, w, mut s, t)
                 .NoSeEntiende => { s.equis.cambiada = true; sin_entender(mut s.equis); acaba = true }
                 .Falla => { sin_red(mut s.equis, t); acaba = true }
+                .Vacia => { sin_lista(mut s.equis, t); acaba = true }
             }
         }
         // De una en una: cada página dice si hace falta otra.
@@ -570,7 +585,7 @@ priv fn empezar_tanda(mut e: Equis, t: i64, lista: bool) {
     e.hilos = if e.pedida { 0 } else { HILOS_POR_TANDA }
     e.tanda = Tanda.nueva("", t)
     if e.todo { e.tanda.quedan = std.u64.MAX; e.todo = false }
-    if lista { e.empezada = t; e.primera = e.ultima == 0 }
+    if lista { e.empezada = t; e.primera = e.ultima == 0 || e.total == 0 }
     e.senal = t
     if lista { e.hasta = 0 }
     e.carpeta = -1
@@ -593,6 +608,7 @@ priv fn x_al_dia(mut e: Equis, t: i64) needs { sql.Db } {
     e.fase = .AlDia
     e.ultima = t
     e.sinred = 0
+    e.vacias = 0
     if e.raros == 0 { e.cambiada = false }
     for (clave, valor) in [("x_ultima", "$t"), ("x_completa", "si"), ("x_hasta", "")] { ajustar(clave, valor) ?? () }
 }
@@ -602,12 +618,12 @@ priv fn lista_acabada(g: Paginas, w: macos.Web, mut s: Estado, t: i64) needs { s
     w.ejecutar("window.__bmq&&__bmq.parar()")
     if s.equis.etapa == .Guardados { x_al_dia(mut s.equis, t); s.equis.carpetas_ms = std.num.parse_i64(ajuste("x_carpetas") ?? "") ?? 0 }
     // Las carpetas cambian poco: se recorren si ha llegado algo o si la persona pide mirar y hace un día que no.
-    let con_carpetas = s.equis.etapa == .Carpetas || s.equis.carpetas_ms == 0 || (s.equis.pedida && t - s.equis.carpetas_ms > DIA_X)
+    let con_carpetas = s.equis.etapa == .Carpetas || (carpetas_a_medias(t) ?? false) || s.equis.carpetas_ms == 0 || (s.equis.pedida && t - s.equis.carpetas_ms > DIA_X)
     s.equis.carpeta += 1
     if con_carpetas && s.equis.carpeta < s.equis.carpetas.len().to_i64() {
         let c = s.equis.carpetas[s.equis.carpeta.to_u64()].clone()
         s.equis.etapa = .Carpetas
-        s.equis.tanda = Tanda.nueva(c.nombre, t)
+        s.equis.tanda = Tanda.nueva(c.id, t, c.nombre)
         s.equis.cola = []
         navegar(g, w, "$GUARDADOS/${c.id}")
         return
@@ -663,6 +679,14 @@ priv fn dejar_hilo(mut s: Estado, t: i64) needs { sql.Db } {
 /// X no ha dado nada que se entienda. Puede ser un mal rato o que haya cambiado: se vuelve a probar en la siguiente ocasión.
 priv fn sin_entender(mut e: Equis) { e.fase = .Muda }
 
+/// X dice que no hay nada guardado, y no es verdad: se vuelve a mirar a los cinco minutos y a la media hora, y después cuando toque.
+priv fn sin_lista(mut e: Equis, t: i64) {
+    e.fase = .Muda
+    e.apura = e.vacias < 2
+    if e.apura { e.hasta = t + [300_000i64, 1_800_000][e.vacias] }
+    e.vacias += 1
+}
+
 /// No se ha llegado a X, o ha contestado con un error. Se prueba tres veces más y después se espera a que la persona vuelva.
 priv fn sin_red(mut e: Equis, t: i64) {
     e.fase = .SinRed
@@ -705,7 +729,7 @@ pub fn Equis.dicho(e: Equis, ahora_ms: i64) -> str {
         .Apagada => if e.conectada { "Miraré tus guardados enseguida" } else { "Entra una vez en tu cuenta y tus guardados llegarán solos" }
         .SinSesion => "Entra en tu cuenta para seguir trayendo tus guardados. Lo que tienes sigue aquí"
         .Trayendo => if e.nuevos > 0 { "Trayendo tus guardados: ${cifra(e.nuevos)}" } else { "Buscando guardados nuevos" }
-        .AlDia => if !e.decidido { "Elige cómo quieres traer tus guardados" } else if e.ultima == 0 { if e.solos { "Miraré tus guardados enseguida" } else { "Entra lo que guardes navegando aquí" } } else if e.cuentas.a_medias { "Me quedé a medias. Sigo cuando vuelvas o me lo pidas" } else { "Al día, ${hace(ahora_ms, e.ultima)}" }
+        .AlDia => if !e.decidido { "Elige cómo quieres traer tus guardados" } else if e.ultima == 0 { if e.solos { "Miraré tus guardados enseguida" } else { "Entra lo que guardes navegando aquí" } } else if e.cuentas.a_medias { if e.solos { "Me quedé a medias. Sigo solo en un rato, o cuando me lo pidas" } else { "Me quedé a medias. Sigo cuando me lo pidas" } } else { "Al día, ${hace(ahora_ms, e.ultima)}" }
         .Limitada => if ahora_ms < e.hasta { "X ha pedido parar y he parado. Podré seguir en ${std.num.max<i64>(1, (e.hasta - ahora_ms + 59_999) / 60_000)} min" } else { "X pidió parar y paré. Sigo cuando vuelvas o me lo pidas" }
         .Bloqueada => "X quiere comprobar que eres tú. Resuélvelo aquí y continúo"
         .Muda => if e.cambiada { "X ha cambiado y aún no lo entiendo" } else { "X no responde como siempre" }

@@ -8,7 +8,7 @@ U=.references/blood/pkg/ui/mac
 for f in sangre vena; do
   grep -hv '^#include "' $U/ui_types.metal.inc $U/shaders.metal.inc > "$T/s.metal"
   # Lo que en la app escribe `tintes`: aquí da igual el color, solo hace falta que esté.
-  echo 'struct Tinte { float3 fina; float3 media; float3 honda; float3 brillo; float3 hueso; bool claro; }; constant float LUSTRE = 1.; static Tinte tinte(int t) { return Tinte{float3(t),float3(1),float3(1),float3(1),float3(1),false}; }' >> "$T/s.metal"
+  echo 'struct Tinte { float3 fina; float3 media; float3 honda; float3 brillo; float3 hueso; bool claro; }; constant float LUSTRE = 1.; constant float TOPE_LETRA = .146; static Tinte tinte(int t) { return Tinte{float3(t),float3(1),float3(1),float3(1),float3(1),false}; }' >> "$T/s.metal"
   awk '/r#"$/{f=1;next} /^"#$/{f=0} f' apps/bloodmarq/$f.blood >> "$T/s.metal"
   xcrun metal -c "$T/s.metal" -o "$T/s.air" 2>&1 | grep -E 'error' -A4 && exit 1
 done

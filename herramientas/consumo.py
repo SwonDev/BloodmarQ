@@ -10,7 +10,7 @@ error si la app se cierra sola, si algún estado pasa de su tope (TOPES) o, con 
   CPU     de un núcleo, en tanto por ciento.   Minstr/s  instrucciones por segundo: no depende de lo ocupado que esté el Mac.
   desp/s  veces por segundo que despierta al procesador.   GPU  tiempo de gráfica.   mW  energía que macOS le apunta.
 """
-import argparse, atexit, ctypes, json, os, re, shutil, signal, sqlite3, subprocess, sys, tempfile, time
+import argparse, atexit, ctypes, http.server, json, os, re, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -134,6 +134,7 @@ def poner_al_dia(m):
     """Una copia ya abierta por esta versión y sin nada pendiente de visitar, retratar ni leer: lo que gasta quieta es solo suyo."""
     m.al_dia = m.datos; a = App(m); time.sleep(14 if os.path.getsize(m.datos + '/biblioteca.sqlite') > 2e7 else 5); os.kill(a.pid, 9); os.waitpid(a.pid, 0)
     m.al_dia = tempfile.mkdtemp(prefix='bq-consumo-dia-', dir='/tmp') + '/d'; shutil.move(a.dir + '/d', m.al_dia); a.cierra()
+    atexit.register(shutil.rmtree, os.path.dirname(m.al_dia), True)  # también si se corta a medias
     c = sqlite3.connect(m.al_dia + '/biblioteca.sqlite')
     for t in COLAS:
         try: c.execute(f'DELETE FROM {t}')
@@ -181,6 +182,22 @@ def en_x(m):
     a = App(m, 'x|reposo'); a.pone(m, 'delante'); time.sleep(max(4, 24 - (time.time() - a.nace)))
     r = a.mide(m.segundos); r['delante'] = delante(m, a); m.apunta('x', r); a.cierra()
 
+PAGINA = ('<!doctype html><meta charset=utf-8><title>Pan %s</title><h1>Pan de masa madre</h1><form><input name=a><textarea></textarea></form>' + '<p>' + 'Harina, agua, sal y tiempo. ' * 60)
+def en_web(m):
+    """El navegador con tres pestañas y una página quieta a la vista; después, detrás y oculta; y otra vez dentro de la ventana. La página la sirve este mismo programa."""
+    class Sirve(http.server.BaseHTTPRequestHandler):
+        def do_GET(s): d = (PAGINA % s.path[1:]).encode(); s.send_response(200); s.send_header('Content-Type', 'text/html'); s.send_header('Content-Length', str(len(d))); s.end_headers(); s.wfile.write(d)
+        def log_message(s, *_): pass
+    h = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Sirve); threading.Thread(target=h.serve_forever, daemon=True).start(); u = f'http://127.0.0.1:{h.server_port}'
+    for sitio, casos in [('', [('web', 'delante'), ('web detras', 'detras'), ('web oculta', 'oculta')]), ('iman dentro|', [('web dentro', 'delante')])]:
+        if not any(n in m.estados for n, _ in casos): continue
+        a = App(m, f'{sitio}web ir {u}/1|espera 900|web atajo t|web ir {u}/2|espera 900|web atajo t|web ir {u}/3|espera 1500|reposo'); a.pone(m, 'delante'); time.sleep(max(4, 26 - (time.time() - a.nace)))
+        for nombre, como in casos:
+            if como != 'delante': a.pone(m, como); time.sleep(4)
+            if nombre in m.estados: m.apunta(nombre, a.mide(m.segundos))
+        a.cierra()
+    h.shutdown()
+
 def fondo(m, nombre='fondo', guion=None):
     """Con lo pendiente por hacer: cada cosa que llega vuelve a leer lo que se está viendo."""
     a = App(m, guion, al_dia=False); a.pone(m, 'delante'); time.sleep(max(0, 14 - (time.time() - a.nace)))
@@ -191,12 +208,12 @@ def barra(m):
     a = App(m, programa=m.barra, ajustes=[('barra_sesion', 'no')]); time.sleep(5); m.apunta('barra', a.mide(m.segundos * 2)); a.cierra()
 
 def tabla(r, contra=None):
-    print(f'{"estado":<10}{"CPU %":>8}{"Minstr/s":>10}{"desp/s":>8}{"GPU %":>8}{"mW":>7}{"MB":>7}   quién ocupa')
+    print(f'{"estado":<11}{"CPU %":>8}{"Minstr/s":>10}{"desp/s":>8}{"GPU %":>8}{"mW":>7}{"MB":>7}   quién ocupa')
     for n, x in r.items():
-        print(f'{n:<10}{x["cpu"]:>8.2f}{x["minstr"]:>10.1f}{x["desp"]:>8.1f}{x["gpu"]:>8.2f}{x["mw"]:>7.0f}{x["mb"]:>7.0f}   ' + ', '.join(f'{k} {v}' for k, v in list(x['quien'].items())[:5]) + ('' if x.get('delante', True) else '   (perdió el foco)'))
-        if contra and n in contra: y = contra[n]; print(f'{"  antes":<10}{y["cpu"]:>8.2f}{y["minstr"]:>10.1f}{y["desp"]:>8.1f}{y["gpu"]:>8.2f}{y["mw"]:>7.0f}{y["mb"]:>7.0f}')
+        print(f'{n:<11}{x["cpu"]:>8.2f}{x["minstr"]:>10.1f}{x["desp"]:>8.1f}{x["gpu"]:>8.2f}{x["mw"]:>7.0f}{x["mb"]:>7.0f}   ' + ', '.join(f'{k} {v}' for k, v in list(x['quien'].items())[:5]) + ('' if x.get('delante', True) else '   (perdió el foco)'))
+        if contra and n in contra: y = contra[n]; print(f'{"  antes":<11}{y["cpu"]:>8.2f}{y["minstr"]:>10.1f}{y["desp"]:>8.1f}{y["gpu"]:>8.2f}{y["mw"]:>7.0f}{y["mb"]:>7.0f}')
 
-ESTADOS = ['abrir', 'bajando', 'buscando', 'leyendo', 'reposo', 'gota', 'tras gota', 'detras', 'tapada', 'oculta', 'x', 'fondo', 'fondo x', 'barra']
+ESTADOS = ['abrir', 'bajando', 'buscando', 'leyendo', 'reposo', 'gota', 'tras gota', 'detras', 'tapada', 'oculta', 'x', 'web', 'web detras', 'web oculta', 'web dentro', 'fondo', 'fondo x', 'barra']
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -226,6 +243,7 @@ def main():
             if e in m.estados: usando(m, g, e)
         if a: reposos(m, a)
         if 'x' in m.estados: en_x(m)
+        if any(e.startswith('web') for e in m.estados): en_web(m)
         if 'fondo' in m.estados: fondo(m)
         if 'fondo x' in m.estados: fondo(m, 'fondo x', 'x|reposo')
         if b: b.result()

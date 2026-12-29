@@ -3,18 +3,30 @@
 namespace bloodmarq
 
 @derive(sql.Row, Eq)
-pub struct Permiso_web { pub servidor: str, pub que: str }
+pub struct Permiso_web { pub servidor: str, pub que: str, pub si: bool = true }
 
 pub fn sitios_migrar() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS web_permisos(servidor TEXT NOT NULL, que TEXT NOT NULL, PRIMARY KEY(servidor, que)); CREATE TABLE IF NOT EXISTS web_descargas(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, ruta TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL);")?
+    if !sql"PRAGMA table_info(web_permisos)".query_as<Columna>()?.any({ c => c.name == "si" }) { sql.exec_script("ALTER TABLE web_permisos ADD COLUMN si INTEGER NOT NULL DEFAULT 1;")? }
 }
 
 /// Lo que pide junto se recuerda por separado: dejar la cámara y el micrófono es dejar cada uno.
 priv fn partes_permiso(que: str) -> Vec<str> { if que == "camara y microfono" { ["camara", "microfono"] } else { [que.clone()] } }
-pub fn dejar_siempre(servidor: str, que: str) needs { sql.Db } fails { sql.Error } { if servidor.is_empty() { return }; for x in partes_permiso(que) { let _ = sql"INSERT OR IGNORE INTO web_permisos(servidor, que) VALUES($servidor, $x)".exec()? } }
-pub fn no_dejar(servidor: str, que: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_permisos WHERE servidor = $servidor AND ($que = '' OR que = $que)".exec()? }
-pub fn permisos_web(servidor: str = "") -> Vec<Permiso_web> needs { sql.Db } { sql"SELECT servidor, que FROM web_permisos WHERE $servidor = '' OR servidor = $servidor ORDER BY servidor, que".query_as<Permiso_web>() ?? [] }
-pub fn sitio_puede(servidor: str, que: str) -> bool needs { sql.Db } { let hay = permisos_web(if servidor.is_empty() { "-" } else { servidor.clone() }); partes_permiso(que).all({ x => hay.any({ p => p.que == x }) }) }
+pub fn dejar_siempre(servidor: str, que: str, si: bool = true) needs { sql.Db } fails { sql.Error } { if servidor.is_empty() { return }; for x in partes_permiso(que) { let _ = sql"INSERT OR REPLACE INTO web_permisos(servidor, que, si) VALUES($servidor, $x, $si)".exec()? } }
+/// Como si nunca se le hubiera contestado: volverá a preguntar.
+pub fn olvidar_permiso(servidor: str, que: str = "") needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM web_permisos WHERE servidor = $servidor AND ($que = '' OR que = $que)".exec()? }
+pub fn permisos_web(servidor: str = "") -> Vec<Permiso_web> needs { sql.Db } { sql"SELECT servidor, que, si FROM web_permisos WHERE $servidor = '' OR servidor = $servidor ORDER BY servidor, que".query_as<Permiso_web>() ?? [] }
+/// Lo que se le contestó para siempre; nada, si hay que preguntar.
+pub fn lo_contestado(servidor: str, que: str) -> Option<bool> needs { sql.Db } {
+    if servidor.is_empty() { return .None }
+    let hay = permisos_web(servidor)
+    let partes = partes_permiso(que)
+    if partes.any({ x => hay.any({ p => p.que == x && !p.si }) }) { return .Some(false) }
+    if partes.all({ x => hay.any({ p => p.que == x && p.si }) }) { .Some(true) } else { .None }
+}
+pub fn sitio_puede(servidor: str, que: str) -> bool needs { sql.Db } { lo_contestado(servidor, que) == .Some(true) }
+/// Un no a los avisos o al lugar se recuerda: hay sitios que lo piden en cada página. A la cámara y al micrófono, no: se piden al ir a hablar con alguien.
+pub fn recuerda_el_no(q: Pregunta) -> bool { q.cual == .Avisos || (q.cual == .Permiso && q.dice == "lugar") }
 /// Cómo se dice, tras el nombre del sitio.
 pub fn permiso_dicho(que: str) -> str { match que { "camara" => "Cámara", "microfono" => "Micrófono", "lugar" => "Dónde estás", _ => "Avisos" } }
 
@@ -23,6 +35,8 @@ pub fn permiso_dicho(que: str) -> str { match que { "camara" => "Cámara", "micr
 /// Ninguno necesita cuenta. El primero es el de fábrica: `k1=-1` es su ajuste para ver los resultados sin anuncios.
 pub const CON_QUIEN: [(str, str); 4] = [("DuckDuckGo", "https://duckduckgo.com/?q=%s&k1=-1"), ("Brave", "https://search.brave.com/search?q=%s"), ("Startpage", "https://www.startpage.com/do/search?q=%s"), ("Google", "https://www.google.com/search?q=%s")]
 pub fn busqueda_web(q: str, con: u64 = 0) -> str { CON_QUIEN[if con < CON_QUIEN.len() { con } else { 0 }].1.replace("%s", codificar(q)) }
+/// Si esa dirección es la de una búsqueda con cualquiera de ellos.
+pub fn es_busqueda(url: str) -> bool { CON_QUIEN.any({ c => url.starts_with(c.1[0..c.1.find("%s") ?? c.1.len()]) }) }
 /// En una privada, siempre el de fábrica: los demás ponen trabas a quien llega por Tor.
 pub fn Navegador.con_quien(w: Navegador) -> u64 { if w.privada() { 0 } else { w.buscador } }
 
@@ -60,10 +74,10 @@ pub fn ruta_sin_pisar(dir: str, nombre: str, ocupadas: [str]) -> str needs { std
     ""
 }
 
-/// Dónde deja una descarga. A Descargas sin preguntar; con el ajuste puesto, o si esa carpeta no está, se pregunta.
+/// Dónde deja una descarga. A Descargas sin preguntar; con el ajuste puesto, o si esa carpeta no se puede usar, se pregunta.
 fn donde_baja(s: Estado, nombre: str) -> str needs { macos.Sys, std.sys.Fs, std.sys.Env } {
     let dir = if s.ensayando { std.path.join(s.datos, "descargas") } else { std.path.join(std.sys.Env.var("HOME") ?? "", "Downloads") }
-    if s.ensayando { std.sys.Fs.make_dir_all(dir) ?? () }
+    if !s.web.pregunta_destino || s.ensayando { std.sys.Fs.make_dir_all(dir) ?? () }
     if (!s.web.pregunta_destino || s.ensayando) && (std.sys.Fs.exists(dir) ?? false) {
         let r = ruta_sin_pisar(dir, nombre, [d.ruta.clone() for d in s.web.descargas if d.fin == .Va])
         if !r.is_empty() { return r }
@@ -80,12 +94,14 @@ fn donde_baja(s: Estado, nombre: str) -> str needs { macos.Sys, std.sys.Fs, std.
 pub const TIRAR_TODO: str = "*\nx.com\ntwitter.com"
 
 /// Lo que se le deja a un sitio y lo que guarda, en un renglón por sitio.
-pub struct Fila_sitio { pub servidor: str, pub permisos: Vec<str> = [], pub datos: bool = false }
+pub struct Fila_sitio { pub servidor: str, pub permisos: Vec<str> = [], pub negados: Vec<str> = [], pub datos: bool = false }
 pub fn Navegador.en_sitios(w: Navegador) -> Vec<Fila_sitio> {
     let q = palabras_de(library.sin_tildes(std.text.lower(w.lista.busca)))
     let out: Vec<Fila_sitio> = []
     for p in w.lista.permisos {
-        if out.len() > 0 && out[out.len() - 1].servidor == p.servidor { out[out.len() - 1].permisos.push(p.que.clone()) } else { out.push(Fila_sitio { servidor: p.servidor.clone(), permisos: [p.que.clone()] }) }
+        if out.is_empty() || out[out.len() - 1].servidor != p.servidor { out.push(Fila_sitio { servidor: p.servidor.clone() }) }
+        let k = out.len() - 1
+        if p.si { out[k].permisos.push(p.que.clone()) } else { out[k].negados.push(p.que.clone()) }
     }
     // WebKit los junta por su dominio: `ejemplo.org` guarda también lo de `www.ejemplo.org`.
     for d in w.con_datos { if out.any({ x => es_suyo(x.servidor, d) }) { for k in 0..out.len() { if es_suyo(out[k].servidor, d) { out[k].datos = true } } } else { out.push(Fila_sitio { servidor: d.clone(), datos: true }) } }
@@ -153,7 +169,7 @@ fn oir_aviso_web(w: macos.Web, mut p: Pestana, mut s: Estado, m: str, delante: b
     let casa = servidor(p.url)
     if casa.is_empty() || p.privada { return }
     if a.pide == 1 {
-        if sitio_puede(casa, "avisos") { w.vela("avisos('granted')") } else if !p.preguntas.any({ q => q.cual == .Avisos }) { p.preguntas.push(Pregunta { cual: .Avisos, de: casa, dice: "avisos" }) }
+        if lo_contestado(casa, "avisos") is .Some(si) { w.vela(if si { "avisos('granted')" } else { "avisos('denied')" }) } else if !p.preguntas.any({ q => q.cual == .Avisos }) { p.preguntas.push(Pregunta { cual: .Avisos, de: casa, dice: "avisos" }) }
         return
     }
     if a.avisa.is_empty() || !sitio_puede(casa, "avisos") { return }
@@ -182,8 +198,9 @@ fn ver_descargas_lista(s: Estado, t: Tema, p: Pulso, ahora_ms: i64, ancho: f32, 
             fila_simple(s, mut v, t, p, k, .Importar, x.nombre, como, s.web.lista.va == k.to_i64(), x.fin == .Va) { mut v =>
                 if x.fin == .Va { enlace_texto(mut v, t, "parar", di(t, "Parar"), t.acento_texto, .MandoWeb(.PararDescarga(x.n))) }
                 else if x.fin == .Hecha && !x.falta {
+                    enlace_texto(mut v, t, "abrir", di(t, "Abrir"), t.acento_texto, .AbrirBajada(x.ruta.clone()))
                     enlace_texto(mut v, t, "finder", di(t, if ancho > 640.0 { "Mostrar en el Finder" } else { "Mostrar" }), t.acento_texto, .EnsenarRuta(x.ruta.clone()))
-                    if ancho > 520.0 { enlace_texto(mut v, t, "biblioteca", di(t, "Guardar"), t.acento_texto, .GuardarRutas([x.ruta.clone()])) }
+                    if ancho > 520.0 { enlace_texto(mut v, t, "biblioteca", di(t, "A la biblioteca"), t.media, .GuardarRutas([x.ruta.clone()])) }
                 }
                 if x.fin != .Va { aspa_lista(mut v, t, .ListaWeb(.Quitar(k)), di(t, "Quitar ${x.nombre} de la lista. El archivo se queda donde está")) }
             }
@@ -201,10 +218,13 @@ fn ver_sitios(s: Estado, t: Tema, p: Pulso, ancho: f32, mut v: ui.View<Msg>) {
     v.scroll("filas", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 14.0 } }) { mut v =>
         for k in 0..std.num.min<u64>(l.len(), MAX_FILAS_LISTA) {
             let x = l[k]
-            let puede = std.text.join([di(t, permiso_dicho(q)) for q in x.permisos], ", ")
-            let dice = if x.permisos.is_empty() { di(t, "Guarda datos") } else if x.datos { "${di(t, "Puede usar")}: $puede · ${di(t, "Guarda datos")}" } else { "${di(t, "Puede usar")}: $puede" }
+            let trozos: Vec<str> = []
+            if !x.permisos.is_empty() { trozos.push("${di(t, "Puede usar")}: ${std.text.join([di(t, permiso_dicho(q)) for q in x.permisos], ", ")}") }
+            if !x.negados.is_empty() { trozos.push("${di(t, "No puede usar")}: ${std.text.join([di(t, permiso_dicho(q)) for q in x.negados], ", ")}") }
+            if x.datos { trozos.push(di(t, "Guarda datos")) }
+            let dice = std.text.join(trozos, " · ")
             fila_simple(s, mut v, t, p, k, .Mundo, x.servidor, dice, false, false) { mut v =>
-                if !x.permisos.is_empty() { enlace_texto(mut v, t, "permisos", di(t, "Quitar permisos"), t.acento_texto, .ListaWeb(.SinPermisos(x.servidor.clone()))) }
+                if !x.permisos.is_empty() || !x.negados.is_empty() { enlace_texto(mut v, t, "permisos", di(t, if x.permisos.is_empty() { "Volver a preguntar" } else { "Quitar permisos" }), t.acento_texto, .ListaWeb(.SinPermisos(x.servidor.clone()))) }
                 if x.datos { enlace_texto(mut v, t, "datos", di(t, if ancho > 520.0 { "Borrar sus datos" } else { "Borrar" }), t.acento_texto, .ListaWeb(.SinDatos(x.servidor.clone()))) }
             }
         }

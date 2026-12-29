@@ -1,0 +1,72 @@
+/// La ficha de cada publicación guardada: quién la firma, qué trae y dónde estaba. Se saca de lo que haya —la publicación entera o, si aún no ha
+/// llegado, la nota y la dirección con que se guardó—, así que sirve desde el primer momento y mejora sola.
+namespace bloodmarq
+
+/// Quien escriba en las tablas de X, sea la tanda, otro Mac o una mudanza, deja apuntado qué ficha hay que rehacer.
+pub fn fichero_migrar() needs { sql.Db } fails { sql.Error } {
+    let habia = sql"SELECT count(*) FROM sqlite_master WHERE name = 'por_fichar'".scalar<i64>()? > 0
+    sql.exec_script("CREATE TABLE IF NOT EXISTS por_fichar(tuit TEXT PRIMARY KEY, n INTEGER NOT NULL);")?
+    for (nombre, cuando) in [("fichar_vista", "INSERT ON x_vistos"), ("fichar_movida", "UPDATE OF marcador, carpeta ON x_vistos"), ("fichar_entera", "INSERT ON x_posts"), ("fichar_cambiada", "UPDATE OF datos, hilo ON x_posts")] {
+        sql.exec_script("CREATE TRIGGER IF NOT EXISTS $nombre AFTER $cuando BEGIN DELETE FROM por_fichar WHERE tuit = NEW.tuit; INSERT INTO por_fichar(tuit, n) VALUES(NEW.tuit, abs(random() % 1000000000)); END;")?
+    }
+    if habia { return }
+    let _ = sql"INSERT INTO por_fichar(tuit, n) SELECT tuit, 0 FROM x_vistos".exec()?
+}
+
+@derive(sql.Row)
+priv struct Por_fichar { pub tuit: str, pub n: i64, pub marcador: i64, pub carpeta: str, pub datos: str, pub hilo: str, pub pesa: i64 }
+
+/// Hace las fichas pendientes, hasta `cuantas`. Dice si quedan.
+pub fn fichar(cuantas: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let tanda = sql"SELECT f.tuit AS tuit, f.n AS n, coalesce(v.marcador, 0) AS marcador, coalesce(v.carpeta, '') AS carpeta, coalesce(p.datos, '') AS datos, coalesce(p.hilo, '') AS hilo, coalesce(length(p.datos) + length(p.hilo), 0) AS pesa FROM por_fichar f LEFT JOIN x_vistos v ON v.tuit = f.tuit LEFT JOIN x_posts p ON p.tuit = f.tuit LIMIT $cuantas".query_as<Por_fichar>()?
+    if tanda.is_empty() { return false }
+    let fichas: Vec<library.Post> = []
+    for f in tanda {
+        if f.marcador == 0 { library.drop_post(f.tuit)?; continue }
+        let entera = std.json.decode<x.Tuit>(f.datos) catch { _ => x.Tuit { id: "" } }
+        let t = if !entera.id.is_empty() { entera } else { let b = library.get(f.marcador)? ?? continue; tuit_de_lo_que_hay(b, f.tuit) }
+        fichas.push(library.Post { post: f.tuit.clone(), bookmark: f.marcador, author: t.usuario.clone(), name: t.nombre.clone(), face: t.foto.clone(), folder: f.carpeta.clone(), has: que_trae(t, f.hilo.len() > 2), published_ms: if t.creado_ms > 0 { t.creado_ms } else { fecha_tuit(f.tuit) }, seen: f.pesa })
+    }
+    library.set_posts(fichas)?
+    // Si mientras tanto ha llegado algo más de una, lleva otro número y se rehace.
+    sql.tx_write(|mut tx: sql.Tx| -> () { for f in tanda { let _ = tx.exec(sql"DELETE FROM por_fichar WHERE tuit = ${f.tuit} AND n = ${f.n}")? } })?
+    tanda.len().to_i64() == cuantas
+}
+
+/// Con las palabras de `library.CONTENIDOS`.
+pub fn que_trae(t: x.Tuit, con_hilo: bool) -> str {
+    let hay: Vec<(bool, str)> = [(t.medios.any({ m => !m.video }), "photo"), (t.video || t.medios.any({ m => m.video }), "video"), (con_hilo || t.en_hilo, "thread"), (!t.articulo.is_empty(), "article"), (!t.enlaces.is_empty(), "link"), (!t.citado.is_empty(), "quote"), (!t.encuesta.is_empty(), "poll")]
+    std.text.join([p.clone() for (si, p) in hay if si], " ")
+}
+
+/// La publicación tal como se puede contar sin haberla recibido entera. Al guardarla, la app dejó quién y qué en la nota o en el título; si la persona
+/// los ha cambiado, no se le atribuye a nadie lo que ha escrito ella.
+pub fn tuit_de_lo_que_hay(b: library.Bookmark, tuit: str) -> x.Tuit {
+    let t = x.Tuit { id: tuit.clone(), creado_ms: if b.published_ms > 0 { b.published_ms } else { fecha_tuit(tuit) } }
+    if es_tuit(b.url) {
+        let resto = b.url["https://x.com/".len()..b.url.len()].clone()
+        let quien = resto[0..resto.find("/") ?? resto.len()].clone()
+        if quien != "i" { t.usuario = quien }
+        t.texto = b.description.trim().clone()
+        if b.own_title == 0 { if (try b.title.find(": ")) is .Ok(i) { let n = b.title[0..i].clone(); if !n.starts_with("@") && n.len() < 80 && !t.texto.is_empty() { t.nombre = n } } }
+        t.video = b.kind == "video"
+        t.imagen = b.cover.clone()
+        // De un artículo de X el título es suyo; en lo demás es el principio de lo que dice.
+        if b.kind == "article" && b.own_title == 0 { t.articulo = b.title.clone(); t.nombre = "" }
+        if !b.cover.is_empty() && t.articulo.is_empty() { t.medios = [x.Medio { url: b.cover.clone(), video: t.video }] }
+        return t
+    }
+    t.enlaces = [b.url.clone()]
+    if firma_de_nota(b.note, tuit) is .Some((quien, dice)) { t.usuario = quien; t.texto = dice }
+    t
+}
+
+/// «@pepa: lo que dice» y, en el último renglón, la dirección de la publicación.
+priv fn firma_de_nota(nota: str, tuit: str) -> Option<(str, str)> {
+    if !nota.starts_with("@") || !nota.ends_with("/status/$tuit") { return .None }
+    let i = nota.find(": ") ?? return .None
+    let quien = nota[1..i].clone()
+    let fin = nota.len() - "https://x.com/$quien/status/$tuit".len()
+    if i + 2 > fin || !nota[fin..nota.len()].starts_with("https://x.com/$quien/") { return .None }
+    .Some((quien, nota[i + 2..fin].trim().clone()))
+}

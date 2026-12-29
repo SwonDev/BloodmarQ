@@ -76,6 +76,8 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
     defer std.sync.Channel.release(move encargos)
     let pedidos_macs = std.sync.Channel.unbounded<Pide_macs>()
     defer std.sync.Channel.release(move pedidos_macs)
+    let pedidos_video = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release(move pedidos_video)
     let listas = std.sync.Channel.unbounded<Revelada>()
     defer std.sync.Channel.release(move listas)
     let poses = std.sync.Channel.unbounded<Pose>()
@@ -99,6 +101,7 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
     s.serif = (ajuste("serif") ?? "") != "no"
     s.por_uso = (ajuste("etiquetas_por_uso") ?? "") == "si"
     s.vista_comun = Vista.de(ajuste("vista") ?? "")
+    s.vista_x = if (ajuste("vista_x") ?? "").is_empty() { .Seguida } else { Vista.de(ajuste("vista_x") ?? "") }
     s.campos_comun = ajuste("campos") ?? ""
     s.nav = std.f32.clamp((std.num.parse_u64(ajuste("nav") ?? "") ?? ANCHO_NAV.to_u64()).to_f32(), NAV_MIN, NAV_MAX)
     s.limite = limite_guardado()
@@ -213,6 +216,9 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
         let traslada = fork { trasladar_siempre(datos, traslados, resultados) }
         defer std.tasks.Task.join_ok(move traslada)
         defer std.sync.Channel.close(traslados)
+        let graba = fork { while true { let id = pedidos_video.recv() catch { _ => break }; let _ = resultados.try_send(.Haz([.VideoGuardado(id, guardar_videos(datos, id))])); macos.despertar() } }
+        defer std.tasks.Task.join_ok(move graba)
+        defer std.sync.Channel.close(pedidos_video)
         let copista = fork { copiar_siempre(datos, resultados) }
         defer std.tasks.Task.join_ok(move copista)
         // El asistente va aparte: visitar páginas nunca le hace esperar, ni él a ellas.
@@ -236,6 +242,7 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
         let pausa: i64 = 0
         let mirado: i64 = 0
         let vitrina = Vitrina {}
+        let proyector = Proyector {}
         let paginas = Paginas { ensayo: ensayando }
         let estudio = Estudio {}
         let locutor: Option<macos.Locutor> = .None
@@ -250,6 +257,7 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
                 // «ya …» no espera a que el asistente acabe: sirve para probar que se le puede parar o corregir.
                 let paso = if guion[0].starts_with("ya ") { guion[0][3..guion[0].len()].clone() } else { guion[0].clone() }
                 guion.drop_front(1)
+                std.sys.Stdio.eprintln("paso: $paso")
                 if paso.starts_with("raton ") {
                     let n = numeros(paso)
                     if n.len() > 1 { macos.fingir_clic(n[0].to_f64(), n[1].to_f64(), s.alto.to_f64(), if n.len() < 3 { 0 } else if n[2] == 1 { 0x100000 } else { 0x20000 }) }
@@ -353,11 +361,14 @@ priv fn abrir_ventana(datos: str, imagenes: str) -> u8 needs { Maquina, std.task
             mover_navegador(mut paginas, mut s, trabajos, mandos)
             mover_estudio(mut estudio, poses, reveladas)
             mover_vitrina(mut vitrina, s)
+            if mover_proyector(mut proyector, mut s) { r.invalidate(ui.app.MAIN) }
+            if volver_de_entrar(mut s) { let _ = r.send(mut s, ui.app.MAIN, .Ir(.Posts)) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
             let de_voz: Vec<Msg> = []
             mover_voz(mut locutor, mut s, mut de_voz)
             for m in move de_voz { let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut c => actualizar(mut s, move m, mut c, trabajos, ordenes, resultados) } }
             if s.escucha.asoma { asomar_voz(mut s, mut r) }
             if ensayando && s.macs.codigo != codigo_dicho { codigo_dicho = s.macs.codigo.clone(); std.sys.Stdio.eprintln("Código: $codigo_dicho") }
+            for x in std.mem.take(mut s.pide_videos) { let _ = pedidos_video.try_send(x) }
             for x in std.mem.take(mut s.pide_macs) { let _ = pedidos_macs.try_send(x.clone()) }
             if !s.ordenes_web.is_empty() {
                 for o in std.mem.take(mut s.ordenes_web) { empezar_orden(o, mut paginas, mut s, mandos) }
@@ -631,7 +642,13 @@ priv fn pasos(paso: str, s: Estado) -> Vec<Msg> {
         "charlas" => [.VerCharlas]
         "paleta" => [.VerPaleta]
         "sorpresa" => [.Sorpresa]
-        "x" => [.VerX]
+        "x" => [.CaraX(false)]
+        "navegar x" => [.CaraX(true)]
+        "entrar en x" => [.EntrarEnX]
+        "modo solos" => [.ModoX(true)]
+        "modo navegando" => [.ModoX(false)]
+        "sigue medio" => [.PasarMedio(1)]
+        "cierra medio" => [.CerrarMedio]
         "modelos" => [.VerModelos]
         "nueva" => [.NuevaCharla]
         "parar" => [.Parar]
@@ -729,6 +746,11 @@ priv fn pasos(paso: str, s: Estado) -> Vec<Msg> {
             if paso.starts_with("leer ") { return [.Leer(std.num.parse_i64(paso[5..paso.len()]) ?? 0)] }
             if paso.starts_with("vista ") { return [.CambiarVista(Vista.de(paso[6..paso.len()]))] }
             if paso.starts_with("nav ") { return [.AnchoNav(numeros_tras(paso, 4)[0].to_f32(), true)] }
+            // «filtra x author @pepa», «escoge author», «medio 12 0» y «despliega 12», en lo guardado de X.
+            if paso.starts_with("filtra x ") { let p = paso.split(" "); if p.len() > 3 { return [.FiltrarX(p[2].clone(), std.text.join([x.clone() for x in p[3..p.len()]], " "))] } }
+            if paso.starts_with("escoge ") { return [.ElegirEnX(paso[7..paso.len()].clone())] }
+            if paso.starts_with("medio ") { let n = numeros_tras(paso, 6); if n.len() == 2 { let ms = medios_de_publicada(s, n[0]); return if n[1].to_u64() < ms.len() { [.VerMedio(n[0], ms[n[1].to_u64()].1.url.clone())] } else { [] } } }
+            if paso.starts_with("despliega ") { return [.Desplegar(numeros_tras(paso, 10)[0])] }
             if paso.starts_with("rodar ") { return [.Rodar((std.num.parse_i64(paso[6..paso.len()]) ?? 0).to_f32())] }
             if paso.starts_with("etiqueta ") { return [.EtiquetaNueva(paso[9..paso.len()].clone()), .PonerEtiqueta] }
             if paso.starts_with("coleccion ") { return [.VerColecciones, .ColeccionNueva(paso[10..paso.len()].clone()), .CrearColeccion] }

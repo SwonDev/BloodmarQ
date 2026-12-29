@@ -49,7 +49,7 @@
 <table align="center">
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>Son tuyos</b><br><sub>Una carpeta en tu disco</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Copia diaria</b><br><sub>Se guardan las últimas treinta</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Copia diaria</b><br><sub>Casi no ocupa, y puede ir a un USB o a tu nube</sub></td>
 </tr>
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Te los llevas cuando quieras</b><br><sub>Exporta a HTML y a CSV</sub></td>

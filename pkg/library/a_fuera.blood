@@ -1,0 +1,61 @@
+/// Una copia de la biblioteca que va a salir de este Mac. Se trabaja sobre un ejemplar aparte, nunca sobre la biblioteca.
+namespace library
+
+/// Le quita la búsqueda, que ocupa más que todo lo demás y se rehace al volver, y lo que solo sirve para ponerse al día con otro Mac. `migrate` lo repone.
+pub fn strip_index() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for t in tx.query_as<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'trigger'")? { let _ = tx.exec(sql.frag("DROP TRIGGER \"${t.name}\""))? }
+        for t in tx.query_as<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'table' AND (sql LIKE 'CREATE VIRTUAL TABLE%' OR substr(name, 1, 5) = 'sinc_')")? { let _ = tx.exec(sql.frag("DROP TABLE \"${t.name}\""))? }
+        // Con esta versión se sabe que hay que rehacerla.
+        let _ = tx.exec(sql"PRAGMA user_version = 2")?
+    })?
+}
+
+/// Deja a cero los huecos del archivo: ahí sigue lo que se quitó, y se copiaría con lo demás. No lo encoge: moverlo todo de sitio haría que mañana pareciera otro.
+pub fn blank_holes() needs { sql.Db } fails { sql.Error } {
+    let huecos = sql"PRAGMA freelist_count".scalar<i64>()?
+    if huecos < 4 { return }
+    // Cada una lleva cuatro octetos que dicen cuál la sigue.
+    let octetos = (huecos - 3) * (sql"PRAGMA page_size".scalar<i64>()? - 4)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"CREATE TABLE huecos(b BLOB)")?
+        let _ = tx.exec(sql"INSERT INTO huecos(b) VALUES(zeroblob($octetos))")?
+        let _ = tx.exec(sql"DROP TABLE huecos")?
+    })?
+}
+
+/// Las tablas de la app que hablan de una publicación de X por su número, y en qué columna.
+priv const POR_NUMERO: [(str, str); 12] = [("x_vistos", "tuit"), ("x_posts", "tuit"), ("x_videos", "tuit"), ("x_previas", "tuit"), ("x_ausentes", "tuit"), ("x_orden", "tuit"), ("x_salidas", "tuit"), ("x_firmes", "tuit"), ("por_fichar", "tuit"), ("x_versiones", "tuit"), ("posts", "post"), ("tossed", "post")]
+
+/// Quita lo guardado en privado y todo lo que lo nombre, por las mismas reglas que deciden qué se le cuenta a otro Mac. Dice si había algo: entonces hay que
+/// escribir el archivo de nuevo (`compact`), que lo borrado sigue en sus huecos. Va antes que `strip_index`, que quita las marcas.
+pub fn strip_private() -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT (SELECT count(*) FROM bookmarks WHERE source = 'tor') + (SELECT count(*) FROM sinc_callado)".scalar<i64>()? == 0 { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Primero se mira todo, con todo aún en su sitio.
+        let colecciones: Vec<i64> = [c.id for c in tx.query_as<Id>(sql"SELECT id FROM collections")? if solo_privada(mut tx, c.id)?]
+        let recuerdos: Vec<i64> = []
+        if hay_memoria(mut tx)? { for r in tx.query_as<Fila_recuerdo>(sql"SELECT ${sql.frag(COLUMNAS_M)} FROM recuerdos")? { if recuerdo_mudo(mut tx, r)? { recuerdos.push(r.id) } } }
+        let paginas: Vec<str> = []
+        if hay_x(mut tx)? { for p in tx.query_as<Nombre>(sql"SELECT url AS name FROM x_enlaces")? { if es_de_privada(mut tx, p.name, true)? { paginas.push(p.name.clone()) } } }
+        let hay: Vec<str> = [t.name.clone() for t in tx.query_as<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'table'")?]
+        for t in tx.query_as<Nombre>(sql"SELECT name FROM sqlite_schema WHERE type = 'trigger'")? { let _ = tx.exec(sql.frag("DROP TRIGGER \"${t.name}\""))? }
+        for p in paginas { let _ = tx.exec(sql"DELETE FROM x_enlaces WHERE url = $p")? }
+        for (t, c) in POR_NUMERO { if hay.contains(t) { let _ = tx.exec(sql.frag("DELETE FROM $t WHERE $c IN ($CALLADAS)"))? } }
+        if hay.contains("x_vistos") { let _ = tx.exec(sql"DELETE FROM x_vistos WHERE marcador IN (SELECT id FROM bookmarks WHERE source = 'tor')")? }
+        for b in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE source = 'tor'")? {
+            borrar_en(mut tx, b.id)?
+            for (t, c) in [("file_doors", "bookmark"), ("bookmark_urls", "bookmark"), ("bookmark_collections", "bookmark"), ("breves", "id"), ("borrowed", "bookmark")] { if hay.contains(t) { let _ = tx.exec(sql.frag("DELETE FROM $t WHERE $c = ${b.id}"))? } }
+        }
+        for c in colecciones {
+            if hay.contains("x_carpetas") { let _ = tx.exec(sql"DELETE FROM x_carpetas WHERE coleccion = $c OR nombre = (SELECT name FROM collections WHERE id = $c)")? }
+            if hay.contains("temas") { let _ = tx.exec(sql"DELETE FROM temas WHERE coleccion = $c")? }
+            let _ = tx.exec(sql"DELETE FROM collections WHERE id = $c")?
+        }
+        for r in recuerdos { let _ = tx.exec(sql"DELETE FROM recuerdos_antes WHERE recuerdo = $r")?; let _ = tx.exec(sql"DELETE FROM recuerdos WHERE id = $r")? }
+        let _ = tx.exec(sql"DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM bookmark_tags)")?
+        // Lo que sirve para deshacer lleva dentro lo que cambió, lo que se ha hecho dice con qué, y por dónde se va leyendo X, qué hay en cada extremo.
+        for t in ["history", "gestos", "gotas", "x_tramos", "sinc_callado"] { if hay.contains(t) { let _ = tx.exec(sql.frag("DELETE FROM $t"))? } }
+    })?
+    true
+}

@@ -11,6 +11,8 @@ pub struct Copy {
     pub bookmarks: i64,
     /// Los que tiene en la papelera: con ellos no está vacía.
     pub trashed: i64 = 0,
+    /// Cuántos llevaba borrados para siempre la persona cuando se hizo.
+    pub erased: i64 = 0,
 }
 
 pub fn Copy.empty(c: Copy) -> bool { c.bookmarks == 0 && c.trashed == 0 }
@@ -67,7 +69,8 @@ priv fn limpiar_temporales(dir: str) needs { std.sys.Fs } {
         .Err(_) => [],
     }
     for e in entradas {
-        if e.kind is .File && e.name.ends_with(".tmp") { quitar_quiet(std.path.join(dir, e.name)) }
+        // Con sus diarios, si se cortó con ellos abiertos.
+        if e.kind is .File && e.name.contains(".tmp") { quitar_quiet(std.path.join(dir, e.name)) }
     }
 }
 
@@ -108,6 +111,11 @@ priv fn conteo_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
 
 priv fn tirados_de(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } { (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT count(*) FROM bookmarks WHERE deleted_ms > 0".scalar<i64>()? } }).ok() ?? 0 }
 
+priv fn borrados_en(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } { (try { provide { sql.sqlite.Open(path, .{}) } { sql"SELECT CAST(valor AS INTEGER) FROM ajustes WHERE clave = $ERASED".scalar<i64>()? } }).ok() ?? 0 }
+
+/// Dónde apunta la app los enlaces que la persona ha borrado para siempre: así se distingue un vaciado suyo de una pérdida.
+pub const ERASED: str = "borrados_siempre"
+
 /// El día de `now_ms` en hora local; si el reloj no da zona, UTC.
 priv fn dia_de(now_ms: i64) -> str needs { std.sys.Clock } {
     let instante = std.time.Timestamp { ns: now_ms * 1_000_000i64 }
@@ -141,8 +149,8 @@ priv fn llevar(de: str, a: str, clona: bool) needs { std.sys.Fs, macos.Sys } fai
 /// Copia coherente: una transacción de lectura fija el WAL (un volcado no puede mover
 /// marcos mientras dura), se copian `main`, `-wal` y `-shm`, se sincronizan, se vuelca
 /// la copia y se verifica; solo entonces se renombra a `final`. Si algo falla, `final`
-/// queda como estaba y el temporal se borra.
-priv fn copiar_coherente(fuente: str, temp: str, final: str, clona: bool = true) -> (i64, u64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+/// queda como estaba y el temporal se borra. Con `hermana`, lo que sigue igual que en ella no vuelve a ocupar.
+priv fn copiar_coherente(fuente: str, temp: str, final: str, clona: bool = true, hermana: str = "") -> (i64, u64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     quitar_copia(temp)
     let conteo: i64 = try { provide { sql.sqlite.Open(fuente, .{}) } {
             sql.tx(|mut tx: sql.Tx| -> i64 {
@@ -169,11 +177,14 @@ priv fn copiar_coherente(fuente: str, temp: str, final: str, clona: bool = true)
         quitar_copia(temp)
         fail e
     }
+    if !hermana.is_empty() { compartir(temp, hermana) }
     if !verify(temp) {
         let e = a_medias(temp)
         quitar_copia(temp)
         fail e
     }
+    // Clonada, trae la fecha de la otra.
+    std.sys.Fs.set_times(temp, .Omit, .Now) ?? ()
     try { std.sys.Fs.rename(temp, final)? } catch { e => fail io_a(e, final) }
     quitar_quiet("$temp-wal")
     quitar_quiet("$temp-shm")
@@ -184,6 +195,63 @@ priv fn copiar_coherente(fuente: str, temp: str, final: str, clona: bool = true)
     }
     let bytes: u64 = try { std.sys.Fs.stat(final)?.len } catch { e => fail io_a(e, final) }
     (conteo, bytes)
+}
+
+/// La última que se hizo, sea de la clase que sea.
+priv fn ultima_hecha(copias: str) -> str needs { std.sys.Fs } {
+    let (cual, cuando): (str, i64) = ("", -1)
+    for e in std.sys.Fs.list(copias) ?? [] {
+        if !(e.kind is .File) || !e.name.ends_with(".sqlite") || e.name.starts_with("danada-") { continue }
+        let x = std.sys.Fs.stat(std.path.join(copias, e.name)) catch { _ => continue }
+        if x.modified.ns > cuando { cuando = x.modified.ns; cual = std.path.join(copias, e.name) }
+    }
+    cual
+}
+
+/// La base se escribe por páginas de este tamaño, o de un múltiplo suyo, y es también lo que comparte APFS.
+priv const PAGINA: u64 = 4096
+priv const DE_UNA_VEZ: u64 = 1_048_576
+
+/// Deja `nueva` igual que estaba, hecha de lo que ya tenía `vieja` y de las páginas que las distinguen. Donde no se sabe clonar se queda como está.
+priv fn compartir(nueva: str, vieja: str) needs { std.sys.Fs, macos.Sys } {
+    let paso = "$nueva.par.tmp"
+    quitar_quiet(paso)
+    if !macos.clonar(vieja, paso) { return }
+    if (try igualar(nueva, paso)) is .Ok(_) { std.sys.Fs.rename(paso, nueva) ?? () }
+    quitar_quiet(paso)
+}
+
+priv fn igualar(como: str, en: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.open(como, .Read)?
+    defer std.sys.Fs.close_quiet(move a)
+    let b = std.sys.Fs.open(en, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move b)
+    let (x, y) = (std.bytes.Bytes.with_capacity(DE_UNA_VEZ), std.bytes.Bytes.with_capacity(DE_UNA_VEZ))
+    let at: u64 = 0
+    while true {
+        x.clear()
+        y.clear()
+        while x.len() < DE_UNA_VEZ { if std.sys.Fs.read_at(a, at + x.len(), DE_UNA_VEZ - x.len(), mut x)? == 0 { break } }
+        while y.len() < x.len() { if std.sys.Fs.read_at(b, at + y.len(), x.len() - y.len(), mut y)? == 0 { break } }
+        if x.is_empty() { break }
+        // Las que cambian seguidas se escriben de una vez.
+        let (desde, i): (u64, u64) = (0, 0)
+        while i < x.len() {
+            let fin = std.num.min<u64>(i + PAGINA, x.len())
+            let igual = fin <= y.len() && x.view_of()[i..fin] == y.view_of()[i..fin]
+            if igual { if desde < i { escribir_en(b, at + desde, x.view_of()[desde..i])? }; desde = fin }
+            i = fin
+        }
+        if desde < x.len() { escribir_en(b, at + desde, x.view_of()[desde..x.len()])? }
+        at += x.len()
+    }
+    std.sys.Fs.truncate(b, at)?
+    std.sys.Fs.sync(b, .Stable)?
+}
+
+priv fn escribir_en(fd: std.os.Fd, at: u64, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    while n < b.len() { n += std.sys.Fs.write_at(fd, at + n, b[n..b.len()])? }
 }
 
 priv fn verificar_interno(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
@@ -211,19 +279,22 @@ pub fn due(carpeta: str, now_ms: i64, bookmarks: i64 = 0) -> bool needs { std.sy
     !verify(ruta) || (bookmarks > 0 && conteo_de(ruta) == 0)
 }
 
-/// Copia de hoy, reemplazando la anterior solo si la nueva pasa `verify`.
-pub fn make(carpeta: str, now_ms: i64) -> Copy needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
+/// Copia de hoy, reemplazando la anterior solo si la nueva pasa `verify`. Comparte con la última lo que no ha cambiado, y nada con la biblioteca: si a esta se
+/// le estropea un trozo, la copia sigue bien. Con `ligera` lo comparte con ella y no ocupa: es para cuando las buenas están en otro disco.
+pub fn make(carpeta: str, now_ms: i64, ligera: bool = false) -> Copy needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
     limpiar_temporales(copias)
     let fuente = ruta_fuente(carpeta)
     if !existe(fuente) { fail .Io(fuente) }
     let dia = dia_de(now_ms)
-    // La de cada día es un archivo aparte. Si no cabe, mejor una clonada que ninguna.
     let mide = (std.sys.Fs.stat(fuente) catch { e => fail io_a(e, fuente) }).len.to_i64()
-    let clona = if macos.libre(carpeta) is .Some(hay) { hay < mide * 2 + macos.HOLGURA } else { false }
-    let (conteo, bytes) = copiar_coherente(fuente, std.path.join(copias, "$dia.tmp"), std.path.join(copias, "$dia.sqlite"), clona)?
-    Copy { path: std.path.join(copias, "$dia.sqlite"), day: dia, made_ms: now_ms, bytes, bookmarks: conteo }
+    let hermana = if ligera { "" } else { ultima_hecha(copias) }
+    // La primera se escribe entera. Si no cabe, mejor una clonada que ninguna.
+    let clona = ligera || !hermana.is_empty() || (if macos.libre(carpeta) is .Some(hay) { hay < mide * 2 + macos.HOLGURA } else { false })
+    let final = std.path.join(copias, "$dia.sqlite")
+    let (conteo, bytes) = copiar_coherente(fuente, std.path.join(copias, "$dia.tmp"), final, clona, hermana)?
+    Copy { path: final, day: dia, made_ms: now_ms, bytes, bookmarks: conteo, trashed: tirados_de(final), erased: borrados_en(final) }
 }
 
 /// Si la carpeta de las copias se deja leer, o aún no existe: sin esto, no poder mirarlas parecería no tener ninguna.
@@ -245,7 +316,7 @@ pub fn list(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } {
                 .Ok(s) => (s.modified.ns / 1_000_000, s.len),
                 .Err(_) => (0i64, 0u64),
             }
-            out.push(Copy { path: ruta, day: dia, made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta) })
+            out.push(Copy { path: ruta, day: dia, made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta), erased: borrados_en(ruta) })
         }
     }
     out.sort_by { a, b => {
@@ -263,18 +334,18 @@ priv const ANTES: str = "antes-de-restaurar-"
 pub fn keep_current(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
-    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES$now_ms.tmp"), std.path.join(copias, "$ANTES$now_ms.sqlite"))?
+    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES$now_ms.tmp"), std.path.join(copias, "$ANTES$now_ms.sqlite"), true, ultima_hecha(copias))?
 }
 
 priv const ANTES_DE_CAMBIAR: str = "antes-de-cambiar-"
 /// Cuántas se conservan de las que se hacen antes de un cambio grande.
-priv const MAX_DE_CAMBIOS: u64 = 5
+priv const MAX_DE_CAMBIOS: u64 = 2
 
 /// Guarda cómo está la biblioteca antes de importar o de cambiar muchos enlaces.
 pub fn make_before(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
-    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.sqlite"))?
+    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_CAMBIAR$now_ms.sqlite"), true, ultima_hecha(copias))?
     let todas = list_before(carpeta)
     for i in MAX_DE_CAMBIOS..std.num.max<u64>(MAX_DE_CAMBIOS, todas.len()) { quitar_quiet(todas[i].path) }
 }
@@ -287,13 +358,13 @@ priv const ANTES_DE_EMPAREJAR: str = "antes-de-emparejar-"
 pub fn make_pairing(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
     let copias = ruta_copias(carpeta)
     try { std.sys.Fs.make_dir_all(copias)? } catch { e => fail io_a(e, copias) }
-    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES_DE_EMPAREJAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_EMPAREJAR$now_ms.sqlite"))?
+    let _ = copiar_coherente(ruta_fuente(carpeta), std.path.join(copias, "$ANTES_DE_EMPAREJAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_EMPAREJAR$now_ms.sqlite"), true, ultima_hecha(copias))?
 }
 
 pub fn list_pairings(carpeta: str) -> Vec<Copy> needs { std.sys.Fs, std.sys.Clock } { las_de(carpeta, ANTES_DE_EMPAREJAR) }
 
 priv const ANTES_DE_ACTUALIZAR: str = "antes-de-actualizar-"
-priv const MAX_DE_ACTUALIZAR: u64 = 3
+priv const MAX_DE_ACTUALIZAR: u64 = 2
 
 /// Guarda la biblioteca como está antes de que una versión nueva la ponga al día. Si ya se guardó y desde entonces nadie la ha tocado, vale esa.
 pub fn make_upgrade(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } {
@@ -304,7 +375,7 @@ pub fn make_upgrade(carpeta: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock
     let tocada: i64 = 0
     for cola in ["", "-wal"] { if (try std.sys.Fs.stat("$fuente$cola")) is .Ok(x) { if x.len > 0 { tocada = std.num.max<i64>(tocada, x.modified.ns / 1_000_000) } } }
     if !hay.is_empty() && hay[0].made_ms > tocada && verify(hay[0].path) { return }
-    let _ = copiar_coherente(fuente, std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.sqlite"))?
+    let _ = copiar_coherente(fuente, std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.tmp"), std.path.join(copias, "$ANTES_DE_ACTUALIZAR$now_ms.sqlite"), true, ultima_hecha(copias))?
     let todas = list_upgrades(carpeta)
     for i in MAX_DE_ACTUALIZAR..std.num.max<u64>(MAX_DE_ACTUALIZAR, todas.len()) { quitar_quiet(todas[i].path) }
 }
@@ -321,31 +392,92 @@ priv fn las_de(carpeta: str, empieza: str) -> Vec<Copy> needs { std.sys.Fs, std.
         let made_ms = std.num.parse_i64(e.name[empieza.len()..e.name.len() - 7]) catch { _ => continue }
         let ruta = std.path.join(ruta_copias(carpeta), e.name)
         let bytes = if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len } else { 0 }
-        out.push(Copy { path: ruta, day: dia_de(made_ms), made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta) })
+        out.push(Copy { path: ruta, day: dia_de(made_ms), made_ms, bytes, bookmarks: conteo_de(ruta), trashed: tirados_de(ruta), erased: borrados_en(ruta) })
     }
     out.sort_by { a, b => if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal } }
     out
 }
 
-/// Borra diarias sobrantes, conservando `keep` buenas (al menos una) y nunca
-/// los `antes-de-restaurar` ni archivos ajenos. Devuelve cuántas borró.
-pub fn rotate(carpeta: str, keep: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    let limite = if keep == 0 { 1 } else { keep }
-    // Si ninguna se deja comprobar, el problema es del disco y no de las copias: no se toca nada.
-    if !list(carpeta).any({ c => verify(c.path) }) { return 0 }
-    let guardadas: u64 = 0
-    let borradas: u64 = 0
-    for c in list(carpeta) {
-        if verify(c.path) && guardadas < limite {
-            guardadas += 1
-            continue
-        }
-        match (try { std.sys.Fs.remove(c.path)? }) {
-            .Ok(_) => borradas += 1,
-            .Err(_) => (),
-        }
+/// Las que se quedan de unas copias que tienen esos días, la más nueva primero: las tres últimas, la más cercana a hace una semana y la más cercana a hace un
+/// mes. Las de un día que aún no ha llegado son de cuando el reloj estaba mal, ahora o entonces: ni cuentan ni se quitan.
+pub fn kept_of(days: [i64]) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..days.len() if days[i] < 0]
+    let quedan: Vec<u64> = [i for i in 0..days.len() if days[i] >= 0]
+    for _ in 0..std.num.min<u64>(3, quedan.len()) { out.push(quedan[0]); quedan.drop_front(1) }
+    for hace in [7i64, 30] {
+        if quedan.is_empty() { break }
+        let mejor: u64 = 0
+        for k in 1..quedan.len() { if lejos(days[quedan[k]], hace) < lejos(days[quedan[mejor]], hace) { mejor = k } }
+        out.push(quedan[mejor])
+        quedan = [quedan[k] for k in 0..quedan.len() if k != mejor]
     }
-    borradas
+    out.sort()
+    out
+}
+priv fn lejos(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// Si de una copia a la siguiente faltan de golpe muchos enlaces que la persona no ha borrado. Puede ser un fallo: no es momento de quitar las de antes.
+pub fn fell(before: Copy, now: Copy) -> bool {
+    if before.bookmarks < 0 || now.bookmarks < 0 { return true }
+    let habia = before.bookmarks + before.trashed
+    now.bookmarks + now.trashed + std.num.max<i64>(0, now.erased - before.erased) < habia - std.num.max<i64>(20, habia / 10)
+}
+
+/// Cuántos días hace de una copia, contados por el calendario.
+pub fn days_ago(day: str, now_ms: i64) -> i64 needs { std.sys.Clock } { numero_de_dia(dia_de(now_ms)) - numero_de_dia(day) }
+priv fn numero_de_dia(d: str) -> i64 {
+    if d.len() != 10 { return 0 }
+    let (a, m, x) = (std.num.parse_i64(d[0..4]) ?? 1970, std.num.parse_i64(d[5..7]) ?? 1, std.num.parse_i64(d[8..10]) ?? 1)
+    // Los años empiezan en marzo: así el día de más de los bisiestos va al final.
+    let (y, n) = if m > 2 { (a, m - 3) } else { (a - 1, m + 9) }
+    y * 365 + y / 4 - y / 100 + y / 400 + (n * 153 + 2) / 5 + x
+}
+
+/// Con menos sitio que este se guarda la última y poco más.
+pub const SCARCE: i64 = 10_000_000_000
+
+/// Quita las que sobran, y solo si la última está bien. `least`: solo la última de cada clase, porque queda poco sitio o porque las buenas están fuera. No toca
+/// las de antes de volver a otra ni las de antes de emparejar. Devuelve cuántas ha quitado.
+pub fn purge(carpeta: str, now_ms: i64, least: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let todas = list(carpeta)
+    // Si la última no se deja comprobar, el problema puede ser del disco y no de las copias: no se toca nada.
+    if todas.is_empty() || !verify(todas[0].path) { return 0 }
+    if todas.len() > 1 && fell(todas[1], todas[0]) { return 0 }
+    let buenas: Vec<Copy> = [c.clone() for c in todas if verify(c.path)]
+    let dias: Vec<i64> = [days_ago(c.day, now_ms) for c in buenas]
+    let quedan: Vec<u64> = if least { Vec.filled<u64>(1, 0) } else { kept_of(dias) }
+    let sobran: Vec<str> = [c.path.clone() for c in todas if !quedan.any({ i => buenas[i].path == c.path })]
+    let previas = [(list_before(carpeta), MAX_DE_CAMBIOS), (list_upgrades(carpeta), MAX_DE_ACTUALIZAR)]
+    for (l, max) in previas { for i in (if least { 1u64 } else { max })..std.num.max<u64>(max, l.len()) { if i < l.len() { sobran.push(l[i].path.clone()) } } }
+    let n: u64 = 0
+    for p in sobran { if (try std.sys.Fs.remove(p)) is .Ok(_) { n += 1; quitar_copia(p) } }
+    n
+}
+
+/// Lo que ocupan de verdad todas juntas, con sus archivos: lo que comparten se cuenta una vez, y lo que comparten con la biblioteca, ninguna.
+pub fn weight(carpeta: str) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let copias = ruta_copias(carpeta)
+    let (suyo, comun, cuantas): (i64, i64, i64) = (0, 0, 0)
+    for e in std.sys.Fs.list(copias) ?? [] {
+        if !(e.kind is .File) || !e.name.contains(".sqlite") { continue }
+        let ruta = std.path.join(copias, e.name)
+        let mide = (std.sys.Fs.stat(ruta) catch { _ => continue }).len.to_i64()
+        let solo = macos.propio(ruta) ?? mide
+        suyo += solo
+        if e.name.ends_with(".sqlite") { cuantas += 1 }
+        comun = std.num.max<i64>(comun, mide - solo)
+    }
+    // Clonada de la biblioteca, no hay nada común que contar aparte.
+    if comun > 0 && cuantas == 1 { comun = 0 }
+    suyo + comun + lo_suyo_en(copias, 0)
+}
+priv fn lo_suyo_en(dir: str, hondo: u64) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let n: i64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let ruta = std.path.join(dir, e.name)
+        if e.kind is .Dir { if hondo < 3 { n += lo_suyo_en(ruta, hondo + 1) } } else if hondo > 0 { n += macos.propio(ruta) ?? 0 }
+    }
+    n
 }
 
 /// Verifica la copia primero: si falla no se toca nada. Luego guarda la actual como `antes-de-restaurar-<ms>.sqlite` y pone la otra en su sitio.
@@ -355,6 +487,9 @@ pub fn restore(carpeta: str, copy: Copy, now_ms: i64) needs { std.sys.Fs, std.sy
     let _ = stage(carpeta, copy)?
     enter(carpeta)?
 }
+
+/// Un ejemplar coherente de la biblioteca en otro sitio de este Mac, para trabajar sobre él.
+pub fn snapshot(carpeta: str, a: str) needs { std.sys.Fs, std.sys.Clock, macos.Sys } fails { Error } { let _ = copiar_coherente(ruta_fuente(carpeta), "$a.tmp", a)? }
 
 // Cambiar la biblioteca por otra es cruzar tres archivos, y eso no se puede hacer de una vez. La que entra se prepara aparte y, cuando está entera, recibe el
 // nombre de `ENTRA`: desde ese momento está decidido, y si la app se cierra antes de acabar lo acaba al abrirse. Hasta entonces no se ha tocado nada.

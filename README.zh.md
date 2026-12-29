@@ -49,7 +49,7 @@
 <table align="center">
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>归你所有</b><br><sub>就是你硬盘上的一个文件夹</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>每日备份</b><br><sub>保留最近三十份</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>每日备份</b><br><sub>几乎不占空间，也可存到 U 盘或云盘</sub></td>
 </tr>
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>随时带走</b><br><sub>可导出 HTML 和 CSV</sub></td>

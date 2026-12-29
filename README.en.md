@@ -49,7 +49,7 @@
 <table align="center">
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>It’s yours</b><br><sub>A folder on your disk</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Daily backup</b><br><sub>The last thirty are kept</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Daily backup</b><br><sub>Takes up next to nothing, and can go to a USB drive or your cloud</sub></td>
 </tr>
 <tr>
 <td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Take it with you</b><br><sub>Export to HTML and CSV</sub></td>

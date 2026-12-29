@@ -38,6 +38,9 @@ pub enum Trabajo {
     /// Enciende o apaga la extensión del menú Compartir.
     Compartir(bool)
     CompararCopia(backup.Copy)
+    /// Lo que hay en la carpeta de quien ya tenía copias, y traer una de ellas a un Mac nuevo.
+    BuscarCopias { en: str, frase: str }
+    TraerCopia { copia: backup.Copy, frase: str }
     VolverACopia(backup.Copy)
     /// Un cambio sobre muchos enlaces; `dicho` es lo que se cuenta al acabar.
     Varios { titulo: str, dicho: str, ids: Vec<i64>, x: Lote }
@@ -86,7 +89,7 @@ fn explicar(e: agent.Error) -> str {
 priv const SIN_MODELO: str = "Todavía no hay ningún modelo listo en este Mac. Mira en Ajustes cómo va; guardar y buscar siguen funcionando."
 
 /// `recuerdo` son los últimos turnos de la conversación que se ve en pantalla, para que el asistente también los tenga.
-pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, http.Client, http.HostLookup, macos.Sys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) needs { sql.Db, std.sys.Clock, http.Client, http.HostLookup, macos.Sys, macos.Cofre, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     // Lo que se quedó sin abrir por dentro al cerrar la app, y lo que falte tras volver a una copia de otro día.
     mudar_videos(datos, ahora()) ?? ()
     recuperar_guardado(datos)
@@ -103,7 +106,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
     let a_medias = false
     let esperas: u64 = 0
     while true {
-        // Una copia al día, con la app abierta el tiempo que sea, y las treinta últimas.
+        // Una copia al día, con la app abierta el tiempo que sea.
         if ahora() - copia_mirada > 3_600_000 && !macos.apurado(datos) {
             copia_mirada = ahora()
             let tengo = library.count(.All) ?? 0
@@ -112,7 +115,7 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
             if tengo > 0 && !backup.due(datos, ahora(), tengo) { copiar_guardado(datos, ahora()) }
             else if tengo > 0 {
                 match try copia_del_dia(datos, ahora()) {
-                    .Ok(_) => { let _ = backup.rotate(datos, 30) }
+                    .Ok(_) => purgar_copias(datos)
                     .Err(e) => {
                         let sin_sitio = e is .NoSpace
                         // Se vuelve a probar a los diez minutos y en cuanto se hace sitio, sin repetir el aviso.
@@ -156,18 +159,32 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
             .Pestanas => { let _ = canal.try_send(.Haz([.PestanasLeidas(guardar_pestanas())])) }
             .BuscarPortadas(id) => buscar_portadas(imagenes, id, canal)
             .PonerPropia { id, de } => poner_propia(datos, id, de, canal)
-            .MirarCopias => { let _ = canal.try_send(.Haz([.Copias(copias_de(datos), backup.readable(datos))])); let _ = canal.try_send(.Haz([.PesaZip(lo_que_pesa(datos))])) }
+            .MirarCopias => { ensenar_copias(datos, canal); let _ = canal.try_send(.Haz([.PesaZip(lo_que_pesa(datos))])) }
             .CopiarYa => {
-                if (try copia_del_dia(datos, ahora())) is .Ok(_) { let _ = canal.try_send(.Haz([.Copias(copias_de(datos), backup.readable(datos))])); let _ = canal.try_send(.Nota("Copia hecha")) }
+                if (try copia_del_dia(datos, ahora())) is .Ok(_) { purgar_copias(datos); ensenar_copias(datos, canal); let _ = canal.try_send(.Nota("Copia hecha")) }
                 else { let _ = canal.try_send(.Nota("No se ha podido hacer la copia de seguridad")) }
             }
-            .CompararCopia(c) => { let _ = canal.try_send(.Haz([.Comparada(comparar_copia(c))])) }
-            .VolverACopia(c) => {
+            .CompararCopia(c) => {
+                let r = if !es_de_fuera(c.path) { comparar_copia(c) } else if (try traer_de_fuera(datos, c, "", false)) is .Ok(x) { comparar_copia(x) } else { Comparada { se_lee: false } }
+                r.de = c.path.clone()
+                let _ = canal.try_send(.Haz([.Comparada(r)]))
+            }
+            .BuscarCopias { en, frase } => { let _ = canal.try_send(.Haz([.DeFuera(.Halladas(buscar_copias(en, frase)))])) }
+            .TraerCopia { copia, frase } => {
+                let x = traer_de_fuera(datos, copia, frase, true) catch { _ => { let _ = canal.try_send(.Haz([.CopiaPuesta(false, .None)])); let _ = canal.try_send(.Fin); continue } }
+                let bien = volver_a_copia(datos, imagenes, x, ahora())
+                recuperar_guardado(datos)
+                soltar_lo_traido(datos)
+                let _ = canal.try_send(.Haz([.CopiaPuesta(bien, .None)]))
+            }
+            .VolverACopia(de) => {
+                let c = if es_de_fuera(de.path) { traer_de_fuera(datos, de, "", true) catch { _ => { let _ = canal.try_send(.Haz([.CopiaPuesta(false, .None)])); let _ = canal.try_send(.Fin); continue } } } else { de.clone() }
                 if comparar_copia(c).igual { let _ = canal.try_send(.Haz([.CopiaIgual])); let _ = canal.try_send(.Fin); continue }
                 // Los archivos de ahora se ponen a salvo con la copia que se hace de cómo estaba todo, y vuelven los de aquel día.
                 copiar_guardado(datos, ahora())
                 let bien = volver_a_copia(datos, imagenes, c, ahora())
                 recuperar_guardado(datos)
+                soltar_lo_traido(datos)
                 // La que se acaba de guardar es a la que se vuelve si se deshace.
                 let previas = backup.list_kept(datos)
                 previas.sort_by { a, b => if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal } }
@@ -294,6 +311,14 @@ pub fn trabajar(datos: str, imagenes: str, recuerdo: [Turno], trabajos: std.sync
         }
         let _ = canal.try_send(.Fin)
     }
+}
+
+/// Las de aquí y, si su carpeta está a mano, las de fuera; y lo que ocupan las de aquí.
+priv fn ensenar_copias(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, macos.Sys, macos.Cofre } {
+    let l = copias_de(datos)
+    for c in copias_de_fuera(datos) { l.push(c.clone()) }
+    l.sort_by { a, b => if a.de.made_ms > b.de.made_ms { .Less } else if a.de.made_ms < b.de.made_ms { .Greater } else { .Equal } }
+    let _ = canal.try_send(.Haz([.Copias(l, backup.readable(datos)), .DeFuera(.Pesan(backup.weight(datos)))]))
 }
 
 /// Quita del disco todo lo de los enlaces que ya no existen. Si la app se cierra antes de acabar, se hace al abrirla.

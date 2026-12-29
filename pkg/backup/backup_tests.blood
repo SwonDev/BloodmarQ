@@ -94,15 +94,74 @@ test "rotación con archivos ajenos" {
         std.sys.Fs.write(std.path.join(copias, "2020-13-99.sqlite"), std.bytes.of_str("ajeno"))?
         std.sys.Fs.write(std.path.join(copias, "antes-de-restaurar-42.sqlite"), std.bytes.of_str("ajeno"))?
         let antes = std.path.join(copias, "antes-de-restaurar-42.sqlite")
-        assert rotate(dir, 2) == 1
-        assert list(dir).len() == 2
-        assert list(dir)[0].day == "2023-11-16"
-        assert list(dir)[1].day == "2023-11-15"
-        assert std.sys.Fs.exists(std.path.join(copias, "notas.txt"))?
+        assert purge(dir, 1_700_172_800_000) == 0 && list(dir).len() == 3
+        assert purge(dir, 1_700_172_800_000, true) == 2
+        assert list(dir).len() == 1 && list(dir)[0].day == "2023-11-16"
+        for n in ["notas.txt", "2020-01-01.txt", "2020-13-99.sqlite"] { assert std.sys.Fs.exists(std.path.join(copias, n))? }
         assert std.sys.Fs.exists(antes)?
-        assert rotate(dir, 0) == 1
-        assert list(dir).len() == 1
-        assert std.sys.Fs.exists(antes)?
+    }
+}
+
+test "quedan las tres últimas, una de hace una semana y una de hace un mes, un día tras otro" {
+    assert kept_of([0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 28, 35]) == [0, 1, 2, 7, 10]
+    assert kept_of([0]) == [0] && kept_of([]).is_empty() && kept_of([-400, 0, 1, 2, 3, 4, 5]) == [0, 1, 2, 3, 5, 6]
+    // Sesenta días seguidos, purgando cada día lo que queda del anterior.
+    let hechas: Vec<i64> = []
+    for hoy in 0..60i64 {
+        let ahora: Vec<i64> = [hoy]
+        for d in hechas { ahora.push(d) }
+        hechas = [ahora[i] for i in kept_of([hoy - d for d in ahora])]
+        let edades: Vec<i64> = [hoy - d for d in hechas]
+        assert edades.len() <= 5 && (hoy < 2 || edades.slice(0, 3) == [0, 1, 2])
+        assert hoy < 12 || (edades[3] >= 3 && edades[3] <= 12)
+        assert hoy < 45 || (edades[4] >= 11 && edades[4] <= 51)
+    }
+}
+
+test "las copias de muchos días comparten lo que no cambia, y cada una sigue entera sin las demás" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-comparten")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            crear_esquema()?
+            for _ in 0..40i64 { let _ = sql"INSERT INTO bookmarks(url, title, created_ms, updated_ms) VALUES('u', '', 1, 1)".exec()? }
+            for _ in 0..2u64 { let _ = sql"INSERT INTO bookmarks(url, title, created_ms, updated_ms) SELECT a.url || a.id || '-' || b.id, hex(randomblob(400)), 1, 1 FROM bookmarks a, bookmarks b WHERE a.id <= 50 AND b.id <= 40".exec()? }
+            for d in 0..5i64 {
+                let _ = sql"UPDATE bookmarks SET title = 'cambiado' WHERE id = ${d * 700 + 1}".exec()?
+                let _ = make(dir, 1_700_000_000_000 + d * 86_400_000)?
+            }
+        }
+        let todas = list(dir)
+        let mide = todas[0].bytes.to_i64()
+        assert todas.len() == 5 && mide > 3_000_000 && weight(dir) < mide * 3 / 2
+        // Con las demás borradas, la más vieja sigue siendo la de su día.
+        for c in todas { if c.path != todas[4].path { std.sys.Fs.remove(c.path)? } }
+        assert verify(todas[4].path) && conteo_en(todas[4].path) == 3640
+        provide { sql.sqlite.Open(todas[4].path, .{}) } { assert sql"SELECT count(*) FROM bookmarks WHERE title = 'cambiado'".scalar<i64>()? == 1 }
+    }
+}
+
+priv fn dia(n: i64) -> i64 { 1_700_000_000_000 + n * 86_400_000 }
+
+test "si faltan de golpe muchos enlaces que nadie ha borrado, no se quita ninguna copia" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-caida")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            crear_esquema()?
+            sql.exec_script("ALTER TABLE bookmarks ADD COLUMN deleted_ms INTEGER NOT NULL DEFAULT 0; CREATE TABLE ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL);")?
+            for i in 0..100i64 { insertar_uno(i + 1)? }
+            for d in 0..6i64 { let _ = make(dir, dia(d))? }
+            let _ = sql"DELETE FROM bookmarks WHERE id > 40".exec()?
+            let _ = make(dir, dia(6))?
+            assert purge(dir, dia(6)) == 0 && list(dir).len() == 7
+            // Si ha sido la persona, sobran como cualquier otro día.
+            let _ = sql"INSERT INTO ajustes(clave, valor) VALUES($ERASED, '60')".exec()?
+            let _ = make(dir, dia(6))?
+            assert purge(dir, dia(6)) == 2 && list(dir).len() == 5
+        }
     }
 }
 
@@ -239,7 +298,7 @@ test "una copia que no se puede abrir no se cuenta como vacía, y si ninguna se 
         let dir = std.r#test.TempDir.path(tmp)
         std.sys.Fs.make_dir_all("$dir/copias")?
         for d in ["2023-11-14", "2023-11-15"] { std.sys.Fs.write("$dir/copias/$d.sqlite", std.bytes.of_str("no se deja leer"))? }
-        assert rotate(dir, 1) == 0 && [c.bookmarks for c in list(dir)] == [-1, -1]
+        assert purge(dir, 1_700_000_000_000) == 0 && [c.bookmarks for c in list(dir)] == [-1, -1]
     }
 }
 
@@ -265,7 +324,7 @@ test "si se corta con la que entra ya lista, al abrir se acaba, y el diario de l
     }
 }
 
-test "las copias de antes de emparejar se quedan todas, y la rotación de las diarias no las toca" {
+test "las copias de antes de emparejar se quedan todas, y al quitar las que sobran no se tocan" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, macos.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("parejas")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -276,7 +335,8 @@ test "las copias de antes de emparejar se quedan todas, y la rotación de las di
         provide { sql.sqlite.Open(fuente, .{}) } { insertar_uno(3)? }
         // Meses después, con otro Mac.
         make_pairing(dir, 9_000_000_000)?
-        let _ = rotate(dir, 1)
+        for d in [8_900_000_000i64, 9_000_000_000] { let _ = make(dir, d)? }
+        assert purge(dir, 9_000_000_000, true) == 1
         let hay = list_pairings(dir)
         assert [c.made_ms for c in hay] == [9_000_000_000, 1_000] && [conteo_en(c.path) for c in hay] == [3, 2] && hay.all({ c => verify(c.path) })
     }

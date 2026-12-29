@@ -9,6 +9,8 @@ pub enum Block {
     Quote(str),
     Code(str),
     Image { url: str, alt: str },
+    /// `heads` es cuántas de sus primeras filas son de títulos.
+    Table { rows: Vec<Vec<Cell>>, heads: u64 },
 }
 
 @derive(Eq, Show, std.Json)
@@ -558,13 +560,53 @@ priv fn repartir_prosa(mut bloques: Vec<Block>, s: str) {
 }
 
 priv fn texto_de(b: Block) -> str {
-    match b { .Heading { text, .. } => text.clone(), .Paragraph(t) => t.clone(), .Item { text, .. } => text.clone(), .Quote(t) => t.clone(), .Code(t) => t.clone(), .Image { alt, .. } => alt.clone() }
+    match b { .Heading { text, .. } => text.clone(), .Paragraph(t) => t.clone(), .Item { text, .. } => text.clone(), .Quote(t) => t.clone(), .Code(t) => t.clone(), .Image { alt, .. } => alt.trim().clone(), .Table { rows, .. } => texto_de_tabla(rows) }
 }
 
-priv fn vaciar(mut bloques: Vec<Block>, mut buffer: std.bytes.Bytes, kind: u64, level: u64, ordered: u64) {
-    if buffer.is_empty() { return }
-    let txt = if kind == 5 { recortar_pre(buffer.into_str_lossy()) } else { compactar(decodificar_texto(buffer.into_str_lossy())) }
+/// Las palabras de un bloque. En una tabla, las rayas que separan sus celdas no lo son.
+priv fn palabras_de_bloque(b: Block) -> u64 {
+    let .Table { rows, .. } = b else { return contar_palabras(texto_de(b)) }
+    let n: u64 = 0
+    for f in rows { for c in f { n += contar_palabras(c.text) } }
+    n
+}
+
+/// Un dibujo dentro de un texto: dónde va y qué dice. `de_archivo` es que solo se sabe por el nombre de su archivo.
+priv struct Dibujo { en: u64, dice: str, de_archivo: bool }
+
+/// Junto a un texto más largo, un dibujo sin nombre es un adorno.
+priv const TEXTO_CORTO: u64 = 60
+
+/// Si un texto ya dice lo mismo que un dibujo: «Bandera de Uruguay» junto a «Uruguay» no añade nada.
+priv fn ya_dicho(dice: str, hay: [str]) -> bool {
+    let suyas = [x.clone() for x in palabras_sueltas(dice) if !["bandera", "de", "del", "la", "flag", "of", "the", "logo", "icono", "icon"].any({ y => y == x })]
+    suyas.all({ x => hay.any({ y => y == x }) })
+}
+
+/// Pone en su sitio lo que dicen los dibujos de un texto, si añade algo.
+priv fn con_dibujos(buffer: std.bytes.Bytes, dibujos: [Dibujo], en_lista: bool) -> str {
+    let crudo = std.text.from_utf8_lossy(buffer.view_of())
+    if dibujos.is_empty() { return crudo }
+    let limpio = compactar(crudo)
+    let hay = palabras_sueltas(limpio)
+    let corto = en_lista || (!mudo(limpio) && limpio.len() <= TEXTO_CORTO)
+    let out = ""
+    let desde: u64 = 0
+    for d in dibujos {
+        // «GitHub» junto a la palabra «GitHub» no añade nada.
+        if (d.de_archivo && !corto) || ya_dicho(d.dice, hay) { continue }
+        let k = crudo.floor_char_boundary(d.en)
+        out.push("${crudo[desde..k]} ${d.dice} ")
+        desde = k
+    }
+    "$out${crudo[desde..crudo.len()]}"
+}
+
+priv fn vaciar(mut bloques: Vec<Block>, mut buffer: std.bytes.Bytes, mut dibujos: Vec<Dibujo>, kind: u64, level: u64, ordered: u64) {
+    if buffer.is_empty() && dibujos.is_empty() { return }
+    let txt = if kind == 5 { recortar_pre(buffer.clone().into_str_lossy()) } else { compactar(decodificar_texto(con_dibujos(buffer, dibujos, kind == 3))) }
     buffer = std.bytes.Bytes.new()
+    dibujos = []
     if txt.is_empty() { return }
     if bloques.len() >= MAX_BLOQUES { return }
     if kind == 5 && prosa(txt) { repartir_prosa(mut bloques, txt); return }
@@ -581,7 +623,7 @@ priv fn vaciar(mut bloques: Vec<Block>, mut buffer: std.bytes.Bytes, kind: u64, 
 }
 
 priv fn imagen_desde(url: str, tag: Etiqueta) -> Option<Block> {
-    let src = atributo(tag.attrs, "src") ?? ""
+    let src = fuente_de(tag.attrs)
     if src.is_empty() { return .None }
     let resuelta = resolver_url(url, src)
     if !es_http(resuelta) { return .None }
@@ -589,7 +631,7 @@ priv fn imagen_desde(url: str, tag: Etiqueta) -> Option<Block> {
     let alto = std.num.parse_u64(atributo(tag.attrs, "height") ?? "") ?? 0
     if ancho != 0 && ancho < 100 { return .None }
     if alto != 0 && alto < 100 { return .None }
-    .Some(Block.Image { url: resuelta, alt: atributo(tag.attrs, "alt") ?? "" })
+    .Some(Block.Image { url: resuelta, alt: if no_dice(tag.attrs) { "" } else { nombre_puesto(tag.attrs) } })
 }
 
 /// Dónde acaba un «sup» que solo llama a una nota: un número entre corchetes, o que es un enlace. «x²» y «1.er» se quedan.
@@ -619,9 +661,49 @@ priv fn tras_nota(bytes: [u8], tag: Etiqueta, limite: u64) -> Option<u64> {
     .None
 }
 
+/// Lo que dice una etiqueta que ya se ha abierto y dónde acaba.
+priv fn texto_hasta(bytes: [u8], desde: u64, hasta: u64, name: str) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let salta = ""
+    let cerrada = false
+    let i = desde
+    while i < hasta {
+        if !abre_etiqueta(bytes, i, hasta) {
+            let j = i + 1
+            while j < hasta && bytes[j] != '<' { j += 1 }
+            if salta.is_empty() { out.push_str(decodificar_texto(a_str(bytes[i..j]))) }
+            cerrada = false
+            i = j
+            continue
+        }
+        let tag = parse_etiqueta(bytes, i, hasta)
+        i = if tag.name.starts_with("!--") { tras_comentario(bytes, i) } else { tras_crudo(bytes, tag, hasta) }
+        if tag.closing && tag.name == name { break }
+        if !salta.is_empty() { if tag.closing && tag.name == salta { salta = "" }; continue }
+        if !tag.closing && !tag.self_closing && !es_void(tag.name) && (es_skip(tag.name) || tag.name == "button" || oculto(tag.attrs)) { salta = tag.name.clone(); continue }
+        if !va_en_linea(tag.name) || (!tag.closing && cerrada && !es_formato(tag.name)) { out.push_byte(' ') }
+        cerrada = tag.closing && !es_formato(tag.name)
+    }
+    (compactar(out.into_str_lossy()), i)
+}
+
+/// Una foto con su pie. El pie va en el primer renglón y, detrás, lo que de ella dice la página para quien no la ve, si es otra cosa.
+priv fn con_pie(foto: Block, pie: str) -> Block {
+    let .Image { url, alt } = foto else { return foto.clone() }
+    if mudo(pie) { return foto.clone() }
+    let ya = palabras_sueltas(pie)
+    let resto = if palabras_sueltas(alt).all({ x => ya.contains(x) }) { "" } else { alt.clone() }
+    .Image { url: url.clone(), alt: "$pie\n$resto" }
+}
+
+/// El pie de una foto; vacío si no lo lleva.
+pub fn caption_of(alt: str) -> str { let i = alt.find("\n") ?? return ""; alt[0..i].clone() }
+
 priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
     let bloques: Vec<Block> = []
     let buffer = std.bytes.Bytes.new()
+    let dibujos: Vec<Dibujo> = []
+    let nombradas: Set<str> = Set.new()
     let pila: Vec<Marco> = []
     let listas: Vec<(bool, u64)> = []
     let cur_kind: u64 = 0
@@ -659,7 +741,7 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
                     let marco = pila.pop() ?? Marco { tag: "", kind: 0, level: 0, ordered: 0, skip: false }
                     if marco.skip { skip_count -= 1 }
                     if marco.kind != 0 {
-                        vaciar(mut bloques, mut buffer, if cur_kind != 0 { cur_kind } else { marco.kind }, marco.level, marco.ordered)
+                        vaciar(mut bloques, mut buffer, mut dibujos, if cur_kind != 0 { cur_kind } else { marco.kind }, marco.level, marco.ordered)
                         cur_kind = 0
                     }
                     if (marco.tag == "ul" || marco.tag == "ol") && !marco.skip && skip_count == 0 && !listas.is_empty() { listas.pop() ?? (false, 0) }
@@ -667,9 +749,23 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
                 continue
             }
             if tag.name == "img" {
-                if skip_count == 0 && cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
-                if skip_count == 0 {
-                    if imagen_desde(url, tag) is .Some(b) { if bloques.len() < MAX_BLOQUES { bloques.push(b) } }
+                if skip_count > 0 { continue }
+                let foto = imagen_desde(url, tag)
+                let (w, h) = (medida(tag.attrs, "width"), medida(tag.attrs, "height"))
+                let grande = w >= 100 && h >= 100
+                // En una lista o un título, y si se sabe que es pequeña, forma parte del renglón: lo que dice va con sus palabras y no lo parte.
+                let en_renglon = cur_kind != 5 && !grande && (cur_kind == 3 || cur_kind == 1 || foto is .None || !pila.is_empty() && pila[pila.len() - 1].tag == "span")
+                if en_renglon {
+                    let suyo = if no_dice(tag.attrs) { "" } else { nombre_puesto(tag.attrs) }
+                    let dice = if suyo.is_empty() { lo_que_dice(tag.attrs, true) } else { suyo.clone() }
+                    if !dice.is_empty() && !es_marca(url, dice) && !(contiene_ci(dice, "logo") && nombradas.contains(dice)) { nombradas.insert(dice.clone()); if cur_kind == 0 { cur_kind = 2 }; dibujos.push(Dibujo { en: buffer.len(), dice, de_archivo: suyo.is_empty() }) }
+                } else if cur_kind != 0 { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                if foto is .Some(b) && bloques.len() < MAX_BLOQUES {
+                    let .Image { url: de, alt } = b else { continue }
+                    // El mismo nombre en varias fotos, como un logotipo que se repite, se dice una vez.
+                    let ya = en_renglon || nombradas.contains(alt)
+                    if !alt.is_empty() { nombradas.insert(alt.clone()) }
+                    bloques.push(Block.Image { url: de.clone(), alt: if ya { "" } else { alt.clone() } })
                 }
                 continue
             }
@@ -678,7 +774,7 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
                 continue
             }
             if tag.name == "hr" {
-                if skip_count == 0 && cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                if skip_count == 0 && cur_kind != 0 { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
                 continue
             }
             if es_void(tag.name) { continue }
@@ -689,10 +785,23 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
             let oc = oculto(tag.attrs) || es_salto(tag.attrs)
             // El pie de una foto que no se enseña es una frase sin dueño; el de una cita o una tabla dice de quién son.
             let pie = tag.name == "figcaption" && !bloques.is_empty() && bloques[bloques.len() - 1] is .Image { .. }
+            if pie && !pen && !oc && skip_count == 0 {
+                let (dice, fin) = texto_hasta(bytes, i, hi, tag.name)
+                bloques[bloques.len() - 1] = con_pie(bloques[bloques.len() - 1], dice)
+                i = fin
+                continue
+            }
             let sk = es_skip(tag.name) || ((pen || oc || pie) && !pila.is_empty())
             let kind: u64 = 0
             let level: u64 = 0
             let ordered: u64 = 0
+            if tag.name == "table" && !sk && skip_count == 0 { if leer_tabla(url, bytes, i, hi) is .Some((filas, titulos, rotulo, fin)) {
+                if cur_kind != 0 { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                if !mudo(rotulo) { bloques.push(Block.Paragraph(rotulo.clone())) }
+                bloques.push(Block.Table { rows: filas.clone(), heads: titulos })
+                i = fin
+                continue
+            } }
             if !sk && skip_count == 0 {
                 if tag.name == "ul" { listas.push((false, 0)) }
                 if tag.name == "ol" { listas.push((true, 0)) }
@@ -712,14 +821,14 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
             pila.push(Marco { tag: tag.name.clone(), kind, level, ordered, skip: sk })
             if sk {
                 // Lo que se salta dentro de una frase no la parte en dos.
-                if cur_kind != 0 && !va_en_linea(tag.name) { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
+                if cur_kind != 0 && !va_en_linea(tag.name) { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered); cur_kind = 0 }
                 skip_count += 1
                 continue
             }
             if skip_count > 0 { continue }
             if kind != 0 {
                 if cur_kind == 4 && kind == 2 { continue }
-                if cur_kind != 0 && !(cur_kind == 4 && kind == 2) { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered) }
+                if cur_kind != 0 && !(cur_kind == 4 && kind == 2) { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered) }
                 cur_kind = kind
                 cur_level = level
                 cur_ordered = ordered
@@ -739,11 +848,14 @@ priv fn emitir(url: str, bytes: [u8], lo: u64, hi: u64) -> Vec<Block> {
             if cur_kind != 0 { buffer.push_str(txt) }
         }
     }
-    if cur_kind != 0 { vaciar(mut bloques, mut buffer, cur_kind, cur_level, cur_ordered) }
+    if cur_kind != 0 { vaciar(mut bloques, mut buffer, mut dibujos, cur_kind, cur_level, cur_ordered) }
     bloques
 }
 
-pub fn extract(url: str, source: str) -> Article {
+pub fn extract(url: str, source: str) -> Article { tidy(sin_limpiar(url, source), url, true) }
+
+/// Lo que hay en el artículo antes de quitarle los restos de la web.
+priv fn sin_limpiar(url: str, source: str) -> Article {
     let bytes = std.bytes.of_str(source)
     let meta = leer_metadatos(bytes)
     let datos = datos_de(source)
@@ -755,17 +867,9 @@ pub fn extract(url: str, source: str) -> Article {
     let bloques = emitir(url, bytes, lo, hi)
     let palabras: u64 = 0
     for bloque in bloques {
-        let txt: str = match bloque {
-            Block.Heading { text, .. } => text,
-            Block.Paragraph(t) => t,
-            Block.Item { text, .. } => text,
-            Block.Quote(t) => t,
-            Block.Code(t) => t,
-            Block.Image { alt, .. } => alt,
-        }
-        palabras += contar_palabras(txt)
+        palabras += palabras_de_bloque(bloque)
     }
-    tidy(Article { title: titulo, byline: meta.autor, published_ms: datos.publicado_ms, language: meta.idioma, blocks: bloques, words: palabras }, url, true)
+    Article { title: titulo, byline: meta.autor, published_ms: datos.publicado_ms, language: meta.idioma, blocks: bloques, words: palabras }
 }
 
 priv fn tipo_por_url(url: str) -> str {
@@ -823,15 +927,8 @@ pub fn plain_text(a: Article) -> str {
     let out = std.bytes.Bytes.new()
     let primero = true
     for bloque in a.blocks {
-        let txt: str = match bloque {
-            Block.Heading { text, .. } => text,
-            Block.Paragraph(t) => t,
-            Block.Item { text, .. } => text,
-            Block.Quote(t) => t,
-            Block.Code(t) => t,
-            // La dirección de una foto sin texto no es algo que se lea ni se busque.
-            Block.Image { alt, .. } => alt,
-        }
+        // La dirección de una foto sin texto no es algo que se lea ni se busque.
+        let txt = texto_de(bloque)
         if !txt.is_empty() {
             if !primero { out.push_byte('\n') }
             out.push_str(txt)

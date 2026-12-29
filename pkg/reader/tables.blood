@@ -1,0 +1,188 @@
+/// Las tablas de datos se leen como tablas. Las que solo colocan cosas en la página, no: de esas sale su texto, como siempre.
+namespace reader
+
+/// Una celda: lo que dice, contando sus dibujos, y de dónde salen estos.
+@derive(Eq, Show, std.Json)
+pub struct Cell { pub text: str, pub icons: Vec<str> = [] }
+
+priv const MAX_FILAS_TABLA: u64 = 3000
+priv const MAX_COLUMNAS: u64 = 40
+priv const MAX_ICONOS_CELDA: u64 = 6
+/// Una celda con más que esto lleva un texto, y no un dato.
+priv const CELDA_LARGA: u64 = 400
+
+/// La celda que se está leyendo. `dibujos` es que hasta ahora solo hay imágenes, y `rotulos`, lo que dice de ellas lo que las envuelve.
+priv struct Celda_abierta { texto: std.bytes.Bytes, iconos: Vec<str> = [], es_titulo: bool = false, ancho: u64 = 1, alto: u64 = 1, letras: bool = false, con_dibujo: bool = false, dibujos: Vec<Dibujo> = [], nombres: Vec<str> = [] }
+priv struct Resto { celda: Cell, quedan: u64 }
+
+/// Lee la tabla cuya etiqueta acaba en `desde`. Devuelve sus filas, cuántas son de títulos, su rótulo y dónde acaba; nada si no es de datos.
+priv fn leer_tabla(url: str, bytes: [u8], desde: u64, hasta: u64) -> Option<(Vec<Vec<Cell>>, u64, str, u64)> {
+    let filas: Vec<Vec<Cell>> = []
+    let titulos: Vec<bool> = []
+    let restos: Map<u64, Resto> = Map.new()
+    let celda: Option<Celda_abierta> = .None
+    let rotulo: Option<std.bytes.Bytes> = .None
+    let dicho = ""
+    let (en_cabeza, en_fila) = (false, false)
+    let salta: Vec<str> = []
+    let cerrada = ""
+    let i = desde
+    while i < hasta {
+        if !abre_etiqueta(bytes, i, hasta) {
+            let j = i + 1
+            while j < hasta && bytes[j] != '<' { j += 1 }
+            if salta.is_empty() {
+                let t = decodificar_texto(a_str(bytes[i..j]))
+                if celda is .Some(_) {
+                    let c = std.mem.take(mut celda) ?? continue
+                    if !compactar(t).is_empty() { c.letras = true }
+                    c.texto.push_str(t)
+                    celda = .Some(move c)
+                } else if rotulo is .Some(_) {
+                    let r = std.mem.take(mut rotulo) ?? continue
+                    r.push_str(t)
+                    rotulo = .Some(move r)
+                }
+            }
+            cerrada = ""
+            i = j
+            continue
+        }
+        if i + 3 < hasta && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
+            let j = i + 4
+            while j + 2 < hasta && !(bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>') { j += 1 }
+            i = if j + 2 < hasta { j + 3 } else { hasta }
+            continue
+        }
+        let tag = parse_etiqueta(bytes, i, hasta)
+        i = tras_crudo(bytes, tag, hasta)
+        let n = tag.name.clone()
+        if !salta.is_empty() {
+            if tag.closing { if salta[salta.len() - 1] == n { let _ = salta.pop() ?? "" } } else if n == salta[salta.len() - 1] && !tag.self_closing { salta.push(n.clone()) }
+            // Una celda escondida sin cerrar no puede tragarse las siguientes.
+            if tag.closing && (n == "tr" || n == "table") { salta = [] } else { continue }
+        }
+        if n == "table" {
+            if !tag.closing { return .None }
+            cerrar_celda(mut celda, mut filas, mut restos)
+            if rotulo is .Some(r) { dicho = compactar(r.into_str_lossy()) }
+            let r = arreglar(filas, titulos) ?? return .None
+            return .Some((r.0.clone(), r.1, dicho, i))
+        }
+        if n == "caption" {
+            if tag.closing { if std.mem.take(mut rotulo) is .Some(r) { dicho = compactar(r.into_str_lossy()) } } else { rotulo = .Some(std.bytes.Bytes.new()) }
+            continue
+        }
+        if n == "thead" { en_cabeza = !tag.closing; continue }
+        if n == "tr" || n == "tbody" || n == "tfoot" {
+            cerrar_celda(mut celda, mut filas, mut restos)
+            en_fila = false
+            if n == "tr" && !tag.closing {
+                if filas.len() >= MAX_FILAS_TABLA { return .None }
+                if oculto(tag.attrs) { salta.push(n); continue }
+                filas.push([])
+                titulos.push(true)
+                en_fila = true
+            }
+            continue
+        }
+        if n == "td" || n == "th" {
+            cerrar_celda(mut celda, mut filas, mut restos)
+            if tag.closing { continue }
+            // Un «td» sin su «tr» empieza fila.
+            if !en_fila { filas.push([]); titulos.push(true); en_fila = true }
+            if oculto(tag.attrs) { salta.push(n); continue }
+            celda = .Some(Celda_abierta { texto: std.bytes.Bytes.new(), es_titulo: n == "th", ancho: std.num.clamp<u64>(medida(tag.attrs, "colspan"), 1, MAX_COLUMNAS), alto: std.num.clamp<u64>(medida(tag.attrs, "rowspan"), 1, 200) })
+            // Es de títulos la que va en la cabecera o solo lleva celdas de título.
+            if n != "th" && !titulos.is_empty() { titulos[titulos.len() - 1] = en_cabeza }
+            continue
+        }
+        let c = std.mem.take(mut celda) ?? continue
+        if n == "img" {
+            c.con_dibujo = true
+            let dice = lo_que_dice(tag.attrs, true)
+            if !dice.is_empty() {
+                c.nombres.push(dice.clone())
+                c.dibujos.push(Dibujo { en: c.texto.len(), dice, de_archivo: false })
+                let de = resolver_url(url, fuente_de(tag.attrs))
+                if es_http(de) && c.iconos.len() < MAX_ICONOS_CELDA { c.iconos.push(de) }
+            }
+        } else if n == "sup" && !tag.closing && tras_nota(bytes, tag, hasta) is .Some(f) { i = f }
+        else if !tag.closing && !es_void(n) && (es_skip(n) || oculto(tag.attrs)) { salta.push(n.clone()) }
+        else {
+            // Lo que envuelve a los dibujos a veces dice más que ellos: «Festival Lead» sobre los de sus dos cartas.
+            if !tag.closing && (n == "a" || n == "span" || n == "div") { let r = nombre_puesto([a.clone() for a in tag.attrs if a.name != "alt"]); if !r.is_empty() { c.nombres.push("\u{1}$r") } }
+            // «2 - 1 - 0» y, detrás, una marca con su propio estilo: «drop».
+            let marca = !tag.closing && n == "span" && !(atributo(tag.attrs, "class") ?? "").is_empty() && !c.texto.is_empty() && c.texto.byte(c.texto.len() - 1) >= '0' && c.texto.byte(c.texto.len() - 1) <= '9'
+            if marca || !va_en_linea(n) || (!tag.closing && !cerrada.is_empty() && !es_formato(n) && (cerrada != "span" || n != "span")) { c.texto.push_byte(' ') }
+        }
+        cerrada = if tag.closing && !es_formato(n) { n.clone() } else { "" }
+        celda = .Some(move c)
+    }
+    // Una tabla que no se cierra es una página cortada.
+    .None
+}
+
+priv fn cerrar_celda(mut celda: Option<Celda_abierta>, mut filas: Vec<Vec<Cell>>, mut restos: Map<u64, Resto>) {
+    let c = std.mem.take(mut celda) ?? return
+    if filas.is_empty() { return }
+    let f = filas.len() - 1
+    bajar(mut filas[f], mut restos)
+    let t = if c.letras { compactar(con_dibujos(c.texto, c.dibujos, true)) } else { std.text.join([d.dice.clone() for d in c.dibujos], ", ") }
+    if !c.letras && c.con_dibujo {
+        // El rótulo de fuera va delante si añade algo a los de dentro.
+        let ya = palabras_sueltas(t)
+        for r in c.nombres { if r.starts_with("\u{1}") { let x = r[1..r.len()].clone(); if !palabras_sueltas(x).all({ y => ya.contains(y) }) { t = if t.is_empty() { x.clone() } else { "$x: $t" }; break } } }
+    }
+    let hecha = Cell { text: t, icons: c.iconos.clone() }
+    for k in 0..c.ancho {
+        if filas[f].len() >= MAX_COLUMNAS { break }
+        if c.alto > 1 { restos.insert(filas[f].len(), Resto { celda: if k == 0 { hecha.clone() } else { Cell { text: "" } }, quedan: c.alto - 1 }) }
+        filas[f].push(if k == 0 { hecha.clone() } else { Cell { text: "" } })
+    }
+}
+
+/// Las que ocupan varias filas se repiten en cada una: así cada fila se entiende sola, también copiada.
+priv fn bajar(mut fila: Vec<Cell>, mut restos: Map<u64, Resto>) {
+    while fila.len() < MAX_COLUMNAS && restos.lookup(fila.len()) is .Some(r) {
+        let k = fila.len()
+        fila.push(r.celda.clone())
+        if r.quedan <= 1 { let _ = restos.remove(k) } else { restos.insert(k, Resto { quedan: r.quedan - 1, ..r }) }
+    }
+}
+
+/// Quita filas y columnas vacías y decide si es de datos: al menos dos por dos, y casi todo celdas cortas.
+priv fn arreglar(filas: [Vec<Cell>], titulos: [bool]) -> Option<(Vec<Vec<Cell>>, u64)> {
+    let columnas: u64 = 0
+    let (largas, llenas): (u64, u64) = (0, 0)
+    let usada: Vec<bool> = Vec.filled<bool>(MAX_COLUMNAS, false)
+    for f in filas { columnas = std.num.max<u64>(columnas, f.len()); for k in 0..f.len() { if !f[k].text.is_empty() { usada[k] = true; llenas += 1; if f[k].text.len() > CELDA_LARGA { largas += 1 } } } }
+    let sirven: Vec<u64> = [k for k in 0..columnas if usada[k]]
+    if sirven.len() < 2 || llenas < 4 || largas * 10 > llenas { return .None }
+    let out: Vec<Vec<Cell>> = []
+    let cabeza: u64 = 0
+    let anchas: u64 = 0
+    for i in 0..filas.len() {
+        let fila: Vec<Cell> = [if k < filas[i].len() { filas[i][k].clone() } else { Cell { text: "" } } for k in sirven]
+        let hay: u64 = 0
+        for c in fila { if !c.text.is_empty() { hay += 1 } }
+        if hay == 0 { continue }
+        if hay > 1 { anchas += 1 }
+        if titulos[i] && cabeza == out.len() { cabeza += 1 }
+        out.push(fila)
+    }
+    if out.len() < 2 || anchas < 2 || cabeza >= out.len() { return .None }
+    .Some((out, std.num.min<u64>(cabeza, 4)))
+}
+
+/// Una fila en un renglón, con todas sus columnas para que casen con los títulos.
+priv fn renglon(f: [Cell]) -> str { std.text.join([c.text.clone() for c in f], " | ") }
+priv fn texto_de_tabla(filas: [Vec<Cell>]) -> str { std.text.join([renglon(f) for f in filas], "\n") }
+
+/// Para pegarla en una hoja de cálculo. Lo que empieza como una fórmula lleva un apóstrofo: lo ha escrito una web y se ejecutaría.
+pub fn as_tsv(rows: [Vec<Cell>]) -> str {
+    std.text.join([std.text.join([if ["=", "+", "-", "@"].any({ x => c.text.starts_with(x) && c.text.len() > 1 && !solo_numero(c.text) }) { "'${c.text}" } else { c.text.replace("\t", " ") } for c in f], "\t") for f in rows], "\n")
+}
+
+/// «-3,5» y «+12 %» son números, no fórmulas.
+priv fn solo_numero(t: str) -> bool { std.bytes.of_str(t).all({ b => (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == ',' || b == '%' || b == ' ' || b >= 128 }) }

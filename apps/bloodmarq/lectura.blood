@@ -6,22 +6,74 @@ pub fn archivo_lectura(dir: str, id: i64) -> str { std.path.join(dir, "a$id.json
 /// Lo que merece leerse aquí; por debajo es una portada o un aviso.
 const PALABRAS_MINIMAS: u64 = 80
 
-/// Extrae y guarda el artículo. Devuelve su texto, vacío si no lo hay, qué clase de enlace es y sus primeras imágenes.
-pub fn guardar_lectura(dir: str, id: i64, p: Pagina) -> (str, str, Vec<str>) needs { std.sys.Fs } {
+/// Lo que se saca de una página: su texto, vacío si no hay artículo, qué clase de enlace es, sus primeras imágenes y, si merece leerse aquí, el artículo.
+pub struct Leida { pub texto: str = "", pub clase: str = "", pub imagenes: Vec<str> = [], pub articulo: Option<reader.Article> = .None }
+
+/// Lee el artículo de una página sin guardar nada: antes hay que ver si dice menos que lo que ya se tenía.
+pub fn leer_articulo(p: Pagina) -> Leida {
     let clase = reader.kind_of(p.url, p.tipo, p.fuente)
-    if p.fuente.is_empty() { return ("", clase, []) }
+    if p.fuente.is_empty() { return Leida { clase } }
     let a = reader.extract(p.url, p.fuente)
-    if a.words < PALABRAS_MINIMAS { return ("", clase, []) }
+    if a.words < PALABRAS_MINIMAS {
+        // Una página corta se guarda con todo su texto, y ahí los dibujos no salen.
+        let ya = reader.says(p.texto)
+        let faltan: Vec<str> = [l.clone() for l in reader.plain_text(a).split("\n") if reader.says(l).items_view().any({ x => !ya.contains(x) })]
+        return Leida { texto: if faltan.is_empty() || p.texto.is_empty() { "" } else { "${p.texto}\n${std.text.join(faltan, "\n")}" }, clase }
+    }
     let imagenes: Vec<str> = []
     for b in a.blocks { if b is .Image { url, .. } { if imagenes.len() < 3 { imagenes.push(url.clone()) } } }
     // La portada de un sitio es una lista de titulares: su texto sirve para buscar, no para leer.
-    if absoluta(p.url, "/") == p.url || absoluta(p.url, "/") == "${p.url}/" { return (reader.plain_text(a), clase, imagenes) }
+    if absoluta(p.url, "/") == p.url || absoluta(p.url, "/") == "${p.url}/" { return Leida { texto: reader.plain_text(a), clase, imagenes } }
     // Muchos sitios no dicen que lo suyo es un artículo; con texto de sobra y fuera de la portada, lo es.
     if clase == "link" && a.words > 250 { clase = "article" }
-    let datos: Vec<u8> = [b for b in std.bytes.of_str(std.json.encode<reader.Article>(a))]
-    std.sys.Fs.write(archivo_lectura(dir, id), datos) catch { _ => return ("", clase, imagenes) }
-    (reader.plain_text(a), clase, imagenes)
+    Leida { texto: reader.plain_text(a), clase, imagenes, articulo: .Some(a) }
 }
+
+pub fn escribir_lectura(dir: str, id: i64, a: reader.Article) needs { std.sys.Fs } {
+    let datos: Vec<u8> = [b for b in std.bytes.of_str(std.json.encode<reader.Article>(a))]
+    std.sys.Fs.write(archivo_lectura(dir, id), datos) catch { _ => return }
+}
+
+/// Lo guardado no se cambia por algo que dice menos, sea porque el sitio enseña hoy la mitad o porque esta versión ha aprendido a quitar algo que no debía.
+pub fn dice_menos(guardado: str, texto: str, p: Pagina) -> bool {
+    let antes = cuerpo_de_pagina(guardado)
+    !p.fuente.is_empty() && !antes.trim().is_empty() && reader.compare(antes, texto, p.url, p.fuente).says_less()
+}
+
+/// Uno de los artículos que una versión anterior dejó sin los nombres de sus dibujos. Se arregla con lo que ya hay aquí y, si eran varios, se apunta para
+/// volver a leer su página, que hoy los pone en su tabla. Va de uno en uno; por dónde, queda escrito. Dice si queda alguno.
+pub fn nombrar_dibujos(imagenes: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let va = ajuste("dibujos_repaso")?
+    if va == "si" { return false }
+    let .Some(id) = sql"SELECT id FROM bookmarks WHERE id > ${std.num.parse_i64(va) ?? 0} AND file = '' AND deleted_ms = 0 ORDER BY id LIMIT 1".scalar_opt<i64>()? else { ajustar("dibujos_repaso", "si")?; return false }
+    ajustar("dibujos_repaso", "$id")?
+    let .Some(b) = library.get(id)? else { return true }
+    if es_tuit(b.url) { return true }
+    let a = std.json.decode<reader.Article>(std.sys.Fs.read_text(archivo_lectura(imagenes, id)) ?? "") catch { _ => return true }
+    let (nuevo, n) = reader.name_images(a)
+    if n == 0 { return true }
+    if n >= DIBUJOS_DE_TABLA { apuntar_visita(id)? }
+    let antes = library.body_of(id)?
+    let texto = reader.plain_text(nuevo)
+    if reader.compare(cuerpo_de_pagina(antes), texto, b.url, "").says_less() { return true }
+    escribir_lectura(imagenes, id, nuevo)
+    let cuerpo = cuerpo_con_x(id, b.url, texto)?
+    if cuerpo != antes { library.set_body(id, cuerpo, ahora())? }
+    true
+}
+
+/// Todos, descansando cuatro veces lo que se tarda. Al terminar no vuelve a mirarse.
+pub fn nombrar_dibujos_despacio(datos: str, imagenes: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    while true {
+        if macos.apurado(datos) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
+        let t = ahora()
+        if !(nombrar_dibujos(imagenes) ?? true) { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.max<i64>(10, 4 * (ahora() - t))))
+    }
+}
+
+/// Con tantos dibujos con nombre, lo que hay es una tabla.
+priv const DIBUJOS_DE_TABLA: u64 = 4
 
 /// Trae al estado el artículo que se ha pedido leer. Se llama desde el bucle principal, que es quien puede leer el disco.
 pub fn abrir_lectura(mut s: Estado, dir: str) needs { std.sys.Fs, sql.Db } {
@@ -50,6 +102,8 @@ pub fn abrir_lectura(mut s: Estado, dir: str) needs { std.sys.Fs, sql.Db } {
     s.minutos = minutos
     s.renglones_rev = 0
     s.renglones = []
+    s.tablas = Map.new()
+    s.tablas_mas = []
 }
 
 /// Con menos letras que estas no hay nada que leer.
@@ -152,14 +206,18 @@ fn y_del_subrayado(s: Estado) -> Option<f32> {
     for x in s.situados {
         if x.id != s.sub_abierto { continue }
         for i in 0..x.bloque {
-            let suyo = match a.blocks[i] { .Heading { .. } => s.letra * 2.4, .Image { .. } => 0.0 - std.f32.round(s.letra * 0.8), .Code(c) => 28.0 + 18.0 * (c.len() / 70 + 1).to_f32(), _ => alto * s.renglones[i].len().to_f32() }
+            let suyo = match a.blocks[i] { .Heading { .. } => s.letra * 2.4, .Image { alt, .. } => if s.publicacion is .None && !pie_de(alt).is_empty() { s.letra * 1.3 } else { 0.0 - std.f32.round(s.letra * 0.8) }, .Table { rows, .. } => rows.len().to_f32() * alto_de_fila(s), .Code(c) => 28.0 + 18.0 * (c.len() / 70 + 1).to_f32(), _ => alto * s.renglones[i].len().to_f32() }
             y += std.f32.round(s.letra * 0.8) + suyo
         }
+        if a.blocks[x.bloque] is .Table { rows, .. } { y += fila_de_palabra(rows, x.desde).to_f32() * alto_de_fila(s) }
         for k in 1..s.renglones[x.bloque].len() { if s.renglones[x.bloque][k].primera <= x.desde { y += alto } }
         return .Some(y - s.area().1 / 3.0)
     }
     .None
 }
+
+/// Lo que se dice de una foto que no se enseña: su pie o, si no lo lleva, su descripción.
+priv fn pie_de(alt: str) -> str { let p = reader.caption_of(alt); recortar(if p.is_empty() { alt.trim().clone() } else { p }, 280) }
 
 /// Cuánto mide un texto con la letra del lector, según la propia ventana.
 priv fn medir(ventana: u64, texto: str, pt: f32, serif: bool, gruesa: bool, mut ya: Map<str, f32>) -> f32 needs { ui.WindowHost } {
@@ -196,8 +254,8 @@ priv const MARGEN_MINUTO: f32 = 78.0
 
 fn Estado.ancho_lectura(s: Estado) -> f32 { let (sitio, _) = s.area(); std.num.min<f32>(ANCHO_LECTURA, sitio - 56.0) }
 
-/// Todo lo que cambia el reparto en renglones.
-priv fn Estado.rev_lectura(s: Estado) -> u64 { s.capitulo * 1_000_000_000_007 + s.leyendo.to_u64() * 4096 + (s.letra * 2.0).to_u64() * 4 + (if s.serif { 1 } else { 0 }) + (if s.minutos.is_empty() { 0 } else { 2 }) + s.ancho_lectura().to_u64() * 1_000_000_007 }
+/// Todo lo que cambia el reparto en renglones. Con ella se hacen otras cuentas: no puede crecer más.
+priv fn Estado.rev_lectura(s: Estado) -> u64 { (s.capitulo * 1_000_000_000_007 + s.leyendo.to_u64() * 4096 + (s.letra * 2.0).to_u64() * 4 + (if s.serif { 1 } else { 0 }) + (if s.minutos.is_empty() { 0 } else { 2 }) + (s.ancho_lectura().to_u64() * 1024 + if s.tablas.is_empty() { 0 } else { s.ancho_tablas().to_u64() }) * 1_000_000_007) % 0xffff_ffff_ffff }
 
 /// Reparte el artículo abierto en renglones si ha cambiado algo. Se llama desde el bucle principal.
 pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
@@ -210,7 +268,11 @@ pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
     let hueco = medir(ventana, "a a", s.letra, s.serif, false, mut normal) - 2.0 * medir(ventana, "a", s.letra, s.serif, false, mut normal)
     s.hueco = hueco
     let out: Vec<Vec<Linea>> = []
+    // La letra de las tablas es otra: sus medidas no valen para el texto.
+    let de_tabla: Map<str, f32> = Map.new()
+    s.tablas = Map.new()
     for i in 0..std.num.min<u64>(a.blocks.len(), MAX_BLOQUES_VISTOS) {
+        if a.blocks[i] is .Table { rows, heads } { if !rows.is_empty() { s.tablas.insert(i, medir_tabla(s, ventana, rows, heads, mut de_tabla)) } }
         out.push(match a.blocks[i] {
             .Paragraph(x) => partir_renglones(ventana, x, s.letra, s.serif, if s.minutos.is_empty() { ancho } else { ancho - MARGEN_MINUTO }, hueco, mut normal)
             .Item { text, .. } => partir_renglones(ventana, text, s.letra, s.serif, ancho - s.letra * 1.5 - 10.0, hueco, mut normal)
@@ -223,7 +285,7 @@ pub fn componer(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
 }
 
 /// El texto de cada bloque tal como se puede subrayar.
-pub fn texto_bloque(b: reader.Block) -> str { match b { .Paragraph(x) => x.clone(), .Quote(x) => x.clone(), .Item { text, .. } => text.clone(), _ => "" } }
+pub fn texto_bloque(b: reader.Block) -> str { match b { .Paragraph(x) => x.clone(), .Quote(x) => x.clone(), .Item { text, .. } => text.clone(), .Table { rows, .. } => std.text.join([std.text.join([c.text.clone() for c in f if !c.text.is_empty()], " ") for f in rows], " "), _ => "" } }
 
 pub fn resituar(mut s: Estado) {
     let .Some(a) = s.lectura else { return }
@@ -341,7 +403,13 @@ priv fn articulo(s: Estado, t: Tema, p: Pulso, a: reader.Article, b: library.Boo
                 .Quote(_) => v.col("b$i", ui.Box { pad: ui.Insets.xy(s.letra * 1.4, 0.0) }) { mut v => parrafo(s, mut v, t, i, t.acento_texto) }
                 .Code(x) => v.row("b$i", ui.Box { pad: ui.Insets.all(14.0), style: v.style(ui.Style { bg: .Some(t.elevada), radius: 10.0, squircle: true }) }) { mut v => v.text_box("texto", recortar(x, 12000), .Fill, .Hug, v.style(t.texto(s.letra * 0.8, ui.FACE_MONO, t.media))) }
                 // Las imágenes del texto siguen en internet: traerlas avisaría al sitio de cada lectura.
-                .Image { url, .. } => if s.publicacion is .Some(x) { foto_leida(s, t, p, b, x, url, i, s.ancho_lectura(), mut v) }
+                .Image { url, alt } => if s.publicacion is .Some(x) { foto_leida(s, t, p, b, x, url, i, s.ancho_lectura(), mut v) } else { let dice = pie_de(alt); if !dice.is_empty() {
+                    v.row("b$i", ui.Box { gap: 9.0 }) { mut v =>
+                        icono(mut v, p, "foto", .Foto, 17.0, 0.0)
+                        v.text_box("dice", dice, .Fill, .Hug, v.style(t.texto(std.f32.round(s.letra * 0.8), cara(s, false), t.suave)))
+                    }
+                } }
+                .Table { rows, heads } => tabla(s, mut v, t, i, rows, heads)
             }
         }
         // El final se nota: su portaobjetos se vacía delante de quien ha llegado hasta aquí, y se puede volver a llenar.

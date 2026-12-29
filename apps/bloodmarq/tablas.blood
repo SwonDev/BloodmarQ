@@ -1,0 +1,250 @@
+/// Las tablas de lo que se lee: cada columna con lo que necesita y, si no caben ni así, cada fila como una ficha. Los dibujos de sus celdas se traen al
+/// visitar la página, y no al leerla: abrir algo guardado no avisa a nadie.
+namespace bloodmarq
+
+/// Una tabla ya medida para la letra y el ancho de ahora. Sin anchos, va en fichas; una columna de ancho cero no tiene ningún dato y no se enseña.
+pub struct Tabla_puesta { pub ancho: f32 = 0.0, pub anchos: Vec<f32>, pub numeros: Vec<bool>, pub con_iconos: bool }
+
+/// Las filas que se enseñan de entrada, las que se suman al pedir más —mil de golpe serían cientos de megas— y de cuántas en cuántas se redibujan.
+priv const FILAS_DE_ENTRADA: u64 = 60
+priv const FILAS_DE_MAS: u64 = 120
+priv const FILAS_POR_TROZO: u64 = 20
+/// Dibujos que lleva una fila en ficha.
+priv const DIBUJOS_EN_FICHA: u64 = 5
+/// Entre los dibujos de una celda y lo que dice.
+priv const AIRE_DIBUJO: f32 = 5.0
+priv const ENTRE_COLUMNAS: f32 = 12.0
+/// Una tabla puede ser más ancha que el texto, que a este ancho cansaría.
+priv const ANCHO_TABLA: f32 = 860.0
+/// De una página se guardan como mucho estos dibujos, y en traerlos no se tarda más que esto.
+priv const MAX_DIBUJOS: u64 = 60
+priv const PLAZO_DIBUJOS: i64 = 12_000
+
+pub fn clave_dibujo(url: str) -> str { "i-${numero_medio(url)}" }
+pub fn archivo_dibujo(dir: str, url: str) -> str { std.path.join(dir, "${clave_dibujo(url)}.png") }
+
+/// Los dibujos distintos de las tablas de un artículo, en orden.
+pub fn dibujos_de(a: reader.Article) -> Vec<str> {
+    let out: Vec<str> = []
+    let vistos: Set<str> = Set.new()
+    for b in a.blocks { if b is .Table { rows, .. } { for f in rows { for c in f { for u in c.icons {
+        if out.len() >= MAX_DIBUJOS { return out }
+        if vistos.insert(u.clone()) { out.push(u.clone()) }
+    } } } } }
+    out
+}
+
+/// Trae los que falten. Se comparten entre páginas: los de un juego son siempre los mismos.
+pub fn guardar_dibujos(dir: str, a: reader.Article) -> bool needs { macos.Sys, std.sys.Clock, std.sys.Fs, http.HostLookup } {
+    let desde = ahora()
+    let nuevos = false
+    for u in dibujos_de(a) {
+        if ahora() - desde > PLAZO_DIBUJOS { break }
+        let ruta = archivo_dibujo(dir, u)
+        if std.sys.Fs.exists(ruta) ?? false { continue }
+        let (_, r) = traer(u, 300_000, 4_000) catch { _ => continue }
+        let (png, _, _) = macos.miniatura(r.cuerpo, 64, 64, true) ?? continue
+        std.sys.Fs.write(ruta, png) catch { _ => continue }
+        nuevos = true
+    }
+    nuevos
+}
+
+/// Los de la página abierta que hay que tener a mano.
+fn encargos_de_tablas(s: Estado, dir: str) -> Vec<Encargo> {
+    if s.leyendo == 0 || s.tablas.is_empty() { return [] }
+    let .Some(a) = s.lectura else { return [] }
+    [Encargo { clave: clave_dibujo(u), ruta: archivo_dibujo(dir, u), lado: 64 } for u in dibujos_de(a)]
+}
+
+priv fn suma(xs: [f32]) -> f32 { let n: f32 = 0.0; for x in xs { n += x }; n }
+
+/// Reparte `sitio` entre columnas que querrían `piden` y no pueden bajar de `minimos`. Las estrechas se quedan con lo suyo y las anchas comparten el resto; nada
+/// si no caben ni partiendo renglones.
+pub fn repartir_anchos(piden: [f32], minimos: [f32], sitio: f32) -> Option<Vec<f32>> {
+    if suma(piden) <= sitio { return .Some([x for x in piden]) }
+    if suma(minimos) > sitio { return .None }
+    let out: Vec<f32> = [0.0 - 1.0 for _ in piden]
+    let libre = sitio
+    let quedan = piden.len()
+    let cambia = true
+    while cambia && quedan > 0 {
+        cambia = false
+        let justo = libre / quedan.to_f32()
+        for k in 0..piden.len() {
+            if out[k] >= 0.0 || (piden[k] > justo && minimos[k] < justo) { continue }
+            out[k] = if piden[k] <= justo { piden[k] } else { minimos[k] }
+            libre -= out[k]
+            quedan -= 1
+            cambia = true
+            break
+        }
+    }
+    for k in 0..out.len() { if out[k] < 0.0 { out[k] = libre / quedan.to_f32() } }
+    if libre < 0.0 || suma(out) > sitio + 1.0 { .None } else { .Some(out) }
+}
+
+/// Lo que suele medir una fila, para saber cuánto hay que bajar.
+fn alto_de_fila(s: Estado) -> f32 { letra_tabla(s) * 1.25 + 13.0 }
+/// Lo más que puede ocupar una tabla. Va por escalones: al cambiar de tamaño la ventana no hay que medirla en cada fotograma.
+fn Estado.ancho_tablas(s: Estado) -> f32 { std.num.max<f32>(s.ancho_lectura(), (std.num.min<f32>(ANCHO_TABLA, s.area().0 - 56.0) / 16.0).floor() * 16.0) }
+fn letra_tabla(s: Estado) -> f32 { std.f32.round(s.letra * 0.78 * 2.0) / 2.0 }
+priv fn lado_dibujo(s: Estado) -> f32 { std.f32.round(s.letra * 1.25) }
+
+/// Mide una tabla: lo que pide cada columna y lo menos que admite.
+fn medir_tabla(s: Estado, ventana: u64, filas: [Vec<reader.Cell>], titulos: u64, mut ya: Map<str, f32>) -> Tabla_puesta needs { ui.WindowHost } {
+    let n = filas[0].len()
+    let pt = letra_tabla(s)
+    let hueco = medir(ventana, "a a", pt, false, false, mut ya) - 2.0 * medir(ventana, "a", pt, false, false, mut ya)
+    let (piden, minimos): (Vec<f32>, Vec<f32>) = ([0.0 for _ in 0..n], [0.0 for _ in 0..n])
+    let (con, con_min): (Vec<f32>, Vec<f32>) = ([0.0 for _ in 0..n], [0.0 for _ in 0..n])
+    let numeros: Vec<bool> = [true for _ in 0..n]
+    let hay = false
+    let con_datos: Vec<bool> = [filas[titulos..filas.len()].any({ f => k < f.len() && !f[k].text.is_empty() }) for k in 0..n]
+    let columnas: u64 = 0
+    for x in con_datos { if x { columnas += 1 } }
+    let aire = ENTRE_COLUMNAS * columnas.saturating_sub(1).to_f32()
+    let texto = s.ancho_lectura()
+    let sitio = s.ancho_tablas() - aire
+    // Una palabra larguísima, como una dirección, se parte.
+    let tope = sitio / 3.0
+    for i in 0..filas.len() {
+        for k in 0..std.num.min<u64>(n, filas[i].len()) {
+            let c = filas[i][k]
+            if !con_datos[k] { continue }
+            let (w, mayor): (f32, f32) = (0.0, 0.0)
+            for p in palabras_de(c.text) { let x = medir(ventana, p, pt, false, i < titulos, mut ya); w += x + (if w > 0.0 { hueco } else { 0.0 }); mayor = std.num.max<f32>(mayor, x) }
+            // Un pelo de más: el motor redondea y partiría la última palabra.
+            w += 1.0
+            // Un número no se parte en dos renglones.
+            mayor = if es_cifra(c.text) { w } else { std.num.min<f32>(mayor + 1.0, tope) }
+            if i >= titulos && !c.text.is_empty() && !es_cifra(c.text) { numeros[k] = false }
+            let dibujos = if c.icons.is_empty() { 0.0 } else { hay = true; c.icons.len().to_f32() * (lado_dibujo(s) + 3.0) + AIRE_DIBUJO }
+            piden[k] = std.num.max<f32>(piden[k], w)
+            minimos[k] = std.num.max<f32>(minimos[k], mayor)
+            con[k] = std.num.max<f32>(con[k], w + dibujos)
+            con_min[k] = std.num.max<f32>(con_min[k], mayor + dibujos)
+        }
+    }
+    // Primero, sin salirse de la columna del texto.
+    for hasta in [texto - aire, sitio] {
+        if hay { if repartir_anchos(con, con_min, hasta) is .Some(anchos) { return Tabla_puesta { ancho: std.num.max<f32>(texto, suma(anchos) + aire), anchos, numeros, con_iconos: true } } }
+        else if repartir_anchos(piden, minimos, hasta) is .Some(anchos) { return Tabla_puesta { ancho: std.num.max<f32>(texto, suma(anchos) + aire), anchos, numeros, con_iconos: false } }
+    }
+    let anchos = repartir_anchos(piden, minimos, sitio) ?? []
+    Tabla_puesta { ancho: if anchos.is_empty() { texto } else { std.num.max<f32>(texto, suma(anchos) + aire) }, anchos, numeros, con_iconos: false }
+}
+
+/// «45,67 %», «5 - 0 - 0», «$1,234»: va a la derecha, para comparar de un vistazo.
+pub fn es_cifra(t: str) -> bool {
+    let cifras = false
+    for b in std.bytes.of_str(t.replace("€", "").replace("—", "").replace("–", "").replace("−", "").replace("\u{a0}", "")) {
+        if b >= '0' && b <= '9' { cifras = true } else if !(b == ' ' || b == '-' || b == '+' || b == '.' || b == ',' || b == '%' || b == '$' || b == ':' || b == '/') { return false }
+    }
+    cifras || t == "—" || t == "-" || t == "–"
+}
+
+/// En qué fila cae la palabra `k` de una tabla.
+pub fn fila_de_palabra(filas: [Vec<reader.Cell>], k: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..filas.len() { for c in filas[i] { n += palabras_de(c.text).len() }; if k < n { return i } }
+    filas.len().saturating_sub(1)
+}
+
+/// La primera palabra de una fila.
+pub fn palabra_de_fila(filas: [Vec<reader.Cell>], fila: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min<u64>(fila, filas.len()) { for c in filas[i] { n += palabras_de(c.text).len() } }
+    n
+}
+
+/// Dónde se dibuja una fila dentro de su tabla.
+fn id_de_fila(bloque: ui.Id, fila: u64) -> ui.Id { bloque.child("tabla").child("t${fila / FILAS_POR_TROZO}").child("f$fila") }
+
+fn tabla(s: Estado, mut v: ui.View<Msg>, t: Tema, i: u64, filas: [Vec<reader.Cell>], titulos: u64) {
+    let .Some(m) = s.tablas.lookup(i) else { return }
+    let ns = v.now_ns
+    let hasta = FILAS_DE_ENTRADA
+    for x in s.tablas_mas { if x == i { hasta += FILAS_DE_MAS } }
+    if filas.len() <= hasta + FILAS_POR_TROZO { hasta = filas.len() }
+    // Las filas que toca lo encontrado o la voz.
+    let marcas: Vec<(u64, u64, bool)> = []
+    for x in s.situados { if x.bloque == i { marcas.push((fila_de_palabra(filas, x.desde), fila_de_palabra(filas, x.hasta), false)) } }
+    if s.frase_sonando() is .Some(x) { if x.bloque == i { marcas.push((fila_de_palabra(filas, x.desde), fila_de_palabra(filas, x.hasta), true)) } }
+    v.row("b$i", ui.Box { justify: .Center }) { mut v => v.col("tabla", ui.Box { w: .Fixed { pt: m.ancho } }) { mut v =>
+        for g in 0..(hasta + FILAS_POR_TROZO - 1) / FILAS_POR_TROZO {
+            let a = g * FILAS_POR_TROZO
+            let b = std.num.min<u64>(hasta, a + FILAS_POR_TROZO)
+            v.col_rev("t$g", rev_de(["${rev_bloque(s, t, i, ns)} $b ${dibujos_puestos(s, filas, a, b)}"], a), ui.Box {}) { mut v =>
+                for k in a..b { fila_tabla(s, mut v, t, m, i, filas, titulos, k, marcas) }
+            }
+        }
+        if hasta < filas.len() { enlace_texto(mut v, t, "todas", di(t, "Ver más filas · quedan ${filas.len() - hasta}"), t.acento_texto, .VerTabla(i)) }
+    } }
+}
+
+/// Cuántos dibujos de esas filas han llegado ya: al llegar otro hay que volver a pintarlas.
+priv fn dibujos_puestos(s: Estado, filas: [Vec<reader.Cell>], a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for k in a..b { for c in filas[k] { for u in c.icons { if s.lamina(clave_dibujo(u)) is .Some(_) { n += 1 } } } }
+    n
+}
+
+priv fn fila_tabla(s: Estado, mut v: ui.View<Msg>, t: Tema, m: Tabla_puesta, i: u64, filas: [Vec<reader.Cell>], titulos: u64, k: u64, marcas: [(u64, u64, bool)]) {
+    let f = filas[k]
+    let pt = letra_tabla(s)
+    let titulo = k < titulos
+    // En fichas, los títulos van delante de cada dato y no arriba.
+    if m.anchos.is_empty() && titulo { return }
+    let velo: Option<ui.Color> = .None
+    for (a, b, voz) in marcas { if k >= a && k <= b { velo = .Some(if voz { t.velo(0.12) } else { t.sangre_fina.with_alpha(0.30) }) } }
+    v.col("f$k", ui.Box { style: v.style(ui.Style { bg: velo, radius: 5.0 }) }) { mut v =>
+        if m.anchos.is_empty() { ficha_de_fila(s, mut v, t, f, filas[0..titulos]) } else {
+            v.row("celdas", ui.Box { gap: ENTRE_COLUMNAS, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                for c in 0..std.num.min<u64>(m.anchos.len(), f.len()) {
+                    if m.anchos[c] <= 0.0 { continue }
+                    v.row_ix(c, ui.Box { w: .Fixed { pt: m.anchos[c] }, gap: 3.0, align: .Center, justify: if m.numeros[c] { .End } else { .Start } }) { mut v =>
+                        let ocupan: f32 = 0.0
+                        if m.con_iconos { for j in 0..f[c].icons.len() { if s.lamina(clave_dibujo(f[c].icons[j])) is .Some(l) { dibujo(s, mut v, j, l); ocupan += lado_dibujo(s) + 3.0 } } }
+                        if ocupan > 0.0 { ocupan += AIRE_DIBUJO; v.spacer("aire", .Fixed { pt: AIRE_DIBUJO - 3.0 }, .Fixed { pt: 1.0 }) }
+                        let estilo = t.texto(pt, if titulo { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if titulo { t.media } else { t.tinta })
+                        if !f[c].text.is_empty() { if m.numeros[c] { v.text("dice", f[c].text, v.style(estilo)) } else { v.text_box("dice", f[c].text, .Fixed { pt: m.anchos[c] - ocupan }, .Hug, v.style(estilo)) } }
+                    }
+                }
+            }
+        }
+        if k + 1 < filas.len() { v.row("raya", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.raya(if titulo { 0.22 } else { 0.08 })) }) }) { _ => } }
+    }
+    v.on_input { move e => match e.kind { .Down { button: .Right, .. } => .Send(.AbrirMenu(.Parrafo(i, palabra_de_fila(filas, k)), e.rect.x + e.x, e.rect.y + e.y)), _ => .Pass } }
+}
+
+/// «Puntos: 15».
+priv fn dato_de_ficha(cabeza: [Vec<reader.Cell>], k: u64, dice: str) -> str {
+    if cabeza.is_empty() || k >= cabeza[cabeza.len() - 1].len() || cabeza[cabeza.len() - 1][k].text.is_empty() { return dice.clone() }
+    "${cabeza[cabeza.len() - 1][k].text}: $dice"
+}
+
+/// Una fila que no cabe a lo ancho: su primera celda y, debajo, cada dato con su título.
+priv fn ficha_de_fila(s: Estado, mut v: ui.View<Msg>, t: Tema, f: [reader.Cell], cabeza: [Vec<reader.Cell>]) {
+    let pt = letra_tabla(s)
+    v.col("ficha", ui.Box { gap: 3.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        let primera = for k in 0..f.len() { if !f[k].text.is_empty() { break k } } else { 0 }
+        // Un puesto o una fecha no dicen de quién es la fila: va con lo que sigue.
+        let sigue = primera + 1
+        let nombre = f[primera].text.clone()
+        if es_cifra(nombre) { while sigue < f.len() && f[sigue].text.is_empty() { sigue += 1 }; if sigue < f.len() { nombre = "$nombre  ·  ${f[sigue].text}"; sigue += 1 } }
+        v.row("titulo", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+            v.text_box("primera", nombre, .Fill, .Hug, v.style(t.texto(pt, ui.FACE_SEMIBOLD, t.tinta)))
+            let n: u64 = 0
+            for c in f { for u in c.icons { if n < DIBUJOS_EN_FICHA { if s.lamina(clave_dibujo(u)) is .Some(l) { dibujo(s, mut v, n, l); n += 1 } } } }
+        }
+        let datos: Vec<str> = [dato_de_ficha(cabeza, k, f[k].text) for k in sigue..f.len() if !f[k].text.is_empty()]
+        if !datos.is_empty() { v.text_box("datos", std.text.join(datos, "  ·  "), .Fill, .Hug, v.style(t.texto(pt, ui.FACE_REGULAR, t.media))) }
+    }
+}
+
+priv fn dibujo(s: Estado, mut v: ui.View<Msg>, j: u64, l: Lamina) {
+    let lado = lado_dibujo(s)
+    let escala = std.num.min<f32>(lado / l.w, lado / l.h)
+    v.row_ix(100 + j, ui.Box { w: .Fixed { pt: lado }, h: .Fixed { pt: lado }, align: .Center, justify: .Center }) { mut v => v.image("d", ui.Size { w: l.w * escala, h: l.h * escala }, l.id) }
+}

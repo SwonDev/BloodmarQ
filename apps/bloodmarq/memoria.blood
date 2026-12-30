@@ -11,7 +11,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     interior_migrar()?
     escuchas_migrar()?
     library.prepare_history()?
-    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sesiones(sesion TEXT PRIMARY KEY, conversacion INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sesiones(sesion TEXT PRIMARY KEY, conversacion INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS avisos_luego(id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(id, ms)) WITHOUT ROWID;")?
     equis_migrar()?
     gotas_migrar()?
     navegador_migrar()?
@@ -79,9 +79,11 @@ pub fn guardar_sesion(id: i64, sesion: str) needs { sql.Db } fails { sql.Error }
 
 /// Lo que guarda el arnés lo quita después `borrar_sesiones`, cuando ya no lo tiene abierto.
 pub fn borrar_conversacion(id: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO sesiones(sesion, conversacion) SELECT sesion, id FROM conversaciones WHERE id = $id AND sesion <> '' ON CONFLICT(sesion) DO NOTHING".exec()?
-    let _ = sql"DELETE FROM turnos WHERE conversacion = $id".exec()?
-    let _ = sql"DELETE FROM conversaciones WHERE id = $id".exec()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO sesiones(sesion, conversacion) SELECT sesion, id FROM conversaciones WHERE id = $id AND sesion <> '' ON CONFLICT(sesion) DO NOTHING")?
+        let _ = tx.exec(sql"DELETE FROM turnos WHERE conversacion = $id")?
+        let _ = tx.exec(sql"DELETE FROM conversaciones WHERE id = $id")?
+    })?
     ajustar("por_borrar", "si")?
 }
 
@@ -235,11 +237,33 @@ pub fn avisos_por_cuadrar(ahora_ms: i64) -> (Vec<i64>, Vec<(i64, i64)>) needs { 
     ([p.id for p in sobran], [(p.id, p.ms) for p in faltan])
 }
 
+/// Lo mismo con los que esperan detrás del que se enseña: un repetido que se tiró pudo dejar el suyo. macOS tiene que saberlos ya, que los da con la app cerrada.
+pub fn avisos_de_detras(ahora_ms: i64) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) needs { sql.Db } fails { sql.Error } {
+    let sobran = sql"SELECT p.id AS id, p.ms AS ms FROM avisos_luego p LEFT JOIN more_reminders m ON m.bookmark = p.id AND m.ms = p.ms LEFT JOIN breves b ON b.id = p.id AND b.deleted_ms = 0 WHERE m.ms IS NULL OR b.id IS NULL".query_as<Puesto>()?
+    let faltan = sql"SELECT m.bookmark AS id, m.ms AS ms FROM more_reminders m JOIN breves b ON b.id = m.bookmark LEFT JOIN avisos_luego p ON p.id = m.bookmark AND p.ms = m.ms WHERE b.deleted_ms = 0 AND m.ms > $ahora_ms AND p.id IS NULL ORDER BY m.ms".query_as<Puesto>()?
+    ([(p.id, p.ms) for p in sobran], [(p.id, p.ms) for p in faltan])
+}
+
 /// Lo que dice un aviso del sistema, que se ve con la pantalla bloqueada y queda en su historial. De lo privado no cuenta cuál es.
 pub fn titulo_en_aviso(b: library.Bookmark) -> str needs { sql.Db } { if b.source == DE_TOR { decir_en(Idioma.de(idioma_en_uso()), "Uno de los que guardaste en privado") } else { titulo_de(b) } }
 
 /// Quita y pone los que hagan falta. Vale para cualquier cambio: tirar, restaurar, deshacer, vaciar o lo que haga otro agente.
 pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Error } {
+    // El que ya ha sonado deja su sitio al siguiente, si lo había.
+    while true {
+        let pasados = library.due_reminders(ahora_ms)?
+        if pasados.is_empty() { break }
+        for b in pasados { library.mark_reminded(b.id)? }
+    }
+    let (fuera, detras) = avisos_de_detras(ahora_ms)?
+    for (id, ms) in fuera {
+        macos.quitar_aviso("enlace-$id-$ms")
+        let _ = sql"DELETE FROM avisos_luego WHERE id = $id AND ms = $ms".exec()?
+    }
+    for (id, ms) in detras {
+        let b = library.get(id)? ?? continue
+        if macos.programar_aviso("enlace-$id-$ms", "Vuelve a este enlace", titulo_en_aviso(b), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_luego(id, ms) VALUES($id, $ms) ON CONFLICT(id, ms) DO NOTHING".exec()? }
+    }
     let (sobran, faltan) = avisos_por_cuadrar(ahora_ms)?
     for id in sobran {
         macos.quitar_aviso("enlace-$id")

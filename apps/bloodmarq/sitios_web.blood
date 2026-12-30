@@ -84,27 +84,41 @@ pub fn ruta_sin_pisar(dir: str, nombre: str, ocupadas: [str]) -> str needs { std
     ""
 }
 
-/// Dónde deja una descarga. A Descargas sin preguntar; con el ajuste puesto, o si esa carpeta no se puede usar, se pregunta.
-/// Lo segundo es el archivo al que va a sustituir, si la persona ha elegido uno que ya estaba.
-fn donde_baja(s: Estado, nombre: str) -> (str, str) needs { macos.Sys, std.sys.Fs, std.sys.Env } {
+/// Mientras baja lleva este apellido. Si se corta, se para o se sale de la app, un archivo a medias no puede pasar por el entero.
+priv const BAJANDO: str = ".part"
+
+/// Dónde deja una descarga: el archivo en que va bajando y el que será. A Descargas sin preguntar; con el ajuste puesto, o si esa carpeta no se puede usar, se
+/// pregunta. Lo último es si la persona ha dicho que sustituya al que ya hubiera.
+fn donde_baja(s: Estado, nombre: str) -> (str, str, bool) needs { macos.Sys, std.sys.Fs, std.sys.Env } {
     let dir = if s.ensayando { std.path.join(s.datos, "descargas") } else { std.path.join(std.sys.Env.var("HOME") ?? "", "Downloads") }
+    let van: Vec<str> = [d.sobre.clone() for d in s.web.descargas if d.fin == .Va]
     if !s.web.pregunta_destino || s.ensayando { std.sys.Fs.make_dir_all(dir) ?? () }
     if (!s.web.pregunta_destino || s.ensayando) && (std.sys.Fs.exists(dir) ?? false) {
-        let r = ruta_sin_pisar(dir, nombre, [d.ruta.clone() for d in s.web.descargas if d.fin == .Va])
-        if !r.is_empty() { return (r, "") }
+        let r = ruta_sin_pisar(dir, nombre, van)
+        if !r.is_empty() { return mientras_baja(r, van) }
     }
-    al_lado_de(macos.elegir_destino(nombre) ?? return ("", ""), [d.ruta.clone() for d in s.web.descargas if d.fin == .Va])
+    mientras_baja(macos.elegir_destino(nombre) ?? return ("", "", false), van)
 }
-/// El panel ya ha preguntado si se cambia lo que hubiera, pero WebKit no escribe encima, y borrarlo antes sería quedarse sin ninguno si la descarga se corta:
-/// baja a su lado, y al acabar ocupa su sitio.
-pub fn al_lado_de(r: str, ocupadas: [str]) -> (str, str) needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(r) ?? true) { return (r.clone(), "") }
-    (ruta_sin_pisar(std.path.parent(r) ?? "", std.path.file_name(r) ?? "", ocupadas), r.clone())
+/// WebKit no escribe encima de nada, y borrar antes lo que hubiera sería quedarse sin ninguno si se corta: baja a su lado, y al acabar ocupa su sitio.
+pub fn mientras_baja(r: str, van: [str]) -> (str, str, bool) needs { std.sys.Fs } {
+    let (dir, nombre) = (std.path.parent(r) ?? "", std.path.file_name(r) ?? "")
+    // Dos a la vez no pueden acabar en el mismo sitio.
+    let fin = if van.any({ x => x == r }) { ruta_sin_pisar(dir, nombre, van) } else { r.clone() }
+    let paso = ruta_sin_pisar(dir, "${std.path.file_name(fin) ?? nombre}$BAJANDO", [])
+    if fin.is_empty() || paso.is_empty() { ("", "", false) } else { let pisa = std.sys.Fs.exists(fin) ?? false; (paso, fin, pisa) }
 }
+/// Entera: se llama ya como tiene que llamarse. Si entretanto ha aparecido otro con ese nombre, los dos se quedan.
 fn poner_en_su_sitio(mut d: Descarga) needs { std.sys.Fs } {
-    if d.sobre.is_empty() { return }
-    if (try std.sys.Fs.rename(d.ruta, d.sobre)) is .Ok(_) { d.ruta = std.mem.take(mut d.sobre) } else { d.nombre = std.path.file_name(d.ruta) ?? d.nombre }
+    let fin = std.mem.take(mut d.sobre)
+    if fin.is_empty() { return }
+    if !d.pisa && (std.sys.Fs.exists(fin) ?? true) { fin = ruta_sin_pisar(std.path.parent(fin) ?? "", std.path.file_name(fin) ?? "", []) }
+    if !fin.is_empty() && (try std.sys.Fs.rename(d.ruta, fin)) is .Ok(_) { d.ruta = fin }
+    d.nombre = std.path.file_name(d.ruta) ?? d.nombre
 }
+/// Lo que llegó de una que no va a acabar no le sirve a nadie, y ocupa.
+fn tirar_a_medias(d: Descarga) needs { std.sys.Fs } { if d.fin != .Hecha && d.ruta.ends_with(BAJANDO) { std.sys.Fs.remove(d.ruta) ?? () } }
+/// Al salir de la app se paran las que queden.
+fn dejar_descargas(s: Estado) needs { macos.Sys, std.sys.Fs } { for d in s.web.descargas { if d.fin == .Va { macos.parar_descarga(d.n); tirar_a_medias(d) } } }
 
 // Los datos
 
@@ -128,13 +142,23 @@ pub fn Navegador.en_sitios(w: Navegador) -> Vec<Fila_sitio> {
 
 priv fn es_suyo(casa: str, dominio: str) -> bool { let servidor = if casa.ends_with("]") { casa.clone() } else { casa[0..casa.rfind(":") ?? casa.len()].clone() }; servidor == dominio || servidor.ends_with(".$dominio") }
 
+/// Pide que se borre lo de un sitio, o lo de todos. Se suma a lo que ya se hubiera pedido: lo que se ha dicho que se borra, se borra.
+pub fn Navegador.tirar_datos(mut w: Navegador, cual: str) {
+    let era = w.pide_datos.clone() ?? ""
+    // Lo de todos salva a X: en esa lista, un nombre detrás es uno que se queda.
+    w.pide_datos = .Some(if era.is_empty() || cual == TIRAR_TODO { cual.clone() } else if era == TIRAR_TODO || cual.is_empty() { era } else { "$era\n$cual" })
+}
+
 /// En cada vuelta: pide lo que se haya pedido y recoge la lista cuando llega.
-fn mover_datos(g: Paginas, mut s: Estado, mut sale: Vec<Msg>) needs { macos.Sys } {
-    if std.mem.take(mut s.web.pide_datos) is .Some(tirar) {
+fn mover_datos(g: Paginas, mut s: Estado, t: i64, mut sale: Vec<Msg>) needs { macos.Sys } {
+    // De una en una: WebKit contesta al rato, y lo pedido entre medias ocuparía el sitio de lo que aún no ha tirado. Si no contesta nunca, se sigue.
+    if s.web.espera_datos && t - s.web.datos_ms > 10_000 { s.web.espera_datos = false }
+    if !s.web.espera_datos && std.mem.take(mut s.web.pide_datos) is .Some(tirar) {
         let una: Option<macos.Web> = .None
         for v in g.vivas { if v.web is .Some(w) && s.web.donde(v.id) is .Some(k) && !s.web.pestanas[k].privada { una = .Some(w) } }
         macos.mirar_datos_web(una, tirar)
         s.web.espera_datos = true
+        s.web.datos_ms = t
     }
     if s.web.espera_datos && macos.sitios_con_datos() is .Some(l) { s.web.espera_datos = false; s.web.con_datos = l; s.web.con_datos.sort(); sale.push(.Nada) }
 }

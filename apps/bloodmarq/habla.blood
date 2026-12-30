@@ -250,6 +250,9 @@ priv const TROZO_MEDIO: u64 = 4_000_000
 priv const SIN_VOZ: str = "Para transcribirlo aquí hace falta macOS 26 o posterior."
 priv const NO_LLEGA: str = "No se ha podido traer la transcripción. Prueba dentro de un rato."
 
+/// Si cabe lo que falta por traer dejando al Mac el mismo respiro que un vídeo. Hasta la primera respuesta no se sabe lo que pesa: `total` es 0.
+pub fn cabe_el_medio(total: u64, hay: u64, libre: i64) -> bool { libre >= std.num.min<u64>(total.saturating_sub(hay), std.i64.MAX.to_u64()).to_i64().saturating_add(RESPIRO_DISCO) }
+
 pub fn habla_migrar() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS hablas(id INTEGER PRIMARY KEY, estado TEXT NOT NULL DEFAULT 'falta', motivo TEXT NOT NULL DEFAULT '', medio TEXT NOT NULL DEFAULT '', pesa INTEGER NOT NULL DEFAULT 0, hecho_ms INTEGER NOT NULL DEFAULT 0, dura_ms INTEGER NOT NULL DEFAULT 0, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS por_escuchar ON hablas(despues) WHERE estado = 'falta';")?
 }
@@ -277,13 +280,15 @@ pub fn tomar_habla(foco: i64, ahora_ms: i64) -> Option<Por_oir> needs { sql.Db }
 }
 
 /// `Espera` no es culpa del enlace: no hay conexión o el Mac va justo de batería. `Luego` es que ha fallado.
-pub enum Desenlace { Hecha, Nada(str), Espera, Luego }
+/// `SinSitio`, que en el disco no cabe el audio: se mira más tarde, que cada intento es una visita a su página.
+pub enum Desenlace { Hecha, Nada(str), Espera, SinSitio, Luego }
 
 pub fn anotar_habla(id: i64, como: Desenlace, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     let _ = match como {
         .Hecha => sql"UPDATE hablas SET estado = 'hecha', motivo = '' WHERE id = $id".exec()?
         .Nada(m) => sql"UPDATE hablas SET estado = 'nada', motivo = $m WHERE id = $id".exec()?
         .Espera => sql"UPDATE hablas SET despues = $ahora_ms + 600000, intentos = 0 WHERE id = $id".exec()?
+        .SinSitio => sql"UPDATE hablas SET despues = $ahora_ms + 21600000, intentos = 0 WHERE id = $id".exec()?
         // Dentro de un rato, y a la cuarta sin avanzar se deja hasta la próxima vez que se abra la app.
         .Luego => sql"UPDATE hablas SET despues = $ahora_ms + 900000 * intentos, estado = CASE WHEN intentos > 3 THEN 'nada' ELSE 'falta' END, motivo = CASE WHEN intentos > 3 THEN $NO_LLEGA ELSE '' END WHERE id = $id".exec()?
     }
@@ -405,6 +410,7 @@ priv fn traer_medio(id: i64, medio: str, ruta: str) -> Option<Desenlace> needs {
         let hay: u64 = if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len } else { 0 }
         let pesa = (habla_de(id)? ?? return .Some(.Luego)).pesa.to_u64()
         if pesa > 0 && hay == pesa { return .None }
+        if !cabe_el_medio(pesa, hay, macos.libre(std.path.parent(ruta) ?? ruta) ?? std.i64.MAX) { return .Some(.SinSitio) }
         let (final_, r) = traer(donde, 32_000_000, 60_000, false, "$hay-${hay + TROZO_MEDIO - 1}") catch {
             Fallo.Estado(416) => { std.sys.Fs.remove(ruta) ?? (); return .Some(.Luego) }
             Fallo.Estado(n) => return .Some(if n >= 500 || n == 429 { .Luego } else { .Nada("El sitio no deja traer el audio.") })
@@ -418,6 +424,7 @@ priv fn traer_medio(id: i64, medio: str, ruta: str) -> Option<Desenlace> needs {
         let entero = r.estado != 206
         let total = if entero { r.cuerpo.len() } else { std.num.parse_u64(r.rango[(r.rango.find("/") ?? return .Some(.Luego)) + 1..r.rango.len()].clone()) ?? return .Some(.Luego) }
         if total > MAX_MEDIO { return .Some(.Nada("Es demasiado grande para transcribirlo.")) }
+        if !cabe_el_medio(total, hay, macos.libre(std.path.parent(ruta) ?? ruta) ?? std.i64.MAX) { std.sys.Fs.remove(ruta) ?? (); let _ = sql"UPDATE hablas SET pesa = 0 WHERE id = $id".exec()?; return .Some(.SinSitio) }
         if r.cuerpo.is_empty() { return .Some(.Luego) }
         // Ha cambiado por el camino: lo que había no vale.
         if pesa > 0 && total != pesa { std.sys.Fs.remove(ruta) ?? (); let _ = sql"UPDATE hablas SET pesa = 0 WHERE id = $id".exec()?; return .Some(.Luego) }

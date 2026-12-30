@@ -82,19 +82,26 @@ pub fn guardar_archivo(datos: str, ruta: str, en: Donde) -> (i64, bool) needs { 
     if previo is .None && !cabe_guardar(mide.len.to_i64()) { std.sys.Fs.remove(paso) ?? (); fail .Dicho("No cabe en el límite que has puesto en Ajustes › Datos") }
     al_disco(paso) ?? ()
     let suya = std.path.join(dir, sha)
-    try { std.sys.Fs.make_dir_all(suya)?; std.sys.Fs.rename(paso, std.path.join(suya, nombre))? } catch { _ => { std.sys.Fs.remove(paso) ?? (); fail .Dicho("No se ha podido guardar el archivo") } }
+    let puesto = dejar_archivo(paso, std.path.join(suya, nombre), sha) ?? { std.sys.Fs.remove(paso) ?? (); fail .Dicho("No se ha podido guardar el archivo") }
     // En las copias desde el primer día: si se edita antes de la copia diaria, la primera versión no se pierde. Mientras no cambie, no ocupa.
     if !(std.sys.Fs.exists("$datos/copias/archivos/$sha/$nombre") ?? true) { clonar(std.path.join(suya, nombre), "$datos/copias/archivos/$sha/$nombre") }
     let etiquetas: Vec<str> = if en.etiqueta.is_empty() { [] } else { [en.etiqueta.clone()] }
     let (id, nuevo) = library.add_file(library.NewFile { sha: sha.clone(), name: nombre.clone(), title: titulo_de_nombre(nombre), kind: tipo_de(clase), bytes: mide.len.to_i64(), collection: en.coleccion, tags: etiquetas, source: en.origen.clone() }, ahora()) catch { _ => {
         // Sin enlace no es de nadie: ocuparía sin que se viera.
-        if previo is .None { for x in ["$suya/$nombre", "$datos/copias/archivos/$sha/$nombre"] { std.sys.Fs.remove(x) ?? (); quitar_carpeta_vacia(x) } }
+        if previo is .None && puesto { for x in ["$suya/$nombre", "$datos/copias/archivos/$sha/$nombre"] { std.sys.Fs.remove(x) ?? (); quitar_carpeta_vacia(x) } }
         fail .Dicho("No se ha podido guardar el archivo")
     } }
     // Soltarlo sobre una colección es querer que esté ahí, aunque ya estuviera en otra.
     if en.coleccion != 0 { library.add_to_collection([id], en.coleccion, ahora()) ?? () }
     if en.favorito { library.set_favorite(id, true, ahora()) ?? () }
     (id, nuevo)
+}
+
+/// Deja en su sitio un archivo que llega. Si allí ya hay algo que no es él, la persona lo ha abierto y lo ha cambiado, y la app aún no ha mirado: se queda lo
+/// suyo, que `mirar_archivos` recogerá como versión nueva. Dice si lo que hay ahora es el que llegaba; nada si no se ha podido.
+fn dejar_archivo(paso: str, a: str, suma: str) -> Option<bool> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(a)) is .Ok(d) && d.len > 0 && (suma_de(a) ?? "") != suma { std.sys.Fs.remove(paso) ?? (); return .Some(false) }
+    if (try { std.sys.Fs.make_dir_all(carpeta_de(a))?; std.sys.Fs.rename(paso, a)? }) is .Ok(_) { .Some(true) } else { .None }
 }
 
 /// La suma SHA-256, leyendo por partes: un vídeo puede no caber en la memoria.
@@ -328,6 +335,7 @@ pub fn copiar_guardado(datos: str, ahora_ms: i64) needs { sql.Db, std.sys.Fs, ma
     for c in backup.list_pairings(datos) { mas_vieja = std.num.min<i64>(mas_vieja, c.made_ms) }
     for c in backup.list_upgrades(datos) { mas_vieja = std.num.min<i64>(mas_vieja, c.made_ms) }
     for c in backup.list(datos) { mas_vieja = std.num.min<i64>(mas_vieja, c.made_ms) }
+    let nombrados: Option<Set<str>> = .None
     let copiados = lo_guardado("$datos/copias")
     for x in std.sys.Fs.list("$datos/copias/videos") ?? [] { if es_nombre_video(x.name) { copiados.push("videos/${x.name}") } }
     for n in copiados {
@@ -335,8 +343,32 @@ pub fn copiar_guardado(datos: str, ahora_ms: i64) needs { sql.Db, std.sys.Fs, ma
         let _ = sql"INSERT INTO sobrantes(nombre, ms) VALUES($n, $ahora_ms) ON CONFLICT(nombre) DO NOTHING".exec() ?? 0
         let sobra_desde = sql"SELECT ms FROM sobrantes WHERE nombre = $n".scalar<i64>() ?? ahora_ms
         let grande = if (try std.sys.Fs.stat("$datos/copias/$n")) is .Ok(d) { d.len.to_i64() > GRANDE_DE_MAS } else { false }
-        if sobra_desde < mas_vieja || (grande && ahora_ms - sobra_desde > GRANDE_MS) { std.sys.Fs.remove("$datos/copias/$n") ?? (); quitar_carpeta_vacia("$datos/copias/$n"); let _ = sql"DELETE FROM sobrantes WHERE nombre = $n".exec() ?? 0 }
+        // La de antes de emparejar no se quita nunca, y con solo mirar su fecha nada de lo de después se quitaría: pasado un tiempo se mira si alguna lo nombra.
+        let olvidado = !grande && ahora_ms - sobra_desde > DE_MAS_MS && {
+            if nombrados is .None { nombrados = .Some(lo_que_nombran(datos)) }
+            !(nombrados is .Some(x) && (x.contains(n) || x.contains(NO_SE_SABE)))
+        }
+        if sobra_desde < mas_vieja || olvidado || (grande && ahora_ms - sobra_desde > GRANDE_MS) { std.sys.Fs.remove("$datos/copias/$n") ?? (); quitar_carpeta_vacia("$datos/copias/$n"); let _ = sql"DELETE FROM sobrantes WHERE nombre = $n".exec() ?? 0 }
     }
+}
+
+/// Lo que se guarda algo que no es de nadie aunque ninguna copia lo nombre.
+priv const DE_MAS_MS: i64 = 3_456_000_000
+priv const NO_SE_SABE: str = "?"
+
+/// Los archivos que nombra alguna de las copias que quedan, como «archivos/…». Si una no se deja leer, lleva también `NO_SE_SABE`.
+priv fn lo_que_nombran(datos: str) -> Set<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Set<str> = Set.new()
+    let todas = backup.list(datos)
+    for l in [backup.list_kept(datos), backup.list_before(datos), backup.list_pairings(datos), backup.list_upgrades(datos)] { for c in l { todas.push(c.clone()) } }
+    for c in todas {
+        let bien = try { provide { sql.sqlite.Open(c.path, .{}) } {
+            let (archivos, paginas) = library.kept_files()?
+            for (dir, nombres) in [("archivos", archivos), ("paginas", paginas), ("portadas", library.kept_covers()?), ("videos", if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'x_videos'".scalar<i64>()? == 0 { Set.new() } else { nombres_de_videos()? })] { for n in nombres.items_view() { out.insert("$dir/$n") } }
+        } }
+        if bien is .Err(_) { out.insert(NO_SE_SABE.clone()) }
+    }
+    out
 }
 
 /// Devuelve a su sitio lo que la biblioteca dice tener y no está, si se guardó en la copia: pasa al volver a una copia de otro día.

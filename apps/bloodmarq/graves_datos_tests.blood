@@ -1,0 +1,329 @@
+/// Lo que no puede pasarle a lo guardado: que lo privado deje de serlo, que se pise lo que se ha cambiado, que un aviso no suene o que se diga hecho lo que
+/// no se ha hecho. Los fallos del disco se fingen con un disparador que se niega a escribir.
+namespace bloodmarq
+
+priv fn negar(cuando: str) needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TRIGGER se_niega BEFORE $cuando BEGIN SELECT RAISE(ABORT, 'sin sitio'); END;")? }
+priv fn dejar_ya() needs { sql.Db } fails { sql.Error } { sql.exec_script("DROP TRIGGER se_niega;")? }
+priv fn estrenada() needs { sql.Db } fails { sql.Error } { library.migrate()?; memoria_migrar()? }
+/// Lo que se le ha ido diciendo a la persona.
+priv fn dichos(canal: std.sync.Channel<Resultado>) -> Vec<str> {
+    let out: Vec<str> = []
+    while canal.try_recv() is .Ok(r) { match r { .Nota(x) => out.push(x.clone()), .Haz(ms) => for m in ms { if m is .Terminado(x, _) { out.push(x.clone()) } else if m is .Vuelto(_, _) { out.push("vuelto") } else if m is .LimpiarVideos { out.push("limpiar") } }, _ => {} } }
+    out
+}
+
+test "lo guardado en privado sigue siéndolo al traerlo de un ZIP: ni se visita, ni viaja" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-zip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp).clone()
+        let (a, b, c) = ("$raiz/a", "$raiz/b", "$raiz/c")
+        for d in [a.clone(), b.clone(), c.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open("$a/biblioteca.sqlite", .{}) } {
+            estrenada()?
+            let _ = library.add(library.NewBookmark { url: "https://secreto.es/diario", title: "Mi diario", source: DE_TOR, note: "que no lo vea nadie" }, 5)?
+            let _ = library.add(library.NewBookmark { url: "https://publico.es/", title: "Portada" }, 6)?
+            std.sys.Fs.write("$raiz/carta.txt", std.bytes.of_str("lo que nadie sabe"))?
+            let _ = guardar_archivo(a, "$raiz/carta.txt", Donde { origen: DE_TOR.clone() })?
+            let (x, _) = library.add(library.NewBookmark { url: "https://x.com/ana/status/123", source: DE_TOR }, 7)?
+            let _ = guardar_publicacion(x.Tuit { id: "123", usuario: "ana", nombre: "Ana", foto: "", texto: "hola" })?
+            let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES('123', $x, 1)".exec()?
+            assert exportar_equipaje(a, "$raiz/todo.zip", Que_exportar {}, canal) is .Exportado(_, _)
+        }
+        provide { sql.sqlite.Open("$b/biblioteca.sqlite", .{}) } {
+            estrenada()?
+            assert importar_equipaje(b, "$raiz/todo.zip", [], canal) is .Importado(_, _, _)
+            let suyos: Vec<str> = [if x.source == DE_TOR { "privado" } else { "público" } for x in library.list_sorted(.All, "", .Oldest, true, 9, 0)?]
+            std.test.assert_msg(suyos.len() == 4 && std.text.join(suyos, " ").split("privado").len() == 4, std.text.join(suyos, " "))
+            assert privado_de("https://secreto.es/diario") != 0 && privado_de("https://publico.es/") == 0
+            assert sql"SELECT count(*) FROM visitas v JOIN bookmarks b ON b.id = v.id WHERE b.source = $DE_TOR".scalar<i64>()? == 0
+        }
+        // Donde ya se tenía a la vista, se queda como estaba.
+        provide { sql.sqlite.Open("$c/biblioteca.sqlite", .{}) } {
+            estrenada()?
+            let (id, _) = library.add(library.NewBookmark { url: "https://secreto.es/diario" }, 5)?
+            assert importar_equipaje(c, "$raiz/todo.zip", [], canal) is .Importado(_, _, _)
+            assert library.get(id)?.get()?.source == "manual" && library.get(id)?.get()?.note.is_empty()
+            // Lo suyo entra aparte: su nota no acaba en el que ven los demás Mac. Y otra vez, no se repite.
+            assert importar_equipaje(c, "$raiz/todo.zip", [], canal) is .Importado(_, _, _) && library.count(.All)? == 5
+            assert library.get(privado_de("https://secreto.es/diario"))?.get()?.note == "que no lo vea nadie"
+        }
+    }
+}
+
+test "guardar en privado algo que estaba en la papelera lo deja en privado" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 5)?
+        library.trash(id, 6)?
+        assert library.add(library.NewBookmark { url: "https://a.es/1", source: DE_TOR }, 7)?.0 == id && library.get(id)?.get()?.source == DE_TOR
+        // El que está a la vista no cambia, y lo privado no pasa a público porque se tire y se vuelva a guardar en privado.
+        let (otro, _) = library.add(library.NewBookmark { url: "https://a.es/2" }, 5)?
+        let _ = library.add(library.NewBookmark { url: "https://a.es/2", source: DE_TOR }, 7)?
+        assert library.get(otro)?.get()?.source == "manual"
+        // Y un archivo, igual.
+        let f = library.NewFile { sha: repite("ab", 32), name: "a.txt", title: "a", kind: "document", bytes: 3 }
+        let (z, _) = library.add_file(f, 5)?
+        library.trash(z, 6)?
+        let _ = library.add_file(library.NewFile { source: DE_TOR, ..f }, 7)?
+        assert library.get(z)?.get()?.source == DE_TOR
+    }
+}
+
+test "volver a guardar un archivo no pisa lo que se ha cambiado en el que ya estaba" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-pisar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let datos = "$dir/datos"
+        estrenada()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        std.sys.Fs.write("$dir/nota.txt", std.bytes.of_str("como vino"))?
+        let (id, _) = guardar_archivo(datos, "$dir/nota.txt", Donde {})?
+        let suyo = ruta_archivo(datos, library.get(id)?.get()?.file)
+        // Se abre desde la app, se cambia, y se vuelve a soltar el original antes de que la app haya mirado.
+        std.sys.Fs.write(suyo, std.bytes.of_str("con mis correcciones"))?
+        let (otra, nuevo) = guardar_archivo(datos, "$dir/nota.txt", Donde {})?
+        assert otra == id && !nuevo
+        std.test.assert_msg(std.sys.Fs.read_text(suyo)? == "con mis correcciones", std.sys.Fs.read_text(suyo)?)
+        // Y el cambio se recoge después como siempre.
+        let _ = mirar_archivos(datos, ahora() + 10_000, canal)
+        assert std.sys.Fs.read_text(ruta_archivo(datos, library.get(id)?.get()?.file))? == "con mis correcciones"
+    }
+}
+
+test "de dos repetidos con aviso suenan los dos avisos" {
+    provide { std.sys.Clock.Fixed, macos.Sys, sql.sqlite.Memory } {
+        estrenada()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 5)?
+        let b = library.add_copy(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 6)?
+        library.choose_keeper(a)?
+        library.set_reminder(a, 10_000, 7)?
+        library.set_reminder(b, 20_000, 7)?
+        let _ = library.trash_repeats([b], 8)?
+        // macOS los da aunque la app esté cerrada: los dos tienen que estar puestos desde ahora.
+        assert avisos_por_cuadrar(100)? == ([], [(a, 10_000)]) && avisos_de_detras(100)? == ([], [(a, 20_000)])
+        // Pasado el primero, el que se enseña es el que queda por venir.
+        cuadrar_avisos(15_000)?
+        assert library.get(a)?.get()?.reminder_ms == 20_000 && avisos_por_cuadrar(15_000)? == ([], [(a, 20_000)]) && avisos_de_detras(15_000)?.1.is_empty()
+        cuadrar_avisos(25_000)?
+        assert library.get(a)?.get()?.reminder_ms == 20_000 && avisos_por_cuadrar(25_000)?.1.is_empty()
+    }
+}
+
+test "lo que se borra para siempre en un Mac se va del disco del otro" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-idos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let (uno, otro) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        for (d, yo, el) in [("$dir/a", uno.clone(), otro.clone()), ("$dir/b", otro.clone(), uno.clone())] {
+            std.sys.Fs.make_dir_all("$d/paginas")?
+            provide { sql.sqlite.Open("$d/biblioteca.sqlite", .{}) } { estrenada()?; library.sync_start(yo)?; library.sync_add_mac(el, el, repite("ab", 32))? }
+        }
+        // Lo que cuenta el primero, desde donde lo dejó.
+        let desde: i64 = 0
+        let vuelta: u64 = 0
+        while vuelta < 2 {
+            let r = recado("celdas")
+            provide { sql.sqlite.Open("$dir/a/biblioteca.sqlite", .{}) } {
+                if vuelta == 0 { for n in ["1", "2"] { let _ = library.add(library.NewBookmark { url: "https://a.es/$n" }, 1)? } }
+                else { let id = library.id_of("https://a.es/1")?.get()?; library.trash(id, 2)?; borrar_enlace(id, "")? }
+                while library.sync_seal(50)? {}
+                let p = library.sync_page(otro, desde, 120_000)?
+                r.desde = desde
+                r.hasta = p.until
+                r.c = p.cells
+                desde = p.until
+            }
+            provide { sql.sqlite.Open("$dir/b/biblioteca.sqlite", .{}) } {
+                let d = "$dir/b"
+                let y = Trance { mac: uno.clone(), entiende: true }
+                let habia = library.ids()?
+                assert juntar_por_tandas(uno, r, mut y, d, d, canal)
+                if vuelta == 0 { for x in library.ids()? { std.sys.Fs.write("$d/paginas/$x-1700000000999.html", std.bytes.of_str("$CIERRE<p>hola</p>"))?; library.add_copy_of(x, 1_700_000_000_999, "$x-1700000000999.html", 11, false, "hola")?; let _ = sql"INSERT INTO escuchas(id, capitulo, bloque, palabra) VALUES($x, 0, 1, 2)".exec()? } }
+                else {
+                    std.test.assert_msg(habia.len() == 2 && library.ids()?.len() == 1, "había ${habia.len()} y hay ${library.ids()?.len()}; hasta ${r.hasta}, ${r.c.len()} celdas")
+                    std.test.assert_msg(ajuste("por_limpiar")? == "si" && ajuste("por_borrar")? == "si", "nadie va a quitar lo suyo")
+                    assert dichos(canal).contains("limpiar") && sql"SELECT count(*) FROM escuchas".scalar<i64>()? == 1
+                    limpiar_borrado(d, d)
+                    assert std.sys.Fs.list("$d/paginas")?.len() == 1
+                }
+            }
+            vuelta += 1
+        }
+    }
+}
+
+test "una página que llega de otro Mac y no se puede apuntar se vuelve a pedir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-pieza")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        estrenada()?
+        library.sync_start("aaaaaaaaaaaaaaaa")?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+        while library.sync_seal(50)? {}
+        let uid = sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id".scalar<str>()?
+        let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, sec) VALUES($uid, 'k|5.html', '5|11|0', 9, 'bbbbbbbbbbbbbbbb', 9)".exec()?
+        let e = Encargo_mac { id: 1, mac: "bbbbbbbbbbbbbbbb", que: library.Missing { bookmark: id, uid, what: "copia", name: "5.html" }, ruta: "$dir/llega", desde_ms: 1 }
+        negar("INSERT ON page_copies")?
+        std.sys.Fs.write("$dir/llega", std.bytes.of_str("$CIERRE<p>hola</p>"))?
+        assert !poner_archivo(e, "", 11, dir, dir, canal)
+        dejar_ya()?
+        std.sys.Fs.write("$dir/llega", std.bytes.of_str("$CIERRE<p>hola</p>"))?
+        assert poner_archivo(e, "", 11, dir, dir, canal) && library.copies_of(id)?.len() == 1
+    }
+}
+
+test "con el reloj del Mac atrasado no se cambian las fechas de lo guardado" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let ids: Vec<i64> = [library.add(library.NewBookmark { url: "https://a.es/$i" }, 1_790_000_000_000 + i)?.0 for i in 0..5i64]
+        // Un Mac que se queda sin pila arranca en 2001.
+        repasar_guardado(978_307_200_000)?
+        assert library.get(ids[0])?.get()?.created_ms == 1_790_000_000_000
+        // Con la hora buena, el que estaba mal se arregla.
+        let (raro, _) = library.add(library.NewBookmark { url: "https://a.es/raro" }, 1_990_000_000_000)?
+        repasar_guardado(1_798_500_000_000)?
+        assert library.get(raro)?.get()?.created_ms == 1_798_500_000_000 && library.get(ids[4])?.get()?.created_ms == 1_790_000_000_004
+    }
+}
+
+test "deshacer algo grande que se corta a la mitad no se da por hecho" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        estrenada()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let ids: Vec<i64> = [library.add(library.NewBookmark { url: "https://a.es/$i" }, 1)?.0 for i in 0..250i64]
+        assert hacer_lote("Etiquetar 250 enlaces", ids, .Poner(["uno"]), canal) == 250
+        let ultimo = sql"SELECT min(id) FROM history".scalar<i64>()?
+        negar("UPDATE ON history WHEN OLD.id = $ultimo")?
+        let _ = dichos(canal)
+        volver_lote(true, canal)
+        let d = dichos(canal)
+        std.test.assert_msg(d.any({ x => x.starts_with("No se ha podido terminar: ") }), std.text.join(d, " | "))
+        assert library.pending(true)? is .Some(p) && p.steps == 1
+        dejar_ya()?
+        volver_lote(true, canal)
+        assert dichos(canal) == ["vuelto"] && library.all_tags()?.is_empty()
+    }
+}
+
+test "lo que no se ha podido borrar ni cambiar no se dice hecho" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, macos.Sys, sql.sqlite.Memory } {
+        estrenada()?
+        let c = ui.Cmds.new<Msg>()
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        // Soltar sobre una colección.
+        let s = Estado {}
+        let cocina = library.ensure_collection("Cocina", 0)?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1", collection: library.ensure_collection("Otra", 0)? }, 1)?
+        negar("INSERT ON bookmark_collections")?
+        guardar_varios(mut s, [("https://a.es/1", "")], .Collection(cocina), trabajos, mut c)
+        dejar_ya()?
+        assert s.aviso is .Some(a) && a.fallo && library.collections_of(id)?.len() == 1
+        // El permiso de un sitio.
+        dejar_siempre("a.es", "camara")?
+        negar("DELETE ON web_permisos")?
+        atender_lista(mut s, .SinPermisos("a.es"), mut c)
+        dejar_ya()?
+        assert s.aviso is .Some(a) && a.fallo && permisos_web().len() == 1
+        // El historial.
+        negar("DELETE ON web_historial")?
+        let _ = sql"INSERT INTO web_historial(url, titulo, veces, ultima) VALUES('https://a.es/', 'A', 1, ${ahora()})".exec()?
+        olvidar_rato(mut s, .Todo, mut c)
+        dejar_ya()?
+        assert s.aviso is .Some(a) && a.fallo && sql"SELECT count(*) FROM web_historial".scalar<i64>()? == 1
+    }
+}
+
+test "lo que ya no es de nadie se quita de las copias aunque quede la de antes de emparejar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-sobra")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let dia: i64 = 86_400_000
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            estrenada()?
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            for d in ["paginas", "copias/paginas"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            // Una página que la copia de antes de emparejar nombra, y otra que llegó después.
+            std.sys.Fs.write("$dir/paginas/$id-5.html", std.bytes.of_str("vieja"))?
+            library.add_copy_of(id, 5, "$id-5.html", 5, false, "")?
+            let hoy = ahora()
+            copiar_guardado(dir, hoy)
+            backup.make_pairing(dir, hoy)?
+            library.drop_copy(library.copies_of(id)?[0].id)?
+            std.sys.Fs.write("$dir/copias/paginas/$id-7.html", std.bytes.of_str("nueva"))?
+            copiar_guardado(dir, hoy + dia)
+            copiar_guardado(dir, hoy + 30 * dia)
+            assert std.sys.Fs.list("$dir/copias/paginas")?.len() == 2
+            copiar_guardado(dir, hoy + 60 * dia)
+            assert std.sys.Fs.list("$dir/copias/paginas")?.len() == 1 && std.sys.Fs.exists("$dir/copias/paginas/$id-5.html")?
+        }
+    }
+}
+
+test "se nota que la biblioteca es ya otro archivo, y no por escribir en ella" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("graves-otra")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        assert en_que_archivo(dir) == (0, 0)
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            estrenada()?
+            let era = en_que_archivo(dir)
+            let _ = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            assert library.compact() && en_que_archivo(dir) == era && era.1 != 0
+            backup.restore(dir, backup.make(dir, ahora())?, ahora())?
+            assert en_que_archivo(dir) != era && en_que_archivo(dir).1 != 0
+        }
+    }
+}
+
+test "copiar todos los subrayados los copia todos, también los que aún no se han cargado" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        estrenada()?
+        for i in 0..230i64 { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i", title: "Uno" }, 1 + i)?; let _ = library.add_highlight(id, "frase $i.", "", "", 5)? }
+        let s = Estado { alcance: .WithHighlights }
+        recargar(mut s)
+        assert s.hay_mas && s.filas.len() < 230
+        let copiado = todos_los_pasajes(s)?
+        std.test.assert_msg(copiado.split("> frase ").len() == 231, "${copiado.split("> frase ").len() - 1}")
+    }
+}
+
+test "la colección que solo tiene cosas privadas se calla desde que se hace al traer un ZIP" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let secreta = library.ensure_collection("Diarios secretos", 0)?
+        let _ = library.add(library.NewBookmark { url: "https://secreto.es/", collection: secreta, source: DE_TOR }, 5)?
+        assert library.hushed_collection(secreta)? && !library.hushed_collection(library.ensure_collection("Cocina", 0)?)?
+        library.sync_start("aaaaaaaaaaaaaaaa")?
+        let carpetas: Map<str, i64> = Map.new()
+        preparar_colecciones([Caja_coleccion { camino: ["Del ZIP secreta"], privada: true }, Caja_coleccion { camino: ["Del ZIP normal"] }], [], "Importar", 9, mut carpetas)?
+        assert carpetas.len() == 2
+        // Antes de que entre lo suyo.
+        while library.sync_seal(50)? {}
+        let sale = std.json.encode<Vec<library.Cell>>(library.sync_page("bbbbbbbbbbbbbbbb", 0, 120_000)?.cells)
+        std.test.assert_msg(sale.contains("Del ZIP normal") && sale.contains("Cocina") && !sale.contains("secret"), sale)
+    }
+}
+
+test "un ZIP con algo que esta versión no conoce entra igual, como entrará el de ahora en la de antes" {
+    let hoy = std.json.encode(Bulto { e: exchange.Item { url: "https://a.es/1" }, privado: true })
+    assert hoy.ends_with(",\"privado\":true}")
+    let futuro = "${hoy[0..hoy.len() - 1]},\"lo_que_venga\":[1]}"
+    assert (try std.json.decode<Bulto>(futuro)) is .Ok(b) && b.privado && b.e.url == "https://a.es/1"
+    let antiguo = hoy.replace(",\"privado\":true", "")
+    assert (try std.json.decode<Bulto>(antiguo)) is .Ok(b) && !b.privado
+}

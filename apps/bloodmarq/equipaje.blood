@@ -18,7 +18,7 @@ priv const FORMA: i64 = 1
 pub struct Equipaje { pub version: i64 = 1, pub enlaces: i64 = 0, pub archivos: i64 = 0, pub paginas: i64 = 0, pub portadas: i64 = 0, pub videos: i64 = 0, pub pesa: i64 = 0, pub colecciones: Vec<Caja_coleccion> = [], pub ruta: str = "" }
 
 @derive(std.Json, Eq, Show)
-pub struct Caja_coleccion { pub camino: Vec<str>, pub icono: str = "", pub vista: str = "", pub orden: str = "", pub esconde: str = "", pub abierta: bool = true }
+pub struct Caja_coleccion { pub camino: Vec<str>, pub icono: str = "", pub vista: str = "", pub orden: str = "", pub esconde: str = "", pub abierta: bool = true, pub privada: bool = false }
 
 @derive(std.Json)
 pub struct Copia_llevada { pub ms: i64, pub archivo: str, pub pesa: i64, pub partida: bool = false, pub texto: str = "" }
@@ -47,6 +47,8 @@ pub struct Bulto {
     pub direcciones: Vec<Direccion_llevada> = []
     // `hojas`, lo que pone dentro de su imagen o su PDF; `salud`, si está roto; `copiado`, si no se pudo copiar su página, y `tirado`, cuándo fue a la papelera.
     pub hojas: Vec<Hoja_llevada> = [], pub salud: str = "", pub copiado: str = "", pub tirado: i64 = 0
+    /// Se guardó en privado.
+    pub privado: bool = false
 }
 
 // La señal de parar
@@ -113,7 +115,7 @@ priv fn hacer_lista(datos: str, ids: [i64], entera: bool) -> (Equipaje, Vec<str>
     let cs = library.collections()?
     for (k, _) in arbol(cs, true) {
         let c = cs[k]
-        if entera || usadas.contains(c.id) || usadas.items_view().any({ u => cuelga_de(cs, u, c.id) }) { e.colecciones.push(Caja_coleccion { camino: camino(cs, c.id), icono: c.icon.clone(), vista: c.view.clone(), orden: c.sort.clone(), esconde: c.hide.clone(), abierta: c.expanded }) }
+        if entera || usadas.contains(c.id) || usadas.items_view().any({ u => cuelga_de(cs, u, c.id) }) { e.colecciones.push(Caja_coleccion { camino: camino(cs, c.id), icono: c.icon.clone(), vista: c.view.clone(), orden: c.sort.clone(), esconde: c.hide.clone(), abierta: c.expanded, privada: library.hushed_collection(c.id)? }) }
     }
     for (i, clase, nombre) in library.belongings(true)? {
         if !caben.contains(i) { continue }
@@ -245,7 +247,7 @@ priv fn hacer_bulto(id: i64, cs: [library.Collection]) -> Option<Bulto> needs { 
         posts: sql"SELECT v.tuit AS tuit, coalesce(p.datos, '') AS datos, coalesce(p.hilo, '') AS hilo, v.carpeta AS carpeta, v.cuando AS cuando, coalesce(t.at_ms, 0) AS tirada FROM x_vistos v LEFT JOIN x_posts p ON p.tuit = v.tuit LEFT JOIN tossed t ON t.post = v.tuit WHERE v.marcador = $id AND coalesce(t.at_ms, 0) >= 0".query_as<Post_llevado>()?
         videos: [Video_llevado { tuit: w.tuit.clone(), archivo: w.archivo.clone(), pesa: w.pesa, ms: w.ms } for w in videos_de_enlace(id)?]
         fichas: [Ficha_llevada { lengua: l.clone(), titulo: x.title.clone(), resumen: x.summary.clone(), usos: x.uses.clone() } for l in ["es", "en", "zh"] if library.enrichment_of(id, l)? is .Some(x)]
-        hojas: [Hoja_llevada { n: h.page, texto: h.text.clone() } for h in library.media_text(id)?], salud: b.health.clone(), copiado: b.archive.clone(), tirado: std.num.max<i64>(b.deleted_ms, 0)
+        hojas: [Hoja_llevada { n: h.page, texto: h.text.clone() } for h in library.media_text(id)?], salud: b.health.clone(), copiado: b.archive.clone(), tirado: std.num.max<i64>(b.deleted_ms, 0), privado: b.source == DE_TOR
     })
 }
 
@@ -368,11 +370,16 @@ priv fn preparar_colecciones(cs: [Caja_coleccion], dentro: [str], titulo: str, t
     let foto = library.photo([])?
     let estaban: Set<i64> = Set.new()
     for c in library.collections()? { estaban.insert(c.id) }
-    for c in cs {
-        if c.camino.is_empty() { continue }
-        let id = asegurar_carpeta(en_camino(dentro, c.camino), mut carpetas)?
-        if id != 0 && !estaban.contains(id) { library.set_collection_look(id, c.icono, c.vista, c.orden, c.esconde)?; library.set_expanded(id, c.abierta)?; estaban.insert(id) }
-    }
+    let hechas = carpetas.clone()
+    // De una vez: una que se calla no puede estar a la vista de los demás Mac ni el momento que tarda en entrar lo suyo.
+    carpetas = sql.tx_write(|mut tx: sql.Tx| -> Map<str, i64> { provide { sql.InTx(tx.id()) } {
+        for c in cs {
+            if c.camino.is_empty() { continue }
+            let id = asegurar_carpeta(en_camino(dentro, c.camino), mut hechas)?
+            if id != 0 && !estaban.contains(id) { library.set_collection_look(id, c.icono, c.vista, c.orden, c.esconde)?; library.set_expanded(id, c.abierta)?; if c.privada { library.hush_collection(id)? }; estaban.insert(id) }
+        }
+        hechas
+    } })?
     // Va con la misma acción que los enlaces: al deshacerla se van también.
     let _ = library.record_many(titulo, foto, [], 0 - t, t, true)?
 }
@@ -506,7 +513,7 @@ priv fn meter_enlaces(bultos: [Bulto], sin: Set<str>, dentro: [str], titulo: str
     let habia: Vec<i64> = []
     for b in bultos {
         if sin.contains(b.archivo) { continue }
-        if b.archivo.is_empty() { if library.id_of(b.e.url)? is .Some(i) { habia.push(i) } } else if library.file_with(b.archivo[0..64])? is .Some(x) { habia.push(x.id) }
+        if ya_aqui(b)? is .Some(i) { habia.push(i) }
     }
     let foto = library.photo(habia)?
     let n = Importados {}
@@ -514,7 +521,7 @@ priv fn meter_enlaces(bultos: [Bulto], sin: Set<str>, dentro: [str], titulo: str
     let nuevos: Vec<i64> = []
     let tirados: Vec<(i64, i64)> = []
     for b in bultos {
-        let aqui: Option<library.Bookmark> = if b.tirado == 0 { .None } else if !b.archivo.is_empty() && !sin.contains(b.archivo) { library.file_with(b.archivo[0..64])? } else if library.id_of(b.e.url)? is .Some(i) { library.get(i)? } else { .None }
+        let aqui: Option<library.Bookmark> = if b.tirado == 0 || sin.contains(b.archivo) { .None } else if ya_aqui(b)? is .Some(i) { library.get(i)? } else { .None }
         let estaba_tirado = aqui is .Some(x) && x.deleted_ms > 0
         if sin.contains(b.archivo) { ids.push((0, false)); n.fuera += 1; continue }
         // Cada enlace entra con todo lo suyo o no entra. Las carpetas que se hubieran hecho para él se van con él: se vuelven a buscar por su nombre.
@@ -533,12 +540,29 @@ priv fn meter_enlaces(bultos: [Bulto], sin: Set<str>, dentro: [str], titulo: str
     (n, ids)
 }
 
+/// El enlace que ya tiene aquí lo que trae un bulto. Lo privado solo se junta con lo privado: con el de siempre, su nota y sus subrayados saldrían hacia los
+/// demás Mac. Con el que está en la papelera sí, que vuelve ya como privado.
+priv fn ya_aqui(b: Bulto) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let i: Option<i64> = if b.archivo.is_empty() { library.id_of(b.e.url)? } else if library.file_with(b.archivo[0..64])? is .Some(x) { .Some(x.id) } else { .None }
+    if !b.privado { return i }
+    let como = if b.archivo.is_empty() { library.duplicate_key(b.e.url) } else { "archivo:${b.archivo[0..64]}.%" }
+    if sql"SELECT id AS id FROM bookmarks WHERE source = $DE_TOR AND deleted_ms >= 0 AND (clave = $como OR (file <> '' AND clave LIKE $como)) ORDER BY deleted_ms <> 0, id LIMIT 1".query_opt<Un_numero>()? is .Some(x) { return .Some(x.id) }
+    let j = i ?? return .None
+    if library.get(j)? is .Some(x) && x.deleted_ms != 0 { .Some(j) } else { .None }
+}
+
 priv fn meter_uno(b: Bulto, dentro: [str], t: i64, mut carpetas: Map<str, i64>, mut n: Importados, mut nuevos: Vec<i64>) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
     let x = con_sentido(b.e, t)
     let cuando = if x.created_ms > 0 { x.created_ms } else { t }
     let coleccion = asegurar_carpeta(if x.folder.is_empty() { [y.clone() for y in dentro] } else { en_camino(dentro, x.folder) }, mut carpetas)?
-    let (id, nuevo) = if b.archivo.is_empty() { library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), body: b.cuerpo.clone(), collection: coleccion, source: if b.posts.is_empty() { "importado" } else { "x" }, note: x.note.clone(), tags: x.tags.clone(), own_title: b.titulo_de }, cuando)? }
-        else { library.add_file(library.NewFile { sha: b.archivo[0..64].clone(), name: b.archivo[65..b.archivo.len()].clone(), title: x.title.clone(), kind: b.clase.clone(), bytes: b.pesa, collection: coleccion, tags: x.tags.clone(), source: "archivo" }, cuando)? }
+    let previo: Option<i64> = if b.privado { ya_aqui(b)? } else { .None }
+    let (id, nuevo) = if previo is .Some(i) {
+        let _ = sql"UPDATE bookmarks SET source = $DE_TOR WHERE id = $i AND source <> $DE_TOR".exec()?
+        library.restore(i, cuando)?
+        (i, false)
+    } else if b.privado && b.archivo.is_empty() { (library.add_copy(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), body: b.cuerpo.clone(), collection: coleccion, source: DE_TOR, tags: x.tags.clone() }, cuando)?, true) }
+        else if b.archivo.is_empty() { library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), body: b.cuerpo.clone(), collection: coleccion, source: if b.posts.is_empty() { "importado" } else { "x" }, note: x.note.clone(), tags: x.tags.clone(), own_title: b.titulo_de }, cuando)? }
+        else { library.add_file(library.NewFile { sha: b.archivo[0..64].clone(), name: b.archivo[65..b.archivo.len()].clone(), title: x.title.clone(), kind: b.clase.clone(), bytes: b.pesa, collection: coleccion, tags: x.tags.clone(), source: if b.privado { DE_TOR } else { "archivo" }, apart: b.privado }, cuando)? }
     completar_importado(id, nuevo, x, cuando, dentro, mut carpetas)?
     if nuevo {
         nuevos.push(id)
@@ -546,7 +570,7 @@ priv fn meter_uno(b: Bulto, dentro: [str], t: i64, mut carpetas: Map<str, i64>, 
         library.unpack(id, b.clase, b.titulo_de, x.description, b.puesto)?
         for k in 0..x.also.len() { if k < b.puestos.len() { library.set_place(id, asegurar_carpeta(en_camino(dentro, x.also[k]), mut carpetas)?, b.puestos[k])? } }
         if b.capitulo > 0 { library.set_chapter(id, b.capitulo)? }
-        if b.archivo.is_empty() && b.tirado == 0 && !un_solo_uso(x.url) { apuntar_visita(id)? }
+        if b.archivo.is_empty() && b.tirado == 0 && !b.privado && !un_solo_uso(x.url) { apuntar_visita(id)? }
         // Su archivo lo volverá a decir cuando se abra; si no ha venido, esto es lo que queda de él.
         if !b.archivo.is_empty() && !b.cuerpo.is_empty() { library.set_details(id, x.title, x.description, "", b.cuerpo, cuando)? }
         if !b.salud.is_empty() { library.set_health(id, b.salud)? }

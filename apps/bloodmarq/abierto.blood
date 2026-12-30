@@ -1,0 +1,182 @@
+/// El enlace que se tiene abierto: lo que se trae del disco para enseñarlo y lo que la persona cambia en él.
+namespace bloodmarq
+
+/// Lo que se enseña como nota del enlace abierto.
+fn Estado.ver_nota_como(mut s: Estado, n: str) {
+    for i in 0..s.filas.len() { if s.filas[i].id == s.elegido { s.filas[i].note = n.clone() } }
+    if s.suelto is .Some(b) { if b.id == s.elegido { s.suelto = .Some(library.Bookmark { note: n.clone(), ..b.clone() }) } }
+}
+
+/// Pone la portada que ha elegido la persona. Con otra forma, la tarjeta vuelve a medirse.
+priv fn poner_portada_suya(mut s: Estado, id: i64, suya: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if (library.get(id) ?? .None) is .Some(b) && b.own_cover == suya { return }
+    let _ = s.fijas.remove(id)
+    if cambiar(mut s, mut cmds, try library.set_own_cover(id, suya, ahora())) { avisar(mut s, if suya == NINGUNA { "Sin portada" } else { "Portada cambiada" }, mut cmds) }
+}
+
+/// Abre algo guardado. Lo que abra el asistente mientras trabaja no dice nada de ella.
+fn Estado.ha_abierto(s: Estado, ids: [i64]) needs { sql.Db, std.sys.Clock } { if s.pensando { library.mark_opened(ids, ahora()) ?? () } else { abierto(ids, ahora()) ?? () } }
+
+/// Lo que hay en el disco de lo que se tiene abierto: sus copias, sus capítulos y lo que pesa.
+priv fn traer_guardado(mut s: Estado, id: i64) needs { sql.Db } {
+    s.copias_web = library.copies_of(id) ?? []
+    s.direcciones = library.addresses_of(id) ?? []
+    s.sin_copia = copia_pendiente(id) ?? .None
+    s.turno_copia = turno_de_copia(id) ?? ""
+    s.captura = if (library.get(id) ?? .None) is .Some(b) { captura_de(b) ?? Captura {} } else { Captura {} }
+    s.lectura_dentro = como_va_la_lectura(id, Idioma.de(s.idioma)) ?? ""
+    s.hojas_vistas = hojas_vistas(id) ?? .None
+    s.capitulos = library.chapters_of(id) ?? []
+    let f = library.stored_file(id) ?? .None
+    s.pesa = if f is .Some(x) { x.bytes } else { 0 }
+    // Al volver a un libro se sigue por donde se iba.
+    let va = if f is .Some(x) { x.chapter.to_u64() } else { 0 }
+    let queda = if va < s.capitulos.len() { va } else { 0 }
+    if queda != s.capitulo { s.capitulo = queda; s.lectura_de = 0 }
+    if s.copia != 0 && !s.copias_web.any({ c => c.id == s.copia }) { s.copia = 0 }
+}
+
+priv fn traer_subrayados(mut s: Estado, id: i64) needs { sql.Db } {
+    s.subrayados = library.highlights_of(id) ?? []
+    resituar(mut s)
+}
+
+priv fn quitar_subrayado(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    s.sub_abierto = 0
+    library.delete_highlight(id) ?? { fallar(mut s, "No se ha podido quitar", mut cmds); return }
+    traer_subrayados(mut s, if s.leyendo != 0 { s.leyendo } else { s.elegido })
+    avisar(mut s, "Subrayado quitado", mut cmds)
+}
+
+/// Cambia el texto del enlace abierto al vuelo. Se retoca en memoria para no perder el sitio mientras se escribe.
+priv fn editar(mut s: Estado, mut cmds: ui.Cmds<Msg>, titulo: Option<str>, descripcion: Option<str>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    // En pantalla puede estar traducido: lo que no se ha tocado se guarda como estaba.
+    let .Some(b) = library.get(s.elegido) ?? .None else { fallar(mut s, "No se ha podido guardar el cambio", mut cmds); return }
+    for i in 0..s.filas.len() {
+        if s.filas[i].id != b.id { continue }
+        if titulo is .Some(x) { s.filas[i].title = x.clone() }
+        if descripcion is .Some(x) { s.filas[i].description = x.clone() }
+    }
+    // El asistente, un subrayado o una búsqueda pueden haber abierto uno que no está en la lista.
+    if s.suelto is .Some(x) { if x.id == b.id {
+        let y = x.clone()
+        if titulo is .Some(z) { y.title = z.clone() }
+        if descripcion is .Some(z) { y.description = z.clone() }
+        s.suelto = .Some(move y)
+    } }
+    if descripcion is .Some(_) { library.drop_enriched_summary(b.id) ?? () }
+    library.edit(b.id, b.url, titulo ?? b.title, descripcion ?? b.description, b.cover, ahora()) ?? fallar(mut s, "No se ha podido guardar el cambio", mut cmds)
+}
+
+/// Pone o, con 0, quita el recordatorio del enlace elegido. `local` va en hora de este Mac. El aviso de macOS lo pone `cuadrar_avisos`.
+priv fn recordar_enlace(mut s: Estado, id: i64, local: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let .Some(b) = s.fila(id) else { return }
+    if local == 0 {
+        if cambiar(mut s, mut cmds, try library.set_reminder(b.id, 0, ahora())) { avisar(mut s, "Recordatorio quitado", mut cmds) }
+        return
+    }
+    // El desfase es el de ese día, que puede no ser el de hoy si cambia la hora entre medias.
+    let cuando = local - macos.desfase(local - s.desfase * 1000) * 1000
+    if !cambiar(mut s, mut cmds, try library.set_reminder(b.id, cuando, ahora())) { return }
+    avisar(mut s, "Te avisaré ${decir_fecha(local, ahora() + s.desfase * 1000)}", mut cmds)
+    cmds.send(.PreguntarPermiso(true))
+}
+
+/// Guarda como subrayado lo elegido y deja a mano su color y su nota.
+priv fn subrayar(mut s: Estado, x: Tramo, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys, ui.WindowHost } {
+    let .Some(a) = s.lectura else { return }
+    let texto = texto_de_tramo(texto_bloque(a.blocks[x.bloque]), x)
+    if texto.is_empty() { return }
+    match try library.add_highlight(s.leyendo, texto, "", if s.color_sub.is_empty() { tinta_del_tema(s.tema) } else { s.color_sub.clone() }, ahora()) {
+        .Ok(0) => avisar(mut s, "Este enlace ya tiene cien subrayados, y no caben más. Quita alguno para añadir otro", mut cmds)
+        .Ok(id) => { traer_subrayados(mut s, s.leyendo); s.sub_abierto = id; s.fresco = id; s.fresco_ns = ui.WindowHost.now_ns(); s.afinar = true }
+        .Err(_) => fallar(mut s, "No se ha podido guardar el subrayado", mut cmds)
+    }
+}
+
+/// Si se llega buscando algo, el lector baja hasta donde lo dice y lo señala.
+priv fn ir_a_lo_hallado(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) {
+    s.hallado = frase_hallada(s, id)
+    if s.hallado.frase.is_empty() { return }
+    // De un libro, además, en su capítulo.
+    if !s.oyendo && s.en_media.lookup(id) is .Some(m) { if m.page > 0 && m.page.to_u64() <= s.capitulos.len() { s.capitulo = m.page.to_u64() - 1; s.lectura_de = 0 } }
+    s.sub_abierto = HALLADO
+    s.sub_y = -1.0
+    resituar(mut s)
+    cmds.after(std.time.millis(120), .IrAlSubrayado(8))
+}
+
+/// A qué colección mover: el mismo buscador del menú contextual, pegado a su botón.
+priv fn elegir_destino(mut s: Estado, id: i64, a: Hoja_menu, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    let Ancla { x, y, sube } = s.ancla
+    s.ancla = Ancla {}
+    let (px, py) = if x == 0.0 { donde_esta(s, .Enlace(id)) } else { (x, y) }
+    abrir_menu(mut s, .Enlace(id), px, py, false, ahora())
+    if std.mem.take(mut s.menu_ctx) is .Some(m) { s.menu_ctx = .Some(Menu { raiz: a, sube, ..m }) }
+    ir_a_pagina(mut s, a, ahora())
+    cmds.focus(foco_menu(s))
+}
+
+priv fn poner_nota(mut s: Estado, n: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    // Puede haber llegado otra de otro Mac desde que se pintó la que se está escribiendo.
+    let antes = n.clone()
+    if s.fila(s.elegido) is .Some(b) { antes = b.note.clone() }
+    let queda = library.edit_note(s.elegido, antes, n, ahora()) ?? { fallar(mut s, "No se ha podido guardar la nota", mut cmds); n.clone() }
+    s.ver_nota_como(queda)
+    // Lo del otro va delante: la línea que se escribe ha bajado.
+    if queda != n && s.linea_nota >= 0 && queda.ends_with(n) { s.linea_nota += (lineas_de(queda).len() - lineas_de(n).len()).to_i64(); s.linea_movida = true }
+}
+
+/// Abre la ficha de una fila de la lista, o de un enlace esté o no en ella.
+priv fn elegir(mut s: Estado, fila: i64) needs { sql.Db } {
+    let id = library.bookmark_of(fila)
+    s.fila_elegida = fila
+    s.suelto = library.get_localized(id, s.idioma) ?? .None
+    traer_guardado(mut s, id)
+    let (escrita, otra) = s.sin_poner.lookup(id) ?? ("", "")
+    if id != s.elegido { s.abiertos = []; s.otra_direccion = otra }
+    s.elegido = id
+    // Si aún no tiene ficha, la suya es la siguiente.
+    ajustar("foco", "$id") ?? ()
+    s.lateral = .Ficha
+    s.linea_nota = -1
+    s.editando_titulo = false
+    s.viendo_datos = !escrita.is_empty()
+    if s.viendo_datos { s.direccion = escrita }
+    s.etiqueta_nueva = ""
+    s.aviso_escrito = ""
+    s.fecha_mala = ""
+    traer_publicacion(mut s)
+    s.etiquetas_elegido = library.tags_of(id) ?? []
+    s.colecciones_elegido = library.collections_of(id) ?? []
+    if id != s.eleccion.de { s.eleccion = Eleccion {} }
+    s.subrayados = library.highlights_of(id) ?? []
+    s.motivo = motivo_de(id) ?? ""
+    s.habla = habla_de(id) ?? .None
+    s.parecidos = parecidos_a(id, 4, s.idioma) ?? []
+    s.motivos_ficha = Map.new()
+    s.pide_motivos = !s.parecidos.is_empty()
+    // Abrir la ficha estrecha la lista y puede sacarlo de la vista.
+    mostrar(mut s, fila)
+}
+
+/// La publicación de lo que se tiene abierto, si vino de X.
+/// Lo siguiente que se abra se lee como siempre, y no por lo que se dice en ello.
+priv fn dejar_de_oir(mut s: Estado) { if s.oyendo { s.oyendo = false; s.lectura_de = 0 } }
+
+priv fn traer_publicacion(mut s: Estado) needs { sql.Db } {
+    let id = if s.leyendo != 0 { s.leyendo } else { s.elegido }
+    // Al cerrarse, la ficha se va con lo que enseñaba. Si a su enlace llevan varias, la que se pulsó.
+    if id != 0 { s.publicacion = publicacion_abierta(id, if library.bookmark_of(s.fila_elegida) == id && s.publicadas.get_view(s.fila_elegida) is .Some(q) { q.x.id.clone() } else { "" }) ?? .None }
+}
+
+/// Quien abre un hilo para leerlo lo quiere entero: si aún no se ha mirado, es el siguiente. Por leer lo demás no se pide nada a X, ni nada en absoluto si
+/// la persona solo quiere lo que guarde navegando.
+priv fn pedir_hilo(mut s: Estado, id: i64) needs { sql.Db } { if (hilo_que_pedir(s.equis, s.publicacion, id) ?? .None) is .Some(t) { s.equis.hilo_pedido = t } }
+pub fn hilo_que_pedir(e: Equis, p: Option<Publicacion>, id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !e.conectada || !e.solos || id == 0 { return .None }
+    if p is .Some(q) && q.entera { return if !q.mirada && (q.post.parece_hilo() || q.post.solo_avance()) { .Some(q.post.id.clone()) } else { .None } }
+    let t = sin_detalle(id)? ?? return .None
+    let b = library.get(id)? ?? return .None
+    if tuit_de_lo_que_hay(b, t).parece_hilo() { .Some(t) } else { .None }
+}

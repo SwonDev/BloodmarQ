@@ -1,0 +1,233 @@
+/// Lo que entra en la biblioteca: lo pegado, lo escrito, lo que se suelta de otra app, y dónde cae lo que se arrastra.
+namespace bloodmarq
+
+/// Se guardó en privado: por fuera de Tor no se va, pero la persona puede verla en una pestaña privada.
+priv fn solo_en_privado(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs { macos.Sys } { avisar(mut s, SOLO_POR_TOR, mut cmds); ofrecer(mut s, "Verla en privado", .VerAqui(id), mut cmds) }
+
+/// Guarda un enlace y encarga su visita. Falso si no se ha guardado; en ese caso ya ha avisado del motivo.
+pub fn guardar(mut s: Estado, texto: str, origen: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>, etiquetas: Vec<str> = [], dice: str = "", titulo: str = "") -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let url = library.canonical_url(texto.trim()) ?? { if origen == "manual" { fallar(mut s, "Esa dirección no es válida", mut cmds) }; return false }
+    recargar(mut s)
+    let coleccion = match s.alcance { .Collection(id) => if origen == "manual" { id } else { 0 }, _ => 0 }
+    // Pegarlo dentro de una colección es quererlo en ella, aunque ya estuviera en otra.
+    if coleccion != 0 && (library.id_of(url) ?? .None) is .Some(_) { guardar_varios(mut s, [(url.clone(), "")], .Collection(coleccion), trabajos, mut cmds, etiquetas); if (library.id_of(url) ?? .None) is .Some(i) { acompanar(i, dice, ahora()) ?? (); recargar(mut s) }; return true }
+    let previos: Vec<i64> = if (library.id_of(url) ?? .None) is .Some(i) { [i] } else { [] }
+    let foto = try library.photo(previos)
+    let (id, nuevo) = library.add(library.NewBookmark { url: url.clone(), title: titulo.clone(), source: origen.clone(), collection: coleccion, tags: etiquetas.clone() }, ahora()) ?? {
+        fallar(mut s, "No se ha podido guardar el enlace", mut cmds)
+        return false
+    }
+    avisar(mut s, if nuevo { "Guardado · ${library.site_of(url)}" } else { "Ya lo tenías guardado" }, mut cmds)
+    // También si ya estaba pero la visita anterior falló y se quedó sin título.
+    let vacio = if (library.get(id) ?? .None) is .Some(b) { b.title.is_empty() } else { false }
+    acompanar(id, dice, ahora()) ?? ()
+    if nuevo { hacer_sonar(mut s, .Cae); verter(mut s, 0, if coleccion == 0 { "bandeja" } else { "c$coleccion" }) }
+    if nuevo { if library.record_added("Guardar ${library.site_of(url)}", id, 0, ahora()) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    if !nuevo && !dice.is_empty() && foto is .Ok(f) { if library.record("Escribir la nota", f, 0, "", ahora()) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    // Se coloca en el momento, sin abrir la ficha; si no se dice nada, lo hace el modelo.
+    if nuevo && coleccion == 0 { ofrecer(mut s, "Elegir colección", .DestinoDe(id), mut cmds) }
+    if nuevo || vacio { apuntar_visita(id) ?? (); encargar(mut s, trabajos, .Visitar { id, url }) }
+    recargar(mut s)
+    // Quien pega algo que ya tiene, por esta o por otra de sus direcciones, quiere llegar a ello.
+    if !nuevo && origen == "manual" { cmds.send(.VerFicha(id)) }
+    true
+}
+
+/// Lo guardado desde una pestaña privada: entra con lo que ya se sabe de la página, y nada de la app irá a buscar el resto por fuera de Tor.
+priv fn guardar_privado(mut s: Estado, texto: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let url = library.canonical_url(texto.trim()) ?? { fallar(mut s, "Esa dirección no es válida", mut cmds); return }
+    let es_esta = library.duplicate_key(url) == library.duplicate_key(s.web.url)
+    let (id, nuevo) = library.add(library.NewBookmark { url, title: if es_esta { recortar(s.web.titulo, 300) } else { "" }, source: DE_TOR }, ahora()) ?? { fallar(mut s, "No se ha podido guardar el enlace", mut cmds); return }
+    if nuevo { if library.record_added("Guardar un enlace", id, 0, ahora()) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    if nuevo && es_esta { s.web.completa_privada = id; s.web.pides.push(.Fuente) }
+    avisar(mut s, if nuevo { "Guardado con lo que se ve, sin visitarlo fuera de Tor" } else { "Ya lo tenías guardado" }, mut cmds)
+    recargar(mut s)
+}
+
+/// Guarda lo pegado o escrito si no es más que una o varias direcciones, sin pasar por el modelo. Falso si es otra cosa.
+priv fn guardar_direcciones(mut s: Estado, texto: str, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let (us, etiquetas) = direcciones_y_etiquetas(texto)
+    if us.is_empty() { return false }
+    if us.len() == 1 { return guardar(mut s, us[0], "manual", trabajos, mut cmds, etiquetas) }
+    let c: i64 = if s.alcance is .Collection(id) { id } else { 0 }
+    if us.len() > PARTE {
+        // Cientos van por partes, como los de un archivo.
+        let r = exchange.Summary { items: [exchange.Item { url: u.clone(), tags: etiquetas.clone() } for u in us], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }
+        por_partes(mut s, trabajos, IMPORTAR, .Importar(meter_en(r, camino(s.colecciones, c))))
+    } else { guardar_varios(mut s, [(u.clone(), "") for u in us], if c == 0 { .Inbox } else { .Collection(c) }, trabajos, mut cmds, etiquetas) }
+    true
+}
+
+/// Dónde están los archivos de unos enlaces; los que no lo son no cuentan.
+priv fn rutas_de(s: Estado, ids: [i64]) -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    for i in ids { if (library.get(i) ?? .None) is .Some(b) { if !b.file.is_empty() { out.push(ruta_archivo(s.datos, b.file)) } } }
+    out
+}
+
+priv fn guardar_rutas(mut s: Estado, move rutas: Vec<str>, a: library.Scope, origen: str, trabajos: std.sync.Channel<Trabajo>, suma: str = "") {
+    // Lo que se bajó desde una pestaña privada entra como privado, igual que sus enlaces.
+    let ocultas: Vec<str> = [r.clone() for r in rutas if s.web.bajada_en_privado(r)]
+    let demas: Vec<str> = [r.clone() for r in rutas if !ocultas.contains(r)]
+    for (suyas, de) in [(demas, origen.clone()), (ocultas, DE_TOR.clone())] {
+        if suyas.is_empty() { continue }
+        let en = Donde { coleccion: if a is .Collection(c) { c } else { 0 }, etiqueta: if a is .Tag(e) { e.clone() } else { "" }, favorito: a is .Favorites, origen: de.clone(), suma: suma.clone() }
+        por_partes(mut s, trabajos, "Guardar archivos", .GuardarArchivos { rutas: [r.clone() for r in suyas], en })
+    }
+}
+
+/// Suelta lo arrastrado donde esté el puntero. Fuera de un sitio que lo admita no pasa nada.
+priv fn soltar_en(mut s: Estado, a: Arrastre, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if hueco_lista(s, a) is .Some(h) {
+        colocar_enlaces(mut s, en_orden(s, a.ids), h.antes, mut cmds)
+        return
+    }
+    if en_la_lista(s, a.x, a.y) && a.coleccion == 0 && s.orden != .Manual && s.consulta.is_empty() && !(s.alcance is .Trash) {
+        posar(mut s, a, .None)
+        avisar(mut s, "Para colocarlos arrastrando, elige el orden «A mano»", mut cmds)
+        ofrecer(mut s, "Ponerlo a mano", .Ordenar(.Manual), mut cmds)
+        return
+    }
+    if hueco_coleccion(s, a) is .Some(h) { mover_coleccion(mut s, a.coleccion, h.madre, h.antes, mut cmds); return }
+    let .Some(d) = destino_bajo(s, a) else { posar(mut s, a, .None); return }
+    posar(mut s, a, .Some(d.clone()))
+    if a.coleccion != 0 {
+        let madre: i64 = if d.alcance is .Collection(c) { c } else { 0 }
+        if cambiar(mut s, mut cmds, try library.move_collection(a.coleccion, madre, 0)) && madre != 0 { library.set_expanded(madre, true) ?? (); recargar(mut s) }
+        return
+    }
+    let x = lote_de_soltar(s, a, d) ?? return
+    let (ids, y) = s.por_filas(a.filas, concretar(s, x))
+    if cambiar(mut s, mut cmds, try aplicar_lote(ids, y, ahora())) { palpar(s, false); hacer_sonar(mut s, if x is .Tirar { .Tira } else if x is .Favorito(_) { .Favorito } else { .Coloca }); desmarcar(mut s); avisar(mut s, if x is .Anadir(_) { dicho_lote(x, n_enlaces(ids.len()), s.colecciones) } else { "${cuenta_de(ids, y)} en «${d.nombre}»" }, mut cmds) }
+}
+
+priv fn colocar_enlaces(mut s: Estado, ids: Vec<i64>, antes: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    if ids.is_empty() || ya_estaba(s, ids, antes) { return }
+    if !cambiar(mut s, mut cmds, try library.reorder_many(ids, antes, s.alcance)) { return }
+    palpar(s, false)
+    hacer_sonar(mut s, .Coloca)
+    avisar(mut s, if ids.len() == 1 { "1 enlace colocado" } else { "${cifra(ids.len().to_i64())} enlaces colocados" }, mut cmds)
+}
+
+priv fn mover_coleccion(mut s: Estado, id: i64, madre: i64, antes: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    if !cambiar(mut s, mut cmds, try library.move_collection(id, madre, antes)) || madre == 0 { return }
+    // Que se vea dónde ha quedado.
+    library.set_expanded(madre, true) ?? ()
+    recargar(mut s)
+}
+
+/// Guarda lo que se ha soltado de otra app en el sitio donde cayó. Los archivos se miran uno a uno, porque importar pide confirmación.
+priv fn guardar_traido(mut s: Estado, cosas: [Cosa], x: f32, y: f32, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
+    // Las contraseñas no se guardan como enlaces, caigan donde caigan: tienen su sitio.
+    let suyas: Vec<str> = []
+    let resto: Vec<Cosa> = []
+    for c in cosas {
+        match c {
+            .Archivo(r) => if lleva_contrasenas(r) { suyas.push(r.clone()) } else { resto.push(.Archivo(r.clone())) }
+            .Texto(t) => if exchange.es_de_contrasenas(std.bytes.of_str(t)) { suyas.push("") } else { resto.push(.Texto(t.clone())) }
+            .Enlace { url, titulo } => resto.push(.Enlace { url: url.clone(), titulo: titulo.clone() })
+        }
+    }
+    if !suyas.is_empty() {
+        cmds.send(.DeClaves(.Soltado(suyas[0].clone())))
+        if resto.is_empty() { return }
+        guardar_traido(mut s, resto, x, y, trabajos, mut cmds)
+        return
+    }
+    // Arrastrado desde una página privada: igual que lo que se copia en ella, no se va a buscar por fuera.
+    let en_privado = x >= 0.0 && s.copia_privada()
+    if sobre_portada(s, x, y) && de_portada(cosas) is .Some(de) { if en_privado && de is .Direccion(_) { avisar(mut s, SOLO_POR_TOR, mut cmds) } else { cmds.send(.PortadaDe(de)) }; return }
+    let .Some(a) = destino_traido(s, x, y) else { return }
+    // Lo que llega de Compartir o de Servicios se enseña antes de guardarlo; lo que se suelta a mano en un sitio ya se sabe adónde va.
+    if x < 0.0 && unico_de(cosas) is .Some(p) {
+        if !s.ensayando { macos.venir_delante() }
+        proponer(mut s, p, mut cmds)
+        return
+    }
+    let urls: Vec<(str, str)> = []
+    let otros: u64 = 0
+    let propios: Vec<str> = []
+    let escrito = ""
+    for c in cosas {
+        match c {
+            .Enlace { url, titulo } => urls.push((url.clone(), titulo.clone()))
+            .Texto(t) => { let hay = solo_direcciones(t); if hay.is_empty() { hay = enlaces_en(t) }; if hay.is_empty() { escrito = t.clone() }; for u in hay { urls.push((u.clone(), "")) } }
+            .Archivo(ruta) => match clase_archivo(ruta) {
+                .Propio => propios.push(ruta.clone())
+                // Un texto que solo lleva direcciones se importa; cualquier otro es algo que leer.
+                .Importable => if !clase_propia(ruta).is_empty() && !es_lista_de_enlaces(leer_corto(ruta)) { propios.push(ruta.clone()) } else { s.por_importar.push((ruta.clone(), if a is .Collection(c) { c } else { 0 })) }
+                .Acceso => {
+                    let u = if std.text.lower(ruta).ends_with(".url") { direccion_de_url(leer_corto(ruta)) } else { macos.direccion_de_webloc(ruta) }
+                    if es_enlace(u) { urls.push((u, "")) } else { otros += 1 }
+                }
+                .Otro => otros += 1
+            }
+        }
+    }
+    if !urls.is_empty() { guardar_varios(mut s, urls, a, trabajos, mut cmds, [], en_privado) }
+    let hay = !propios.is_empty()
+    if hay { guardar_rutas(mut s, move propios, a, if x < 0.0 { "servicio" } else { "soltado" }, trabajos) }
+    if !s.por_importar.is_empty() { siguiente_archivo(mut s, trabajos, mut cmds) }
+    else if urls.is_empty() && !hay {
+        // Un texto sin enlaces es algo que contarle al asistente.
+        if !escrito.trim().is_empty() { s.barra = recortar(escrito.trim(), MAX_PEGADO); s.leyendo = 0; s.web.viendo = false; s.equis.viendo = false; cmds.focus(id_barra(s.estrecha() && s.lateral == .Agente)) }
+        else if otros > 0 { fallar(mut s, "Ese tipo de archivo no se puede guardar. Valen PDF, Word, EPUB, imágenes, audio, vídeo y texto", mut cmds) }
+    }
+}
+
+/// Un acceso directo ocupa unas líneas; lo que pase de 64 KB no lo es y no se lee.
+priv fn leer_corto(ruta: str) -> str needs { std.sys.Fs } {
+    let d = std.sys.Fs.stat(ruta) ?? return ""
+    if d.len > 65_536 { "" } else { std.sys.Fs.read_text(ruta) ?? "" }
+}
+
+priv fn siguiente_archivo(mut s: Estado, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) {
+    if s.por_importar.is_empty() || s.importacion is .Some(_) { return }
+    let (ruta, en) = s.por_importar[0].clone()
+    s.por_importar.drop_front(1)
+    s.importar_en = en
+    avisar(mut s, "Leyendo el archivo", mut cmds)
+    encargar(mut s, trabajos, .LeerImportacion(ruta))
+}
+
+/// Guarda varios de golpe en un sitio; deshacerlo los quita a todos y deja los que ya estaban como estaban.
+priv fn guardar_varios(mut s: Estado, urls: [(str, str)], a: library.Scope, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>, suyas: Vec<str> = [], privada: bool = false) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let t = ahora()
+    let habia: Vec<i64> = []
+    for (u, _) in urls { if (library.id_of(u) ?? .None) is .Some(i) { if !habia.contains(i) { habia.push(i) } } }
+    let foto = try library.photo(habia)
+    let coleccion: i64 = if a is .Collection(c) { c } else { 0 }
+    let etiquetas = suyas.clone()
+    if a is .Tag(e) { etiquetas.push(e.clone()) }
+    let nuevos: Vec<i64> = []
+    let tocados: Vec<i64> = []
+    let sitio = ""
+    let perdidos: i64 = 0
+    for (u, titulo) in urls {
+        let (id, nuevo) = library.add(library.NewBookmark { url: u.clone(), title: titulo.clone(), source: if privada { DE_TOR } else { "soltado" }, collection: coleccion, tags: etiquetas.clone() }, t) catch { e => { if !(e is .Usage) { perdidos += 1 }; continue } }
+        if nuevo { nuevos.push(id); if !privada { apuntar_visita(id) ?? (); encargar(mut s, trabajos, .Visitar { id, url: u.clone() }) } }
+        if !tocados.contains(id) { tocados.push(id) }
+        sitio = library.site_of(u)
+    }
+    if tocados.is_empty() { fallar(mut s, if perdidos > 0 { "No se ha podido guardar" } else { "Esa dirección no es válida" }, mut cmds); return }
+    // Soltarlo sobre una colección es querer que esté ahí, aunque ya estuviera en otra.
+    let en_su_sitio = (try { if coleccion != 0 { library.add_to_collection(tocados, coleccion, t)? }; if a is .Favorites { library.favorite_many(tocados, true, t)? } }) is .Ok(_)
+    let donde = nombre_de(s, a)
+    avisar(mut s, if nuevos.is_empty() { if tocados.len() == 1 { "Ya lo tenías: ahora en «$donde»" } else { "Ya los tenías: ahora en «$donde»" } } else if tocados.len() == 1 { "Guardado en «$donde» · $sitio" } else { "${tocados.len()} enlaces en «$donde»" }, mut cmds)
+    if !en_su_sitio { fallar(mut s, "No se ha podido poner en «$donde»", mut cmds) }
+    if perdidos > 0 { fallar(mut s, "Guardados: ${cifra(tocados.len().to_i64())}. No se han podido guardar: ${cifra(perdidos)}", mut cmds) }
+    if foto is .Ok(f) { if library.record_many(if tocados.len() == 1 { "Guardar $sitio" } else { "Guardar ${tocados.len()} enlaces" }, library.Photo { ..f }, nuevos, 0, t) ?? false { ofrecer_vuelta(mut s, .Deshacer) } }
+    recargar(mut s)
+}
+
+/// Lleva una importación dentro de una colección, con sus carpetas debajo.
+pub fn meter_en(move r: exchange.Summary, dentro: Vec<str>) -> exchange.Summary {
+    if dentro.is_empty() { return move r }
+    for i in 0..r.items.len() {
+        let suya = r.items[i].folder.clone()
+        let todas = dentro.clone()
+        if !(suya.len() == 1 && (es_bandeja(suya[0]) || std.text.lower(suya[0]) == "unsorted")) { for x in suya { todas.push(x.clone()) } }
+        r.items[i].folder = todas
+    }
+    move r
+}

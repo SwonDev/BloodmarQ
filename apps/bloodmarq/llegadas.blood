@@ -1,0 +1,152 @@
+/// Lo que llega de los hilos: visitas, fotos, el asistente y las tareas. Aquí se decide también si hace falta repintar por ello.
+namespace bloodmarq
+
+/// Lo menos que pasa entre dos lecturas de la biblioteca por algo que nadie ha pedido.
+priv const CADA_LECTURA: i64 = 2500
+/// Recién actualizada, entre una tanda de publicaciones preparadas y la siguiente.
+priv const CADA_PREPARADAS: i64 = 400
+
+/// Si ha pasado algo que haya que atender. Lo que hacen los hilos por su cuenta se apunta aquí mismo y solo se repinta si cambia algo de lo que
+/// se está viendo: un repintado por segundo basta para que la gráfica no suelte nunca sus doscientos megas.
+pub fn Estado.novedad(mut s: Estado, resultados: std.sync.Channel<Resultado>) -> Option<Msg> needs { sql.Db, std.sys.Clock, macos.Sys, ui.WindowHost } {
+    if s.capturar && macos.cambios_portapapeles() != s.cambios_portapapeles { return .Some(.Portapapeles) }
+    if vigilar_gotas(mut s, ahora()) is .Some(m) { return .Some(m) }
+    while resultados.try_recv() is .Ok(r) { if !s.apuntar_callando(r) { s.apartados.push(move r) } }
+    if !s.apartados.is_empty() { return .Some(.Sondeo) }
+    if s.trabajos > 0 || s.pensando { return if s.novedades { .Some(.Sondeo) } else { .None } }
+    let t = ahora()
+    guardar_paradas(mut s)
+    // Leer la huella recorre la biblioteca: cada tres segundos basta. Si ha escrito otro agente por el servidor MCP, lo que haya guardado se visita.
+    if t - s.huella_mirada > 2900 && !s.recontando { s.huella_mirada = t; if (huella() ?? s.huella) != s.huella { s.novedades = true; let _ = apuntar_ajenos() ?? 0 } }
+    if s.novedades && s.por_partes == 0 && t - s.leida_ms > (if s.preparando > 0 { CADA_PREPARADAS } else { CADA_LECTURA }) {
+        s.novedades = false
+        let antes = s.a_la_vista()
+        let plano: Option<Plano> = if s.lienzo == 0 { .None } else { .Some(plano(s, ui.WindowHost.now_ns())) }
+        recargar(mut s)
+        s.leida_ms = ahora()
+        cuadrar(mut s)
+        if s.a_la_vista() != antes {
+            if plano is .Some(p) { asentar(mut s, move p, if s.lateral == .Ficha { s.elegido } else { 0 }, false) }
+            return .Some(.Nada)
+        }
+    }
+    if s.pendiente is .None && t - s.rutina_mirada > 20_000 && t - s.ultimo_uso > 60_000 && (la_que_toca(t + s.desfase * 1000) ?? .None) is .Some(_) { return .Some(.Sondeo) }
+    .None
+}
+
+/// Apunta lo que cuentan las visitas, las fotos y los iconos. Falso si es otra cosa, que necesita pasar por la ventana.
+priv fn Estado.apuntar_callando(mut s: Estado, r: Resultado) -> bool {
+    match r {
+        .Biblioteca | .Visitado(_) => {}
+        .Guardado(id) => if id == s.elegido { return false }
+        .Copiando(id) => return id != s.elegido
+        .Laminas(claves) => { if s.leyendo != 0 { return false }; reintentar(mut s, claves); s.lectura_de = 0 }
+        .Portada(id) => mirar_portada(mut s, id)
+        _ => return false
+    }
+    s.novedades = true
+    true
+}
+
+/// La que se está viendo se queda hasta que llegue la nueva.
+priv fn mirar_portada(mut s: Estado, id: i64) { for k in [clave_portada(id, true), clave_portada(id, false)] { if s.laminas.lookup(k) is .Some(l) { if l.id.is_none() { let _ = s.laminas.remove(k) } else { s.laminas.insert(k.clone(), Lamina { lado: 0, ..l }) } } } }
+
+/// Lo que se ve de la biblioteca, para saber si una lectura ha cambiado algo.
+@derive(Eq)
+priv struct A_la_vista { cuentas: Vec<i64>, colecciones: Vec<library.Collection>, etiquetas: Vec<library.TagCount>, resumen: library.Tally, filas: Vec<Fila_vista>, ficha: Vec<library.Bookmark>, etiquetas_ficha: Vec<str>, motivo: str, error: str, publicacion: Option<Publicacion>, habla: Option<Habla>, guardado: library.Usage, marcha: MarchaCopias, copias: Vec<library.PageCopy> }
+@derive(Eq)
+priv struct Fila_vista { y: i64, enlace: library.Bookmark, portada: (i64, i64), firma: Option<Firma>, dicho: Option<library.MediaPage>, pasajes: Vec<library.Highlight>, publicada: str, interior: Option<Interior>, etiquetas: Vec<str> }
+
+priv fn Estado.a_la_vista(s: Estado) -> A_la_vista {
+    let (_, alto) = s.area()
+    let filas: Vec<Fila_vista> = []
+    for col in repartir(s) {
+        let (a, b) = a_la_vista(col, s.desplazado, alto)
+        for k in a..b {
+            let f = s.filas[col[k].i].clone()
+            // Cuándo se tocó por última vez no se enseña.
+            f.updated_ms = 0
+            filas.push(Fila_vista { y: col[k].y.to_i64(), portada: s.portadas.lookup(f.id) ?? (0, 0), firma: s.firmas.lookup(f.row()), publicada: if s.publicadas.lookup(f.row()) is .Some(x) { x.sello.clone() } else { "" }, interior: s.interiores.lookup(f.id), etiquetas: s.etiquetas_de.lookup(f.id) ?? [], dicho: s.en_media.lookup(f.id), pasajes: if col[k].i < s.pasajes.len() { s.pasajes[col[k].i].clone() } else { [] }, enlace: f })
+        }
+    }
+    A_la_vista {
+        cuentas: [s.fichas, s.cuenta_x, s.subrayadas, s.fuera, if s.corregida { 1 } else { 0 }, s.ordenando, s.total, s.frases, s.filas.len().to_i64(), s.por_sentido.to_i64()]
+        colecciones: s.colecciones.clone(), etiquetas: s.etiquetas.clone(), resumen: s.resumen, filas
+        ficha: if s.suelto is .Some(b) { [library.Bookmark { updated_ms: 0, ..b.clone() }] } else { [] }
+        etiquetas_ficha: s.etiquetas_elegido.clone(), motivo: "${s.captura.quedo}|${s.captura.motivo}|${s.captura.insiste}|${s.captura.sin_video}|${std.text.join([x.clone() for (_, x) in s.faltas.entries()], "|")}|${s.sin_copia.clone() ?? ""}|${s.turno_copia}|${s.pesa}|${s.lectura_dentro}", error: s.error.clone() ?? "", publicacion: s.publicacion.clone(), habla: s.habla.clone(), guardado: s.guardado, marcha: s.marcha_copias, copias: s.copias_web.clone()
+    }
+}
+
+priv fn recibir(mut s: Estado, r: Resultado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    if r is .DelEncargo(n) { s.oye = n; return }
+    if s.oye != s.encargo && (r is .Trozo(_) | .Razona | .Dicho(_) | .Acabado | .Hecho(_) | .Respuesta(_) | .Propuestas(_) | .Permiso(_) | .SinPermiso | .PreguntaWeb { .. } | .Fallo(_)) { return }
+    match r {
+        .DelEncargo(_) => {}
+        .SinPermiso => { s.pendiente = .None; s.permiso = "" }
+        .Biblioteca | .Visitado(_) => s.novedades = true
+        .Equipaje(e) => { s.equipaje = .Some(e.clone()); s.importacion = .Some(exchange.Summary { items: [], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 }); s.aviso = .None; cmds.focus(id_confirmar()) }
+        .Importable(r) => { s.importacion = .Some(r.clone()); s.aviso = .None; cmds.focus(id_confirmar()) }
+        .Guardado(id) => { s.guardado = library.usage() ?? s.guardado; s.marcha_copias = marcha_copias() ?? s.marcha_copias; if id == s.elegido { traer_guardado(mut s, id) } }
+        .Laminas(claves) => { reintentar(mut s, claves); s.lectura_de = 0; s.novedades = true }
+        .Portada(id) => {
+            mirar_portada(mut s, id)
+            s.novedades = true
+        }
+        .Hecho(t) => decir(mut s, .Accion, t)
+        .Nota(t) => if es_tropiezo(t) { fallar(mut s, t, mut cmds) } else { avisar(mut s, t, mut cmds) }
+        // Lo de buscar por significado es pequeño y puede venir a la vez que el asistente: manda este.
+        .Bajada(b) => if !(b.de == RECETA_SENTIDO.id && s.bajada is .Some(x) && x.de != b.de) { s.bajada = .Some(b.clone()); s.bajada_acaba = false }
+        // Si ha llegado entera, su vena se despide: la última oleada la llena y se va.
+        .FinBajada(de) => if s.bajada is .Some(x) && x.de == de {
+            if x.parte >= 0.97 && x.como is .Baja | .Comprueba && (s.delante || s.ensayando) && !s.quieto { s.bajada_acaba = true; cmds.after(std.time.millis(DESPEDIDA_MS), .BajadaFuera) } else { s.bajada = .None }
+        }
+        .Vela(si) => {
+            s.en_vela = si
+            for i in 0..s.modelos.len() { if s.modelos[i].id == s.modelo_usado { s.modelos[i].activo = si } }
+        }
+        .Toca(x) => s.toca = .Some(x.clone())
+        .Motor { texto, parte } => { s.motor = texto.clone(); s.motor_parte = parte.to_f32() }
+        .Propuestas(l) => s.propuestas = l.clone()
+        .Respuesta(t) => { s.pensando = false; decir(mut s, .Asistente, t) }
+        .Trozo(t) => { s.espera_ms = 0; s.hablando.push(t) }
+        .Razona => s.espera_ms = 0
+        .Dicho(t) => { s.hablando = ""; if !completar(mut s, apartar_propuestas(t).0) { decir(mut s, .Asistente, t) } }
+        .Acabado => {
+            s.pensando = false
+            s.pendiente = .None
+            if !s.hablando.trim().is_empty() { decir(mut s, .Asistente, std.mem.take(mut s.hablando)) }
+            s.hablando = ""
+            s.cortada = ""
+        }
+        .Mostrar { alcance, consulta, vista } => {
+            s.alcance = alcance.clone()
+            s.consulta = consulta.clone()
+            s.desplazado = 0.0
+            s.leyendo = 0
+            s.elegido = 0
+            desmarcar(mut s)
+            if !vista.is_empty() { vestir_alcance(mut s); let orden = s.orden; recordar_aspecto(mut s, Vista.de(vista), orden) }
+            relistar(mut s)
+        }
+        .Permiso(c) => { s.pensando = false; s.permiso = pedir_permiso(c); s.pendiente = .Some(c.clone()); s.lateral = .Agente }
+        // Lo que llegó a decir se queda en su sitio: si no, se pegaría a la respuesta siguiente.
+        .Fallo(t) => { s.pensando = false; s.pendiente = .None; if !s.hablando.trim().is_empty() { decir(mut s, .Asistente, std.mem.take(mut s.hablando)) }; s.hablando = ""; decir(mut s, .Fallo, t) }
+        .Encargado => s.trabajos += 1
+        .Web(o) => s.ordenes_web.push(o.clone())
+        .PreguntaWeb { llamada, texto } => { s.pensando = false; s.permiso = texto.clone(); s.pendiente = .Some(llamada.clone()); s.lateral = .Agente }
+        // Lo que hace en la ventana se deshace con lo demás de su encargo.
+        .Haz(ms) => for m in ms { if cambio_previsto(s, m) is .Some(_) { cmds.send(.DelAsistente([m.clone()], encargo_actual())) } else { cmds.send(m.clone()) } }
+        .Motivos { consulta, de, frases } => if de != 0 { if de == s.elegido { s.motivos_ficha = frases.clone() } } else if consulta == s.consulta {
+            for b in s.filas { if frases.lookup(b.id) is .Some(x) { s.motivos.insert(b.id, motivo_escogido(b, x, consulta)) } }
+        }
+        .Copiando(id) => if id == s.elegido { s.turno_copia = turno_de_copia(id) ?? "" }
+        .Dichos { consulta, frases } => if consulta == s.consulta { s.dichos = frases.clone(); s.dichos_de = consulta.clone() }
+        .Semejantes { consulta, ids, sobran } => if consulta == s.consulta { s.buscando = false; if s.quiso.is_empty() { s.afines = ids.clone(); s.sobran = sobran.clone(); s.afines_de = consulta.clone(); relistar(mut s) } }
+        .DeX { avance, leidos, raros, carpetas } => s.pagina_guardada(avance, leidos, raros, carpetas, ahora())
+        .VistaX { tuit, cuentas } => { s.equis.total = cuentas.tengo; s.equis.cuentas = cuentas.clone(); if !tuit.is_empty() { s.equis.hilo_pedido = tuit.clone() } }
+        .Modelos { hay, usa, fijo } => { s.motor_propio = hace_falta(); s.modelos_vistos = true; s.modelos = hay.clone(); s.modelo_fijo = fijo.clone(); s.modelo_usado = usa.clone(); s.motor_modelo = Con_motor.de(ajuste("motor_modelo") ?? "") }
+        .Filtros(hay) => s.web.filtros = hay.clone()
+        .Tor(e) => s.web.tor = e.clone()
+        .Fin => if s.trabajos > 0 { s.trabajos -= 1 }
+    }
+}

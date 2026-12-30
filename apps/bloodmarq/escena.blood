@@ -1,0 +1,183 @@
+/// Lo que solo se sabe con la ventana ya dibujada: dónde ha quedado cada cosa, hasta dónde se ha bajado y qué se está pulsando.
+namespace bloodmarq
+
+/// La ventana ha cambiado de tamaño: las tarjetas solo viajan si cambia cuántas caben.
+fn redimensionar(mut s: Estado, w: f32, h: f32) needs { ui.WindowHost } {
+    if w == s.ancho && h == s.alto { return }
+    let (n, _) = s.columnas()
+    let antes = plano(s, ui.WindowHost.now_ns())
+    let era = (s.ancho_x(), s.alto_x())
+    s.ancho = w
+    s.alto = h
+    if (s.ancho_x(), s.alto_x()) != era { estirar_columna(mut s) }
+    s.nav_rodada = std.f32.clamp(s.nav_rodada, 0.0, fondo_nav(s))
+    enfocar_nav(mut s)
+    if s.columnas().0 != n { mudar(mut s, antes, ui.WindowHost.now_ns()) }
+}
+
+/// Mira por dónde se va en lo que se lee: lo apunta, baja hasta donde se dejó otro día y avisa al llegar al final.
+priv fn seguir_lectura(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<Msg> needs { ui.WindowHost, sql.Db, std.sys.Clock, macos.Sys } {
+    if s.leyendo != s.lee.id || s.capitulo != s.lee.capitulo {
+        apuntar_lectura(s.lee, ahora()) ?? ()
+        s.a_medias = lecturas_a_medias() ?? Map.new()
+        // Si se ha venido a una frase o la voz sigue en otra parte, manda la frase.
+        let a_una_frase = s.escucha.de == s.leyendo || s.sub_abierto != 0 || !s.hallado.frase.is_empty() || s.oyendo
+        s.lee = Lee { id: s.leyendo, capitulo: s.capitulo, partes: std.num.max<u64>(1, s.capitulos.len()), retoma: if s.leyendo == 0 || a_una_frase { 0.0 } else { lectura_dejada(s.leyendo, s.capitulo) ?? 0.0 } }
+    }
+    if s.leyendo == 0 || s.renglones.is_empty() { return .None }
+    let ix = r.find_slot(ui.app.MAIN) ?? return .None
+    let cogida = r.take_slot(ix)
+    let sale: Option<Msg> = .None
+    if move cogida is .Some(w) {
+        let id = id_lectura(s.leyendo, s.capitulo)
+        if w.session.scene.rect_of(id) is .Some(hueco) { if w.session.scene.rect_of(id.child("marco")) is .Some(marco) {
+            let baja = marco.h + 74.0 - hueco.h
+            let ya = w.session.scene.eph.scroll_of(id)
+            s.lee.larga = baja > hueco.h * 0.4
+            // El velo de arriba aparece en cuanto hay algo debajo.
+            if (ya > 0.5) != (s.lee.rodada > 0.5) { r.invalidate(ui.app.MAIN) }
+            s.lee.rodada = ya
+            if macos.voz_encendida() { s.lee = Lee { cerca_de: 0, cerca_a: 0xffff_ffff, visto_en: -1.0, ..s.lee } } else if ya != s.lee.visto_en || marco.h + hueco.h != s.lee.mide {
+                s.lee.visto_en = ya
+                s.lee.mide = marco.h + hueco.h
+                let marcos: Vec<(u64, f32, f32)> = []
+                let texto = id.child("marco").child("columna").child("articulo")
+                for i in 0..s.renglones.len() { if w.session.scene.rect_of(texto.child("b$i")) is .Some(q) { marcos.push((i, q.y - marco.y, q.h)) } }
+                // Contado desde el principio del texto, vale para donde ya se ha bajado aunque aún no se haya dibujado allí.
+                let (de, a) = los_de_cerca(marcos, ya - 14.0, hueco.h)
+                s.lee.cerca_de = de
+                s.lee.cerca_a = a
+            }
+            s.lee.ventana = ui.clamp01(hueco.h / std.num.max<f32>(1.0, marco.h + 74.0))
+            s.lee.palabras = if s.lectura is .Some(a) { a.words } else { 0 }
+            if s.lee.larga && s.lee.retoma > 0.0 {
+                let _ = w.session.scene.eph.scroll_by(id, s.lee.retoma * baja - ya, 1.0e7, r.now_ns())
+                // Ha saltado: hasta volver a mirar, entero.
+                s.lee.cerca_de = 0
+                s.lee.cerca_a = 0xffff_ffff
+                s.lee.parte = s.lee.retoma
+                s.lee.apuntada = s.lee.retoma
+                s.lee.retoma = 0.0
+                // Se sigue a mitad del texto: la cabecera a la que iba la portada ya no se ve.
+                s.vuelos = []
+                for k in 0..10u64 { if k.to_f32() / 10.0 <= s.lee.parte { s.lee.pasar(k.to_f32() / 10.0) } }
+                sale = .Some(.Retomada)
+            } else if s.lee.larga {
+                let parte = ui.clamp01(ya / baja)
+                if std.f32.abs(parte - s.lee.parte) >= 0.01 || (parte >= ACABADA && s.lee.parte < ACABADA) { s.lee.parte = parte; r.invalidate(ui.app.MAIN) }
+                s.lee.pasar(parte)
+                if s.lee.leido() && !s.lee.acabada && s.capitulo + 1 >= s.capitulos.len() {
+                    s.lee.acabada = true
+                    let leido = if s.fila(s.leyendo) is .Some(b) { b.read } else { true }
+                    // La última gota se descuelga del portaobjetos que hay al final del texto. Se cuenta desde abajo: la página aún puede estar llegando.
+                    if !leido && !s.quieto { s.goteo = Goteo { cual: s.goteo.cual + 1, x: hueco.x + hueco.w / 2.0, y: hueco.y + hueco.h - 144.0 } }
+                    sale = .Some(.Acabar(s.leyendo))
+                }
+            }
+        } }
+        r.restore_slot(ix, move w)
+    }
+    if std.f32.abs(s.lee.parte - s.lee.apuntada) >= 0.05 { s.lee.apuntada = s.lee.parte; apuntar_lectura(s.lee, ahora()) ?? () }
+    sale
+}
+
+/// El motor pinta el fondo de lo que se aprieta; aquí se mira qué es, para que además ceda, y dónde está el foco, que a veces lo enseña otro.
+priv fn mirar_pulsado(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    let cual = s.pulsado
+    let foco = ui.Id.none()
+    let busca = false
+    if move cogida is .Some(w) {
+        cual = w.session.scene.pressed()
+        busca = w.session.scene.eph.focus == id_busqueda()
+        if w.session.scene.focus_visible() { foco = w.session.scene.eph.focus }
+        s.foco_vivo = w.session.scene.eph.focus
+        r.restore_slot(ix, move w)
+    }
+    // Al irse a otro sitio con el teclado, lo que se estaba eligiendo se suelta.
+    if foco != s.foco && !foco.is_none() && cual.is_none() && s.tramo is .Some(x) && foco != id_parrafo(s, x.bloque) { s.tramo = .None }
+    if cual != s.pulsado || foco != s.foco || busca != s.en_busqueda { s.pulsado = cual; s.foco = foco; s.en_busqueda = busca; r.invalidate(ui.app.MAIN) }
+}
+
+/// Baja la ficha lo que falte para que el campo recién abierto se vea entero, con aire debajo.
+priv fn asomar_campo(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let que = std.mem.take(mut s.asomar)
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    if move cogida is .Some(w) {
+        // En Ajustes, lo que se acaba de abrir: entero si cabe y, si no, desde su principio.
+        let tarjeta = match que { "mac" => "anadiendo", "frase-copias" => "poner-frase", "copias" => "lista-copias", _ => "" }
+        if !tarjeta.is_empty() {
+            let hoja = id_cuerpo_ajustes()
+            if w.session.scene.rect_of(hoja) is .Some(h) { if w.session.scene.rect_of(hoja.child(tarjeta)) is .Some(q) {
+                let falta = std.num.min<f32>(q.y + q.h + 14.0 - (h.y + h.h), q.y - 12.0 - h.y)
+                if falta > 0.0 { let _ = w.session.scene.eph.scroll_by(hoja, falta, 1.0e7, r.now_ns()) }
+            } }
+        }
+        let suyo = id_ficha().child(match que { "aviso" => "recordatorio", "etiqueta" => "etiquetas", "direccion" => "direcciones", _ => "nota" })
+        if w.session.scene.rect_of(suyo) is .Some(q) {
+            let falta = q.y + q.h + 24.0 - (s.alto - 10.0)
+            if falta > 0.0 { let _ = w.session.scene.eph.scroll_by(id_cuerpo_ficha(), falta, 1.0e7, r.now_ns()) }
+        }
+        r.restore_slot(ix, move w)
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Lleva a la vista la frase que suena, si no lo está.
+priv fn asomar_voz(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let (id, k) = sitio_de_la_voz(s) ?? return
+    if asomar_renglon(mut s, mut r, id, k) { s.escucha.asoma = false }
+}
+
+/// Baja o sube el lector lo justo para que se vea ese renglón. Falso si aún no está dibujado.
+priv fn asomar_renglon(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id, k: u64) -> bool needs { ui.WindowHost } {
+    let ix = r.find_slot(ui.app.MAIN) ?? return false
+    let cogida = r.take_slot(ix)
+    let esta = false
+    if move cogida is .Some(w) {
+        if w.session.scene.rect_of(id) is .Some(q) {
+            esta = true
+            let falta = lo_que_falta(q.y + std.f32.round(s.letra * AIRE) * k.to_f32(), s.alto)
+            if falta != 0.0 { let _ = w.session.scene.eph.scroll_by(id_lectura(s.leyendo, s.capitulo), falta, 1.0e7, r.now_ns()) }
+        }
+        r.restore_slot(ix, move w)
+    }
+    r.invalidate(ui.app.MAIN)
+    esta
+}
+
+/// Cuánto ocupa la charla de verdad. Con tablas, listas y código, contar letras se quedaba corto y no se podía volver al principio.
+priv fn medir_charla(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if s.lateral != .Agente || s.turnos.is_empty() { return }
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    if move cogida is .Some(w) {
+        if w.session.scene.rect_of(id_turnos().child("primero")) is .Some(a) { if w.session.scene.rect_of(id_turnos().child("vivo")) is .Some(z) { s.charla_mide = z.y + z.h - a.y } }
+        r.restore_slot(ix, move w)
+    }
+}
+
+/// Lo que se lee en un artículo o entre los subrayados tampoco se mueve porque llegue algo por encima.
+priv fn seguir_rodado(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if s.leyendo == 0 && !(s.alcance is .WithHighlights) { return }
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    let mueve = false
+    if move cogida is .Some(w) { mueve = sujetar_rodado(mut s, mut w.session.scene, r.now_ns()); r.restore_slot(ix, move w) }
+    if mueve { r.invalidate(ui.app.MAIN) }
+}
+
+/// Apunta cuánto se ha bajado en la ficha, para que la portada vuelva desde donde se la ve, y al abrir otra la deja arriba.
+priv fn seguir_ficha(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if s.lateral != .Ficha || s.elegido == 0 { return }
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    if move cogida is .Some(w) {
+        let ya = w.session.scene.eph.scroll_of(id_cuerpo_ficha())
+        if s.ficha_de != s.elegido { s.ficha_de = s.elegido; if ya != 0.0 { let _ = w.session.scene.eph.scroll_by(id_cuerpo_ficha(), 0.0 - ya, 1.0e7, r.now_ns()) }; ya = 0.0 }
+        s.ficha_rodada = ya
+        r.restore_slot(ix, move w)
+    }
+}

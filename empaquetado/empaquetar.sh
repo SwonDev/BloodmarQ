@@ -82,7 +82,8 @@ plutil -replace CFBundleIdentifier -string es.bloodmarq.barra "$B/Contents/Info.
 # El menú Servicios, ser el navegador del Mac y los permisos de las páginas son cosa de la app, no de la barra. El micrófono sí: es quien dicta.
 for k in NSServices CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
-codesign --sign "$F" --force "$B"
+# Tiene el micrófono y el permiso de escribir en otros programas: con «runtime», nadie se le cuela dentro para usarlos.
+codesign --sign "$F" --options runtime --entitlements empaquetado/permisos-barra.plist --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
 # Cómo se llama en el menú Servicios, en cada idioma.
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
@@ -94,7 +95,7 @@ R="--options runtime --entitlements empaquetado/permisos.plist"
 permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n"NSCameraUsageDescription" = "%s";\n"NSMicrophoneUsageDescription" = "%s";\n"NSLocationUsageDescription" = "%s";\n' "$2" "$3" "$4" "$6" "$5" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
 permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network." "For the pages you allow in the browser. BloodmarQ uses it for nothing else." "For the pages you allow in the browser. BloodmarQ doesn't keep it." "To dictate, and for the pages you allow. What you say is typed on this Mac: the audio is never saved or sent."
 permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。" "供你在浏览器中允许的网页使用。BloodmarQ 不作其他用途。" "供你在浏览器中允许的网页使用。BloodmarQ 不会保存位置。" "用于听写，以及你允许的网页。语音只在这台 Mac 上转成文字，录音不会保存，也不会外传。"
-codesign --sign "$F" --force "$B"
+codesign --sign "$F" --options runtime --entitlements empaquetado/permisos-barra.plist --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d)
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.

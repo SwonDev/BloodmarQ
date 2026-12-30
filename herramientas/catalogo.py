@@ -15,15 +15,16 @@ for es, (en, zh) in textos.items():
     (moldes if "{}" in es else fijos).append((es, en, zh))
 fijos.sort(key=lambda x: x[0].encode())  # se busca por bisección
 moldes.sort(key=lambda x: (x[0].startswith("{}"), -len(x[0].replace("{}", ""))))  # el más concreto, antes
+moldes = [(len(x[0].split("{}")[0].encode()), *x) for x in moldes]  # delante, dónde está su primer hueco: se descartan cientos por cada texto que se pinta
 
 
 def cita(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    return str(s) if isinstance(s, int) else '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
 
 
 sale = "/// Los textos de la app en inglés y chino, por orden para buscarlos rápido. Lo escribe `herramientas/catalogo.py`.\nnamespace bloodmarq\n\n"
 for nombre, lista in (("CATALOGO", fijos), ("MOLDES", moldes)):
-    sale += f"const {nombre}: [(str, str, str); {len(lista)}] = [\n"
+    sale += f"const {nombre}: [({'u64, ' if lista is moldes else ''}str, str, str); {len(lista)}] = [\n"
     sale += "".join(f"    ({', '.join(map(cita, x))})\n" for x in lista) + "]\n\n"
 (AQUI.parent / "apps/bloodmarq/catalogo.blood").write_text(sale.rstrip() + "\n")
 print(len(fijos), "textos y", len(moldes), "con huecos")

@@ -11,7 +11,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     interior_migrar()?
     escuchas_migrar()?
     library.prepare_history()?
-    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sesiones(sesion TEXT PRIMARY KEY, conversacion INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS avisos_luego(id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(id, ms)) WITHOUT ROWID;")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sesiones(sesion TEXT PRIMARY KEY, conversacion INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS avisos_luego(id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(id, ms)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_motivo(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL, texto TEXT NOT NULL);")?
     equis_migrar()?
     gotas_migrar()?
     navegador_migrar()?
@@ -191,6 +191,7 @@ pub fn olvidar_deshecho(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Erro
 pub fn limpiar_restos() needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM portadas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM visitas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
+    let _ = sql"DELETE FROM avisos_motivo WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM fallidas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     // De un tuit borrado queda su número, para que no vuelva; pero ya no es de ningún enlace.
     let _ = sql"UPDATE x_vistos SET marcador = 0 WHERE marcador NOT IN (SELECT id FROM bookmarks)".exec()?
@@ -244,6 +245,19 @@ pub fn avisos_de_detras(ahora_ms: i64) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) nee
 /// Lo que dice un aviso del sistema, que se ve con la pantalla bloqueada y queda en su historial. De lo privado no cuenta cuál es.
 pub fn titulo_en_aviso(b: library.Bookmark) -> str needs { sql.Db } { if b.source == DE_TOR { decir_en(Idioma.de(idioma_en_uso()), "Uno de los que guardaste en privado") } else { titulo_de(b) } }
 
+/// Para qué quiere que se le recuerde. Sin decirlo, si solo se cambia la hora, vale lo que dijo antes. Se llama antes de cambiar la hora.
+pub fn apuntar_motivo(id: i64, ms: i64, texto: str) needs { sql.Db } fails { sql.Error } {
+    let x = una_linea(texto, 140)
+    if x.is_empty() { let _ = sql"UPDATE avisos_motivo SET ms = $ms WHERE id = $id AND ms = (SELECT reminder_ms FROM bookmarks WHERE id = $id)".exec()? }
+    else { let _ = sql"INSERT INTO avisos_motivo(id, ms, texto) VALUES($id, $ms, $x) ON CONFLICT(id) DO UPDATE SET ms = excluded.ms, texto = excluded.texto".exec()? }
+}
+
+/// Lo que dice el aviso de esa hora: para qué era, si se dijo, y de qué enlace.
+pub fn detalle_del_aviso(b: library.Bookmark, ms: i64) -> str needs { sql.Db } {
+    let para = if b.source == DE_TOR { "" } else { (sql"SELECT texto FROM avisos_motivo WHERE id = ${b.id} AND ms = $ms".scalar_opt<str>() ?? .None) ?? "" }
+    if para.is_empty() { titulo_en_aviso(b) } else { "${mayuscula(para)} · ${titulo_en_aviso(b)}" }
+}
+
 /// Quita y pone los que hagan falta. Vale para cualquier cambio: tirar, restaurar, deshacer, vaciar o lo que haga otro agente.
 pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Error } {
     // El que ya ha sonado deja su sitio al siguiente, si lo había.
@@ -252,6 +266,8 @@ pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Err
         if pasados.is_empty() { break }
         for b in pasados { library.mark_reminded(b.id)? }
     }
+    // Lo que se dijo de uno que ya ha sonado, o de un enlace que ya no está, no se guarda.
+    if sql"SELECT count(*) FROM avisos_motivo".scalar<i64>()? > 0 { sql.tx_write(|mut tx: sql.Tx| -> () { library.scrub(mut tx, "avisos_motivo", "texto", "ms <= $ahora_ms OR id NOT IN (SELECT id FROM bookmarks)")? })? }
     let (fuera, detras) = avisos_de_detras(ahora_ms)?
     for (id, ms) in fuera {
         macos.quitar_aviso("enlace-$id-$ms")
@@ -259,7 +275,7 @@ pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Err
     }
     for (id, ms) in detras {
         let b = library.get(id)? ?? continue
-        if macos.programar_aviso("enlace-$id-$ms", "Vuelve a este enlace", titulo_en_aviso(b), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_luego(id, ms) VALUES($id, $ms) ON CONFLICT(id, ms) DO NOTHING".exec()? }
+        if macos.programar_aviso("enlace-$id-$ms", "Vuelve a este enlace", detalle_del_aviso(b, ms), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_luego(id, ms) VALUES($id, $ms) ON CONFLICT(id, ms) DO NOTHING".exec()? }
     }
     let (sobran, faltan) = avisos_por_cuadrar(ahora_ms)?
     for id in sobran {
@@ -268,6 +284,6 @@ pub fn cuadrar_avisos(ahora_ms: i64) needs { sql.Db, macos.Sys } fails { sql.Err
     }
     for (id, ms) in faltan {
         let b = library.get(id)? ?? continue
-        if macos.programar_aviso("enlace-$id", "Vuelve a este enlace", titulo_en_aviso(b), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_puestos(id, ms) VALUES($id, $ms) ON CONFLICT(id) DO UPDATE SET ms = excluded.ms".exec()? }
+        if macos.programar_aviso("enlace-$id", "Vuelve a este enlace", detalle_del_aviso(b, ms), (ms - ahora_ms).to_f64() / 1000.0) { let _ = sql"INSERT INTO avisos_puestos(id, ms) VALUES($id, $ms) ON CONFLICT(id) DO UPDATE SET ms = excluded.ms".exec()? }
     }
 }

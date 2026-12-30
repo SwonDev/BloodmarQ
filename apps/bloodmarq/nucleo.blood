@@ -335,7 +335,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .OtraDireccion(x) => { s.otra_direccion = move x; s.apuntar_direcciones() }
         .SumarDireccion => sumar_direccion(mut s, mut cmds)
         .QuitarDireccion(u) => if s.elegido != 0 { if cambiar(mut s, mut cmds, try library.drop_address(s.elegido, u, ahora())) { avisar(mut s, "Dirección quitada", mut cmds) } }
-        .AbrirDireccion(u) => if !s.ensayando && !macos.abrir(u) { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
+        .AbrirDireccion(u) => if sacar(mut s, u, if s.direcciones.any({ d => d.url == u }) { s.elegido } else { 0 }, mut cmds) == .NoPuede { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
         .VerEditorEtiquetas => { s.ajustes = false; s.menu = false; s.menu_ctx = .None; s.editor = .Some(Editor_etiquetas {}); cmds.focus(id_buscar_etiqueta()) }
         .CerrarEditor => { s.editor = .None; cmds.focus(ui.Id.none()) }
         .VerMemoria => if s.sabe is .Some(_) { s.sabe = .None; cmds.focus(ui.Id.none()) } else {
@@ -530,6 +530,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .BloquearWeb(si) => { if !apuntar_gusto(mut s, "web_filtros", if si { "" } else { "no" }, mut cmds) { return }; s.sin_bloquear = !si }
         .GuardarWeb => if es_enlace(s.web.url) { cmds.send(.GuardarDeWeb(s.web.url.clone(), s.web.privada())) }
         .GuardarDeWeb(u, privada) => if !privada { guardar_de_web(mut s, u, trabajos, mut cmds) } else { guardar_privado(mut s, u, mut cmds) }
+        .TitularDeWeb(id) => { titular_con_la_pestana(mut s, id); recargar(mut s) }
         .VerPaleta => { s.paleta = .Some(Paleta {}); llenar_paleta(mut s); cmds.focus(id_paleta()) }
         .CerrarPaleta => { s.paleta = .None; cmds.focus(ui.Id.none()) }
         .TextoPaleta(q) => { s.paleta = .Some(Paleta { texto: move q }); llenar_paleta(mut s) }
@@ -654,7 +655,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if !b.file.is_empty() { cmds.send(.Leer(id)); return }
             let motivo = motivo_de(id) ?? ""
             // Lo que se guardó desde una pestaña privada solo se vuelve a ver en otra.
-            if b.source == DE_TOR { s.web.completa = 0; s.web.pides.push(.Nueva { url: b.url.clone(), privada: true, detras: false }); cmds.send(.VerWeb); return }
+            if b.source == DE_TOR { ver_en_privado(mut s, b.url, mut cmds); return }
             s.web.antes = s.web.url.clone()
             s.web.quieta = ahora()
             s.web.pides.push(if s.web.actual() is .Some(x) && x.url.is_empty() && !x.privada { .Ir(b.url.clone()) } else { .Nueva { url: b.url.clone(), privada: false, detras: false } })
@@ -720,8 +721,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Abrir(id) => if s.fila(id) is .Some(b) {
             s.ha_abierto([id])
             if !b.file.is_empty() { guardar_version(s.datos, b.file); if macos.abrir_ruta(ruta_archivo(s.datos, b.file)) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { fallar(mut s, if library.sync_coming(id) { "Ese archivo aún está llegando de tu otro Mac" } else { "Ese archivo no está en su sitio" }, mut cmds) }; return }
-            if b.source == DE_TOR { cmds.send(.VerAqui(id)); return }
-            if macos.abrir(if s.porque(id) is .Some(x) && x.origin == .Body { direccion_hasta(b.url, x.phrase) } else { b.url.clone() }) { if !b.read { gotear(mut s, id) }; let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
+            match sacar(mut s, if s.porque(id) is .Some(x) && x.origin == .Body { direccion_hasta(b.url, x.phrase) } else { b.url.clone() }, id, mut cmds) {
+                .Fuera => { if !b.read { gotear(mut s, id) }; let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) }
+                .EnPrivado => {}
+                .NoPuede => avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds)
+            }
         }
         .Favorito(id) => if s.fila(id) is .Some(b) { if !b.favorite { hacer_sonar(mut s, .Favorito); verter(mut s, id, "favoritos") }; let _ = cambiar(mut s, mut cmds, try library.set_favorite(id, !b.favorite, ahora())) }
         .Leido(id) => if s.fila(id) is .Some(b) { if !b.read { gotear(mut s, id) }; let _ = cambiar(mut s, mut cmds, try library.set_read(id, !b.read, ahora())) }
@@ -958,11 +962,15 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .AbrirVarios(ids) => if ids.len() > DE_GOLPE { avisar(mut s, "Son ${ids.len()} pestañas de golpe", mut cmds); ofrecer(mut s, "Abrirlas todas", .AbrirYa(ids), mut cmds) } else { cmds.send(.AbrirYa(ids)) }
         .AbrirYa(ids) => {
             s.aviso = .None
-            let abiertos: Vec<i64> = []
-            for i in ids { if (library.get(i) ?? .None) is .Some(b) { if b.source == DE_TOR && b.file.is_empty() { cmds.send(.VerAqui(i)); continue }; if s.ensayando || (if b.file.is_empty() { macos.abrir(b.url) } else { macos.abrir_ruta(ruta_archivo(s.datos, b.file)) }) { abiertos.push(i) } } }
+            let (abiertos, aqui): (Vec<i64>, u64) = ([], 0)
+            for i in ids { if (library.get(i) ?? .None) is .Some(b) {
+                let como = if !b.file.is_empty() { if s.ensayando || macos.abrir_ruta(ruta_archivo(s.datos, b.file)) { Por_donde.Fuera } else { Por_donde.NoPuede } } else { sacar(mut s, b.url, i, mut cmds) }
+                match como { .Fuera => abiertos.push(i), .EnPrivado => aqui += 1, .NoPuede => {} }
+            } }
             s.ha_abierto(abiertos)
             let _ = cambiar(mut s, mut cmds, try library.read_many(abiertos, true, ahora()))
-            if abiertos.len() < ids.len() { fallar(mut s, "No se han podido abrir ${ids.len() - abiertos.len()} de ${ids.len()}", mut cmds) }
+            let van = abiertos.len() + aqui
+            if van < ids.len() { fallar(mut s, "No se han podido abrir ${ids.len() - van} de ${ids.len()}", mut cmds) }
         }
         .RevisitarVarios(ids) => {
             for i in ids { apuntar_visita(i) ?? () }
@@ -1143,7 +1151,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .LeerDicho(id) => { s.suelto = library.get_localized(id, s.idioma) ?? .None; s.sub_abierto = 0; s.tramo = .None; s.oyendo = true; s.lectura_de = 0; s.leyendo = id; s.lateral = .Nada; traer_publicacion(mut s); traer_subrayados(mut s, id); ir_a_lo_hallado(mut s, id, mut cmds) }
         .AbrirEn(id, ms) => if s.fila(id) is .Some(b) {
             if !b.file.is_empty() { cmds.send(.Abrir(id)); return }
-            if macos.abrir(direccion_en(b.url, library.transcript_media(id) ?? "", ms)) { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) } else { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
+            match sacar(mut s, direccion_en(b.url, library.transcript_media(id) ?? "", ms), id, mut cmds) {
+                .Fuera => { let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora())) }
+                .EnPrivado => {}
+                .NoPuede => avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds)
+            }
         }
         .LeerFila(f) => { s.fila_elegida = f; cmds.send(.Leer(library.bookmark_of(f))) }
         .Leer(id) => {

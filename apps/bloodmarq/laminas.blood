@@ -2,7 +2,8 @@
 namespace bloodmarq
 
 /// `de` dice de qué archivo salió: si ahora es otro, se vuelve a leer. `borde` es el color de su esquina, para rodearla cuando no llena el hueco; `maciza`, que no deja ver nada detrás.
-pub struct Lamina { pub id: ui.ImageId, pub w: f32, pub h: f32, pub uso: u64, pub nacida: u64 = 0, pub borde: ui.Color = ui.Color.clear(), pub lado: u64 = 0, pub de: u64 = 0, pub difusa: ui.ImageId = ui.ImageId.none(), pub clara: bool = false, pub maciza: bool = false }
+/// `fallos` cuenta las veces seguidas que no se ha podido leer o subir estando ahí, y `otra_ns`, cuándo se vuelve a intentar.
+pub struct Lamina { pub id: ui.ImageId, pub w: f32, pub h: f32, pub uso: u64, pub nacida: u64 = 0, pub borde: ui.Color = ui.Color.clear(), pub lado: u64 = 0, pub de: u64 = 0, pub difusa: ui.ImageId = ui.ImageId.none(), pub clara: bool = false, pub maciza: bool = false, pub fallos: u64 = 0, pub otra_ns: u64 = 0 }
 
 /// Cuántas se conservan aunque ya no se vean, para que volver atrás no parpadee.
 priv const RESERVA: u64 = 48
@@ -10,10 +11,14 @@ priv const RESERVA: u64 = 48
 priv const EN_CURSO: u64 = 8
 /// Cuántas se suben a la gráfica por fotograma.
 priv const POR_TURNO: u64 = 6
+/// Las que caben en la gráfica con holgura: el motor admite mil veinticuatro texturas y cada portada puede llevar dos.
+priv const TOPE_LAMINAS: u64 = 400
+/// Un encargo sin respuesta en este tiempo se da por perdido y se puede volver a hacer.
+priv const PERDIDO_NS: u64 = 8_000_000_000
 
-/// Una imagen por leer, y la misma ya descodificada.
+/// Una imagen por leer, y la misma ya descodificada. Con `vale` falso, el archivo está pero no se ha podido leer: no es que no haya imagen.
 pub struct Encargo { pub clave: str, pub ruta: str, pub lado: u64 }
-pub struct Revelada { pub clave: str, pub lado: u64, pub ruta: str = "", pub imagen: Option<macos.Imagen>, pub difusa: Vec<u8> = [], pub clara: bool = false }
+pub struct Revelada { pub clave: str, pub lado: u64, pub ruta: str = "", pub imagen: Option<macos.Imagen>, pub difusa: Vec<u8> = [], pub clara: bool = false, pub vale: bool = true }
 
 /// Lee y descodifica en su propio hilo, para que la ventana no espere nunca a un archivo.
 pub fn revelar_siempre(encargos: std.sync.Channel<Encargo>, listas: std.sync.Channel<Revelada>) needs { std.sys.Fs, macos.Sys } {
@@ -21,6 +26,7 @@ pub fn revelar_siempre(encargos: std.sync.Channel<Encargo>, listas: std.sync.Cha
         let e = encargos.recv() ?? return
         let bytes = std.sys.Fs.read(e.ruta) ?? []
         let r = Revelada { clave: e.clave.clone(), lado: e.lado, ruta: e.ruta.clone(), imagen: macos.leer_imagen(bytes, e.lado) }
+        if r.imagen is .None { r.vale = !(std.sys.Fs.exists(e.ruta) ?? true) }
         if r.imagen is .Some(i) {
             if e.clave.starts_with("s") {
                 let (vacio, clara) = casi_invisible(i.rgba)
@@ -73,6 +79,9 @@ pub fn surtir(mut s: Estado, ventana: u64, dir: str, encargos: std.sync.Channel<
         let todas: Vec<str> = [k.clone() for (k, _) in s.laminas.entries()]
         for k in todas { soltar(mut s, ventana, k) }
     }
+    let t = ui.WindowHost.now_ns()
+    let perdidos: Vec<str> = [k.clone() for (k, desde) in s.encargadas.entries() if t.saturating_sub(desde) > PERDIDO_NS]
+    for k in perdidos { let _ = s.encargadas.remove(k) }
     let nuevas: u64 = 0
     while nuevas < POR_TURNO {
         let .Ok(r) = listas.try_recv() else { break }
@@ -101,16 +110,18 @@ pub fn surtir(mut s: Estado, ventana: u64, dir: str, encargos: std.sync.Channel<
     let faltan = false
     for k in 0..quiero.len() {
         let e = quiero[k]
-        if s.laminas.lookup(e.clave) is .Some(l) { s.laminas.insert(e.clave.clone(), Lamina { uso: s.turno, ..l }); if l.de == rev_de([e.ruta.clone()], 0) && (l.lado >= e.lado || l.id.is_none()) { continue } }
+        if s.laminas.lookup(e.clave) is .Some(l) { s.laminas.insert(e.clave.clone(), Lamina { uso: s.turno, ..l }); if if l.fallos > 0 { t < l.otra_ns } else { l.de == rev_de([e.ruta.clone()], 0) && (l.lado >= e.lado || l.id.is_none()) } { continue } }
         if k < a_la_vista_ya && !s.laminas.contains(e.clave) { faltan = true }
         if s.encargadas.contains(e.clave) || s.encargadas.len() >= EN_CURSO { continue }
-        s.encargadas.insert(e.clave.clone())
+        s.encargadas.insert(e.clave.clone(), t)
         let _ = encargos.try_send(Encargo { clave: e.clave.clone(), ruta: e.ruta.clone(), lado: e.lado })
     }
     if s.laminas.len() > RESERVA + quiero.len() {
         let viejas: Vec<str> = [k.clone() for (k, l) in s.laminas.entries() if l.uso + 60 < s.turno]
         for k in viejas { soltar(mut s, ventana, k) }
     }
+    // Al bajar muy deprisa entran más de las que da tiempo a jubilar.
+    if s.laminas.len() > TOPE_LAMINAS { aliviar(mut s, ventana, TOPE_LAMINAS) }
     // Mientras falte alguna, o esté apareciendo, la ventana tiene que seguir dando vueltas aunque no esté delante.
     s.faltan_laminas = faltan
     s.cargando = faltan || s.laminas.entries().any({ x => x.1.nacida + 6 > s.turno && !x.1.id.is_none() })
@@ -129,13 +140,27 @@ pub fn surtir_ya(mut s: Estado, dir: str, encargos: std.sync.Channel<Encargo>, l
     s.turno += 6
 }
 
+/// Suelta las que llevan más sin verse hasta quedarse en `quedan`. Las de este fotograma no se tocan.
+priv fn aliviar(mut s: Estado, ventana: u64, quedan: u64) needs { ui.WindowHost } {
+    let viejas: Vec<(u64, str)> = [(l.uso, k.clone()) for (k, l) in s.laminas.entries() if l.uso < s.turno]
+    viejas.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, k) in viejas { if s.laminas.len() <= quedan { return }; soltar(mut s, ventana, k) }
+}
+
+/// Cuánto se espera para volver a intentarlo: un octavo de segundo, y cada vez el doble, hasta medio minuto.
+pub fn otra_vez_en(fallos: u64) -> u64 { std.num.min<u64>(30_000, 125 << std.num.min<u64>(fallos, 9)) * 1_000_000 }
+
 /// Sube a la gráfica una imagen que acaba de llegar. La que se quedó pequeña se sigue enseñando hasta este momento.
 priv fn colgar(mut s: Estado, ventana: u64, r: Revelada) needs { ui.WindowHost } {
     let anterior = s.laminas.lookup(r.clave)
+    if !r.vale { no_ha_podido(mut s, r, anterior); return }
     // Lo que no existe o no se entiende también se apunta, para no volver a intentarlo en cada fotograma.
     let l = Lamina { id: ui.ImageId.none(), w: 0.0, h: 0.0, uso: s.turno, lado: r.lado, de: rev_de([r.ruta.clone()], 0), clara: r.clara }
     if r.imagen is .Some(i) {
         l.id = ui.ImageId { raw: ui.WindowHost.image(ventana, 0, i.rgba, i.w, i.h).to_u32() }
+        // Sin sitio en la gráfica se le hace, y se repite.
+        if l.id.is_none() { aliviar(mut s, ventana, s.laminas.len() / 2); no_ha_podido(mut s, r, anterior); return }
+        s.formas.insert(r.clave.clone(), i.h.to_f32() / std.num.max<f32>(1.0, i.w.to_f32()))
         l.w = i.w.to_f32()
         l.h = i.h.to_f32()
         // Con las cuatro esquinas opacas, trae su propio fondo.
@@ -149,6 +174,13 @@ priv fn colgar(mut s: Estado, ventana: u64, r: Revelada) needs { ui.WindowHost }
     }
     if anterior is .Some(v) { devolver(v, ventana) }
     s.laminas.insert(r.clave.clone(), l)
+}
+
+/// Que una vez no se pueda leer no quiere decir que no haya imagen: la que se veía se queda, y se vuelve a intentar.
+priv fn no_ha_podido(mut s: Estado, r: Revelada, anterior: Option<Lamina>) needs { ui.WindowHost } {
+    let fallos = (if anterior is .Some(v) { v.fallos } else { 0 }) + 1
+    let otra_ns = ui.WindowHost.now_ns() + otra_vez_en(fallos)
+    s.laminas.insert(r.clave.clone(), if anterior is .Some(v) { Lamina { uso: s.turno, fallos, otra_ns, ..v } } else { Lamina { id: ui.ImageId.none(), w: 0.0, h: 0.0, uso: s.turno, lado: r.lado, fallos, otra_ns } })
 }
 
 priv fn devolver(l: Lamina, ventana: u64) needs { ui.WindowHost } { for i in [l.id, l.difusa] { if !i.is_none() { let _ = ui.WindowHost.release_image(ventana, i.raw.to_u64()) } } }

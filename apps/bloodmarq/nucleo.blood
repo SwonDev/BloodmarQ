@@ -31,11 +31,18 @@ priv fn cambiar(mut s: Estado, mut cmds: ui.Cmds<Msg>, r: Result<(), sql.Error>)
     hecho
 }
 
+/// Lo que puede tardar un mensaje sin que se note: dos fotogramas a 120 Hz.
+priv const ATASCO_MS: u64 = 16
+
 /// Todo cambio de la persona pasa por aquí: se mira cómo estaba antes y, si algo ha cambiado, se puede deshacer.
 pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    // En un ensayo se apunta lo que deja parada la ventana.
+    let empieza = if s.ensayando { ui.WindowHost.now_ns() } else { 0 }
+    defer { if empieza != 0 { let ms = ui.WindowHost.now_ns().saturating_sub(empieza) / 1_000_000; if ms >= ATASCO_MS { s.atascos.push(ms) } } }
     // Lo que llega muchas veces por segundo no cambia nada de sitio: no se mira.
     let fijo = msg is .Latido | .Nada | .DeGota(.Para(_)) | .DeGota(.Sigue(_)) | .LlevarPestana(_, _, _, _) | .Rodar(_) | .RodarNav(_) | .RodarCharla(_) | .RodarMenu(_) | .Borde | .Rotular(_, _, _) | .QuitarRotulo(_) | .VerRotulo(_) | .Escribir(_) | .Arrastrar(_, _, _) | .ArrastrarColeccion(_, _, _) | .MoverMenu(_) | .MenuEn(_) | .MoverPaleta(_) | .AnchoNav(_, _) | .BordeNav(_)
     let teclado = msg is .Vecino(_, _)
+    if teclado { s.con_teclas = true }
     // Lo que se haga con lo hallado cuenta con lo último que se ha tecleado.
     if s.busca_en > 0 && !fijo && !(msg is .EscribirBusqueda(_)) { buscar_ahora(mut s) }
     if !(msg is .Latido | .Nada | .Sondeo | .Portapapeles | .DeGota(.Caen) | .DeGota(.Mirar)) { s.gesto_ns = ui.WindowHost.now_ns(); s.iman.sucia = true }
@@ -47,7 +54,7 @@ pub fn actualizar(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos
     // Un clic llega con algo apretado, salvo si es muy corto; y lo que abre la propia app no viene de nadie. El anillo es solo de quien va con el teclado.
     let teclas = s.pulsado.is_none() && macos.con_el_teclado()
     let (capas, fila) = (if fijo { [] } else { s.capas() }, if s.elegido != 0 { s.fila_puesta() } else { s.leyendo })
-    let repetida = if s.publicacion is .Some(x) && x.marcador == abierta && s.fila(abierta) is .Some(b) { s.portada_repetida(b) } else { false }
+    let repetida = if s.publicacion is .Some(x) && x.marcador == abierta && s.fila(abierta) is .Some(b) { s.sin_cubierta(b) } else { false }
     // Antes de atender nada: el mensaje puede ser justo que se deja de ver esa pestaña o la ventana.
     if s.copia_privada() { apartar_copia(mut s, mut cmds) }
     apuntar_y_atender(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
@@ -93,6 +100,7 @@ priv fn apuntar_y_atender(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, 
     // Hacer algo quita el rótulo; el latido y lo que llega solo, no.
     if s.rotulo is .Some(_) && !(msg is .Rotular(_, _, _) | .QuitarRotulo(_) | .VerRotulo(_) | .Latido | .Sondeo | .Nada | .Portapapeles | .DeGota(.Caen) | .DeGota(.Mirar)) { quitar_rotulo(mut s, 0) }
     if msg is .DelAsistente(ms, tanda) { let mios: Vec<Msg> = [m.clone() for m in ms]; s.tanda = tanda; for m in move mios { apuntar_y_atender(mut s, move m, mut cmds, trabajos, ordenes, resultados) }; s.tanda = 0; return }
+    if msg is .Soltar && s.app_abierta && soltar_aparte(mut s) { return }
     if en_lote(s, msg) is .Some((ids, x)) { encargar_lote(mut s, ids, x, trabajos); return }
     let .Some(x) = cambio_previsto(s, msg) else { atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados); return }
     let foto = match x.que { .Datos => try library.photo(x.ids), .Orden => try library.photo_order(x.ids), .Pliegues => try library.photo_folds(), .Repetidos => try library.photo_repeats(x.ids) }
@@ -181,7 +189,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
                 s.novedades = true
                 if (apuntar_ajenos() ?? 0) > 0 { encargar(mut s, trabajos, .Despertar) }
             }
-            if s.novedades { s.novedades = false; recargar(mut s); s.leida_ms = ahora() } else { s.novedades = pendientes }
+            if s.novedades && !s.en_mano(ui.WindowHost.now_ns()) { s.novedades = false; recargar(mut s); s.leida_ms = ahora() } else { s.novedades = pendientes }
             if !s.pensando && s.pendiente is .None && ahora() - s.rutina_mirada > 20_000 && ahora() - s.ultimo_uso > 60_000 {
                 s.rutina_mirada = ahora()
                 if (tomar_rutina(ahora() + s.desfase * 1000) ?? .None) is .Some(r) {
@@ -1074,6 +1082,19 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .Exportado(x, ruta) => { hacer_sonar(mut s, .Termina); avisar(mut s, x, mut cmds); ofrecer(mut s, "Mostrar en el Finder", .EnFinder(ruta), mut cmds) }
         .NoExportado(x) => if x.starts_with("Exportación cancelada") { avisar(mut s, x, mut cmds) } else { fallar(mut s, x, mut cmds) }
         .EnFinder(ruta) => { s.aviso = .None; encargar(mut s, trabajos, .EnFinder(move ruta)) }
+        .Soltado(x, bien, reglas) => {
+            // Primero llega la gota y luego cambia la lista: lo uno a mitad de lo otro se ve como un tirón.
+            let va = ui.WindowHost.now_ns().saturating_sub(s.posado_ns) / 1_000_000
+            if va < POSA_MS { cmds.after(std.time.millis((POSA_MS - va).to_i64()), .Soltado(x, bien, reglas)); return }
+            s.soltando = s.soltando.saturating_sub(1)
+            s.novedades = false
+            recargar(mut s)
+            s.leida_ms = ahora()
+            if !bien { fallar(mut s, "No se ha podido guardar el cambio", mut cmds); return }
+            avisar(mut s, x, mut cmds)
+            ofrecer_vuelta(mut s, .Deshacer)
+            if !s.pensando { for id in reglas { contar_regla(mut s, id, mut cmds) } }
+        }
         .Terminado(x, vuelve) => { if s.por_partes > 0 { s.por_partes -= 1 }; recargar(mut s); contar_final(mut s, x, mut cmds); if vuelve { ofrecer_vuelta(mut s, .Deshacer) } }
         .Vuelto(d, atras) => { if s.por_partes > 0 { s.por_partes -= 1 }; contar_vuelta(mut s, d, atras, trabajos, mut cmds) }
         .Importado(x, vuelve, ordena) => {

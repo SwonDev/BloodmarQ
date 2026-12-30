@@ -91,7 +91,7 @@ Al abrirla eliges con qué modelo empezar, con un toque: el que mejor va en tu M
 | Memoria de tu Mac | Con chip M3 o posterior y macOS 26.4 | Con otro chip u otro macOS |
 |---|---|---|
 | 8 GB | 3,4 GB | 3,4 GB |
-| 16 GB | 27 GB | 3,4 GB |
+| 16 GB | 27 GB | 3,4 GB, o 6,5 GB si es Pro o Max |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB o más | 45 GB | 45 GB |

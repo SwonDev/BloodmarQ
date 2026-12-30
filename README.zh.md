@@ -91,7 +91,7 @@
 | Mac 内存 | M3 或更新芯片且 macOS 26.4 及以上 | 其他芯片或 macOS |
 |---|---|---|
 | 8 GB | 3.4 GB | 3.4 GB |
-| 16 GB | 27 GB | 3.4 GB |
+| 16 GB | 27 GB | 3.4 GB；Pro 或 Max 为 6.5 GB |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB及以上 | 45 GB | 45 GB |

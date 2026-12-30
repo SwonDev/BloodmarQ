@@ -91,7 +91,7 @@ On first launch you pick a model to start with, in one click: the one that suits
 | Your Mac’s memory | With an M3 chip or later and macOS 26.4 | With another chip or macOS |
 |---|---|---|
 | 8 GB | 3.4 GB | 3.4 GB |
-| 16 GB | 27 GB | 3.4 GB |
+| 16 GB | 27 GB | 3.4 GB, or 6.5 GB on a Pro or Max |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB or more | 45 GB | 45 GB |

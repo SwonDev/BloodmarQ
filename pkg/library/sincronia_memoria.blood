@@ -98,7 +98,7 @@ fn vale_memoria(c: Cell) -> bool {
     let d = leer_dice(c.v)
     if d.vuelta < 0 || d.vuelta > SALTO || d.manda < 0 || d.manda > 3 || d.tras < 0 || d.tras >= TOPE_HORA || escribir_dice(d) != c.v { return false }
     if d.resto.is_empty() { return true }
-    let r = std.json.decode<Recuerdo_en_viaje>(d.resto) catch { _ => return false }
+    let r = std.json.decode<Recuerdo_en_viaje>(d.resto) ?? return false
     TIPOS_M.any({ t => t == r.tipo }) && memory_rank(r.origen) == d.manda && d.manda > 0 && !r.texto.trim().is_empty() && r.texto.len() <= 8000 && es_llano(r.tema, 2000) && r.dato.len() <= 2000 && [r.creado, r.visto, r.revisar].all({ n => n >= 0 && n < TOPE_HORA }) && r.veces >= 0 && r.veces < SALTO && (!de_pagina(r.tipo, r.tema) || r.dato.is_empty() || es_uid(r.dato, "c"))
 }
 /// «Lo de tal página va a tal colección».
@@ -220,34 +220,40 @@ priv fn olvidar_hasta(mut tx: sql.Tx, mut o: Obra, ms: i64) needs { sql.Db } fai
     if ms <= total_aqui(mut tx)? { return }
     let _ = tx.exec(sql"INSERT INTO ajustes(clave, valor) VALUES('olvido_total', ${"$ms"}) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor")?
     let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = 'vuelve_por'")?
-    tachar_en(mut tx, "gestos", "dato", "ms <= $ms")?
-    tachar_en(mut tx, "por_recordar", "texto", "ms <= $ms")?
-    tachar_en(mut tx, "recuerdos_antes", "texto", "hasta_ms <= $ms")?
+    scrub(mut tx, "gestos", "dato", "ms <= $ms")?
+    scrub(mut tx, "por_recordar", "texto", "ms <= $ms")?
+    scrub(mut tx, "recuerdos_antes", "texto", "hasta_ms <= $ms")?
     let _ = tx.exec(sql"DELETE FROM puestos_solos")?
     // Los que no se cuentan a nadie no tienen celda que mirar.
     for x in tx.query_as<Id>(sql"SELECT id FROM recuerdos WHERE creado_ms <= $ms AND id NOT IN (SELECT id FROM sinc_entes WHERE tipo = 'm')")? { quitar_recuerdo(mut tx, mut o, x.id)? }
 }
 
-/// Borra sin dejar rastro: el motor de la base deja lo borrado en su hueco, así que antes se tacha con otro texto igual de largo.
-priv fn tachar_en(mut tx: sql.Tx, tabla: str, columnas: str, donde: str) needs { sql.Db } fails { sql.Error } {
-    for c in columnas.split(" ") {
-        for x in tx.query_as<Id>(sql.frag("SELECT DISTINCT length(CAST($c AS BLOB)) AS id FROM $tabla WHERE $donde AND length($c) > 0"))? { let _ = tx.exec(sql.frag("UPDATE $tabla SET $c = '${std.text.join(["x" for _ in 0..x.id], "")}' WHERE $donde AND length(CAST($c AS BLOB)) = ${x.id}"))? }
+/// Borra sin dejar rastro. El motor de la base deja lo borrado en su hueco hasta que lo ocupa otra cosa: antes de quitarlo se tacha con algo igual de largo. Queda
+/// por vaciar el diario, que guarda cómo estaba cada hoja y no se puede tocar dentro de una transacción.
+pub fn scrub(mut tx: sql.Tx, table: str, columns: str, where_: str) needs { sql.Db } fails { sql.Error } {
+    for c in columns.split(" ") {
+        if c.is_empty() { continue }
+        for x in tx.query_as<Id>(sql.frag("SELECT DISTINCT length(CAST($c AS BLOB)) AS id FROM $table WHERE $where_ AND length($c) > 0"))? { let _ = tx.exec(sql.frag("UPDATE $table SET $c = '${std.text.join(["x" for _ in 0..x.id], "")}' WHERE $where_ AND length(CAST($c AS BLOB)) = ${x.id}"))? }
     }
-    let _ = tx.exec(sql.frag("DELETE FROM $tabla WHERE $donde"))?
+    let _ = tx.exec(sql.frag("DELETE FROM $table WHERE $where_"))?
 }
-priv fn quitar_recuerdo(mut tx: sql.Tx, mut o: Obra, id: i64) needs { sql.Db } fails { sql.Error } {
-    tachar_en(mut tx, "recuerdos_antes", "texto", "recuerdo = $id")?
+
+/// Lo que hay que tachar de un recuerdo. `v`, lo que significa para el modelo, también dice de qué iba.
+pub const MEMORY_SECRETS: str = "texto tema dato v"
+
+pub fn scrub_memory(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    scrub(mut tx, "recuerdos_antes", "texto", "recuerdo = $id")?
     let _ = tx.exec(sql"DELETE FROM recuerdos_chocan WHERE uno = $id OR otro = $id")?
-    tachar_en(mut tx, "recuerdos", "texto tema dato", "id = $id")?
-    o.olvida = true
+    scrub(mut tx, "recuerdos", MEMORY_SECRETS, "id = $id")?
 }
+priv fn quitar_recuerdo(mut tx: sql.Tx, mut o: Obra, id: i64) needs { sql.Db } fails { sql.Error } { scrub_memory(mut tx, id)?; o.olvida = true }
 
 /// Lo que dice una celda que llega, si gana a la de aquí.
 priv fn recibir_recuerdo(mut tx: sql.Tx, mut o: Obra, c: Cell) needs { sql.Db } fails { sql.Error } {
     o.turno = std.num.max<i64>(o.turno, c.h)
     let d = leer_dice(c.v)
     let z = Celda { campo: "dice", valor: escribir_dice(Dice { resto: sena(d.resto), ..d }), hora: c.h, autor: c.a.clone(), base: "" }
-    let previa = celdas_de(mut tx, c.u)?.lookup("dice").map({ move x => x.clone() })
+    let previa = celdas_de(mut tx, c.u)?.lookup("dice").map({ move x => x })
     if previa is .Some(a) && !gana_dice(z, a) { return }
     escribir(mut tx, mut o, c.u, z)?
     if previa is .Some(a) && leer_dice(a.valor).resto == sena(d.resto) { return }
@@ -257,7 +263,7 @@ priv fn recibir_recuerdo(mut tx: sql.Tx, mut o: Obra, c: Cell) needs { sql.Db } 
         if id != 0 { quitar_recuerdo(mut tx, mut o, id)?; let _ = tx.exec(sql"DELETE FROM sinc_entes WHERE uid = ${c.u}")? }
         return
     }
-    poner_recuerdo(mut tx, mut o, c.u, id, std.json.decode<Recuerdo_en_viaje>(d.resto) catch { _ => return })?
+    poner_recuerdo(mut tx, mut o, c.u, id, std.json.decode<Recuerdo_en_viaje>(d.resto) ?? return)?
 }
 
 priv fn poner_recuerdo(mut tx: sql.Tx, mut o: Obra, uid: str, id: i64, r: Recuerdo_en_viaje) needs { sql.Db } fails { sql.Error } {
@@ -297,7 +303,7 @@ priv fn barrer_olvidados(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { s
         o.cambios += 1
         if !r.uid.is_empty() { ya_no_esta(mut tx, mut o, r.uid)? }
     }
-    for x in tx.query_as<Con_nombre>(sql"SELECT id, texto AS name FROM recuerdos_antes")? { if olvidos.contains(text_mark(x.name)) { tachar_en(mut tx, "recuerdos_antes", "texto", "id = ${x.id}")?; o.olvida = true } }
+    for x in tx.query_as<Con_nombre>(sql"SELECT id, texto AS name FROM recuerdos_antes")? { if olvidos.contains(text_mark(x.name)) { scrub(mut tx, "recuerdos_antes", "texto", "id = ${x.id}")?; o.olvida = true } }
     o.de = traida
 }
 @derive(sql.Row)
@@ -318,7 +324,7 @@ priv fn fundir_recuerdos(mut tx: sql.Tx, mut o: Obra) needs { sql.Db } fails { s
         for k in claves { if con is .None && de.lookup(k) is .Some(j) { con = .Some(j) } }
         let .Some(j) = con else { for k in claves { de.insert(k.clone(), i) }; continue }
         let queda = filas[j]
-        let (a, b) = (celdas_de(mut tx, queda.uid)?.lookup("dice").map({ move x => x.clone() }), celdas_de(mut tx, f.uid)?.lookup("dice").map({ move x => x.clone() }))
+        let (a, b) = (celdas_de(mut tx, queda.uid)?.lookup("dice").map({ move x => x }), celdas_de(mut tx, f.uid)?.lookup("dice").map({ move x => x }))
         if a is .Some(x) && b is .Some(y) {
             let (dx, dy) = (leer_dice(x.valor), leer_dice(y.valor))
             if dy.manda > dx.manda || (dy.manda == dx.manda && gana(y, x)) {

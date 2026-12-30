@@ -3,14 +3,16 @@
 namespace bloodmarq
 
 /// Una página que retratar, ya comprobada.
-pub struct Pose { pub url: str, pub sitio: str }
+/// Con `entera` se quiere la página ya dibujada, y no su foto.
+pub struct Pose { pub url: str, pub sitio: str, pub entera: bool = false }
 
-pub enum Revelado { Foto { foto: macos.Foto, url: str, titulo: str }, Salto(str), Estado(i64), Reservada, Fallo }
+pub enum Revelado { Foto { foto: macos.Foto, url: str, titulo: str }, Pagina { url: str, titulo: str, texto: str, html: str }, Salto(str), Estado(i64), Reservada, Fallo }
 
 /// La foto en marcha. Solo la toca el hilo de la ventana.
-pub struct Estudio { pub actual: Option<macos.Retrato> = .None, pub empezada: i64 = 0, pub disparada: bool = false, pub estado: i64 = 200, pub titulo: str = "" }
+pub struct Estudio { pub actual: Option<macos.Retrato> = .None, pub empezada: i64 = 0, pub disparada: bool = false, pub entera: bool = false, pub estado: i64 = 200, pub titulo: str = "" }
 
 priv const PLAZO_RETRATO: i64 = 15_000
+priv const PLAZO_ENTERA: i64 = 28_000
 /// Lo que se espera tras cada fallo; después del último se deja.
 priv const ESPERAS: [i64; 4] = [600_000, 7_200_000, 86_400_000, 604_800_000]
 
@@ -101,7 +103,7 @@ pub fn retratar_siempre(imagenes: str, poses: std.sync.Channel<Pose>, reveladas:
             }
             .Reservada => retrato_fallido(p, true, ahora()) ?? ()
             .Estado(n) => retrato_fallido(p, n == 404 || n == 410 || n == 415 || n == 401, ahora()) ?? ()
-            .Salto(_) => retrato_fallido(p, false, ahora()) ?? ()
+            .Salto(_) | .Pagina { .. } => retrato_fallido(p, false, ahora()) ?? ()
             .Fallo => if hay_conexion() { retrato_fallido(p, false, ahora()) ?? () } else { let _ = sql"UPDATE retratos SET caidas = 0 WHERE id = ${p.id}".exec() ?? 0; std.sys.Clock.sleep(std.time.seconds(60)); continue }
         }
         let _ = canal.try_send(.Portada(p.id))
@@ -112,14 +114,15 @@ pub fn retratar_siempre(imagenes: str, poses: std.sync.Channel<Pose>, reveladas:
 }
 
 /// La página puede llevar a otra: cada una se comprueba antes de cargarla, y la última otra vez antes de quedarse con la foto.
-priv fn retratar(url: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) -> Revelado needs { http.HostLookup, macos.Sys } {
+fn retratar(url: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>, entera: bool = false) -> Revelado needs { http.HostLookup, macos.Sys } {
     let actual = url.clone()
     for _ in 0..4u64 {
         match donde_lleva(actual) { .Internet => {}, .Privado => return .Reservada, .SinResolver => return .Fallo }
-        if poses.try_send(Pose { url: actual.clone(), sitio: sitio_de_pose(actual) }) is .Err(_) { return .Fallo }
+        if poses.try_send(Pose { url: actual.clone(), sitio: sitio_de_pose(actual), entera }) is .Err(_) { return .Fallo }
         match reveladas.recv() ?? return .Fallo {
             .Salto(u) => { if es_reservado(u) { return .Reservada }; actual = u.clone() }
             .Foto { foto, url: llega, titulo } => { if !(donde_lleva(llega) is .Internet) { foto.tirar(); return .Reservada }; return .Foto { foto, url: llega.clone(), titulo: titulo.clone() } }
+            .Pagina { url: llega, titulo, texto, html } => return if donde_lleva(llega) is .Internet { Revelado.Pagina { url: llega.clone(), titulo: titulo.clone(), texto: texto.clone(), html: html.clone() } } else { .Reservada }
             .Estado(n) => return .Estado(n)
             .Reservada => return .Reservada
             .Fallo => return .Fallo
@@ -143,7 +146,7 @@ pub fn mover_estudio(mut e: Estudio, poses: std.sync.Channel<Pose>, reveladas: s
     if e.actual is .None {
         if poses.len() == 0 || !macos.retratos_listos() { return }
         let .Ok(p) = poses.try_recv() else { return }
-        e = Estudio { actual: macos.Retrato.nuevo(p.url, p.sitio), empezada: ahora() }
+        e = Estudio { actual: macos.Retrato.nuevo(p.url, p.sitio, p.entera), empezada: ahora(), entera: p.entera }
         if e.actual is .None { let _ = reveladas.try_send(.Fallo) }
         return
     }
@@ -158,6 +161,10 @@ pub fn mover_estudio(mut e: Estudio, poses: std.sync.Channel<Pose>, reveladas: s
                 let q = std.json.decode<Vista_pagina>(m[6..m.len()]) ?? Vista_pagina { clave: false, reto: true, titulo: "" }
                 if e.estado >= 400 { sale = .Some(.Estado(e.estado)) } else if q.clave { sale = .Some(.Reservada) } else if q.reto { sale = .Some(.Fallo) } else { e.titulo = recortar(q.titulo, 300); e.disparada = true; w.disparar() }
             }
+            else if m.starts_with("PAGINA\n") {
+                let q = std.json.decode<Vista_entera>(m[7..m.len()]) ?? Vista_entera { clave: false, reto: true, titulo: "", texto: "", html: "" }
+                sale = .Some(if e.estado >= 400 && q.texto.len() < 400 { Revelado.Estado(e.estado) } else if q.clave { .Reservada } else if q.reto || q.html.is_empty() { .Fallo } else { .Pagina { url: w.url(), titulo: recortar(q.titulo, 300), texto: q.texto.clone(), html: q.html.clone() } })
+            }
             else if m.starts_with("SALTO\n") { sale = .Some(.Salto(m[6..m.len()].clone())) }
             else if m.starts_with("ESTADO\n") {
                 e.estado = std.num.parse_i64(m[7..m.len()]) ?? 0
@@ -166,7 +173,7 @@ pub fn mover_estudio(mut e: Estudio, poses: std.sync.Channel<Pose>, reveladas: s
             else { sale = .Some(.Fallo) }
         }
     }
-    if sale is .None && ahora() - e.empezada > PLAZO_RETRATO { sale = .Some(.Fallo) }
+    if sale is .None && ahora() - e.empezada > (if e.entera { PLAZO_ENTERA } else { PLAZO_RETRATO }) { sale = .Some(.Fallo) }
     if sale is .Some(x) {
         w.cerrar()
         e = Estudio {}
@@ -176,3 +183,5 @@ pub fn mover_estudio(mut e: Estudio, poses: std.sync.Channel<Pose>, reveladas: s
 
 @derive(std.Json)
 priv struct Vista_pagina { clave: bool, reto: bool, titulo: str }
+@derive(std.Json)
+priv struct Vista_entera { clave: bool, reto: bool, titulo: str, texto: str, html: str }

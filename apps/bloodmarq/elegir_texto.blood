@@ -1,0 +1,139 @@
+/// Elegir texto con el ratón o el trackpad en cualquier campo: arrastrar, dos toques para una palabra y tres para todo. El motor de interfaz pone el cursor
+/// donde se pulsa y sabe pintar lo elegido, pero no sigue al puntero mientras se arrastra, ni sabe dónde cae cada letra de un campo sencillo.
+namespace bloodmarq
+
+/// Lo que se está eligiendo: en qué campo, desde qué toque y cuántos seguidos. `desde` y `hasta` son lo que cogió el toque: una letra, una palabra o todo.
+@derive(Copy, Eq)
+pub struct Toque_texto { pub campo: ui.Id = ui.Id.none(), pub cual: u64 = 0, pub toques: u64 = 0, pub desde: u32 = 0, pub hasta: u32 = 0 }
+
+/// Sigue al puntero en la ventana `cual`. Se llama en cada vuelta, con el último toque que ha contado macOS.
+pub fn seguir_seleccion<W: std.Copy + std.Eq + std.Storable, M: std.Storable>(mut a: Toque_texto, mut r: ui.app.Runner<W, M>, cual: W, toque: (u64, u64), mut sabidos: Vec<Topes>) {
+    let ix = r.find_slot(cual) ?? return
+    let .Some(w) = r.take_slot(ix) else { return }
+    if seguir_en(mut a, mut w.session.scene, toque) { w.session.invalidate() }
+    recordar_topes(w.session.scene.slab.v, mut sabidos)
+    r.restore_slot(ix, move w)
+}
+
+priv fn seguir_en<M>(mut a: Toque_texto, mut w: ui.Scene<M>, toque: (u64, u64)) -> bool {
+    let nuevo = toque.0 != a.cual
+    let id = w.eph.focus
+    let apretado = !id.is_none() && w.pressed() == id
+    if !nuevo && !(apretado && a.campo == id) { return false }
+    let (x, y) = (w.eph.pointer_x, w.eph.pointer_y)
+    if nuevo {
+        a = Toque_texto { cual: toque.0 }
+        // El toque puede haber sido en otra parte de la app, con el teclado todavía en el campo.
+        let .Some(c) = w.rect_of(id) else { return false }
+        if !apretado && (x < c.x || x > c.x + c.w || y < c.y || y > c.y + c.h) { return false }
+    }
+    if w.eph.preedit is .Some(_) { return false }
+    let k = for i in 0..w.slab.v.fields.len() { if w.slab.v.fields[i].id == id { break i } } else { return false }
+    let texto = texto_del_campo(w.slab.v, w.slab.v.fields[k])
+    let cae = letra_bajo(w, id, x) ?? return false
+    if nuevo {
+        // Donde se pulsó lo ha puesto el motor: el puntero puede ir ya por otro sitio si el gesto ha llegado de golpe.
+        let puesto = if w.eph.caret is .Some(p) && p.field == id { p.at } else { cae }
+        let (desde, hasta) = lo_que_coge(texto, puesto, toque.1)
+        a = Toque_texto { campo: id, cual: toque.0, toques: toque.1, desde, hasta }
+        if toque.1 > 1 { return w.eph.select(id, desde, hasta) }
+        if !apretado { return false }
+    }
+    // Sin salir de la letra pulsada no se ha elegido nada.
+    if a.toques <= 1 && cae == a.desde && w.eph.selection is .None { return false }
+    let (d, h) = lo_que_coge(texto, cae, a.toques)
+    let (ancla, punta) = if d < a.desde { (a.hasta, d) } else { (a.desde, std.num.max<u32>(h, a.hasta)) }
+    if ancla == punta { w.eph.caret_to(id, punta) } else { w.eph.select(id, ancla, punta) }
+}
+
+/// Lo que coge un toque en esa letra: con uno, nada; con dos, su palabra; con tres, todo.
+pub fn lo_que_coge(texto: str, cae: u32, toques: u64) -> (u32, u32) {
+    if toques <= 1 { return (cae, cae) }
+    if toques >= 3 { return (0, texto.len().to_u32()) }
+    let i = texto.floor_char_boundary(std.num.min<u64>(cae.to_u64(), texto.len()))
+    // Al final del texto o de una palabra, vale la que acaba ahí.
+    if i == texto.len() || !es_de_palabra(texto, i) { let antes = letra_anterior(texto, i); if antes < i && es_de_palabra(texto, antes) { i = antes } }
+    if i >= texto.len() { return (cae, cae) }
+    let (desde, hasta) = (i, i + std.text.decode_char(texto, i).len)
+    // Un signo o un espacio se cogen solos.
+    if !es_de_palabra(texto, i) { return (desde.to_u32(), hasta.to_u32()) }
+    while desde > 0 { let p = letra_anterior(texto, desde); if !es_de_palabra(texto, p) { break }; desde = p }
+    while hasta < texto.len() && es_de_palabra(texto, hasta) { hasta += std.text.decode_char(texto, hasta).len }
+    (desde.to_u32(), hasta.to_u32())
+}
+
+priv fn letra_anterior(t: str, i: u64) -> u64 { if i == 0 { 0 } else { t.floor_char_boundary(i - 1) } }
+priv fn es_de_palabra(t: str, i: u64) -> bool { if i >= t.len() { return false }; let c = std.text.decode_char(t, i).c; std.text.is_alphanumeric(c) || c == '_' }
+
+/// La letra más cercana al puntero en el campo que se ve ahora mismo.
+priv fn letra_bajo<M>(w: ui.Scene<M>, id: ui.Id, x: f32) -> Option<u32> {
+    let k = for i in 0..w.routing.displayed.fields.len() { if w.routing.displayed.fields[i].target.owner.key == id.bits { break i } } else { return .None }
+    let c = w.routing.displayed.fields[k]
+    if c.value_len == 0 { return .Some(0) }
+    let j = for i in 0..w.slab.v.fields.len() { if w.slab.v.fields[i].id == id { break i } } else { return .None }
+    let (f, n) = (w.slab.v.fields[j].first_stop.to_u64(), w.slab.v.fields[j].stop_count.to_u64())
+    if n == 0 || f + n > w.slab.v.field_stops.len() { return .None }
+    let sitio = x - c.text_rect.x - c.slide_dx
+    let mejor = f
+    for i in f..f + n { if std.f32.abs(sitio - w.slab.v.field_stops[i].x) < std.f32.abs(sitio - w.slab.v.field_stops[mejor].x) { mejor = i } }
+    .Some(w.slab.v.field_stops[mejor].byte.to_u32())
+}
+
+/// Lo que hay escrito en un campo.
+priv fn texto_del_campo<M>(v: ui.View<M>, f: ui.engine.FieldBinding) -> str {
+    for m in v.decl.marks { if m.node == f.node && m.field_label is .Some(_) { return trozo_escrito(v.decl.bytes, m.value_at.to_u64(), m.value_len.to_u64()) } }
+    ""
+}
+priv fn trozo_escrito(b: Vec<u8>, desde: u64, largo: u64) -> str { if desde + largo > b.len() { "" } else { std.text.from_utf8([b[i] for i in desde..desde + largo]) ?? "" } }
+
+/// Dónde cae cada letra de un campo, medido una vez: solo cambia al escribir.
+@derive(Copy, Eq)
+pub struct Tope { pub byte: u64, pub x: f32 }
+pub struct Topes { pub campo: ui.Id, pub texto: str, pub pt: f32, pub cara: u8, pub sitios: Vec<Tope> }
+
+/// Le dice al motor dónde cae cada letra de los campos que se ven. Sin saberlo reparte el ancho por igual, y entre «i» y «m» el cursor se pinta donde no es.
+pub fn poner_topes<M>(mut v: ui.View<M>, sabidos: [Topes]) {
+    for k in 0..v.fields.len() {
+        let f = v.fields[k]
+        if f.stop_count > 0 || f.value_len == 0 || f.value_len > 4000 || !(f.kind is .SingleLine) { continue }
+        let texto = texto_del_campo(v, f)
+        if texto.is_empty() { continue }
+        let letra = v.decl.styles[v.decl.style[f.node.to_u64()].to_u64()].font
+        let hecho = for i in 0..sabidos.len { if sabidos[i].campo == f.id && sabidos[i].texto == texto && sabidos[i].pt == letra.size_pt && sabidos[i].cara == letra.face { break true } } else { false }
+        let sitios: Vec<Tope> = []
+        if hecho { for x in sabidos { if x.campo == f.id { sitios = x.sitios.clone() } } } else { sitios = medir_topes(mut v, texto, letra) }
+        v.fields[k].first_stop = v.field_stops.len().to_u32()
+        v.fields[k].stop_count = sitios.len().to_u32()
+        for x in sitios { v.field_stops.push(ui.authority.GlyphStop { byte: x.byte, x: x.x }) }
+    }
+}
+
+/// Palabra a palabra, y dentro de cada una por su principio: así un texto largo no se mide entero por cada letra.
+priv fn medir_topes<M>(mut v: ui.View<M>, texto: str, letra: ui.Font) -> Vec<Tope> {
+    let out: Vec<Tope> = [Tope { byte: 0, x: 0.0 }]
+    let (base, x0): (u64, f32) = (0, 0.0)
+    while base < texto.len() {
+        let fin = base
+        while fin < texto.len() && fin - base < 48 { let g = texto.next_grapheme(fin); let hueco = texto.byte(fin) == ' '; fin = g; if hueco { break } }
+        let i = base
+        while i < fin { i = texto.next_grapheme(i); out.push(Tope { byte: i, x: x0 + v.measure_text(texto[base..i], letra) }) }
+        x0 = out[out.len() - 1].x
+        base = fin
+    }
+    // Las palabras medidas sueltas suman casi lo mismo que juntas: lo que falta se reparte.
+    let entero = v.measure_text(texto, letra)
+    if x0 > 0.0 && entero > 0.0 { for k in 0..out.len() { out[k].x = out[k].x * entero / x0 } }
+    out
+}
+
+/// Se queda con lo medido en el último dibujo, para no repetirlo.
+priv fn recordar_topes<M>(v: ui.View<M>, mut sabidos: Vec<Topes>) {
+    let igual = sabidos.len() == v.fields.len()
+    if igual { for i in 0..sabidos.len() { if sabidos[i].campo != v.fields[i].id || sabidos[i].texto.len() != v.fields[i].value_len.to_u64() || sabidos[i].texto != texto_del_campo(v, v.fields[i]) { igual = false; break } } }
+    if igual { return }
+    sabidos.clear()
+    for f in v.fields {
+        let letra = v.decl.styles[v.decl.style[f.node.to_u64()].to_u64()].font
+        sabidos.push(Topes { campo: f.id, texto: texto_del_campo(v, f), pt: letra.size_pt, cara: letra.face, sitios: [Tope { byte: v.field_stops[i].byte, x: v.field_stops[i].x } for i in f.first_stop.to_u64()..std.num.min<u64>(f.first_stop.to_u64() + f.stop_count.to_u64(), v.field_stops.len())] })
+    }
+}

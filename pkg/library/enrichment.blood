@@ -7,26 +7,41 @@ pub struct Enrichment { pub title: str, pub summary: str, pub uses: str }
 @derive(sql.Row)
 priv struct FilaFicha { pub bookmark: i64, pub title: str, pub summary: str, pub uses: str }
 
-/// Lo que hace falta para escribir la ficha de un enlace.
+/// Lo que hace falta para escribir la ficha de un enlace. `letras` es lo que se lee en su imagen, `habla`, lo que se dice en su vídeo, y con `mira` merece la
+/// pena enseñarle la imagen al modelo, porque el texto cuenta poco.
 @derive(sql.Row)
-pub struct ToEnrich { pub id: i64, pub url: str, pub title: str, pub site: str, pub description: str, pub note: str, pub body: str }
+pub struct ToEnrich { pub id: i64, pub url: str, pub title: str, pub site: str, pub description: str, pub note: str, pub body: str, pub letras: str, pub habla: str, pub mira: bool, pub tries: i64 }
 
 /// Lo que dice un enlace: el texto de su página o, si es un documento o una foto, lo que se ha leído mirándolo. Un escaneado trae como texto un salto de
 /// línea, y eso no es contenido; tampoco dos palabras sueltas en una foto.
 priv const DICE: str = "CASE WHEN trim(b.body, char(9, 10, 13, 32, 160)) <> '' THEN b.body WHEN b.file <> '' OR b.kind = 'document' THEN coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = b.id AND m.page <= 4), '') ELSE '' END"
 /// De dónde sale: 0, no hay nada; 1, de su página; 2, de haberlo mirado. Se apunta en `had_body`, y al llegar algo mejor se resume otra vez.
+/// Se le suma `EXPLICADA`, y `CON_IMAGEN` si además se le enseñó: lo que está por debajo es de cuando solo se resumía en una frase, y se hace de nuevo.
 priv const DE_DONDE: str = "CASE WHEN trim(b.body, char(9, 10, 13, 32, 160)) <> '' THEN 1 WHEN length($DICE) >= 40 THEN 2 ELSE 0 END"
+priv const EXPLICADA: i64 = 10
+priv const CON_IMAGEN: i64 = 20
+/// La que ha escrito la persona: no se toca.
+priv const SUYA: i64 = 90
+/// Con poco texto, lo que cuenta un enlace está en su imagen.
+priv const MIRA: str = "(length(b.body) < 700 AND EXISTS(SELECT 1 FROM portadas p WHERE p.id = b.id AND p.w > 0))"
+/// La que escribió la persona con versiones anteriores, que solo quitaban el resumen.
+priv const ES_SUYA: str = "(e.had_body >= 90 OR (e.had_body > 0 AND e.had_body < 10 AND e.summary = '' AND b.description <> ''))"
+/// A un enlace recién guardado se le espera este rato a que se lea su página antes de contarlo solo por su dirección.
+priv const ESPERA_PAGINA: i64 = 120_000
+/// Lo que se espera tras el primer fallo; cada vez es el triple, hasta seis horas. No se deja nunca.
+priv const OTRO_INTENTO: i64 = 120_000
+priv const TOPE_INTENTO: i64 = 21_600_000
 
 pub fn prepare_enrichment() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS enrichments(bookmark INTEGER NOT NULL, lang TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, uses TEXT NOT NULL, had_body INTEGER NOT NULL, made_ms INTEGER NOT NULL, PRIMARY KEY(bookmark, lang)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS enrich_tries(bookmark INTEGER PRIMARY KEY, tries INTEGER NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS enrichments(bookmark INTEGER NOT NULL, lang TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, uses TEXT NOT NULL, had_body INTEGER NOT NULL, made_ms INTEGER NOT NULL, PRIMARY KEY(bookmark, lang)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS enrich_waits(bookmark INTEGER PRIMARY KEY, tries INTEGER NOT NULL, next_ms INTEGER NOT NULL);")?
 }
 
-pub fn set_enrichment(id: i64, lang: str, e: Enrichment, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+pub fn set_enrichment(id: i64, lang: str, e: Enrichment, now_ms: i64, visto: bool = false) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id")? is .None { return }
-        let con = tx.scalar<i64>(sql"SELECT ${sql.frag(DE_DONDE)} FROM bookmarks b WHERE b.id = $id")?
+        let con = tx.scalar<i64>(sql"SELECT ${sql.frag(DE_DONDE)} FROM bookmarks b WHERE b.id = $id")? + (if visto { CON_IMAGEN } else { EXPLICADA })
         let _ = tx.exec(sql"INSERT INTO enrichments(bookmark, lang, title, summary, uses, had_body, made_ms) VALUES($id, $lang, ${e.title}, ${e.summary}, ${e.uses}, $con, $now_ms) ON CONFLICT(bookmark, lang) DO UPDATE SET title = excluded.title, summary = excluded.summary, uses = excluded.uses, had_body = excluded.had_body, made_ms = excluded.made_ms")?
-        let _ = tx.exec(sql"DELETE FROM enrich_tries WHERE bookmark = $id")?
+        let _ = tx.exec(sql"DELETE FROM enrich_waits WHERE bookmark = $id")?
         reindexar(mut tx, id)?
     })?
 }
@@ -36,31 +51,41 @@ pub fn enrichment_of(id: i64, lang: str) -> Option<Enrichment> needs { sql.Db } 
     .Some(Enrichment { title: f.title.clone(), summary: f.summary.clone(), uses: f.uses.clone() })
 }
 
-/// Los siguientes sin ficha en ese idioma, primero `first`. De un archivo sin texto —una foto, una canción— no hay nada que resumir. También los que se resumieron sin haberlos leído y ya se han leído.
-pub fn to_enrich(lang: str, first: i64, limit: i64, secrets: bool = true) -> Vec<ToEnrich> needs { sql.Db } fails { sql.Error } {
+/// Los siguientes por explicar en ese idioma: primero `first`, después los que no tienen nada y al final los que solo tenían una frase. También los que se
+/// contaron sin haberlos leído o sin haber visto su imagen, cuando llega. Todos acaban saliendo: el que falla espera cada vez más, pero vuelve.
+pub fn to_enrich(lang: str, first: i64, limit: i64, secrets: bool = true, now_ms: i64 = 9_000_000_000_000_000) -> Vec<ToEnrich> needs { sql.Db } fails { sql.Error } {
     let dice = sql.frag(DICE)
     let de = sql.frag(DE_DONDE)
-    sql"SELECT b.id AS id, b.url AS url, b.title AS title, b.site AS site, substr(b.description, 1, 500) AS description, substr(b.note, 1, 500) AS note, substr($dice, 1, 1100) AS body FROM bookmarks b LEFT JOIN enrichments e ON e.bookmark = b.id AND e.lang = $lang LEFT JOIN enrich_tries t ON t.bookmark = b.id WHERE b.deleted_ms = 0 AND ($secrets OR b.source <> 'tor') AND (b.file = '' OR $de > 0) AND (b.note <> '' OR b.description <> '' OR $de > 0 OR (b.title <> '' AND b.title NOT LIKE 'http%')) AND (e.bookmark IS NULL OR e.had_body < 0 OR (e.had_body = 0 AND $de > 0) OR (e.had_body = 1 AND $de = 2)) AND coalesce(t.tries, 0) < 3 ORDER BY b.id = $first DESC, coalesce(t.tries, 0), b.created_ms DESC, b.id DESC LIMIT $limit".query_as<ToEnrich>()?
+    let mira = sql.frag(MIRA)
+    let suya = sql.frag(ES_SUYA)
+    sql"SELECT b.id AS id, b.url AS url, b.title AS title, b.site AS site, substr(b.description, 1, 700) AS description, substr(b.note, 1, 500) AS note, substr($dice, 1, 6000) AS body, substr(coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = b.id AND m.page <= 1), ''), 1, 900) AS letras, substr(coalesce((SELECT group_concat(l.text, ' ') FROM transcript_lines l WHERE l.bookmark = b.id), ''), 1, 4000) AS habla, $mira AS mira, coalesce(t.tries, 0) AS tries FROM bookmarks b LEFT JOIN enrichments e ON e.bookmark = b.id AND e.lang = $lang LEFT JOIN enrich_waits t ON t.bookmark = b.id WHERE b.deleted_ms = 0 AND ($secrets OR b.source <> 'tor') AND (b.note <> '' OR b.description <> '' OR $de > 0 OR b.created_ms <= $now_ms - $ESPERA_PAGINA) AND (e.bookmark IS NULL OR (NOT $suya AND (e.had_body < $EXPLICADA OR e.summary = '' OR (e.had_body % 10 = 0 AND $de > 0) OR (e.had_body % 10 = 1 AND $de = 2) OR (e.had_body < $CON_IMAGEN AND $mira)))) AND coalesce(t.next_ms, 0) <= $now_ms ORDER BY b.id = $first DESC, coalesce(e.summary, '') <> '', coalesce(t.tries, 0), b.created_ms DESC, b.id DESC LIMIT $limit".query_as<ToEnrich>()?
 }
 
-pub fn enrich_failed(ids: [i64]) needs { sql.Db } fails { sql.Error } {
-    for id in ids { let _ = sql"INSERT INTO enrich_tries(bookmark, tries) VALUES($id, 1) ON CONFLICT(bookmark) DO UPDATE SET tries = tries + 1".exec()? }
+pub fn enrich_failed(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    for id in ids {
+        let van = sql"SELECT tries FROM enrich_waits WHERE bookmark = $id".scalar_opt<i64>()? ?? 0
+        let espera = OTRO_INTENTO
+        for _ in 0..std.num.min<i64>(van, 6) { espera *= 3 }
+        let _ = sql"INSERT INTO enrich_waits(bookmark, tries, next_ms) VALUES($id, 1, ${now_ms + espera}) ON CONFLICT(bookmark) DO UPDATE SET tries = tries + 1, next_ms = ${now_ms + std.num.min<i64>(espera, TOPE_INTENTO)}".exec()?
+    }
 }
 
 /// Lo que no salió se vuelve a intentar desde cero: con otro modelo puede salir.
-pub fn retry_enrichment() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM enrich_tries".exec()? }
+pub fn retry_enrichment() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM enrich_waits".exec()? }
 
-/// Cuántos tienen ficha en ese idioma.
-pub fn enriched(lang: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM enrichments WHERE lang = $lang AND bookmark NOT IN (SELECT id FROM breves WHERE deleted_ms <> 0)".scalar<i64>()? }
+/// Cuántos están ya explicados en ese idioma, por el modelo o por la persona.
+pub fn enriched(lang: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM enrichments e JOIN bookmarks b ON b.id = e.bookmark WHERE e.lang = $lang AND b.deleted_ms = 0 AND ((e.had_body >= $EXPLICADA AND e.summary <> '') OR ${sql.frag(ES_SUYA)})".scalar<i64>()? }
 
-/// Quita los resúmenes de lo que no tiene descripción, nota ni texto, que no podían salir de ningún sitio, y deja su ficha para volver a hacer. Devuelve de cuáles.
-pub fn drop_empty_summaries() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let ids: Vec<i64> = [x.id for x in sql"SELECT DISTINCT b.id AS id FROM enrichments e JOIN bookmarks b ON b.id = e.bookmark WHERE e.summary <> '' AND e.had_body = 0 AND trim(b.description) = '' AND trim(b.note) = '' AND ${sql.frag(DE_DONDE)} = 0".query_as<Id>()?]
-    for id in ids { sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE enrichments SET summary = '', had_body = -1 WHERE bookmark = $id")?; reindexar(mut tx, id)? })? }
-    ids
+/// De qué trata un enlace, contado en ese idioma; y si lo que hay que enseñar es lo que ha escrito la persona.
+pub fn explained(id: i64, lang: str) -> (str, bool) needs { sql.Db } fails { sql.Error } {
+    let x = sql"SELECT e.summary AS dice, ${sql.frag(ES_SUYA)} AS suya FROM enrichments e JOIN bookmarks b ON b.id = e.bookmark WHERE e.bookmark = $id AND e.lang = $lang".query_opt<Explicado>()? ?? return ("", false)
+    (x.dice.trim().clone(), x.suya)
 }
+@derive(sql.Row)
+priv struct Explicado { dice: str, suya: bool }
 
-pub fn drop_enriched_summary(id: i64) needs { sql.Db } fails { sql.Error } { sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE enrichments SET summary = '' WHERE bookmark = $id")?; reindexar(mut tx, id)? })? }
+/// La persona ha escrito su descripción: manda ella en todos los idiomas. Si la deja en blanco, la vuelve a explicar el modelo.
+pub fn drop_enriched_summary(id: i64, suya: bool = true) needs { sql.Db } fails { sql.Error } { sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE enrichments SET summary = '', had_body = ${if suya { SUYA } else { 0 }} WHERE bookmark = $id")?; reindexar(mut tx, id)? })? }
 
 /// Los mismos enlaces, con título y descripción en ese idioma donde los haya. Son para enseñar: no se vuelven a guardar.
 pub fn localize(mut rows: Vec<Bookmark>, lang: str) needs { sql.Db } fails { sql.Error } {

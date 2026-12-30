@@ -1,0 +1,72 @@
+/// Lo que se guarda acortado se cambia enseguida por la dirección a la que lleva, con su sitio y su icono de verdad.
+namespace bloodmarq
+
+@derive(sql.Row)
+priv struct Por_seguir { id: i64, url: str }
+
+priv const DIA_CORTO: i64 = 86_400_000
+
+/// Adónde lleva de verdad una dirección corta, pasando de un acortador a otro si hace falta. Vacía si no contesta o no sale de su sitio.
+pub fn fin_del_corto(url: str) -> str needs { macos.Sys, std.sys.Clock, http.HostLookup } {
+    let sabida = library.unfold(url)
+    if !sabida.is_empty() { return sabida }
+    let actual = url.clone()
+    for _ in 0..5u64 {
+        let va = library.unfold(actual)
+        if va.is_empty() { va = donde_acaba(actual) }
+        if va.is_empty() { break }
+        if !es_enlace(va) || va == actual { break }
+        actual = va.clone()
+        // Dentro del mismo sitio aún no ha llegado: solo ha pasado a `https` o ha puesto la barra.
+        if library.site_of(actual) != library.site_of(url) && !library.is_shortener(actual) && library.unfold(actual).is_empty() { break }
+    }
+    if vale_de_destino(url, actual) { actual } else { "" }
+}
+
+/// Solo vale si sale a otro sitio, y si no es otro acortador que no ha contestado.
+pub fn vale_de_destino(corta: str, va: str) -> bool { es_enlace(va) && !library.is_shortener(va) && library.site_of(va) != library.site_of(corta) }
+
+pub fn cortos_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS cortos(id INTEGER PRIMARY KEY, url TEXT NOT NULL, veces INTEGER NOT NULL, luego INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS iconos_piden(sitio TEXT PRIMARY KEY, url TEXT NOT NULL);")? }
+
+/// Los que pueden estar acortados y toca preguntar.
+pub fn cortos_por_seguir(ahora_ms: i64) -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(i64, str)> = []
+    // El sitio más largo de la lista de acortadores tiene dieciséis letras.
+    for f in sql"SELECT b.id AS id, b.url AS url FROM breves v JOIN bookmarks b ON b.id = v.id LEFT JOIN cortos c ON c.id = b.id AND c.url = b.url WHERE length(v.site) BETWEEN 1 AND 16 AND v.site <> 'x.com' AND v.deleted_ms >= 0 AND v.file = '' AND b.source <> $DE_TOR AND (c.id IS NULL OR c.luego < $ahora_ms) ORDER BY b.id DESC".query_as<Por_seguir>()? {
+        if library.may_be_short(f.url) && !un_solo_uso(f.url) { out.push((f.id, f.url.clone())) }
+    }
+    out
+}
+
+pub fn desplegar_siempre(canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
+    let (contados, repaso) = ("", 0i64)
+    while true {
+        std.sys.Clock.sleep(std.time.millis(1200))
+        let hay = sql"SELECT coalesce(max(id), 0) || ' ' || count(*) FROM breves".scalar<str>() ?? continue
+        // Por si llega de otro Mac o se cambia a mano una dirección, cada diez minutos se mira igual.
+        if hay == contados && ahora() < repaso { continue }
+        let (va, toca) = (hay, ahora() + 600_000)
+        let cambia = false
+        for (id, url) in cortos_por_seguir(ahora()) ?? [] {
+            let largo = fin_del_corto(url)
+            if largo.is_empty() {
+                // Sin red no cuenta como intento. Uno de los de verdad se vuelve a mirar mañana; otro cualquiera es que es así.
+                if !hay_conexion() { va = ""; toca = ahora() + 60_000; break }
+                let espera = if library.is_shortener(url) { DIA_CORTO } else { DIA_CORTO * 90 }
+                let _ = sql"INSERT INTO cortos(id, url, veces, luego) VALUES($id, $url, 1, ${ahora() + espera}) ON CONFLICT(id) DO UPDATE SET url = excluded.url, veces = CASE WHEN cortos.url = excluded.url THEN cortos.veces + 1 ELSE 1 END, luego = CASE WHEN cortos.url = excluded.url THEN excluded.luego + cortos.veces * $espera ELSE excluded.luego END".exec() ?? 0
+                continue
+            }
+            if library.set_destination(id, url, largo, ahora()) ?? false {
+                cambia = true
+                // Si no se pudo leer por la corta, con la suya se puede.
+                if (library.get(id) ?? .None) is .Some(b) { if b.title.is_empty() || b.description.is_empty() { apuntar_visita(id) ?? () } }
+                let _ = canal.try_send(.Biblioteca)
+                // Con su sitio de verdad llega también su icono, sin esperar turno.
+                pedir_icono(library.site_of(largo), largo)
+            }
+            if library.unfold(url).is_empty() { std.sys.Clock.sleep(std.time.millis(300)) }
+        }
+        contados = va
+        repaso = toca
+    }
+}

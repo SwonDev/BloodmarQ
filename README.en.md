@@ -10,9 +10,9 @@
 
 <h2 align="center">Copy a link. It saves itself</h2>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-en.webp"><img src="arte/captura-en.webp" width="620" alt="A red panda’s card with its cover, summary and tags. Then, how it got there: the address is copied, a drop falls and the link shows up in the library"></picture></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-en.webp"><img src="arte/captura-en.webp" width="620" alt="A red panda’s card with its cover, summary and tags. Then, how it got there: the address is copied, a drop hangs for a few seconds, falls, and the link shows up in the library"></picture></p>
 
-<p align="center">From any app, or every open tab at once (Firefox won’t allow it).<br>The cover, summary, tags and collection fill themselves in. And a link can live in several collections.</p>
+<p align="center">From any app, as long as BloodmarQ or its menu bar mini app is open. It hangs for a few seconds in case you want to cancel.<br>The cover, summary, tags and collection fill themselves in. It can also save all your open tabs at once (Firefox won’t allow it).</p>
 
 <h2 align="center">The page vanishes. Your copy doesn’t</h2>
 
@@ -20,13 +20,19 @@
 
 <p align="center">Saving a link also saves the whole page, images included, and it opens offline. No paid plan.<br><sub>It can’t copy pages behind a login, or pages drawn entirely by scripts. Copies and files stop at 5 GB; change it in Settings › Data. The example page is made up; the copy is the app’s own.</sub></p>
 
+<h2 align="center">A browser attached to your library</h2>
+
+<p align="center"><img src="arte/navegador-en.webp" width="760" alt="The library on the left and, joined to it by a drop of blood, the app’s own browser with three tabs and an article about auroras"></p>
+
+<p align="center">Read on one side, save on the other. It blocks ads and trackers, and private tabs go through the Tor network.<br><sub>It runs on WebKit, the engine behind Safari. No extensions and no passkeys.</sub></p>
+
 <h2 align="center">Tell it about your project</h2>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asistente-en.webp"><img src="arte/asistente-en.webp" width="420" alt="The assistant panel: it gathers the saved links that help build a search engine, finds what’s missing on GitHub and leaves the prompt with its copy button"></picture></p>
 
 <p align="center">It gathers what you already have, looks outside for what’s missing and writes the prompt.<br><sub>A real answer from Qwen4, with the waiting cut out.</sub></p>
 
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><img src="arte/video-en.webp" width="560" alt="Watch the film (in Spanish)"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=en">Watch the film (in Spanish)</a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><img src="arte/video-en.webp" width="560" alt="Watch the film (in Spanish)"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=en">Watch the film (in Spanish)</a><br><sub>It shows version 0.2.0, and so do its figures.</sub></p>
 
 <h2 align="center">All your highlights in one place</h2>
 
@@ -42,7 +48,7 @@
 
 <p align="center"><img src="arte/ceros-en.webp" width="480" alt="0 accounts, 0 clouds, 0 fees"></p>
 
-<p align="center"><sub>Your library and the model stay on your Mac. The app goes online to visit your links, look up what you ask for, sync X if you want it, download the model and update itself.</sub></p>
+<p align="center"><sub>Your library and the model stay on your Mac. We don’t track what you do and we run no servers: <a href="#where-it-connects">here is every address the app connects to</a>.</sub></p>
 
 <h2 align="center">What about my data?</h2>
 
@@ -52,18 +58,18 @@
 <td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Daily backup</b><br><sub>Takes up next to nothing, and can go to a USB drive or your cloud</sub></td>
 </tr>
 <tr>
-<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Take it with you</b><br><sub>Export to HTML and CSV</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/portatil.webp" width="64" alt=""><br><b>All your Macs</b><br><sub>They sync over your own network, encrypted, with no cloud</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/clave.webp" width="64" alt=""><br><b>Passwords</b><br><sub>Encrypted on your Mac, filled in when you ask</sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Take it with you</b><br><sub>As HTML, as CSV or everything in a ZIP</sub></td>
 <td align="center" width="50%"><img src="arte/iconos/codigo.webp" width="64" alt=""><br><b>Open source</b><br><sub>Under the Apache 2.0 license</sub></td>
 </tr>
 </table>
 
-<p align="center"><b>What it doesn’t do yet:</b> there’s no iPhone or Windows version.</p>
+<p align="center"><b>What it doesn’t do:</b> there’s no version for iPhone, Windows or Intel Macs, and you can’t share collections with other people. Passwords don’t sync to your other Macs and aren’t in the daily backup: they have their own, locked with a passphrase.</p>
 
-<h2 align="center">Fast. Here are the numbers</h2>
-
-<p align="center"><img src="arte/cifras-en.webp" width="440" alt="BloodmarQ opens in 0.23 s (Raindrop 0.46, Reader 0.31, Obsidian 0.43) and uses 102 MB of memory at rest (Raindrop 134, Reader 193, Obsidian 133)"></p>
-
-<p align="center"><sub>December 29, 2026, on an M5 Max with macOS 27.2.1 and empty libraries. Opening: median of ten, until the window shows. Memory: median of five, after 24 seconds, with the model asleep. Raindrop 5.8.7 · Readwise Reader 0.1.3857 · Obsidian 1.16.2.</sub></p>
+<h2 align="center">Also included</h2>
 
 <table align="center">
 <tr>
@@ -75,10 +81,12 @@
 <td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>Listens</b><br><sub>Search what’s said in videos and podcasts (needs macOS 26)</sub></td>
 </tr>
 <tr>
-<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Your bookmarks, read-only</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Your bookmarks, with their threads, photos and videos. Read-only</sub></td>
 <td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>Reminders</b><br><sub>Back to a link on the day you pick</sub></td>
 </tr>
 </table>
+
+<p align="center"><sub>X doesn’t allow apps to fetch your bookmarks on their own and could limit your account. You decide whether it does, in Settings › Capture.</sub></p>
 
 ## Install
 
@@ -88,10 +96,10 @@
 
 On first launch you pick a model to start with, in one click: the one recommended for your Mac, or a 3.4 GB one that’s ready sooner and uses less, but makes more mistakes. If you pick the first, the small one downloads too and answers you while the other arrives. If part of it is already on your Mac, even if LM Studio or Ollama put it there, it only downloads the rest. And if you already have Splash running Qwen4, it uses that.
 
-| Your Mac’s memory | With an M3 chip or later and macOS 26.4 | With another chip or macOS |
+| Your Mac’s memory | M3 or later, with macOS 26.4 or later | With another chip or macOS |
 |---|---|---|
 | 8 GB | 3.4 GB | 3.4 GB |
-| 16 GB | 3.4 GB, or 6.5 GB with M5 or later | 3.4 GB, or 6.5 GB on a Pro or Max |
+| 16 GB | 3.4 GB, or 6.5 GB with M5 or later | 3.4 GB, or 6.5 GB on a Pro, Max or M5 |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB or more | 45 GB | 45 GB |
@@ -104,7 +112,38 @@ We measured this on an M5 Max and an M5 Pro running macOS 27. We also tested the
 
 Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 409 MB.
 
-<b>Before you use the assistant.</b> The models are uncensored. The assistant acts without asking: it can run commands and read or change your files. A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and messaging apps, and your library’s backups, and keeps it off Docker and tmux and from changing your apps. The rest of the disk is within its reach. It can also use, without reading them, the SSH keys loaded in your Mac’s agent, so that <code>git push</code> works; if you’d rather it didn’t, unload them with <code>ssh-add -D</code>. What it reads doesn’t give it orders: after reading something others wrote, it won’t make up addresses, fill in forms you didn’t ask for or send anything to a site you haven’t named. That stops the direct route, not a program built to hide it. Splash and llama.cpp run in a separate sandbox, with no internet and no access to your home folder beyond the models. Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first. In <b>Settings › Assistant</b> you can make it ask first; “Protect my secrets” is on by default.
+<b>Before you use the assistant.</b> The models are uncensored, and the assistant acts without asking: it can run commands and read or change your files. In <b>Settings › Assistant</b> you can make it ask first.
+
+<details>
+<summary>What it can and can’t touch</summary>
+
+- A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and messaging apps, and your library’s backups. It can’t use Docker or tmux, or change your apps. This is “Protect my secrets”, and it’s on by default.
+- The rest of the disk is within its reach.
+- It can use, without reading them, the SSH keys loaded in your Mac’s agent, so that <code>git push</code> works. If you’d rather it didn’t, unload them with <code>ssh-add -D</code>.
+- What it reads doesn’t give it orders: after reading something others wrote, it won’t make up addresses, fill in forms you didn’t ask for or send anything to a site you haven’t named. That stops the direct route, not a program built to hide it.
+- Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first.
+- Splash and llama.cpp run in a separate sandbox, with no internet and no access to your home folder beyond the models.
+
+</details>
+
+## Where it connects
+
+<details>
+<summary>See the list</summary>
+
+| Where | When |
+|---|---|
+| The sites you save or open | When you save or open them, and once a month to check they’re still there. Links saved from a private tab are never visited |
+| YouTube, arXiv and GitHub’s preview images | When you save something from those sites, to get subtitles and a cover |
+| X | If you sign in from the app, and to check whether what you saved is still up |
+| DuckDuckGo, or the search engine you choose | When you search in the browser or ask the assistant to |
+| GitHub | Once a day to look for a new version, if the engine is missing, and when you ask it to search repositories |
+| Hugging Face | To download the models |
+| EasyList, Fanboy and uBlock Origin | The ad and tracker lists, only if you use the browser |
+| Tor Project | The first time you open a private tab |
+| Your MCP servers | If the assistant uses them. Turn them off in Settings › Assistant |
+
+</details>
 
 ## Build
 

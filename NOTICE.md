@@ -35,4 +35,4 @@ Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su lice
 
 La música y los efectos del vídeo se crearon para él.
 
-Los sonidos de la app (`apps/bloodmarq/sonidos`) se crearon para ella con la generación de sonido de Codex, de OpenAI, y después se recortaron, se filtraron y se igualaron de volumen. Los que cuentan varias cosas seguidas, como la rotura de las hebras o el vaso que se llena, están montados con varias de esas tomas. No llevan grabaciones ni bibliotecas de terceros.
+Los sonidos de la app (`apps/bloodmarq/sonidos`) se crearon para ella y después se recortaron, se filtraron y se igualaron de volumen. Los que cuentan varias cosas seguidas, como la rotura de las hebras o el vaso que se llena, están montados con varias de esas tomas. No llevan grabaciones ni bibliotecas de terceros.

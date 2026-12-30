@@ -1,98 +1,36 @@
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/rotulo.webp"><img src="arte/rotulo.webp" width="72%" alt="BloodmarQ, escrito con sangre que cuelga del borde de la página"></picture></p>
+<p align="center"><img src="arte/portada-es.webp" width="100%" alt="BloodmarQ. La biblioteca de la app con enlaces de Blood, Codex, Zed, opencode, Hex, Ghostty, Raycast y Claude Code"></p>
 
-<h3 align="center">Guárdalo hoy. Encuéntralo cuando no recuerdes ni el título.</h3>
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="290" alt="Descargar para Mac"></a><br><sub>Gratis y de código abierto · Apple silicon · macOS 15 o posterior</sub><br><sub><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.zh.md">中文</a></sub></p>
 
-<p align="center">Gestor de enlaces que entiende lo que buscas, con la IA dentro de tu Mac.</p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-es.webp"><img src="arte/video-es.webp" width="100%" alt="Ver el vídeo, 40 segundos"></picture></a></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-es.webp"><img src="arte/buscar-es.webp" width="660" alt="Se escribe «una planta que come bichos» y aparece la drosera; «una peli muda de robots», y aparece Metrópolis; «bicho que vive a oscuras en el mar», y aparece el calamar vampiro"></picture></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/gota-es.webp"><img src="arte/gota-es.webp" width="100%" alt="Se copia la dirección de WebKit, una gota de sangre cuelga unos segundos, cae y el enlace aparece en la biblioteca con su portada"></picture></p>
 
-<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="300" alt="Descargar para Mac"></a><br><sub>Gratis · Apple silicon · macOS 15 o posterior</sub><br><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.zh.md">中文</a></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-es.webp"><img src="arte/buscar-es.webp" width="100%" alt="Se escribe «darle herramientas a un modelo» y aparecen MCP y la guía de agentes de Anthropic; «escribir con la voz», y aparece Hex; «programar un juego en 3D», y aparecen three.js y Clay Engine"></picture></p>
 
-<h2 align="center">Copia un enlace y se guarda solo</h2>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/copia-es.webp"><img src="arte/copia-es.webp" width="100%" alt="La dirección responde 404 y debajo aparece la copia guardada, abierta en la app"></picture></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-es.webp"><img src="arte/captura-es.webp" width="620" alt="La ficha de un ajolote con su portada, su resumen y sus etiquetas. Después se ve cómo ha llegado: se copia la dirección, una gota cuelga unos segundos, cae y el enlace aparece en la biblioteca"></picture></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/web-es.webp"><img src="arte/web-es.webp" width="100%" alt="El navegador de la app, pegado a la biblioteca, pasa por opencode, Zed y Clay Engine"></picture></p>
 
-<p align="center">Desde cualquier aplicación, con BloodmarQ o su miniapp de la barra de menús abierta. Cuelga unos segundos, por si quieres cancelarlo.<br>Portada, resumen, etiquetas y colección se ponen solos. También guarda de una vez las pestañas que tengas abiertas (Firefox no deja).</p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asis-es.webp"><img src="arte/asis-es.webp" width="100%" alt="Se le pregunta qué hay guardado para montar un buscador con IA. Enseña los enlaces que ya sirven, los que faltan y el prompt listo para copiar"></picture></p>
 
-<h2 align="center">La página desaparece. Tu copia, no</h2>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/mcp-es.webp"><img src="arte/mcp-es.webp" width="100%" alt="El archivo mcp.json con el servidor de BloodmarQ, para Claude Code, Codex y Cursor. Sirve para buscar, guardar, ordenar y subrayar"></picture></p>
 
-<p align="center"><img src="arte/copia-es.webp" width="760" alt="La dirección responde 404. Debajo, la app enseña la copia guardada el 14 de marzo, con sus láminas y su texto, y avisa de que el sitio dice que la página ya no existe"></p>
+<p align="center"><img src="arte/ceros-es.webp" width="100%" alt="0 cuentas, 0 nubes, 0 cuotas"></p>
 
-<p align="center">Al guardar un enlace se guarda también la página entera, con sus imágenes, y se abre sin conexión. Sin plan de pago.<br><sub>No copia lo que pide entrar en una cuenta ni las páginas que se dibujan enteras con programas. Copias y archivos llegan hasta 5 GB; se cambia en Ajustes › Datos. La página del ejemplo es inventada; la copia la hace la app.</sub></p>
+<p align="center"><img src="arte/datos-es.webp" width="100%" alt="Tus datos son tuyos: en tu disco, con copia diaria, al día entre tus Mac por tu red, con las contraseñas cifradas, exportables en HTML, CSV o ZIP y con código abierto"></p>
 
-<h2 align="center">Un navegador pegado a tu biblioteca</h2>
+<p align="center"><img src="arte/mas-es.webp" width="100%" alt="Y además: importa de Raindrop, navegadores y CSV; guarda PDF, EPUB, fotos y vídeo; lee el texto de las imágenes; busca lo que se dice en vídeos y pódcast; trae tus guardados de X; avisa el día que digas; subrayados con notas; enlaces enteros en vez de t.co"></p>
 
-<p align="center"><img src="arte/navegador-es.webp" width="760" alt="La biblioteca a la izquierda y, pegado a ella por una gota de sangre, el navegador de la app con tres pestañas y un artículo sobre la aurora polar"></p>
+<p align="center"><img src="arte/instalar-es.webp" width="100%" alt="Instalar en tres pasos: arrastra la app a Aplicaciones, cierra el aviso y pulsa «Abrir igualmente» en Ajustes del Sistema, Privacidad y seguridad"></p>
 
-<p align="center">Lees a un lado y guardas al otro. Bloquea anuncios y rastreo, y la pestaña privada sale por la red Tor.<br><sub>Usa WebKit, el motor de Safari. No admite extensiones ni llaves de acceso.</sub></p>
+<p align="center">Ajustes del Sistema › Privacidad y seguridad › <b>Abrir igualmente</b>. Solo la primera vez, porque Apple aún no la ha notarizado.</p>
 
-<h2 align="center">Cuéntale tu proyecto</h2>
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="290" alt="Descargar para Mac"></a></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asistente-es.webp"><img src="arte/asistente-es.webp" width="420" alt="Panel del asistente: reúne los enlaces guardados que sirven para montar un buscador, encuentra en GitHub lo que falta y deja el prompt con su botón de copiar"></picture></p>
-
-<p align="center">Reúne lo que ya tienes, busca fuera lo que te falta y te deja el prompt escrito.<br><sub>Respuesta real de Qwen4, sin las esperas.</sub></p>
-
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es"><img src="arte/video-es.webp" width="560" alt="Ver la película"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=es">Ver la película</a><br><sub>Es de la 0.2.0, y las cifras que enseña también.</sub></p>
-
-<h2 align="center">Todo lo que subrayas, junto</h2>
-
-<p align="center"><img src="arte/subrayados-es.webp" width="660" alt="Página de subrayados: cada frase con su color, su nota y el enlace del que sale"></p>
-
-<p align="center">Con tus notas y su enlace. Se copia entero en Markdown.</p>
-
-<h2 align="center">Una biblioteca para todos tus agentes</h2>
-
-<p align="center"><img src="arte/agentes.webp" width="660" alt="BloodmarQ unido por hilos de sangre a Claude Code, Codex y Cursor"></p>
-
-<p align="center">Trae un servidor MCP con 26 herramientas para buscar, guardar, ordenar y subrayar. En Ajustes › Datos, «Copiar la configuración MCP» te da lo que hay que pegar en tu agente.</p>
-
-<p align="center"><img src="arte/ceros-es.webp" width="480" alt="0 cuentas, 0 nubes, 0 cuotas"></p>
-
-<p align="center"><sub>Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemos servidores: <a href="#a-qué-direcciones-sale">estas son las direcciones a las que sale la app</a>.</sub></p>
-
-<h2 align="center">¿Y mis datos?</h2>
-
-<table align="center">
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>Son tuyos</b><br><sub>Una carpeta en tu disco</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>Copia diaria</b><br><sub>Casi no ocupa, y puede ir a un USB o a tu nube</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/portatil.webp" width="64" alt=""><br><b>Todos tus Mac</b><br><sub>Se ponen al día por tu red, con cifrado y sin nube</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/clave.webp" width="64" alt=""><br><b>Contraseñas</b><br><sub>Cifradas en tu Mac. Se rellenan cuando tú lo pides</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>Te los llevas cuando quieras</b><br><sub>En HTML, en CSV o todo en un ZIP</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/codigo.webp" width="64" alt=""><br><b>Código abierto</b><br><sub>Con licencia Apache 2.0</sub></td>
-</tr>
-</table>
-
-<p align="center"><b>Lo que no hace:</b> no hay versión para iPhone, para Windows ni para Mac con Intel, y no comparte colecciones con otras personas. Las contraseñas no pasan a tus otros Mac ni van en la copia diaria: tienen la suya, con frase.</p>
-
-<h2 align="center">Y además</h2>
-
-<table align="center">
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/importar.webp" width="64" alt=""><br><b>Tráelo todo</b><br><sub>Raindrop, navegadores, CSV y Evernote</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/leer.webp" width="64" alt=""><br><b>Tus archivos también</b><br><sub>PDF, EPUB, fotos, audio, vídeo y texto</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/ojo.webp" width="64" alt=""><br><b>Lee las imágenes</b><br><sub>Encuentra lo que pone en fotos y PDF</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>Escucha</b><br><sub>Busca lo que se dice en vídeos y pódcast (pide macOS 26)</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Tus guardados, con sus hilos, fotos y vídeos. Solo lee</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>Avisos</b><br><sub>Vuelve a un enlace el día que digas</sub></td>
-</tr>
-</table>
-
-<p align="center"><sub>X no permite que una app traiga tus guardados sola y podría limitar tu cuenta. Tú decides si lo hace, en Ajustes › Captura.</sub></p>
-
-## Instalar
-
-1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (163 MB) y arrastra la app a Aplicaciones.
-2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
-3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. macOS te pide confirmarlo, y quizá la contraseña del Mac. El botón está ahí durante una hora: si no lo ves, abre la app otra vez. Solo hace falta la primera vez.
+<details>
+<summary><b>Qué modelo de IA se instala en tu Mac</b></summary>
+<br>
 
 Al abrirla eliges con qué modelo empezar, con un toque: el recomendado para tu Mac o uno de 3,4 GB, que está listo antes y gasta menos, pero falla más. Con el primero, el pequeño se descarga también y te contesta mientras llega el otro. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
 
@@ -112,10 +50,13 @@ Lo hemos medido en un M5 Max y un M5 Pro con macOS 27. La app, sin el modelo, la
 
 Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 415 MB.
 
-<b>Antes de usar el asistente.</b> Los modelos son sin censura, y el asistente actúa sin preguntar: puede ejecutar órdenes y leer o cambiar tus archivos. En <b>Ajustes › Asistente</b> puedes hacer que pregunte.
+</details>
 
 <details>
-<summary>Qué puede tocar y qué no</summary>
+<summary><b>El asistente actúa sin preguntar. Lee esto antes</b></summary>
+<br>
+
+Los modelos son sin censura, y el asistente actúa sin preguntar: puede ejecutar órdenes y leer o cambiar tus archivos. En <b>Ajustes › Asistente</b> puedes hacer que pregunte.
 
 - Una caja de macOS le cierra el Llavero, 1Password, Bitwarden, <code>pass</code>, las claves SSH, de GitHub, npm, AWS, Google Cloud y Azure, el historial de la terminal, las sesiones de los navegadores más usados y de las apps de mensajes y las copias de seguridad de tu biblioteca. Tampoco puede usar Docker ni tmux, ni cambiar tus apps. Es «Proteger mis claves», y viene activado.
 - El resto del disco sí está a su alcance.
@@ -126,10 +67,13 @@ Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, t
 
 </details>
 
-## A qué direcciones sale
-
 <details>
-<summary>Ver la lista</summary>
+<summary><b>A qué direcciones sale</b></summary>
+<br>
+
+Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemos servidores
+
+
 
 | Adónde | Cuándo |
 |---|---|
@@ -145,7 +89,22 @@ Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, t
 
 </details>
 
-## Compilar
+<details>
+<summary><b>La letra pequeña</b></summary>
+<br>
+
+- No copia lo que pide entrar en una cuenta ni las páginas que se dibujan enteras con programas. Copias y archivos llegan hasta 5 GB; se cambia en Ajustes › Datos. La página del ejemplo es inventada; la copia la enseña la app.
+- Usa WebKit, el motor de Safari. No admite extensiones ni llaves de acceso.
+- Copia desde cualquier aplicación, con BloodmarQ o su miniapp de la barra de menús abierta. Espera unos segundos por si quieres cancelarlo, y la portada, el resumen, las etiquetas y la colección se ponen solos. También guarda de una vez las pestañas que tengas abiertas (Firefox no deja).
+- X no permite que una app traiga tus guardados sola y podría limitar tu cuenta. Tú decides si lo hace, en Ajustes › Captura.
+- Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. macOS te pide confirmarlo, y quizá la contraseña del Mac. El botón está ahí durante una hora: si no lo ves, abre la app otra vez. Solo hace falta la primera vez.
+- <b>Lo que no hace:</b> no hay versión para iPhone, para Windows ni para Mac con Intel, y no comparte colecciones con otras personas. Las contraseñas no pasan a tus otros Mac ni van en la copia diaria: tienen la suya, con frase.
+
+</details>
+
+<details>
+<summary><b>Compilar</b></summary>
+<br>
 
 Hace falta un Mac con Apple silicon, Xcode 26 o posterior y conexión: el primer guion trae el compilador de Blood y el segundo, el motor de IA.
 
@@ -154,4 +113,6 @@ herramientas/preparar.sh
 empaquetado/empaquetar.sh
 ```
 
-<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>Escrita en <a href="https://github.com/anomalyco/blood">Blood</a> · Imágenes y película con <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Créditos</a></sub></p>
+</details>
+
+<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>Escrita en <a href="https://github.com/anomalyco/blood">Blood</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Créditos</a></sub></p>

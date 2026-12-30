@@ -1,98 +1,36 @@
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/rotulo.webp"><img src="arte/rotulo.webp" width="72%" alt="用血写成的 BloodmarQ，悬在页面边缘"></picture></p>
+<p align="center"><img src="arte/portada-zh.webp" width="100%" alt="BloodmarQ。应用的收藏库，里面有 Blood、Codex、Zed、opencode、Hex、Ghostty、Raycast 和 Claude Code 的链接"></p>
 
-<h3 align="center">今天存下，忘了标题也能找到。</h3>
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="290" alt="下载 Mac 版"></a><br><sub>免费开源 · Apple 芯片 · macOS 15 或更高版本</sub><br><sub><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></sub></p>
 
-<p align="center">懂你在找什么的 Mac 书签管理器，AI 就在本机运行。</p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-zh.webp"><img src="arte/video-zh.webp" width="100%" alt="观看视频（40 秒）"></picture></a></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-zh.webp"><img src="arte/buscar-zh.webp" width="660" alt="输入“吃虫子的植物”，出现茅膏菜；输入“机器人女主角的老电影”，出现《大都会》；输入“日本海浪的画”，出现《神奈川冲浪里》"></picture></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/gota-zh.webp"><img src="arte/gota-zh.webp" width="100%" alt="复制 WebKit 的地址，一滴血悬挂几秒后落下，链接带着封面出现在收藏库里"></picture></p>
 
-<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="300" alt="下载 Mac 版"></a><br><sub>免费 · Apple 芯片 · macOS 15 或更高版本</sub><br><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/buscar-zh.webp"><img src="arte/buscar-zh.webp" width="100%" alt="输入“给模型接上工具”，找到 MCP；输入“用说话代替打字”，找到 Hex；输入“用 AI 做游戏”，找到 Clay Engine"></picture></p>
 
-<h2 align="center">复制链接，自动保存</h2>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/copia-zh.webp"><img src="arte/copia-zh.webp" width="100%" alt="网址返回 404，下方在应用里打开了保存的副本"></picture></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/captura-zh.webp"><img src="arte/captura-zh.webp" width="620" alt="小熊猫的卡片，封面、摘要和标签齐全；随后展示它是怎么来的：复制网址，一滴血悬挂几秒后落下，链接出现在收藏库里"></picture></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/web-zh.webp"><img src="arte/web-zh.webp" width="100%" alt="紧贴收藏库的内置浏览器依次打开 opencode、Zed 和 Clay Engine"></picture></p>
 
-<p align="center">只要 BloodmarQ 或菜单栏小程序开着，在任何应用里复制都行。链接会先悬挂几秒，方便你取消。<br>封面、摘要、标签和收藏集自动补全。也能一次保存所有打开的标签页（Firefox 不支持）。</p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asis-zh.webp"><img src="arte/asis-zh.webp" width="100%" alt="问它收藏里有什么能用来做 AI 搜索引擎，它列出已有的链接、缺少的部分，并写好可复制的提示词"></picture></p>
 
-<h2 align="center">网页没了，副本还在</h2>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/mcp-zh.webp"><img src="arte/mcp-zh.webp" width="100%" alt="包含 BloodmarQ 服务器的 mcp.json，可用于 Claude Code、Codex 和 Cursor，可搜索、保存、整理和高亮"></picture></p>
 
-<p align="center"><img src="arte/copia-zh.webp" width="760" alt="网址返回 404。下方的应用里打开着 3 月 14 日保存的副本，图版和文字都在，并提示该网站显示此页面已不存在"></p>
+<p align="center"><img src="arte/ceros-zh.webp" width="100%" alt="0 个账号，0 朵云，0 元月费"></p>
 
-<p align="center">保存链接时，整个网页连同图片一起存下，断网也能打开，不用付费套餐。<br><sub>需要登录的页面，以及完全靠脚本生成的页面，无法保存副本。副本和文件默认最多 5 GB，可在“设置 › 数据”里修改。示例网页是虚构的，副本由应用生成。</sub></p>
+<p align="center"><img src="arte/datos-zh.webp" width="100%" alt="数据归你所有：存在你的硬盘上，每日备份，多台 Mac 经你的网络加密同步，密码加密，可导出 HTML、CSV 或 ZIP，代码开源"></p>
 
-<h2 align="center">浏览器就贴在收藏库旁边</h2>
+<p align="center"><img src="arte/mas-zh.webp" width="100%" alt="还有这些：从 Raindrop、浏览器和 CSV 导入；保存 PDF、EPUB、照片和视频；识别图中文字；搜索视频和播客里说的话；X 收藏；提醒；带笔记的高亮；用完整链接取代 t.co"></p>
 
-<p align="center"><img src="arte/navegador-zh.webp" width="760" alt="左边是收藏库，右边是由一滴血相连的内置浏览器，开着三个标签页，正在显示一篇关于极光的文章"></p>
+<p align="center"><img src="arte/instalar-zh.webp" width="100%" alt="三步安装：把应用拖进“应用程序”，关掉提示，在系统设置的“隐私与安全性”里点按“仍要打开”"></p>
 
-<p align="center">一边阅读，一边保存。自动拦截广告和跟踪器，隐私标签页通过 Tor 网络访问。<br><sub>采用与 Safari 相同的 WebKit 引擎，不支持扩展和通行密钥。</sub></p>
+<p align="center">系统设置 › 隐私与安全性 › <b>仍要打开</b>。只需操作一次，因为应用尚未经过 Apple 公证。</p>
 
-<h2 align="center">说说你的项目</h2>
+<p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="290" alt="下载 Mac 版"></a></p>
 
-<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/asistente-zh.webp"><img src="arte/asistente-zh.webp" width="420" alt="助手面板：找出收藏里能用来做搜索引擎的链接，在 GitHub 上补齐缺少的部分，并写好带复制按钮的提示词"></picture></p>
-
-<p align="center">它先整理你已有的，再到外面找缺的，最后写好提示词。<br><sub>Qwen4 的真实回答，剪去了等待时间。</sub></p>
-
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><img src="arte/video-zh.webp" width="560" alt="观看影片（西班牙语）"></a><br><a href="https://swondev.github.io/BloodmarQ/?l=zh">观看影片（西班牙语）</a><br><sub>影片拍的是 0.2.0 版，其中的数据也属于该版本。</sub></p>
-
-<h2 align="center">你划过的句子，都在一处</h2>
-
-<p align="center"><img src="arte/subrayados-zh.webp" width="660" alt="高亮页面：每句话都带有颜色、笔记和来源链接"></p>
-
-<p align="center">连同笔记和来源链接，可一次复制为 Markdown。</p>
-
-<h2 align="center">一个收藏库，所有智能体共用</h2>
-
-<p align="center"><img src="arte/agentes.webp" width="660" alt="BloodmarQ 用血丝连着 Claude Code、Codex 和 Cursor"></p>
-
-<p align="center">自带 MCP 服务器，26 个工具可搜索、保存、整理和高亮。在“设置 › 数据”里点“复制 MCP 配置”，粘贴到你的智能体即可。</p>
-
-<p align="center"><img src="arte/ceros-zh.webp" width="330" alt="0 账号，0 云端，0 订阅费"></p>
-
-<p align="center"><sub>收藏库和模型都留在你的 Mac 上。我们不统计你的使用情况，也没有服务器：<a href="#应用会连接哪些地址">这里列出了应用会连接的所有地址</a>。</sub></p>
-
-<h2 align="center">我的数据呢？</h2>
-
-<table align="center">
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/datos.webp" width="64" alt=""><br><b>归你所有</b><br><sub>就是你硬盘上的一个文件夹</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/archivo.webp" width="64" alt=""><br><b>每日备份</b><br><sub>几乎不占空间，也可存到 U 盘或云盘</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/portatil.webp" width="64" alt=""><br><b>多台 Mac 同步</b><br><sub>通过你自己的网络加密同步，不经过云端</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/clave.webp" width="64" alt=""><br><b>密码</b><br><sub>加密保存在你的 Mac 上，由你决定何时填写</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/salir.webp" width="64" alt=""><br><b>随时带走</b><br><sub>可导出为 HTML、CSV，或打包成一个 ZIP</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/codigo.webp" width="64" alt=""><br><b>开源</b><br><sub>采用 Apache 2.0 许可证</sub></td>
-</tr>
-</table>
-
-<p align="center"><b>目前不支持：</b>没有 iPhone、Windows 和 Intel Mac 版本，也不能与他人共享收藏集。密码不会同步到你的其他 Mac，也不在每日备份里：它有单独的备份，用口令加密。</p>
-
-<h2 align="center">还有这些</h2>
-
-<table align="center">
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/importar.webp" width="64" alt=""><br><b>全部带来</b><br><sub>Raindrop、浏览器、CSV 和 Evernote</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/leer.webp" width="64" alt=""><br><b>文件也能存</b><br><sub>PDF、EPUB、照片、音频、视频和文本</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/ojo.webp" width="64" alt=""><br><b>能认图里的字</b><br><sub>找到照片和 PDF 里的文字</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>还能听</b><br><sub>搜索视频和播客里说的话（需要 macOS 26）</sub></td>
-</tr>
-<tr>
-<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>你的收藏，连同串文、照片和视频。只读</sub></td>
-<td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>提醒</b><br><sub>到你选的那天再看</sub></td>
-</tr>
-</table>
-
-<p align="center"><sub>X 不允许应用自动获取你的收藏，可能会因此限制你的账号。是否开启由你决定，在“设置 › 捕获”里。</sub></p>
-
-## 安装
-
-1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（163 MB），把应用拖进“应用程序”。
-2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
-3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。macOS 会再请你确认，可能还要输入 Mac 的登录密码。这个按钮只保留一小时：如果没看到，请再打开一次应用。只需操作这一次。
+<details>
+<summary><b>你的 Mac 会安装哪个 AI 模型</b></summary>
+<br>
 
 首次打开时，点一下就能选好先用哪个模型：推荐给你 Mac 的，或者 3.4 GB 的小模型，更快就绪、占用更少，但出错更多。选前者时，小模型也会一并下载，在大模型下载完之前先由它回答。如果其中一部分已经在你的 Mac 上（包括 LM Studio 或 Ollama 下载的），就只下载缺少的部分。如果你已经在用 Splash 运行 Qwen4，就直接用它。
 
@@ -112,10 +50,13 @@
 
 之后可以在<b>设置 › 助手</b>里换成任何你想用的模型，包括你已有的 GGUF 文件，也可以选择引擎：Splash 或 llama.cpp。你的文件在原处使用，不会复制或移动。如果选的模型无法启动，就换回之前的。应用本身占 415 MB。
 
-<b>使用助手之前。</b>模型未经审查过滤，而且助手无需询问即可行动：可以执行命令，读取或修改你的文件。在<b>设置 › 助手</b>里可以让它先询问。
+</details>
 
 <details>
-<summary>它能碰什么，不能碰什么</summary>
+<summary><b>助手会直接执行操作，不会先询问。请先阅读</b></summary>
+<br>
+
+模型未经审查过滤，而且助手无需询问即可行动：可以执行命令，读取或修改你的文件。在<b>设置 › 助手</b>里可以让它先询问。
 
 - macOS 沙盒让它碰不到钥匙串、1Password、Bitwarden、<code>pass</code>、SSH、GitHub、npm、AWS、Google Cloud 和 Azure 密钥、终端历史记录、常用浏览器和聊天应用的登录状态，以及收藏库的备份。它也不能使用 Docker 和 tmux，不能改动你的应用。这就是“保护我的密钥”，默认开启。
 - 磁盘上的其他内容它都能访问。
@@ -126,10 +67,13 @@
 
 </details>
 
-## 应用会连接哪些地址
-
 <details>
-<summary>查看列表</summary>
+<summary><b>应用会连接哪些地址</b></summary>
+<br>
+
+收藏库和模型都留在你的 Mac 上。我们不统计你的使用情况，也没有服务器
+
+
 
 | 地址 | 什么时候 |
 |---|---|
@@ -145,7 +89,22 @@
 
 </details>
 
-## 构建
+<details>
+<summary><b>细则</b></summary>
+<br>
+
+- 需要登录的页面，以及完全靠脚本生成的页面，无法保存副本。副本和文件默认最多 5 GB，可在“设置 › 数据”里修改。示例网页是虚构的，图中是应用显示的副本。
+- 采用与 Safari 相同的 WebKit 引擎，不支持扩展和通行密钥。
+- 只要 BloodmarQ 或菜单栏小程序开着，在任何应用里复制都行。链接会先等几秒，方便你取消；封面、摘要、标签和收藏集自动补全。也能一次保存所有打开的标签页（Firefox 不支持）。
+- X 不允许应用自动获取你的收藏，可能会因此限制你的账号。是否开启由你决定，在“设置 › 捕获”里。
+- 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。macOS 会再请你确认，可能还要输入 Mac 的登录密码。这个按钮只保留一小时：如果没看到，请再打开一次应用。只需操作这一次。
+- <b>目前不支持：</b>没有 iPhone、Windows 和 Intel Mac 版本，也不能与他人共享收藏集。密码不会同步到你的其他 Mac，也不在每日备份里：它有单独的备份，用口令加密。
+
+</details>
+
+<details>
+<summary><b>编译</b></summary>
+<br>
 
 需要 Apple 芯片的 Mac、Xcode 26 或更高版本，以及网络：第一个脚本下载 Blood 编译器，第二个下载 AI 引擎。
 
@@ -154,4 +113,6 @@ herramientas/preparar.sh
 empaquetado/empaquetar.sh
 ```
 
-<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>使用 <a href="https://github.com/anomalyco/blood">Blood</a> 编写 · 图片与影片由 <a href="https://github.com/anomalyco/bloodshot">bloodshot</a> 制作 · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">致谢</a></sub></p>
+</details>
+
+<p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>使用 <a href="https://github.com/anomalyco/blood">Blood</a> 编写 · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">致谢</a></sub></p>

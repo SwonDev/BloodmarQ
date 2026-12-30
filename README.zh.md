@@ -75,7 +75,7 @@
 <td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>还能听</b><br><sub>搜索视频和播客里说的话（需要 macOS 26）</sub></td>
 </tr>
 <tr>
-<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>你的书签，只读</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>你的收藏，只读</sub></td>
 <td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>提醒</b><br><sub>到你选的那天再看</sub></td>
 </tr>
 </table>
@@ -86,7 +86,7 @@
 2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
 3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。只需操作这一次。
 
-首次打开时，点一下就能选好先用哪个模型：最适合你 Mac 的，或者 3.4 GB 的小模型——更快就绪、占用更少，但出错更多。选前者时，小模型也会一并下载，在大模型下载完之前先由它回答。如果其中一部分已经在你的 Mac 上（包括 LM Studio 或 Ollama 下载的），就只下载缺少的部分。如果你已经在用 Splash 运行 Qwen4，就直接用它。
+首次打开时，点一下就能选好先用哪个模型：推荐给你 Mac 的，或者 3.4 GB 的小模型——更快就绪、占用更少，但出错更多。选前者时，小模型也会一并下载，在大模型下载完之前先由它回答。如果其中一部分已经在你的 Mac 上（包括 LM Studio 或 Ollama 下载的），就只下载缺少的部分。如果你已经在用 Splash 运行 Qwen4，就直接用它。
 
 | Mac 内存 | M3 或更新芯片且 macOS 26.4 及以上 | 其他芯片或 macOS |
 |---|---|---|

@@ -75,7 +75,7 @@
 <td align="center" width="50%"><img src="arte/iconos/onda.webp" width="64" alt=""><br><b>Escucha</b><br><sub>Busca lo que se dice en vídeos y pódcast (pide macOS 26)</sub></td>
 </tr>
 <tr>
-<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Tus marcadores, en solo lectura</sub></td>
+<td align="center" width="50%"><img src="arte/iconos/x.webp" width="64" alt=""><br><b>X</b><br><sub>Tus guardados, en solo lectura</sub></td>
 <td align="center" width="50%"><img src="arte/iconos/avisar.webp" width="64" alt=""><br><b>Avisos</b><br><sub>Vuelve a un enlace el día que digas</sub></td>
 </tr>
 </table>
@@ -86,7 +86,7 @@
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
 3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. Solo hace falta la primera vez.
 
-Al abrirla eliges con qué modelo empezar, con un toque: el que mejor va en tu Mac o uno de 3,4 GB, que está listo antes y gasta menos, pero falla más. Con el primero, el pequeño se descarga también y te contesta mientras llega el otro. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
+Al abrirla eliges con qué modelo empezar, con un toque: el recomendado para tu Mac o uno de 3,4 GB, que está listo antes y gasta menos, pero falla más. Con el primero, el pequeño se descarga también y te contesta mientras llega el otro. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
 
 | Memoria de tu Mac | Con chip M3 o posterior y macOS 26.4 | Con otro chip u otro macOS |
 |---|---|---|

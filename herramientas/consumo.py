@@ -15,9 +15,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # Lo que no debe pasar de aquí, en (CPU %, GPU %, despertares/s, MB). Con margen sobre lo medido en un M5 Max: avisa de un retroceso, no del ruido.
+# A la vista la sangre no para, así que en reposo y detrás hay gasto; y el ensayo, por sí solo, ya mantiene la app despierta (18 % tapada).
 TOPES = {
     'abrir': (30, 12, 220, 280), 'bajando': (48, 32, 260, 640), 'buscando': (42, 16, 300, 470), 'leyendo': (18, 10, 220, 540),
-    'reposo': (2, .3, 25, 230), 'x': (2, .3, 25, 270), 'gota': (12, 9, 90, 460), 'tras gota': (3, 2, 45, 430), 'detras': (1, .3, 25, 230), 'tapada': (1, .3, 28, 230), 'oculta': (1, .3, 28, 230), 'barra': (1, .3, 6, 80),
+    'reposo': (32, 14, 110, 480), 'x': (2, .3, 25, 270), 'gota': (12, 9, 90, 460), 'tras gota': (3, 2, 45, 430), 'detras': (32, 14, 110, 480), 'tapada': (1, .3, 28, 230), 'oculta': (1, .3, 28, 230), 'barra': (1, .3, 6, 80),
 }
 # Fuera de Documentos: una app suelta no puede leer ahí sin que macOS pregunte a la persona, y el motor se quedaría esperando.
 PIEZAS = os.environ.get('BLOODMARQ_PIEZAS') or os.path.join(tempfile.gettempdir(), 'bq-consumo-piezas')

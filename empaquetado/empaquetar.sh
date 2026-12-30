@@ -14,6 +14,8 @@ F=$(cat empaquetado/firma.huella 2>/dev/null || true)
 K=${BLOODMARQ_LLAVERO:-$HOME/.config/bloodmarq-publicar/publicar.keychain-db} L= ANTES=
 recoger() { [ -z "$ANTES" ] || { eval "security list-keychains -d user -s $ANTES"; security lock-keychain "$K"; }; [ -z "$L" ] || rm -rf "$L"; }
 trap recoger EXIT
+# Un tar apunta de quién era cada archivo, con su nombre de usuario: lo que se publica no lo lleva.
+empacar() { tar czf "$1" --uid 0 --gid 0 --uname root --gname wheel "$2" "$3" "$4"; [ "$(tar tvzf "$1" | awk '{print $3}' | sort -u)" = root ] || { echo "$1 lleva dentro el nombre de quien publica" >&2; exit 1; }; }
 if [ -n "$F" ] && [ -f "$K" ]; then
   ANTES=$(security list-keychains -d user | tr '\n' ' ')
   printf 'unlock-keychain -p %s "%s"\n' "$(security find-generic-password -s "${BLOODMARQ_SERVICIO:-bloodmarq-certificado}" -w)" "$K" | security -i >/dev/null
@@ -97,7 +99,7 @@ codesign --sign "$F" --force "$B"
   S=empaquetado/salida; L=$(mktemp -d)
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
   mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" $R --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
-  tar czf "$S/BloodmarQ-actualizacion.tar.gz" -C "$L/ligera" BloodmarQ.app
+  empacar "$S/BloodmarQ-actualizacion.tar.gz" -C "$L/ligera" BloodmarQ.app
 }
 codesign --sign "$F" $R --force "$A"; codesign --verify --deep "$A"
 [ -z "$PUBLICAR" ] || {
@@ -105,7 +107,7 @@ codesign --sign "$F" $R --force "$A"; codesign --verify --deep "$A"
   # ULMO comprime una quinta parte más que ULFO; se abre en cualquier macOS desde el 10.15.
   hdiutil create -quiet -ov -fs APFS -format ULMO -volname BloodmarQ -srcfolder "$L/dmg" "$S/BloodmarQ.dmg"
   # La completa va con el nombre que busca la 0.2.0. A una sin motor se lo pondría ella y la firmaría en local: adiós al certificado y a «runtime».
-  tar czf "$S/BloodmarQ-ligera.tar.gz" -C "$(dirname "$A")" BloodmarQ.app
+  empacar "$S/BloodmarQ-ligera.tar.gz" -C "$(dirname "$A")" BloodmarQ.app
   # Firmadas con una clave que solo está en el Llavero de quien publica: la app rechaza cualquier otra cosa, aunque venga de GitHub.
   (umask 077; security find-generic-password -s bloodmarq-publicar -w | base64 -d > "$L/clave")
   for x in ligera actualizacion; do

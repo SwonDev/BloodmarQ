@@ -1,0 +1,157 @@
+/// Los fallos de uso que encontró la última crítica: guardar, copiar, exportar, buscar y X.
+namespace bloodmarq
+
+test "guardar la página que se ve la guarda como se ve, y otra dirección no" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let s = Estado {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.web.pestanas.push(Pestana { id: 7, url: "https://tienda.example/pedido/88", titulo: "Cafetera Moka Lenta 6 tazas", llego: true })
+        s.web.activa = 7
+        s.web.url = "https://tienda.example/pedido/88"
+        s.web.titulo = "Cafetera Moka Lenta 6 tazas"
+        guardar_de_web(mut s, "https://otra.example/suelta", trabajos, mut cmds)
+        assert s.web.completa == 0 && !s.web.pides.any({ p => p is .Fuente })
+        guardar_de_web(mut s, "https://tienda.example/pedido/88", trabajos, mut cmds)
+        let id = library.id_of("https://tienda.example/pedido/88")?.get()?
+        assert library.get(id)? is .Some(b) && b.title == "Cafetera Moka Lenta 6 tazas"
+        // Se completa con lo que enseña la pestaña, que lleva la sesión de la persona, y sin otro aviso.
+        assert s.web.completa == id && s.web.pides.any({ p => p is .Fuente }) && sirve_para_completar(s.web)
+        // Lo que ya se guardó entero no se cambia por lo de hoy.
+        library.set_details(id, "Cafetera", "", "", "Precio: 34,90 €", 5)?
+        s.web.completa = 0
+        guardar_de_web(mut s, "https://tienda.example/pedido/88", trabajos, mut cmds)
+        assert s.web.completa == 0
+    }
+}
+
+test "el PDF que se está viendo se guarda con lo que pone, sin pedirlo otra vez" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, macos.Sys, http.LiteralLookup, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("pdf-visto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let p = Pagina { url: "https://a.example/factura.pdf", tipo: "application/pdf" }
+        // Lo que no es un PDF no deja nada en el disco.
+        abrir_documento(dir, 1, [x for x in std.bytes.of_str("<html>entra</html>")], mut p)
+        assert !std.sys.Fs.exists(archivo_por_leer(dir, 1))? && p.texto.is_empty()
+        abrir_documento(dir, 1, [x for x in std.bytes.of_str("%PDF-1.4\n")], mut p)
+        assert std.sys.Fs.exists(archivo_por_leer(dir, 1))?
+    }
+}
+
+test "lo guardado en privado no sale en CSV, HTML ni TXT, y se dice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("exporta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let _ = library.add(library.NewBookmark { url: "https://a.example/pan", title: "Pan" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.example/clinica", title: "Reservado", source: DE_TOR }, 2)?
+        let _ = library.add_highlight(b, "cita reservada", "", "", 3)?
+        for ext in ["csv", "html", "txt"] {
+            let r = exportar("$dir/x.$ext", Que_exportar {})
+            assert r is .Nota(t) && t == "1 enlace exportado. 1 guardado en privado no va; en el ZIP, sí"
+            assert !std.sys.Fs.read_text("$dir/x.$ext")?.contains("clinica") && std.sys.Fs.read_text("$dir/x.$ext")?.contains("a.example/pan")
+        }
+        let r = exportar_citas("$dir/c.csv", Que_exportar {})
+        assert r is .Nota(t) && t == "0 subrayados exportados. 1 guardado en privado no va; en el ZIP, sí" && !std.sys.Fs.read_text("$dir/c.csv")?.contains("reservada")
+    }
+    for t in ["402 enlaces exportados. 2 guardados en privado no van; en el ZIP, sí", "1 enlace exportado. 1 guardado en privado no va; en el ZIP, sí", "402 enlaces exportados. 2 guardados en privado no van; en el ZIP, sí. Los archivos no van en ese formato: 3"] { for l in [Idioma.En, .Zh] { std.test.assert_msg(!["enlace", "guardado", "archivos", " no "].any({ p => decir_en(l, t).contains(p) }), decir_en(l, t)) } }
+}
+
+test "sin cuenta de X no se sale a buscar en ella, y la puerta de entrar no es «no hay nada»" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        ajustar("x_conectada", "no")?
+        for args in [r#"{"buscar":"volcanes","donde":"x"}"#, r#"{"donde":"x"}"#, r#"{"url":"https://x.com/i/bookmarks"}"#] {
+            let r = usar(agent.ToolCall { id: "1", name: "navegar", arguments_json: args.clone() }, true, trabajos, canal, mandos)
+            std.test.assert_msg(r.contains("No hay cuenta de X conectada"), r)
+        }
+        // Ni se ha pedido nada a la ventana ni se cuenta como hecho.
+        while canal.try_recv() is .Ok(x) { assert !(x is .Web(_) | .Hecho(_)) }
+        // Y la puerta de X se conoce por su dirección.
+        assert es_la_puerta_de_x("https://x.com/i/flow/login?redirect=1") && es_la_puerta_de_x("https://x.com/i/jf/onboarding/web") && !es_la_puerta_de_x("https://x.com/search?q=flow") && !es_la_puerta_de_x("https://x.com/nasa/status/1")
+    }
+}
+
+test "lo que no ha salido no lleva la marca de hecho" {
+    for t in ["No se ha podido guardar antes una copia. No se ha cambiado nada", "No queda sitio en el disco para guardar antes una copia. No se ha cambiado nada", "No queda sitio en el disco para importar. No se ha cambiado nada: haz sitio y vuelve a elegir el archivo", "El archivo está incompleto o dañado. Expórtalo otra vez", "La importación se ha cortado varias veces en el mismo sitio y la he dejado. Lo que entró sigue aquí"] {
+        provide { macos.Sys } {
+            let s = Estado {}
+            let cmds = ui.Cmds.new<Msg>()
+            contar_final(mut s, t, mut cmds)
+            std.test.assert_msg(s.aviso is .Some(a) && a.fallo && t.len() <= 110, t)
+        }
+    }
+    for t in ["3 enlaces importados", "No hay nada que deshacer", "Guardado, pero la página no deja leer su texto"] { assert !es_tropiezo(t) }
+}
+
+test "uno solo no se cuenta en plural" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let t = "500 enlaces importados. Busco sitio al que venía sin carpeta"
+        assert decir_en(.En, t) == "500 links imported. Finding a place for the one without a folder" && !decir_en(.Zh, t).contains("Busco")
+    }
+}
+
+test "una pestaña en la que solo se ha bajado algo no se queda vacía" {
+    assert solo_bajaba(Pestana { id: 3, url: "https://a.example/gastos.csv", cargando: true })
+    assert !solo_bajaba(Pestana { id: 3, url: "https://a.example/", titulo: "Portada", llego: true }) && !solo_bajaba(Pestana { id: 3, url: "https://a.example/", llego: true })
+}
+
+test "la copia que se pide es la del día si aún no la hay, y si la hay, otra que no la toca" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("copia-pedida")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 1)?
+            let t = ahora()
+            copia_pedida(dir, t)?
+            assert copias_de(dir).len() == 1 && !copias_de(dir)[0].pedida
+            // Lo que se cambia después de la de la mañana está en la nueva, y la de la mañana sigue como estaba.
+            library.set_note(a, "de la tarde", t)?
+            copia_pedida(dir, t + 1000)?
+            purgar_copias(dir)
+            let cs = copias_de(dir)
+            assert cs.len() == 2 && [c.clone() for c in cs if c.pedida].len() == 1
+            for c in cs {
+                let nota = provide { sql.sqlite.Open(c.de.path, .{}) } { library.get(a)?.get()?.note.clone() }
+                assert nota == (if c.pedida { "de la tarde" } else { "" })
+                // Se distinguen: la que se pidió va con su hora.
+                if c.pedida { assert nombre_copia(c, t, 0) != nombre_copia(cs[1], t, 0) }
+            }
+            assert mejor_copia(dir) is .Some(_)
+        }
+    }
+}
+
+test "el asistente sabe hacer una copia, y no hace falta preguntarla" {
+    let q = por_dentro(agent.ToolCall { id: "1", name: "copias_y_macs", arguments_json: r#"{"accion":"hacer"}"# })
+    assert q.name == "manejar_app" && !cambia_algo(q) && !sin_vuelta(q) && ofrecidas().any({ h => h.name == "copias_y_macs" && h.parameters_json.contains("\"hacer\"") })
+}
+
+test "al cambiar de tema, el modelo se entera de si es claro u oscuro" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        for (color, dice) in [("azul", ", de fondo oscuro"), ("claro", ", de fondo claro")] { assert como_se_ve_ahora(manejar(std.json.decode<Argumentos>("{\"accion\":\"tema\",\"valor\":\"$color\"}")?)?.0) == dice }
+        assert como_se_ve_ahora([.OrdenarColecciones]) == ""
+    }
+}

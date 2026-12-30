@@ -10,6 +10,15 @@ cd "$(dirname "$0")/.."
 # Con qué se firma lo que macOS tiene que reconocer de una versión a otra (la app, la barra y el ayudante de red): el certificado propio que hace
 # empaquetado/identidad.sh. Quien compile por su cuenta no lo tiene y firma en local.
 F=$(cat empaquetado/firma.huella 2>/dev/null || true)
+# El certificado está en un llavero suyo, que solo se abre y se busca en él mientras dura esto.
+K=${BLOODMARQ_LLAVERO:-$HOME/.config/bloodmarq-publicar/publicar.keychain-db} L= ANTES=
+recoger() { [ -z "$ANTES" ] || { eval "security list-keychains -d user -s $ANTES"; security lock-keychain "$K"; }; [ -z "$L" ] || rm -rf "$L"; }
+trap recoger EXIT
+if [ -n "$F" ] && [ -f "$K" ]; then
+  ANTES=$(security list-keychains -d user | tr '\n' ' ')
+  printf 'unlock-keychain -p %s "%s"\n' "$(security find-generic-password -s "${BLOODMARQ_SERVICIO:-bloodmarq-certificado}" -w)" "$K" | security -i >/dev/null
+  eval "security list-keychains -d user -s $ANTES \"$K\""
+fi
 [ -n "$F" ] && security find-identity | grep -q "$F" || {
   [ -z "$PUBLICAR" ] || { echo "Falta el certificado con que se firma cada versión: mira empaquetado/identidad.sh" >&2; exit 1; }
   F=-
@@ -85,7 +94,7 @@ permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads 
 permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。" "供你在浏览器中允许的网页使用。BloodmarQ 不作其他用途。" "供你在浏览器中允许的网页使用。BloodmarQ 不会保存位置。"
 codesign --sign "$F" --force "$B"
 [ -z "$PUBLICAR" ] || {
-  S=empaquetado/salida; L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
+  S=empaquetado/salida; L=$(mktemp -d)
   # La ligera: sin el motor, que la app ya instalada le pasa a la nueva.
   mkdir "$L/ligera"; mv "$M" "$L/motor"; codesign --sign "$F" $R --force "$A"; cp -Rc "$A" "$L/ligera/"; mv "$L/motor" "$M"
   tar czf "$S/BloodmarQ-actualizacion.tar.gz" -C "$L/ligera" BloodmarQ.app

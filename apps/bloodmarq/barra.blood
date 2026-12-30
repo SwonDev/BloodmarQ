@@ -47,6 +47,8 @@ priv struct Estado {
     pantallas: Vec<macos.Pantalla> = []
     /// Las ventanas que ya se pueden ver, por el orden de `Ventana`: tienen sus figuras compiladas y están en su sitio.
     puestas: [bool; 4] = [false, false, false, false]
+    /// Desde cuándo se le espera, si aún no se ve.
+    pedido_ms: i64 = 0
     /// Desde cuándo se ve el panel, y cuándo perdió el teclado: el clic en el icono que lo cierra llega después.
     visto_ms: i64 = 0
     sin_foco_ms: i64 = 0
@@ -259,7 +261,7 @@ priv fn revisar_atajo(mut s: Estado) needs { sql.Db, macos.Sys } {
 /// Abre el panel bajo el icono pulsado o, con el atajo, en medio de la pantalla en que se trabaja, listo para escribir.
 priv fn abrir(mut s: Estado, icono: Option<macos.Marco>) needs { sql.Db, macos.Sys } {
     s.abierto = true
-    if s.se_va_ms == 0 { s.delante = false; s.visto_ms = 0 }
+    if s.se_va_ms == 0 { s.delante = false; s.visto_ms = 0; s.pedido_ms = 0 }
     s.se_va_ms = 0
     s.con_atajo = icono is .None
     mirar_pantallas(mut s, icono)
@@ -583,11 +585,20 @@ priv fn ventanas(s: Estado, mut sh: ui.app.Shell<Ventana, Msg>) {
     else if s.abierto || s.se_va_ms != 0 || sale || ofrece { sh.every("latido", std.time.millis(if moviendose(s) { 16 } else { 42 }), .Late) } else if s.lista { sh.every("vigila", std.time.seconds(1), .Late) }
 }
 
+/// Qué archivo es este programa ahora mismo; ceros si no está.
+priv fn que_programa(yo: str) -> (u64, u64) needs { std.sys.Fs } { if (try std.sys.Fs.stat(yo)) is .Ok(d) { (d.dev, d.inode) } else { (0, 0) } }
+
+/// Si hay que empezar de nuevo por haber cambiado de versión: en su sitio hay otro programa. Con el panel a la vista o algo colgando, se espera.
+pub fn toca_renacer(era: (u64, u64), es: (u64, u64), ocupada: bool) -> bool { !ocupada && era.1 != 0 && es.1 != 0 && era != es }
+/// Lo que se espera a que el panel se vea. Si no sale, la que está puesta ya no sirve: se empieza otra, que lo abre.
+priv const NO_SALE: i64 = 2500
+/// Cuánto vale el recado de abrirlo nada más nacer.
+priv const RECADO_MS: i64 = 15_000
+
 /// La app ha puesto otra biblioteca en el sitio de esta: se vuelve a empezar con ella. Si no hay ninguna, ya la abrirá la app cuando la recupere.
-priv fn renacer(datos: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn renacer(datos: str, yo: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     // En las pruebas no: `open` no lleva consigo qué carpeta se está usando, y abriría la de verdad.
-    if !(std.sys.Env.var("BLOODMARQ_DATOS") ?? "").is_empty() { return }
-    let yo = std.sys.Process.self_path() ?? return
+    if !(std.sys.Env.var("BLOODMARQ_DATOS") ?? "").is_empty() { std.sys.Stdio.eprintln("renace"); return }
     let i = yo.find(".app/Contents/MacOS/") ?? return
     if bloodmarq.en_que_archivo(datos).1 != 0 { let _ = bloodmarq.correr("/usr/bin/open", ["-n", "-g", "-j", yo[0..i + 4].clone()], 10) }
 }
@@ -605,6 +616,9 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
     let sonoro = bloodmarq.Sonoro {}
     let hablado = ""
     let nace = bloodmarq.ahora()
+    // El sitio en que nació: si la app se actualiza, el programa que corre se queda en otra parte y en este hay uno nuevo.
+    let yo = std.sys.Process.self_path() ?? ""
+    let programa = que_programa(yo)
     let sobra = ui.Cmds.new<Msg>()
     // Para las pruebas: abre el panel al arrancar.
     // Tiene que estar cuando la app no está: se abre con la sesión salvo que la persona lo haya quitado.
@@ -625,6 +639,8 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
             let _ = bloodmarq.templar()
             if std.sys.Env.var("BLOODMARQ_ATAJO") is .Some(_) { std.sys.Stdio.eprintln("atajo ${s.atajo_nombre}: ${if macos.fingir_atajo() { "llega" } else { "no llega" }}") }
             if probar { if barra is .Some(b) { b.fingir() } }
+            // La anterior no pudo enseñarlo y ha pedido que lo abra esta.
+            if t - (std.num.parse_i64(bloodmarq.ajuste("barra_abre") ?? "") ?? 0) < RECADO_MS { bloodmarq.ajustar("barra_abre", "") ?? (); if barra is .Some(b) { abrir(mut s, b.icono()) } }
             r.invalidate_all()
             continue
         }
@@ -646,7 +662,12 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
         if s.idioma != hablado { hablado = s.idioma.clone(); let _ = macos.completar_voz(hablado) }
         s.dibuja_ms = t
         let colgaban = s.gotas.len()
-        if t - mirada > 900 && bloodmarq.en_que_archivo(datos) != abierta { renacer(datos); return }
+        if t - mirada > 900 && bloodmarq.en_que_archivo(datos) != abierta { renacer(datos, yo); return }
+        if t - mirada > 900 && toca_renacer(programa, que_programa(yo), s.abierto || s.se_va_ms != 0 || !s.gotas.is_empty() || !s.canceladas.is_empty() || s.leyendo) { renacer(datos, yo); return }
+        if s.abierto && s.visto_ms == 0 {
+            if s.pedido_ms == 0 { s.pedido_ms = t }
+            else if t - s.pedido_ms > NO_SALE && t - nace > 3 * NO_SALE { bloodmarq.ajustar("barra_abre", "$t") ?? (); renacer(datos, yo); return }
+        }
         if t - mirada > 900 { mirada = t; vigilar(mut s); if !copiados.is_empty() { let u = copiados[0].clone(); copiados.drop_front(1); if !u.is_empty() { ofrecer(mut s, u, bloodmarq.titulo_de_copia(u, "", "")) } } }
         // Mientras cuelga algo se mira más a menudo: puede cancelarse o llegar más desde la app.
         if !s.gotas.is_empty() && t - s.gotas_ms > 300 { mirar_gotas(mut s, t) }

@@ -364,12 +364,45 @@ pub fn aclarar_cortos(mut ts: Vec<x.Tuit>) needs { sql.Db, std.sys.Clock, http.H
     }
 }
 
+/// Lo que se espera entre un intento y otro: diez minutos, luego media hora, y hasta un día. No se deja de intentar.
+pub fn espera_de_foto(intentos: i64) -> i64 {
+    let e: i64 = 600_000
+    for _ in 0..std.num.min<i64>(intentos, 6) { e *= 3 }
+    std.num.min<i64>(e, 86_400_000)
+}
+
+/// Lo que X ya no tiene, en `intentos`: no se vuelve a pedir.
+priv const YA_NO_ESTA: i64 = 99
+
+@derive(sql.Row)
+priv struct Con_fotos { pub tuit: str, pub marcador: i64, pub portada: str, pub datos: str, pub hilo: str }
+
+/// Mira en el disco si están las imágenes de las que se dan por completas, y vuelve a pedir las que no. Una portada nueva ocupa el archivo de la que había, y si era una
+/// foto de la publicación, la foto se queda sin el suyo. Devuelve cuántas publicaciones tenían un hueco.
+pub fn repasar_fotos(imagenes: str) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let hay: Set<str> = Set.new()
+    for x in std.sys.Fs.list(imagenes) ?? return 0 { hay.insert(x.name.clone()) }
+    let n: i64 = 0
+    for f in sql"SELECT p.tuit AS tuit, b.id AS marcador, b.cover AS portada, p.datos AS datos, p.hilo AS hilo FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 0 AND p.intentos < $YA_NO_ESTA AND b.deleted_ms = 0 AND b.source <> $DE_TOR".query_as<Con_fotos>()? {
+        let post = std.json.decode<x.Tuit>(f.datos) ?? continue
+        let hilo: Vec<x.Tuit> = if f.hilo.is_empty() { [] } else { std.json.decode<Vec<x.Tuit>>(f.hilo) ?? [] }
+        let p = Publicacion { marcador: f.marcador, post, hilo }
+        if p.imagenes().all({ u => hay.contains(if u == f.portada { "e${f.marcador}.jpg" } else { "x-${numero_medio(u)}.jpg" }) }) { continue }
+        let _ = sql"UPDATE x_posts SET falta = 1, intentos = 0, despues = 0 WHERE tuit = ${f.tuit} AND falta = 0".exec()?
+        n += 1
+    }
+    n
+}
+
+/// Cada cuánto se repasan.
+priv const CADA_REPASO_FOTOS: i64 = 1_800_000
+
 /// Coge la siguiente publicación a la que le falta algo, empezando por la que se está mirando. Cuenta el intento antes de empezar: si la app cae con
 /// ella en la mano, no lo repite sin fin.
 priv fn tomar_incompleta(ahora_ms: i64) -> Option<FilaPost> needs { sql.Db } fails { sql.Error } {
     let foco = std.num.parse_i64(ajuste("foco")?) ?? 0
     let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 1 AND p.despues <= $ahora_ms AND b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY v.marcador = $foco DESC, p.intentos, b.created_ms DESC LIMIT 1".query_opt<FilaPost>()? ?? return .None
-    let _ = sql"UPDATE x_posts SET intentos = intentos + 1, despues = ${ahora_ms + 600_000 * (f.intentos + 1)}, falta = CASE WHEN intentos >= 3 THEN 0 ELSE 1 END WHERE tuit = ${f.tuit}".exec()?
+    let _ = sql"UPDATE x_posts SET intentos = intentos + 1, despues = ${ahora_ms + espera_de_foto(f.intentos)} WHERE tuit = ${f.tuit}".exec()?
     .Some(f)
 }
 
@@ -391,21 +424,32 @@ fn imagen_de(tuit: str, nombre: str) -> bool needs { sql.Db } {
 
 /// Trae las fotos y visita los enlaces de cada publicación, de una en una y sin prisa.
 pub fn completar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let repasadas: i64 = 0
     while true {
         if macos.apurado(imagenes) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
-        let .Some(f) = tomar_incompleta(ahora()) ?? .None else { esperar_timbre(oido, 60); continue }
+        let .Some(f) = tomar_incompleta(ahora()) ?? .None else {
+            if ahora() - repasadas > CADA_REPASO_FOTOS { repasadas = ahora(); if (repasar_fotos(imagenes) ?? 0) > 0 { continue } }
+            esperar_timbre(oido, 60)
+            continue
+        }
         if f.leer() is .Some(p) {
             let b = (library.get(f.marcador) ?? .None) ?? continue
             let entera = true
+            let idas = false
             let nuevas = false
             for u in p.imagenes() {
                 // La portada suele traerla la visita; si no pudo, se trae aquí.
                 let ruta = if u == b.cover { archivo_portada(imagenes, b.id) } else { archivo_medio(imagenes, u) }
                 if std.sys.Fs.exists(ruta) ?? false { continue }
-                if guardar_portada([u.clone()], [], ruta, false) is .Some(p) { nuevas = true; if u == b.cover { anotar_portada(b.id, p.w, p.h) ?? () } } else { entera = false }
+                match guardar_foto(u, ruta) {
+                    .Hecha(w, h) => { nuevas = true; if u == b.cover { anotar_portada(b.id, w, h) ?? () } }
+                    .Ida => idas = true
+                    .Luego => entera = false
+                }
             }
-            for u in p.lleva_a() { if !misma_direccion(u, b.url) && !visitar_enlace(u) { entera = false } }
-            if entera { let _ = sql"UPDATE x_posts SET falta = 0, intentos = 0 WHERE tuit = ${f.tuit}".exec() ?? 0 }
+            // Una página que no contesta no deja la publicación a medias para siempre: tras unos cuantos intentos se sigue sin ella.
+            for u in p.lleva_a() { if !misma_direccion(u, b.url) && !visitar_enlace(u) && f.intentos < 4 { entera = false } }
+            if entera { let _ = sql"UPDATE x_posts SET falta = 0, intentos = ${if idas { YA_NO_ESTA } else { 0i64 }} WHERE tuit = ${f.tuit}".exec() ?? 0 }
             else if !hay_conexion() {
                 // Sin conexión no ha sido un intento.
                 let _ = sql"UPDATE x_posts SET falta = 1, intentos = ${f.intentos}, despues = 0 WHERE tuit = ${f.tuit}".exec() ?? 0

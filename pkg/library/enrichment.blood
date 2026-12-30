@@ -33,7 +33,7 @@ priv const OTRO_INTENTO: i64 = 120_000
 priv const TOPE_INTENTO: i64 = 21_600_000
 
 pub fn prepare_enrichment() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS enrichments(bookmark INTEGER NOT NULL, lang TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, uses TEXT NOT NULL, had_body INTEGER NOT NULL, made_ms INTEGER NOT NULL, PRIMARY KEY(bookmark, lang)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS enrich_waits(bookmark INTEGER PRIMARY KEY, tries INTEGER NOT NULL, next_ms INTEGER NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS enrichments(bookmark INTEGER NOT NULL, lang TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, uses TEXT NOT NULL, had_body INTEGER NOT NULL, made_ms INTEGER NOT NULL, PRIMARY KEY(bookmark, lang)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS enrich_waits(bookmark INTEGER PRIMARY KEY, tries INTEGER NOT NULL, next_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS enrich_again(bookmark INTEGER PRIMARY KEY, since_ms INTEGER NOT NULL);")?
 }
 
 pub fn set_enrichment(id: i64, lang: str, e: Enrichment, now_ms: i64, visto: bool = false) needs { sql.Db } fails { sql.Error } {
@@ -42,6 +42,7 @@ pub fn set_enrichment(id: i64, lang: str, e: Enrichment, now_ms: i64, visto: boo
         let con = tx.scalar<i64>(sql"SELECT ${sql.frag(DE_DONDE)} FROM bookmarks b WHERE b.id = $id")? + (if visto { CON_IMAGEN } else { EXPLICADA })
         let _ = tx.exec(sql"INSERT INTO enrichments(bookmark, lang, title, summary, uses, had_body, made_ms) VALUES($id, $lang, ${e.title}, ${e.summary}, ${e.uses}, $con, $now_ms) ON CONFLICT(bookmark, lang) DO UPDATE SET title = excluded.title, summary = excluded.summary, uses = excluded.uses, had_body = excluded.had_body, made_ms = excluded.made_ms")?
         let _ = tx.exec(sql"DELETE FROM enrich_waits WHERE bookmark = $id")?
+        let _ = tx.exec(sql"DELETE FROM enrich_again WHERE bookmark = $id")?
         reindexar(mut tx, id)?
     })?
 }
@@ -53,12 +54,24 @@ pub fn enrichment_of(id: i64, lang: str) -> Option<Enrichment> needs { sql.Db } 
 
 /// Los siguientes por explicar en ese idioma: primero `first`, después los que no tienen nada y al final los que solo tenían una frase. También los que se
 /// contaron sin haberlos leído o sin haber visto su imagen, cuando llega. Todos acaban saliendo: el que falla espera cada vez más, pero vuelve.
-pub fn to_enrich(lang: str, first: i64, limit: i64, secrets: bool = true, now_ms: i64 = 9_000_000_000_000_000) -> Vec<ToEnrich> needs { sql.Db } fails { sql.Error } {
+pub fn to_enrich(lang: str, first: i64, limit: i64, secrets: bool = true, now_ms: i64 = 9_000_000_000_000_000, newest: bool = true) -> Vec<ToEnrich> needs { sql.Db } fails { sql.Error } {
     let dice = sql.frag(DICE)
     let de = sql.frag(DE_DONDE)
     let mira = sql.frag(MIRA)
     let suya = sql.frag(ES_SUYA)
-    sql"SELECT b.id AS id, b.url AS url, b.title AS title, b.site AS site, substr(b.description, 1, 700) AS description, substr(b.note, 1, 500) AS note, substr($dice, 1, 6000) AS body, substr(coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = b.id AND m.page <= 1), ''), 1, 900) AS letras, substr(coalesce((SELECT group_concat(l.text, ' ') FROM transcript_lines l WHERE l.bookmark = b.id), ''), 1, 4000) AS habla, $mira AS mira, coalesce(t.tries, 0) AS tries FROM bookmarks b LEFT JOIN enrichments e ON e.bookmark = b.id AND e.lang = $lang LEFT JOIN enrich_waits t ON t.bookmark = b.id WHERE b.deleted_ms = 0 AND ($secrets OR b.source <> 'tor') AND (b.note <> '' OR b.description <> '' OR $de > 0 OR b.created_ms <= $now_ms - $ESPERA_PAGINA) AND (e.bookmark IS NULL OR (NOT $suya AND (e.had_body < $EXPLICADA OR e.summary = '' OR (e.had_body % 10 = 0 AND $de > 0) OR (e.had_body % 10 = 1 AND $de = 2) OR (e.had_body < $CON_IMAGEN AND $mira)))) AND coalesce(t.next_ms, 0) <= $now_ms ORDER BY b.id = $first DESC, coalesce(e.summary, '') <> '', coalesce(t.tries, 0), b.created_ms DESC, b.id DESC LIMIT $limit".query_as<ToEnrich>()?
+    let punta = sql.frag(if newest { "b.created_ms DESC, b.id DESC" } else { "b.created_ms, b.id" })
+    sql"SELECT b.id AS id, b.url AS url, b.title AS title, b.site AS site, substr(b.description, 1, 700) AS description, substr(b.note, 1, 500) AS note, substr($dice, 1, 6000) AS body, substr(coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = b.id AND m.page <= 1), ''), 1, 900) AS letras, substr(coalesce((SELECT group_concat(l.text, ' ') FROM transcript_lines l WHERE l.bookmark = b.id), ''), 1, 4000) AS habla, $mira AS mira, coalesce(t.tries, 0) AS tries FROM bookmarks b LEFT JOIN enrichments e ON e.bookmark = b.id AND e.lang = $lang LEFT JOIN enrich_waits t ON t.bookmark = b.id WHERE b.deleted_ms = 0 AND ($secrets OR b.source <> 'tor') AND (b.note <> '' OR b.description <> '' OR $de > 0 OR b.created_ms <= $now_ms - $ESPERA_PAGINA) AND (e.bookmark IS NULL OR (NOT $suya AND (e.had_body < $EXPLICADA OR e.summary = '' OR (e.had_body % 10 = 0 AND $de > 0) OR (e.had_body % 10 = 1 AND $de = 2) OR (e.had_body < $CON_IMAGEN AND $mira) OR coalesce((SELECT g.since_ms FROM enrich_again g WHERE g.bookmark = b.id), e.made_ms) > e.made_ms))) AND coalesce(t.next_ms, 0) <= $now_ms ORDER BY b.id = $first DESC, coalesce(e.summary, '') <> '', coalesce(t.tries, 0), $punta LIMIT $limit".query_as<ToEnrich>()?
+}
+
+/// De este hay algo nuevo que contar. Mientras, vale lo que había. Se apunta solo aquí: si viajara, cada Mac desharía lo que el otro acaba de explicar. Y si el
+/// otro lo explica después de este momento, ya no hace falta.
+pub fn explain_again(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO enrich_again(bookmark, since_ms) VALUES($id, $now_ms) ON CONFLICT(bookmark) DO UPDATE SET since_ms = excluded.since_ms".exec()? }
+
+/// Con dos Mac al día, cada uno empieza por una punta para no explicar los dos lo mismo. El primero, el de identificador menor, por lo más nuevo.
+pub fn starts_with_newest() -> bool needs { sql.Db } {
+    if !sync_on() { return true }
+    let yo = (sync_me() ?? return true).autor
+    !(sync_macs() ?? []).any({ m => m.mac < yo })
 }
 
 pub fn enrich_failed(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } {

@@ -1,9 +1,16 @@
 /// Hablar con el asistente desde su caja, y los ajustes de la tecla de hablar. Escuchar es cosa de `dictar.blood`; dictar en otros programas, de la miniapp.
 namespace bloodmarq
 
+/// El sitio de los Ajustes de macOS donde se deja escribir en otros programas.
+pub const AJUSTE_TECLEAR: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
 pub enum Que_voz {
-    /// El micrófono de la caja: empieza a escuchar o acaba.
+    /// El micrófono de la caja, con el teclado o VoiceOver: empieza a escuchar o acaba.
     Pulsa
+    /// Con el ratón se mantiene, como una nota de voz: hacia arriba queda puesto, y un toque también lo deja puesto.
+    Coge
+    Sube(f32)
+    Suelta
     /// No se quiere: la caja vuelve a como estaba.
     Deja
     Oigo(Oido_de)
@@ -23,6 +30,11 @@ pub struct De_voz {
     /// Lo que ya había en la caja al empezar, y si al acabar se envía.
     pub antes: str = ""
     pub envia: bool = false
+    /// Se tiene cogido el micrófono, cuánto se ha subido hacia el candado y si al cogerlo ya se estaba escuchando.
+    pub cogido: bool = false
+    pub sube: f32 = 0.0
+    pub acabara: bool = false
+    pub soltado_ms: i64 = 0
     /// Lo que hay que mandar a quien escucha: lo reparte el bucle de la ventana.
     pub ordenes: Vec<Orden_dictado> = []
     /// La tecla de hablar como se guarda, vacía la de fábrica, cómo le ha ido a la miniapp al ponerla y si macOS la deja teclear.
@@ -38,11 +50,23 @@ pub fn De_voz.en_la_caja(z: De_voz, dicho: str) -> str { if dicho.is_empty() { z
 fn atender_voz(mut s: Estado, move que: Que_voz, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
     let t = ahora()
     match move que {
-        .Pulsa => {
-            if !s.voz.d.activo() { s.voz.antes = s.barra.clone(); s.voz.envia = false }
-            if s.voz.d.pulsar(t) is .Some(o) { s.voz.ordenes.push(o) }
-            // Aquí no se mantiene nada: se pulsa para empezar y para acabar.
-            s.voz.d.suelto = true
+        // El ratón, además de cogerlo y soltarlo, da un clic.
+        .Pulsa => if t - s.voz.soltado_ms > 400 { empezar_o_acabar(mut s, t); s.voz.d.suelto = true }
+        .Coge => {
+            s.voz.cogido = true
+            s.voz.sube = 0.0
+            s.voz.acabara = s.voz.d.activo()
+            if !s.voz.acabara { empezar_o_acabar(mut s, t) }
+        }
+        .Sube(x) => if s.voz.cogido && !s.voz.acabara {
+            s.voz.sube = ui.clamp01(x)
+            if x >= 1.0 { s.voz.d.suelto = true }
+        }
+        .Suelta => if s.voz.cogido {
+            s.voz.cogido = false
+            s.voz.sube = 0.0
+            s.voz.soltado_ms = t
+            if s.voz.acabara { empezar_o_acabar(mut s, t) } else if s.voz.d.soltar(t) is .Some(o) { s.voz.ordenes.push(o) }
         }
         .Deja => if s.voz.d.dejar() is .Some(o) { s.voz.ordenes.push(o); s.barra = s.voz.antes.clone() }
         .Oigo(x) => {
@@ -61,9 +85,14 @@ fn atender_voz(mut s: Estado, move que: Que_voz, mut cmds: ui.Cmds<Msg>) needs {
         .Encender(si) => { s.voz.grabando = false; poner_tecla(mut s, if si { TECLA_HABLAR.clone() } else { SIN_ATAJO.clone() }, mut cmds) }
         .Grabar(si) => { s.voz.grabando = si; s.grabando = false; cmds.focus(id_tecla_hablar()) }
         .Tecla(k, m) => if s.voz.grabando { if formar_atajo(k, m, macos.tecla_de_ahora()) is .Some(a) { s.voz.grabando = false; poner_tecla(mut s, a, mut cmds) } }
-        .Permiso => { ajustar("dictado_pide", "$t") ?? (); cmds.after(std.time.millis(2500), .DeVoz(.Mirar)) }
+        .Permiso => { ajustar("dictado_pide", "$t") ?? (); let _ = macos.abrir(AJUSTE_TECLEAR); cmds.after(std.time.millis(2500), .DeVoz(.Mirar)) }
         .Mirar => mirar_voz(mut s)
     }
+}
+
+priv fn empezar_o_acabar(mut s: Estado, t: i64) {
+    if !s.voz.d.activo() { s.voz.antes = s.barra.clone(); s.voz.envia = false }
+    if s.voz.d.pulsar(t) is .Some(o) { s.voz.ordenes.push(o) }
 }
 
 priv fn poner_tecla(mut s: Estado, a: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
@@ -82,18 +111,66 @@ fn mirar_voz(mut s: Estado) needs { sql.Db, macos.Sys } {
 
 fn id_tecla_hablar() -> ui.Id { id_cuerpo_ajustes().child("hablar").child("teclas") }
 
-/// El micrófono de la caja: la sangre le sube con la voz.
+/// Lo que hay que subir el dedo para dejarlo puesto.
+priv const HASTA_EL_CANDADO: f32 = 46.0
+
+/// El micrófono vivo: mientras escucha es una gota de sangre que late, se hincha con la voz y brilla alrededor. Parado, un icono más.
+fn micro_vivo<M>(mut v: ui.View<M>, t: Tema, p: Pulso, d: Dictando, lado: f32, cerca: f32) {
+    let oye = d.fase == .Oye && !d.acaba && !d.trae
+    let en_marcha = ui.clamp01(v.spring("en-marcha", if d.activo() || d.fase == .Baja { 1.0 } else { 0.0 }, motion.POP))
+    let voz = ui.clamp01(v.spring("voz", if oye { d.nivel } else { 0.0 }, motion.SWIFT))
+    // Aunque nadie hable se nota que está abierto: un latido cada segundo y pico.
+    let late = if oye { 0.5 + 0.5 * std.f32.sin(p.fase * 5.2) } else { 0.0 }
+    if en_marcha > 0.02 {
+        // Varias capas muy tenues, cada una más ancha: juntas son un resplandor y no un marco.
+        for k in 0..6u64 {
+            let sale = (k.to_f32() + 1.0) / 6.0 * (3.0 + 5.0 * late + 14.0 * voz) * en_marcha
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0 - sale, 0.0 - sale, lado + 2.0 * sale, lado + 2.0 * sale), fill: t.sangre_fina.with_alpha(0.085 * en_marcha * (0.6 + 0.4 * std.num.max<f32>(late, voz))), radius: lado / 2.6 + sale })
+        }
+        let mete = 3.0 * (1.0 - en_marcha) - 1.5 * voz
+        // Lo que gotea va aparte, por debajo: el cuerpo no se encoge.
+        let gotea = 2.0 + 5.0 * voz
+        piel(mut v, p, ui.Rect.new(mete, mete, lado - 2.0 * mete, lado - 2.0 * mete + gotea + 3.0), lado / 3.0, 0.2 + 0.5 * voz, 0.35, gotea)
+    }
+    v.row("centro", ui.Box { w: .Fixed { pt: lado }, h: .Fixed { pt: lado }, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        icono(mut v, p, "icono", if d.acaba || d.trae || d.fase == .Baja { .Pensando } else { .Microfono }, lado * (0.64 + 0.07 * cerca + 0.05 * voz), std.num.max<f32>(cerca * 0.4, voz), 1.0, en_marcha > 0.5)
+    }
+}
+
+/// El micrófono de la caja.
 fn boton_voz(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
     let d = s.voz.d
     let nombre = di(t, if d.activo() { "Acabar de hablar" } else { "Hablar en vez de escribir" })
-    v.row("voz", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: v.style(t.control(d.activo())) }) { mut v =>
-        let vivo = ui.clamp01(v.spring("vivo", if encima(mut v) || d.fase != .Nada { 1.0 } else { 0.0 }, motion.POP))
-        let voz = ui.clamp01(v.spring("voz", if d.fase == .Oye && !d.acaba { d.nivel } else { 0.0 }, motion.SWIFT))
-        icono(mut v, p, "icono", if d.acaba || d.fase == .Baja { .Pensando } else { .Microfono }, 23.0 + 2.5 * vivo + 2.0 * voz - 3.0 * hundido(mut v, p), std.num.max<f32>(vivo * 0.4, voz), if d.fase == .Nada { 1.0 } else { 0.2 + 0.8 * voz })
+    v.stack("voz", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: v.style(t.foco(ui.Style { radius: 12.0 })) }) { mut v =>
+        let cerca = ui.clamp01(v.spring("cerca", if encima(mut v) { 1.0 } else { 0.0 }, motion.POP))
+        micro_vivo(mut v, t, p, d, 36.0, cerca)
     }
+    v.on_drag { e => match e.kind { .Start => .Some(.DeVoz(.Coge)), .Move => .Some(.DeVoz(.Sube((e.start_y - e.y) / HASTA_EL_CANDADO))), .End | .Cancel => .Some(.DeVoz(.Suelta)) } }
     v.on_click(.DeVoz(.Pulsa))
     al_oido(mut v, nombre, if d.activo() { ui.CHECKED } else { 0u8 }, "")
-    con_rotulo(mut v, s, nombre, if s.voz.estado == "ok" && leer_tecla(s.voz.tecla) is .Some(a) { a.nombre } else { "" })
+    if !d.activo() { con_rotulo(mut v, s, nombre, if s.voz.estado == "ok" && leer_tecla(s.voz.tecla) is .Some(a) { a.nombre } else { "" }) }
+}
+
+/// Lo que se dice encima de la caja mientras se habla: si ya escucha, cómo dejarlo puesto y cómo acabar. El candado se llena según se sube el dedo.
+fn letrero_voz(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let d = s.voz.d
+    let a = ui.clamp01(v.spring("voz-asoma", if d.fase == .Nada { 0.0 } else { 1.0 }, motion.SWIFT))
+    if a < 0.03 || d.fase == .Nada { return }
+    let mantiene = s.voz.cogido && !d.suelto && !s.voz.acabara
+    let dice = if d.pregunta { "macOS te está preguntando si puedo usar el micrófono" }
+        else if d.fase == .Baja { "Trayendo tu idioma. Es solo la primera vez" }
+        else if d.trae { "Trayendo el idioma en que has hablado. Lo dicho está guardado" }
+        else if d.acaba { "Un momento" }
+        else if d.fase == .Abre { "Un momento" }
+        else if d.mudo { "No me llega sonido: mira si el micrófono está silenciado" }
+        else if mantiene { "Te escucho. Desliza hacia arriba para no tener que mantenerlo" }
+        else { "Te escucho. Pulsa el micrófono para acabar o Escape para dejarlo" }
+    v.row("letrero-voz", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 9.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 }, style: v.style(t.vidrio(ui.Style { overlay: true, blocks_input: false, radius: 13.0, squircle: true, opacity: a, border_w: 1.0, border: .Some(t.sangre_fina.with_alpha(0.55)) })) }) { mut v =>
+        v.text("dice", di(t, dice), v.style(t.texto(12.5, ui.FACE_SEMIBOLD, t.tinta)))
+        v.describe_live_polite()
+        let puesto = ui.clamp01(v.spring("puesto", if mantiene { s.voz.sube } else if d.suelto { 1.0 } else { 0.0 }, motion.SWIFT))
+        if d.fase == .Oye && !d.acaba { icono(mut v, p, "candado", .Candado, 18.0 + 4.0 * puesto, puesto, 0.1 + 0.9 * puesto) }
+    }
 }
 
 fn leer_tecla(guardada: str) -> Option<Atajo> { leer_atajo(if guardada.is_empty() { TECLA_HABLAR } else { guardada }) }

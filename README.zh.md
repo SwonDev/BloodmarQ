@@ -90,7 +90,7 @@
 
 ## 安装
 
-1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（162 MB），把应用拖进“应用程序”。
+1. 下载 <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a>（163 MB），把应用拖进“应用程序”。
 2. 打开应用。它尚未经过 Apple 公证，macOS 会拦住它。关掉提示即可。
 3. 前往<b>系统设置 › 隐私与安全性</b>，滑到最底部，点按<b>仍要打开</b>。macOS 会再请你确认，可能还要输入 Mac 的登录密码。这个按钮只保留一小时：如果没看到，请再打开一次应用。只需操作这一次。
 
@@ -110,7 +110,7 @@
 
 以上数据在运行 macOS 27 的 M5 Max 和 M5 Pro 上测得。我们还在 8 GB 内存的 macOS 15 和 26 虚拟机中测试了不带模型的应用。其他芯片和内存容量的推荐来自计算：如果在你的 Mac 上运行缓慢或无法启动，请在设置中换一个模型，并<a href="https://github.com/SwonDev/BloodmarQ/issues">告诉我们</a>。
 
-之后可以在<b>设置 › 助手</b>里换成任何你想用的模型，包括你已有的 GGUF 文件，也可以选择引擎：Splash 或 llama.cpp。你的文件在原处使用，不会复制或移动。如果选的模型无法启动，就换回之前的。应用本身占 409 MB。
+之后可以在<b>设置 › 助手</b>里换成任何你想用的模型，包括你已有的 GGUF 文件，也可以选择引擎：Splash 或 llama.cpp。你的文件在原处使用，不会复制或移动。如果选的模型无法启动，就换回之前的。应用本身占 415 MB。
 
 <b>使用助手之前。</b>模型未经审查过滤，而且助手无需询问即可行动：可以执行命令，读取或修改你的文件。在<b>设置 › 助手</b>里可以让它先询问。
 

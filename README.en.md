@@ -90,7 +90,7 @@
 
 ## Install
 
-1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) and drag the app to Applications.
+1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (163 MB) and drag the app to Applications.
 2. Open it. macOS will block it, because Apple hasn’t notarized it yet. Close the warning.
 3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. macOS asks you to confirm, and maybe for your Mac’s password. The button stays there for an hour: if you don’t see it, open the app again. You only do this once.
 
@@ -110,7 +110,7 @@ That’s the recommended model. Every Mac also gets a 0.3 GB one for search. On 
 
 We measured this on an M5 Max and an M5 Pro running macOS 27. We also tested the app, without the model, on macOS 15 and 26 with 8 GB, in virtual machines. For other chips and memory sizes the choice is a calculation: if it’s slow or won’t start on your Mac, pick another model in Settings and <a href="https://github.com/SwonDev/BloodmarQ/issues">let us know</a>.
 
-Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 409 MB.
+Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 415 MB.
 
 <b>Before you use the assistant.</b> The models are uncensored, and the assistant acts without asking: it can run commands and read or change your files. In <b>Settings › Assistant</b> you can make it ask first.
 

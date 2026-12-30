@@ -90,7 +90,7 @@
 
 ## Instalar
 
-1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) y arrastra la app a Aplicaciones.
+1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (163 MB) y arrastra la app a Aplicaciones.
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
 3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. macOS te pide confirmarlo, y quizá la contraseña del Mac. El botón está ahí durante una hora: si no lo ves, abre la app otra vez. Solo hace falta la primera vez.
 
@@ -110,7 +110,7 @@ La tabla es el modelo recomendado. En todos los Mac se descarga además uno de 0
 
 Lo hemos medido en un M5 Max y un M5 Pro con macOS 27. La app, sin el modelo, la hemos probado además en macOS 15 y 26 con 8 GB, en máquinas virtuales. Para los demás chips y memorias la elección es un cálculo: si en tu Mac va lento o no arranca, elige otro modelo en Ajustes y <a href="https://github.com/SwonDev/BloodmarQ/issues">cuéntanoslo</a>.
 
-Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 409 MB.
+Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 415 MB.
 
 <b>Antes de usar el asistente.</b> Los modelos son sin censura, y el asistente actúa sin preguntar: puede ejecutar órdenes y leer o cambiar tus archivos. En <b>Ajustes › Asistente</b> puedes hacer que pregunte.
 

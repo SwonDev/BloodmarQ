@@ -91,14 +91,16 @@ On first launch you pick a model to start with, in one click: the one recommende
 | Your Mac’s memory | With an M3 chip or later and macOS 26.4 | With another chip or macOS |
 |---|---|---|
 | 8 GB | 3.4 GB | 3.4 GB |
-| 16 GB | 27 GB | 3.4 GB, or 6.5 GB on a Pro or Max |
+| 16 GB | 3.4 GB, or 6.5 GB with M5 or later | 3.4 GB, or 6.5 GB on a Pro or Max |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB or more | 45 GB | 45 GB |
 
 The large ones always leave 25 GB free on your disk: if they don’t fit, you’re offered a smaller one.
 
-That’s the recommended model. Every Mac also gets a 0.3 GB one for search.
+That’s the recommended model. Every Mac also gets a 0.3 GB one for search. On a 16 GB Mac with M3 or later you can also pick the 27 GB one, but it needs about 10 GB of free memory: with other apps open it may not start.
+
+We measured this on an M5 Max and an M5 Pro running macOS 27. We also tested the app, without the model, on macOS 15 and 26 with 8 GB, in virtual machines. For other chips and memory sizes the choice is a calculation: if it’s slow or won’t start on your Mac, pick another model in Settings and <a href="https://github.com/SwonDev/BloodmarQ/issues">let us know</a>.
 
 Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 409 MB.
 

@@ -91,14 +91,16 @@ Al abrirla eliges con qué modelo empezar, con un toque: el recomendado para tu 
 | Memoria de tu Mac | Con chip M3 o posterior y macOS 26.4 | Con otro chip u otro macOS |
 |---|---|---|
 | 8 GB | 3,4 GB | 3,4 GB |
-| 16 GB | 27 GB | 3,4 GB, o 6,5 GB si es Pro o Max |
+| 16 GB | 3,4 GB, o 6,5 GB con M5 o posterior | 3,4 GB, o 6,5 GB si es Pro o Max |
 | 24 GB | 30 GB | 27 GB |
 | 32 GB | 45 GB | 30 GB |
 | 36 GB o más | 45 GB | 45 GB |
 
 Los grandes dejan siempre 25 GB libres en el disco: si no caben, se ofrece uno más pequeño.
 
-La tabla es el modelo recomendado. En todos los Mac se descarga además uno de 0,3 GB para buscar.
+La tabla es el modelo recomendado. En todos los Mac se descarga además uno de 0,3 GB para buscar. En uno de 16 GB con M3 o posterior también puedes elegir el de 27 GB, pero necesita unos 10 GB de memoria libres: con otros programas abiertos puede no arrancar.
+
+Lo hemos medido en un M5 Max y un M5 Pro con macOS 27. La app, sin el modelo, la hemos probado además en macOS 15 y 26 con 8 GB, en máquinas virtuales. Para los demás chips y memorias la elección es un cálculo: si en tu Mac va lento o no arranca, elige otro modelo en Ajustes y <a href="https://github.com/SwonDev/BloodmarQ/issues">cuéntanoslo</a>.
 
 Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 409 MB.
 

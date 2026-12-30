@@ -8,12 +8,12 @@
 /// confirmar» y se va a mirar.
 namespace bloodmarq
 
-/// Bajar desde arriba, seguir donde acaba un tramo o, si X no deja saltar hasta él, llegar andando.
+/// Bajar desde arriba, seguir donde acaba un tramo, si X no deja saltar hasta él, llegar andando, o repasar lo ya leído.
 @derive(Copy, Eq, Show)
-pub enum ModoX { Cima, Hueco, Andando }
+pub enum ModoX { Cima, Hueco, Andando, Repaso }
 
-@derive(Copy, Eq)
-pub struct Iba_x { pub tramo: i64 = 0, pub dentro: bool = false, pub rota: bool = false }
+@derive(Eq)
+pub struct Iba_x { pub tramo: i64 = 0, pub dentro: bool = false, pub rota: bool = false, pub indice: str = "" }
 
 @derive(Eq)
 pub struct Tanda {
@@ -62,13 +62,36 @@ pub struct Tanda {
     /// Todo lo que ha contestado X en esta tanda, sirva o no; las páginas que ya se han visto en ella, cuántas veces ha repetido alguna, y cuántas seguidas traían
     /// solo anuncios o nada. Con eso se sabe si da vueltas.
     pub pedidas: u64 = 0
-    pub huellas: Vec<u64> = []
+    pub huellas: Vec<Huella_x> = []
+    pub saltos: u64 = 0
     pub repes: u64 = 0
     pub vanas: u64 = 0
     pub vacias: u64 = 0
     /// Ya se ha insistido a fondo una vez: en la misma tanda, no más.
     pub cansada: bool = false
+    /// Las conocidas que han cambiado de número desde la última que lo conservaba; las que, además, no se habían tirado, y las páginas que han venido sin números.
+    pub cambian: u64 = 0
+    pub otras: u64 = 0
+    pub sin_numero: u64 = 0
+    /// El número más bajo de la página anterior; si se ha saltado alguna vez, y las últimas páginas, con cuántas traían.
+    pub baja: i64 = 0
+    pub ha_saltado: bool = false
+    pub hojas: Vec<Hoja_x> = []
+    /// Repasando: qué página corta, o 0 si es la vuelta; cuántas van; con cuáles se ha probado, y si la vuelta se da de una vez.
+    pub corta: i64 = 0
+    pub repasadas: u64 = 0
+    pub con_cortas: Vec<i64> = []
+    pub de_corrido: bool = false
+    /// Las páginas leídas sin saber aún de qué cuenta son.
+    pub ciegas: Vec<Ciega_x> = []
+    pub sabida: bool = false
 }
+
+/// Una página que ya se ha visto en esta tanda, con qué se pidió y cuántos saltos iban.
+@derive(Eq)
+pub struct Huella_x { pub pagina: u64 = 0, pub con: str = "", pub saltos: u64 = 0 }
+/// Si X repite. Volver a pasar por una después de saltar es normal, pero entonces se pide con lo mismo: la misma página a dos cursores distintos es que da vueltas.
+priv fn ya_ha_salido(t: Tanda, pagina: u64, con: str) -> bool { t.huellas.any({ h => h.pagina == pagina && (h.con != con || h.saltos == t.saltos) }) }
 
 /// Qué tiene que hacer la página de trabajo. `Salta` lleva con qué pediría la siguiente y con qué debe pedirla.
 @derive(Eq, Show)
@@ -112,7 +135,10 @@ pub fn tanda_migrar() needs { sql.Db } fails { sql.Error } {
     // `x_ausentes`: las que X no da o no se han entendido. «falta» y «rara» se van a buscar de una en una. Las que la persona no quiere van aparte, en `descartes`.
     sql.exec_script("CREATE TABLE IF NOT EXISTS x_firmes(lista TEXT NOT NULL, tuit TEXT NOT NULL, puesto INTEGER NOT NULL, indice TEXT NOT NULL DEFAULT '', PRIMARY KEY(lista, tuit)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS x_ausentes(tuit TEXT PRIMARY KEY, motivo TEXT NOT NULL, veces INTEGER NOT NULL DEFAULT 0, luego INTEGER NOT NULL DEFAULT 0);")?
     tramos_migrar()?
+    repaso_migrar()?
     orden_migrar()?
+    // `x_quizas`: las que se tiraron y X da con otro número, hasta saber si es que se han vuelto a guardar.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_quizas(tuit TEXT PRIMARY KEY, indice INTEGER NOT NULL, cuando INTEGER NOT NULL, solas INTEGER NOT NULL DEFAULT 1, datos TEXT NOT NULL DEFAULT '') WITHOUT ROWID;")?
     // `datos`: lo que se leyó de la pantalla, mientras no llega entera.
     if !sql"PRAGMA table_info(x_ausentes)".query_as<Columna>()?.any({ c => c.name == "datos" }) { sql.exec_script("ALTER TABLE x_ausentes ADD COLUMN datos TEXT NOT NULL DEFAULT '';")? }
     let (tengo, forma) = (sql"SELECT count(*) FROM x_vistos".scalar<i64>()? > 0, ajuste("x_forma")?)
@@ -123,7 +149,7 @@ pub fn tanda_migrar() needs { sql.Db } fails { sql.Error } {
     }
     if forma == FORMA_X { return }
     // De lo que dio por visto una versión anterior no se fía: se conocen las publicaciones, pero no hay ningún tramo leído, y se vuelve a pasar una vez.
-    sql.exec_script("UPDATE x_firmes SET tramo = 0; DELETE FROM x_tramos; UPDATE x_carpetas SET desde = 0, entera = 0; DELETE FROM ajustes WHERE clave IN ('x_recorrida', 'x_fondo') OR clave LIKE 'x_recorrida@%' OR clave LIKE 'x_fondo@%' OR clave LIKE 'x_tapa|%';")?
+    sql.exec_script("UPDATE x_firmes SET tramo = 0; DELETE FROM x_tramos; DELETE FROM x_cortas; DELETE FROM x_vuelta; UPDATE x_carpetas SET desde = 0, entera = 0; DELETE FROM ajustes WHERE clave IN ('x_recorrida', 'x_fondo') OR clave LIKE 'x_recorrida@%' OR clave LIKE 'x_fondo@%' OR clave LIKE 'x_tapa|%';")?
     if tengo && forma != "3" { desdecirse()? }
     ajustar("x_forma", FORMA_X)?
 }
@@ -140,7 +166,8 @@ priv fn desdecirse() needs { sql.Db } fails { sql.Error } {
 pub fn recorrer_otra_vez() needs { sql.Db } fails { sql.Error } {
     olvidar_lo_leido("")?
     let _ = sql"DELETE FROM x_ausentes WHERE tuit LIKE '?%'".exec()?
-    for k in ["x_saltos", "x_muda", "x_tapada"] { ajustar(k, "")? }
+    for k in ["x_saltos", "x_muda", "x_tapada", "x_hoja", "x_sin_numeros"] { ajustar(k, "")? }
+    if ajuste("x_indices")? == "no" { ajustar("x_indices", "")? }
 }
 
 /// La que empieza ahora, desde arriba. `carpeta`, su número, vacío para los guardados.
@@ -159,6 +186,7 @@ priv fn Tanda.insiste(t: Tanda) -> bool { t.pedida || t.de_una_vez() }
 /// la lista que se está bajando. Lo demás se aprovecha y se sigue esperando.
 pub fn recibir_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64 = 0, ahora_ms: i64 = 0, de: str = "?") -> Avance needs { sql.Db } fails { sql.Error } {
     let t = Tanda { pedidas: antes.pedidas + 1, ..antes.clone() }
+    if antes.pedidas == 0 { poner_en_hora(t)? }
     let hoy = contar_pagina(std.num.max<i64>(ahora_ms, t.empezo))?
     let a = atender_pagina(t, leida, con, dura, ahora_ms, de)?
     // La garantía para su cuenta: ocurra lo que ocurra, no se pide sin fin. Lo que faltaba sigue apuntado.
@@ -166,6 +194,15 @@ pub fn recibir_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64 = 0, ah
         if hoy.0 >= TOPE_DIA { a.manda = .Tope(hoy.1) } else if a.tanda.pedidas >= TOPE_TANDA { a.manda = .Tope(std.num.max<i64>(ahora_ms, t.empezo) + TRAS_TOPE) }
     }
     a
+}
+
+/// Lo que se apuntó con el reloj adelantado no puede dejar nada esperando meses: las citas de mañana se cumplen hoy.
+priv fn poner_en_hora(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    let (hoy, lejos) = (t.empezo, t.empezo + NADIE_ESPERA)
+    let _ = sql"UPDATE x_tramos SET luego = 0 WHERE luego > CASE WHEN fondo > 0 THEN ${hoy + CADA_FONDO} ELSE $lejos END".exec()?
+    let _ = sql"UPDATE x_cortas SET visto = min(visto, $hoy), luego = min(luego, $hoy) WHERE visto > $hoy OR luego > $lejos".exec()?
+    let _ = sql"UPDATE x_quizas SET cuando = $hoy WHERE cuando > $hoy".exec()?
+    let _ = sql"UPDATE x_firmes SET numerada = $hoy WHERE numerada > $hoy".exec()?
 }
 
 /// Cuenta una página más de las que se le piden a X. Dice cuántas van en las últimas veinticuatro horas y cuándo se empieza a contar de nuevo.
@@ -183,9 +220,9 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     let t = antes.clone()
     let p = leida.clone()
     // Ha entrado otra persona, o la misma con otra cuenta: esto ya no es la lista que se estaba bajando.
-    if !t.cuenta.is_empty() && cambiar_de_cuenta(t.cuenta)? && t.paginas > 0 { return Avance { tanda: t, manda: .Falla } }
+    if !t.cuenta.is_empty() { if cambiar_de_cuenta(t.cuenta)? && t.paginas > 0 { return Avance { tanda: t, manda: .Falla } }; t.sabida = true }
     if p.oyo_carpetas { oir_carpetas(p, std.num.max<i64>(ahora_ms, t.empezo))? }
-    if p.error { ensuciar_pasada(t)?; return Avance { tanda: t, manda: .Falla } }
+    if p.error { return Avance { tanda: t, manda: if lista_fallida(t)? { .Basta } else { .Falla } } }
     p.tuits = p.sin_ajenas()
     if !p.lista || (de != "?" && t.lista != (if de.is_empty() { "" } else { "n/$de" })) || (p.de_carpeta && t.lista.is_empty()) {
         // De otra lista, que aún venía de camino: lo que trae está guardado en X, y entra; pero no dice nada de esta.
@@ -197,7 +234,8 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     // El salto no ha llegado a su petición: hay que buscar el hueco andando.
     if pedido.starts_with("!") {
         pedido = pedido[1..pedido.len()].clone()
-        if t.salta {
+        if t.salta && t.modo == .Repaso { apuntar_salto_fallido(t)?; fallo_de_repaso(t)?; t.salta = false; para = true }
+        else if t.salta {
             t.salta = false
             t.viva = true
             para = salto_fallido(t)?
@@ -207,6 +245,7 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
             // Se sigue por donde se iba, si esta es la página que tocaba.
             t.tramo = t.iba.tramo
             t.dentro = t.iba.dentro
+            t.indice = t.iba.indice.clone()
             t.rota = t.iba.rota || pedido != t.desde
             if tramo_de(t.meta)? is .Some(m) && tramo_de(t.tramo)? is .Some(v) && m.orden > v.orden { para = true }
             t.espera = "*"
@@ -218,6 +257,8 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     if p.tuits.is_empty() && p.raros > 0 && (p.orden.is_empty() || (t.paginas == 0 && p.raros >= SEGUIDAS)) { return Avance { tanda: t, manda: .NoSeEntiende } }
     for u in p.tuits { if !u.versiones.is_empty() { let _ = poner_version(u, ahora_ms)? } }
     for i in 0..p.orden.len() { p.orden[i].id = version_x(p.orden[i].id)? }
+    // Después de lo anterior: una corregida lleva el número de la que era.
+    quitar_numeros(mut p.orden, t.lista)?
     let suya = pedido == t.espera || (!t.salta && (t.espera == "*" || pedido == "?" || pedido == "dom"))
     if !suya || para {
         let nuevos = dejar_entrar(p.tuits, t.nombre, t.lote, "", if t.repasa { 0 } else { dura }, ahora_ms)?
@@ -232,6 +273,10 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     t.paginas += 1
     // X no dijo cómo seguir y aun así ha llegado otra: no se sabe si va detrás.
     if t.sin_mas && t.espera == "*" { t.rota = true }
+    if t.modo == .Repaso { return pagina_repasada(t, p, pedido, ahora_ms)? }
+    if a_ciegas(t, p)? { return pagina_ciega(t, p, pedido, dura, ahora_ms)? }
+    if !t.ciegas.is_empty() { return abrir_los_ojos(t, leida, con, dura, ahora_ms, de)? }
+    t.sabida = t.sabida || !p.orden.is_empty()
     let h = tramo_de(t.tramo)?
     // No traía nada, o solo anuncios, y dice cómo seguir: no es el final, es que X se calla lo que tocaba. Lo que venga después no va seguido de lo de antes.
     if p.orden.is_empty() && !p.sigue.is_empty() && p.sigue != pedido {
@@ -241,13 +286,19 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
         // Sabe por dónde va: no ha olvidado el cursor.
         t.viva = true
         t.rota = true
-        let aguanta = if t.cansada { VANAS } else if h is .Some(v) { if t.insiste() && v.mudas > 0 && v.luego > t.empezo { VANAS } else { VACIAS } } else { tope_arriba(t.empezo)? }
+        // Debajo de lo último de todo ya se insistió a fondo la primera vez: después basta con ver si hoy enseña algo.
+        let aguanta = if t.cansada { VANAS } else if h is .Some(v) { if (t.insiste() && v.mudas > 0 && v.luego > t.empezo) || ((v.mudas > 0 || v.fondo > 0) && es_el_ultimo(v)?) { VANAS } else { VACIAS } } else { tope_arriba(t.empezo)? }
         if t.vanas <= VANAS && t.vacias <= aguanta { t.espera = p.sigue.clone(); return Avance { tanda: t, manda: .Baja } }
         let .Some(v) = h else { ajustar("x_muda", "${t.empezo}")?; return Avance { tanda: t, manda: .Vacia } }
-        apuntar_callado(t, tramo_de(t.meta)? ?? v)?
+        // Andando, a quien no se ha llegado es al que se buscaba. Y si se había pasado ya de lo leído, tampoco se sabe qué hay debajo de por donde se iba.
+        let busca: Option<Leido_x> = if t.modo == .Andando { tramo_de(t.meta)? } else { .None }
+        if busca is .Some(m) { apuntar_callado(t, m)? }
+        if busca is .None || (!t.dentro && t.meta != v.id) { apuntar_callado(t, v)? }
+        t.meta = 0
         if t.vacias > VACIAS { t.cansada = true }
         t.vanas = 0
         t.vacias = 0
+        t.espera = p.sigue.clone()
         let manda = siguiente_tramo(mut t, p.sigue)?
         return Avance { tanda: t, manda }
     }
@@ -261,8 +312,8 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     }
     // X repite lo que ya ha dado en esta tanda: con el mismo cursor, o dando vueltas. No es el final, es que se ha atascado.
     let huella = rev_de([o.id.clone() for o in p.orden], p.orden.len())
-    let otra_vez = t.huellas.contains(huella)
-    if otra_vez { t.repes += 1 } else { t.huellas.push(huella) }
+    let otra_vez = ya_ha_salido(t, huella, pedido)
+    if otra_vez { t.repes += 1 } else { t.huellas.push(Huella_x { pagina: huella, con: pedido.clone(), saltos: t.saltos }) }
     if otra_vez && (t.repes >= REPES || (!p.sigue.is_empty() && p.sigue == pedido)) { return dar_vueltas(t, h, p, dura, ahora_ms)? }
     if t.paginas == 1 && t.modo == .Cima { enderezar_reloj(mut t, p.tuits)? }
     if t.paginas == 1 && t.lista.starts_with("n/") { empezar_pasada(mut t)? }
@@ -270,19 +321,21 @@ priv fn atender_pagina(antes: Tanda, leida: x.Pagina, con: str, dura: i64, ahora
     if t.paginas == 1 && t.lista.is_empty() { ajustar("x_tapada", if t.rota { "si" } else { "" })? }
     if t.lista.starts_with("n/") { ver_en_carpeta(t, h, p)? }
     // Dónde estaba cada una hay que mirarlo antes de guardar nada.
-    let sitio = siguen_en_su_sitio(t, p.orden)?
+    let sitio = siguen_en_su_sitio(mut t, p.orden)?
     let nuevos = guardar_pagina(t, p, dura, ahora_ms)?
     if t.lista.is_empty() { ordenar_como_x(p.orden, t.ultima, t.empezo)? }
     let callaba = t.rota
     let (leida, u) = sql.tx_write(|mut tx: sql.Tx| -> (Leida_x, Tanda) { provide { sql.InTx(tx.id()) } { let u = t.clone(); let l = apuntar_leida(mut u, p, pedido, sitio, otra_vez)?; (l, u) } })?
     if leida == .Atascada { let a = dar_vueltas(t, h, x.Pagina {}, dura, ahora_ms)?; a.nuevos = nuevos; return a }
-    t = u
+    mirar_cortas(mut t, p, pedido, sitio)?
+    t = Tanda { hojas: t.hojas.clone(), ..u }
     // Entre el tramo por el que se iba y esta página ha quedado algo que X no ha enseñado.
     if callaba && h is .Some(v) && v.id != t.tramo { apuntar_callado(t, v)? }
     let ultima = p.orden[p.orden.len() - 1].clone()
     t.vista = ultima.id.clone()
     t.ultima = ultima.id.clone()
     t.indice = ultima.indice.clone()
+    t.baja = mas_baja(p.orden)
     t.previo = if pedido == "?" || pedido == "dom" { "" } else { pedido.clone() }
     t.viva = true
     t.sin_mas = p.sigue.is_empty() && pedido != "dom"
@@ -337,7 +390,8 @@ priv struct Id_x { pub id: i64 }
 /// Lo que trae una página: lo que se tiene se pone al día, lo nuevo entra o cuelga, y lo que se ha vuelto a guardar en X, también.
 priv fn guardar_pagina(t: Tanda, p: x.Pagina, dura: i64, ahora_ms: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let (vuelven, siguen): (Vec<x.Tuit>, Vec<x.Tuit>) = ([], [])
-    let otra_vez = guardadas_otra_vez(t, p.orden)?
+    let vueltas = guardadas_otra_vez(t, p)?
+    let otra_vez: Vec<str> = [v.tuit.clone() for v in vueltas]
     if t.lista.is_empty() { apuntar_puestos(p.orden)? }
     for y in p.tuits {
         if !otra_vez.contains(y.id) { siguen.push(y.clone()); continue }
@@ -347,9 +401,12 @@ priv fn guardar_pagina(t: Tanda, p: x.Pagina, dura: i64, ahora_ms: i64) -> Vec<i
         if volver_a_querer(u.id)? { vuelven.push(u) } else { siguen.push(u) }
     }
     // Si X ya no la enseña, vuelve con lo que se tenía de ella.
-    for id in otra_vez {
+    for v in vueltas {
+        let id = v.tuit.clone()
         if p.tuits.any({ u => u.id == id }) { continue }
         let habia = lo_que_habia(id)?
+        // Mientras esperaba, X pudo dar de ella más de lo que se tenía.
+        if (try std.json.decode<x.Tuit>(v.datos)) is .Ok(dado) { let y = x.Tuit { id: id.clone(), ..dado }; habia = .Some(if habia is .Some(h) { x.mejor(h, y) } else { y }) }
         if volver_a_querer(id)? { vuelven.push(habia ?? x.Tuit { id: id.clone() }) } else if habia is .Some(u) { siguen.push(u.clone()) }
     }
     let nuevos = dejar_volver(vuelven, t.lote, dura, ahora_ms)?
@@ -363,23 +420,40 @@ pub fn apuntar_faltas(faltas: [(str, x.Falta)]) needs { sql.Db } fails { sql.Err
     for (id, f) in faltas { let _ = sql"INSERT INTO x_ausentes(tuit, motivo) SELECT $id, ${motivo_de_falta(f)} WHERE NOT EXISTS (SELECT 1 FROM x_posts WHERE tuit = $id) ON CONFLICT(tuit) DO UPDATE SET motivo = excluded.motivo".exec()? }
 }
 
-/// Las que la persona ha vuelto a guardar en X: allí tienen un número de orden mayor que el que tenían. Si ha cambiado el de todas y siguen en el mismo
-/// orden, no ha sido ella: es que X numera de otra manera.
-priv fn guardadas_otra_vez(t: Tanda, orden: [x.Puesto]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<str> = []
+/// Las que la persona ha vuelto a guardar en X después de tirarlas aquí: allí tienen un número de orden mayor que el que tenían. Pero si X ha numerado todas de
+/// otra manera, no ha sido ella. Lo que se vuelve a guardar sube: se sabe en cuanto más abajo sale otra que conserva el suyo de antes, en esta página o en otra;
+/// hasta entonces esperan. Y si en toda una bajada no ha cambiado ninguna más, o cambian de orden entre ellas, tampoco es X. Lo que siga en duda al cabo de un
+/// par de días vuelve: es peor perder lo que se ha guardado que tener que tirarlo otra vez.
+priv fn guardadas_otra_vez(t: Tanda, p: x.Pagina) -> Vec<Vuelve_x> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Vuelve_x> = []
     if !t.lista.is_empty() { return out }
-    let (quietas, seguidas, anterior): (u64, bool, i64) = (0, true, std.i64.MAX)
-    for o in orden {
-        if o.indice.is_empty() { continue }
+    let hay = sql"SELECT EXISTS(SELECT 1 FROM x_quizas)".scalar<i64>()? != 0
+    let (anterior, revueltas) = (std.i64.MAX, false)
+    for o in p.orden {
+        let n = numero_x(o.indice)
+        if n == 0 { continue }
         let f = firme_de("", o.id)? ?? continue
-        if f.indice.is_empty() { continue }
-        if !x.mayor(o.indice, f.indice) { quietas += 1; continue }
-        if f.puesto >= anterior { seguidas = false }
+        if f.indice == o.indice {
+            if !hay { continue }
+            for y in sql"SELECT tuit, datos FROM x_quizas WHERE (indice > $n AND cuando > ${f.numerada}) OR (solas = 1 AND cuando < ${t.empezo}) OR cuando < ${t.empezo - 2 * OTRO_DIA}".query_as<Vuelve_x>()? { let _ = sql"DELETE FROM x_quizas WHERE tuit = ${y.tuit}".exec()?; out.push(y.clone()) }
+            continue
+        }
+        if f.indice.is_empty() || !x.mayor(o.indice, f.indice) { continue }
+        if f.puesto >= anterior && !revueltas { revueltas = true; if hay { let _ = sql"UPDATE x_quizas SET solas = 1 WHERE cuando = ${t.empezo}".exec()? } }
         anterior = f.puesto
-        out.push(o.id.clone())
+        if apartada(o.id)? {
+            let datos = ""
+            for y in p.tuits { if y.id == o.id { datos = std.json.encode(y) } }
+            let _ = sql"INSERT INTO x_quizas(tuit, indice, cuando, solas, datos) VALUES(${o.id}, $n, ${t.empezo}, ${if t.otras == 0 || revueltas { 1i64 } else { 0 }}, $datos) ON CONFLICT(tuit) DO NOTHING".exec()?
+            hay = true
+        } else if hay && !revueltas { let _ = sql"UPDATE x_quizas SET solas = 0 WHERE cuando >= ${f.numerada}".exec()? }
     }
-    if quietas == 0 && seguidas && out.len() >= SEGUIDAS { [] } else { out }
+    out
 }
+@derive(sql.Row)
+priv struct Vuelve_x { pub tuit: str, pub datos: str }
+/// Si está en la papelera, se vació con ella o se descartó.
+priv fn apartada(tuit: str) -> bool needs { sql.Db } fails { sql.Error } { descartado(tuit)? || sql"SELECT EXISTS(SELECT 1 FROM x_vistos v LEFT JOIN bookmarks b ON b.id = v.marcador WHERE v.tuit = $tuit AND (b.id IS NULL OR b.deleted_ms > 0 OR v.tuit IN (SELECT post FROM tossed)))".scalar<i64>()? != 0 }
 
 /// Con el reloj mal, lo que entra quedaría debajo de lo de antes. Si lo que iba adelantado era el de antes, se pone en su sitio lo que quedó con fecha de
 /// mañana; si es el de ahora el que va atrasado, lo nuevo va a continuación de lo último.
@@ -409,11 +483,17 @@ priv fn siguiente_tramo(mut t: Tanda, sigue: str) -> Manda needs { sql.Db } fail
         // Ya se ha visto que X no deja saltar: no se vuelve a probar hasta dentro de una semana, o si la persona quiere.
         let aqui = (h.id == t.tramo && !t.dentro && !t.rota) || (!sigue.is_empty() && h.veces == 0 && h.cursor == sigue)
         if !aqui && h.repaso != 0 && h.veces == 0 && !t.de_una_vez() && !h.cursor.is_empty() && no_salta(t.empezo)? { continue }
+        // Confirmar un final cierra la tanda: antes, lo que haya que repasar.
+        if h.veces > 0 && repasar_cortas(mut t, sigue, true)? is .Some(m) { return m }
         // Con cada sitio se prueba una vez por tanda.
         if !aqui && t.probados.contains(h.tras) { continue }
         // Andando solo se llega a lo que queda por debajo.
         let salto = if h.veces > 0 { h.previo.clone() } else { h.cursor.clone() }
-        if !aqui && (salto.is_empty() || sigue.is_empty()) && voy is .Some(v) && h.orden > v.orden { continue }
+        if !aqui && (salto.is_empty() || sigue.is_empty()) && voy is .Some(v) && h.orden > v.orden {
+            // Lo que se tenía por arriba ya no sale arriba, y no hay cómo pedirlo: lo apuntado no cuadra con la lista. Se vuelve a pasar por ella.
+            if salto.is_empty() && !t.ha_saltado && !t.anda { if h.atascos >= 2 { olvidar_lo_leido(t.lista)?; return .Basta }; apuntar_atasco(t, h)? }
+            continue
+        }
         t.probados.push(h.tras.clone())
         t.repasa = h.repaso != 0
         if aqui {
@@ -425,10 +505,11 @@ priv fn siguiente_tramo(mut t: Tanda, sigue: str) -> Manda needs { sql.Db } fail
         if h.repaso != 0 && salto.is_empty() { t.quedan = std.u64.MAX }
         return ir_al_tramo(mut t, h, sigue)?
     }
+    if repasar_cortas(mut t, sigue)? is .Some(m) { return m }
     // Todo está leído. Muy de tarde en tarde se comprueba que siga acabando donde acababa.
-    let f = sql"${sql.frag(DE_TRAMO)} WHERE lista = ${t.lista} AND fondo > 0 AND luego <= ${t.empezo} AND ${t.empezo} - fondo >= $CADA_FONDO".query_opt<Leido_x>()? ?? return .Basta
+    let f = sql"${sql.frag(DE_TRAMO)} WHERE lista = ${t.lista} AND fondo > 0 AND luego <= ${t.empezo} AND ${t.empezo} - fondo >= $CADA_FONDO".query_opt<Leido_x>()? ?? return dar_la_vuelta(mut t, sigue)?
     if f.id == t.tramo && !t.dentro { t.modo = .Hueco; return .Baja }
-    if sigue.is_empty() || (f.previo.is_empty() && f.cursor.is_empty()) || no_salta(t.empezo)? { return .Basta }
+    if sigue.is_empty() || (f.previo.is_empty() && f.cursor.is_empty()) || no_salta(t.empezo)? { return dar_la_vuelta(mut t, sigue)? }
     ir_al_tramo(mut t, f, sigue)?
 }
 
@@ -437,7 +518,7 @@ priv fn ir_al_tramo(mut t: Tanda, h: Leido_x, sigue: str) -> Manda needs { sql.D
     let relee = h.veces > 0 || (h.fondo > 0 && !h.previo.is_empty())
     let a = if relee { h.previo.clone() } else { h.cursor.clone() }
     if a.is_empty() || sigue.is_empty() { t.modo = .Andando; t.anda = true; t.meta = h.id; return .Baja }
-    t.iba = Iba_x { tramo: t.tramo, dentro: t.dentro, rota: t.rota }
+    t.iba = Iba_x { tramo: t.tramo, dentro: t.dentro, rota: t.rota, indice: t.indice.clone() }
     t.modo = .Hueco
     t.tramo = h.id
     t.dentro = relee
@@ -445,7 +526,12 @@ priv fn ir_al_tramo(mut t: Tanda, h: Leido_x, sigue: str) -> Manda needs { sql.D
     seguir_desde(mut t, h)?
     if a == sigue { return .Baja }
     t.salta = true
+    t.ha_saltado = true
+    t.saltos += 1
     t.viva = false
+    t.baja = 0
+    // Lo que venga va por debajo de donde acaba el tramo; si se relee su última página, por debajo de donde empieza, y eso se mira aparte.
+    t.indice = if relee { "" } else { h.indice.clone() }
     t.desde = sigue.clone()
     t.espera = a.clone()
     .Salta(sigue.clone(), a)
@@ -460,9 +546,7 @@ priv fn seguir_desde(mut t: Tanda, h: Leido_x) needs { sql.Db } fails { sql.Erro
 /// X no ha hecho caso a un salto. Dice si hay que dejarlo aquí. Lo que solo es confirmar, un final o un trozo callado, se deja la primera vez, y la segunda se
 /// llega andando: si no, no se sabría nunca. Lo demás no espera: se llega andando ya.
 priv fn salto_fallido(t: Tanda) -> bool needs { sql.Db } fails { sql.Error } {
-    let van = (std.num.parse_i64(ajuste("x_saltos")?) ?? 0) + 1
-    ajustar("x_saltos", "$van")?
-    ajustar("x_salto_ms", "${t.empezo}")?
+    let van = apuntar_salto_fallido(t)?
     let h = tramo_de(t.tramo)? ?? return true
     // Volver a mirar un final que ya se comprobó no vale recorrer la lista.
     if h.fondo > 0 { let _ = sql"UPDATE x_tramos SET luego = ${t.empezo + SEMANA_X} WHERE id = ${h.id}".exec()?; return true }
@@ -473,16 +557,32 @@ priv fn salto_fallido(t: Tanda) -> bool needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE x_tramos SET luego = ${std.num.max<i64>(h.vacia + OTRO_DIA, t.empezo + TRAS_ATASCO[1])} WHERE id = ${h.id}".exec()?
     true
 }
+priv fn apuntar_salto_fallido(t: Tanda) -> i64 needs { sql.Db } fails { sql.Error } {
+    let van = (std.num.parse_i64(ajuste("x_saltos")?) ?? 0) + 1
+    ajustar("x_saltos", "$van")?
+    ajustar("x_salto_ms", "${t.empezo}")?
+    van
+}
 /// El último salto no ha servido: hasta que se llegue de otra manera, lo que había que confirmar está sin terminar.
 priv fn falla_el_salto() -> bool needs { sql.Db } fails { sql.Error } { (std.num.parse_i64(ajuste("x_saltos")?) ?? 0) > 0 }
-/// Dos saltos seguidos sin que X haga caso. Al cabo de una semana se prueba otra vez.
-priv fn no_salta(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { (std.num.parse_i64(ajuste("x_saltos")?) ?? 0) >= 2 && ahora_ms - (std.num.parse_i64(ajuste("x_salto_ms")?) ?? 0) < SEMANA_X }
+/// Dos saltos seguidos sin que X haga caso. Al cabo de una semana se prueba otra vez, y también si se apuntó con el reloj adelantado: si no, no se probaría nunca.
+priv fn no_salta(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { let hace_ms = ahora_ms - (std.num.parse_i64(ajuste("x_salto_ms")?) ?? 0); (std.num.parse_i64(ajuste("x_saltos")?) ?? 0) >= 2 && hace_ms >= 0 && hace_ms < SEMANA_X }
 
 /// La página no da más de sí. Si lo último que dio no decía cómo seguir, es como contestar vacío; si no, se ha atascado.
 pub fn lista_agotada(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    if t.modo == .Repaso { return fallo_de_repaso(t)? }
     let v = tramo_de(t.tramo)?
     if t.sin_mas && v is .Some(x) { se_acaba(t, x, "")?; return }
     if v is .Some(x) { apuntar_atasco(t, tramo_de(t.meta)? ?? x)? }
+}
+
+/// X ha contestado con un error, o no ha contestado. Si se había pedido saltar, cuenta como que el salto no lleva a su sitio: puede que ya no se acuerde del
+/// cursor. Dice si da igual, porque lo que tocaba leer ya está y solo se estaba repasando.
+pub fn lista_fallida(t: Tanda) -> bool needs { sql.Db } fails { sql.Error } {
+    if t.modo == .Repaso { fallo_de_repaso(t)?; return true }
+    ensuciar_pasada(t)?
+    if t.salta && tramo_de(t.tramo)? is .Some(v) { apuntar_atasco(Tanda { viva: false, ..t.clone() }, v)? }
+    false
 }
 
 /// Si queda alguna carpeta por acabar a la que ya toque volver.
@@ -558,10 +658,27 @@ pub fn falta_una(tuit: str, motivo: str = "falta") needs { sql.Db } fails { sql.
 priv const SUELTAS: str = "FROM (SELECT tuit, motivo = 'duda' AS clase, veces, luego FROM x_ausentes WHERE motivo IN ('falta', 'rara', 'duda') UNION ALL SELECT tuit, 0, veces, luego FROM x_salidas) WHERE tuit NOT LIKE '?%' AND CAST(tuit AS INTEGER) NOT IN (SELECT id FROM descartes) AND tuit NOT IN (SELECT v.tuit FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador WHERE b.deleted_ms > 0)"
 
 /// La siguiente que hay que ir a buscar suelta, y su dirección: la que falta, la que parece haber salido de una carpeta y, al final, la que está sin confirmar.
-pub fn siguiente_suelta(ahora_ms: i64) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+pub fn siguiente_suelta(ahora_ms: i64, con_dudas: bool = true) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
     let privados = tuits_privados()?
-    for x in sql"SELECT tuit AS texto ${sql.frag(SUELTAS)} AND (luego <= $ahora_ms OR luego > ${ahora_ms + NADIE_ESPERA}) ORDER BY clase, veces, length(tuit) DESC, tuit DESC LIMIT ${privados.len().to_i64() + 1}".query_as<Texto_suelto>()? { if !privados.contains(x.texto) { return .Some((x.texto.clone(), "https://x.com/i/status/${x.texto}")) } }
+    for x in sql"SELECT tuit AS texto ${sql.frag(SUELTAS)} AND (luego <= $ahora_ms OR luego > ${ahora_ms + NADIE_ESPERA}) AND (clase = 0 OR $con_dudas) ORDER BY clase, veces, length(tuit) DESC, tuit DESC LIMIT ${privados.len().to_i64() + 1}".query_as<Texto_suelto>()? { if !privados.contains(x.texto) { return .Some((x.texto.clone(), "https://x.com/i/status/${x.texto}")) } }
     .None
+}
+
+/// Las que están sin confirmar pueden ser miles, si X solo enseña lo último de la lista. Se van mirando solas, unas pocas al día.
+priv const DUDAS_DIA: i64 = 24
+/// Cuántas van hoy, y hasta cuándo es hoy.
+priv fn dudas_de_hoy(ahora_ms: i64) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let van = ajuste("x_dudas")?
+    let i = van.find("|") ?? return (0, ahora_ms + UN_DIA_X)
+    let (hasta, n) = (std.num.parse_i64(van[0..i]) ?? 0, std.num.parse_i64(van[i + 1..van.len()]) ?? 0)
+    if hasta <= ahora_ms || hasta > ahora_ms + UN_DIA_X { (0, ahora_ms + UN_DIA_X) } else { (n, hasta) }
+}
+pub fn caben_dudas(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { dudas_de_hoy(ahora_ms)?.0 < DUDAS_DIA }
+/// Se va a mirar esta: si estaba sin confirmar, cuenta.
+pub fn contar_duda(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT EXISTS(SELECT 1 FROM x_ausentes WHERE tuit = $tuit AND motivo = 'duda')".scalar<i64>()? == 0 { return }
+    let (n, hasta) = dudas_de_hoy(ahora_ms)?
+    ajustar("x_dudas", "$hasta|${n + 1}")?
 }
 
 /// Ha llegado la página de una publicación que faltaba, o su hueco. Devuelve si ha cambiado algo.
@@ -596,10 +713,10 @@ pub fn suelta_sin_leer(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Er
 // Las cuentas
 
 /// `tengo`, publicaciones de X que están en la biblioteca; `enteras`, las que tienen todo su detalle; `sin_dar`, las que no lo tendrán, porque X ya no las da. `parado`: X no deja completar lo antiguo por partes.
-/// `hilos`, los que se tienen solo por su primera publicación, y `articulos`, los que solo se tienen por cómo empiezan. `leer`, desde cuándo hay una página que ir a leer: un hilo o una suelta; 0 si ninguna. `por_confirmar`: se ha llegado al final, y se mirará otro día si lo es. `luego`, cuándo merece la pena volver a lo que se quedó a medias. `dudas`, las que no se han vuelto a ver sin que X diga por qué. `callados`, los trozos de la lista que X no ha enseñado. `partes`, las que solo se han leído
+/// `hilos`, los que se tienen solo por su primera publicación, y `articulos`, los que solo se tienen por cómo empiezan. `leer`, desde cuándo hay una página que ir a leer: un hilo o una suelta; 0 si ninguna. `por_confirmar`: se ha llegado al final, y se mirará otro día si lo es. `luego`, cuándo merece la pena volver a lo que se quedó a medias. `dudas`, las que no se han vuelto a ver sin que X diga por qué; `tope`, si las hay y ya se ha pasado por todo lo que X enseña, y `seguro`, si con lo que dice X se puede asegurar que no falta nada. `callados`, los trozos de la lista que X no ha enseñado; `cortas`, las páginas que trajeron menos de lo normal y hay que volver a mirar, y `repaso`, desde cuándo se puede. `partes`, las que solo se han leído
 /// de la pantalla y esperan a llegar enteras.
 @derive(Eq, Show)
-pub struct Cuentas { pub tengo: i64 = 0, pub enteras: i64 = 0, pub no_existen: i64 = 0, pub no_da: i64 = 0, pub raras: i64 = 0, pub por_llegar: i64 = 0, pub descartadas: i64 = 0, pub dudas: i64 = 0, pub callados: i64 = 0, pub sin_dar: i64 = 0, pub repasa: bool = false, pub a_medias: bool = false, pub recorrida: i64 = 0, pub parado: bool = false, pub por_confirmar: bool = false, pub luego: i64 = 0, pub partes: i64 = 0, pub hilos: i64 = 0, pub articulos: i64 = 0, pub leer: i64 = 0 }
+pub struct Cuentas { pub tengo: i64 = 0, pub enteras: i64 = 0, pub no_existen: i64 = 0, pub no_da: i64 = 0, pub raras: i64 = 0, pub por_llegar: i64 = 0, pub descartadas: i64 = 0, pub dudas: i64 = 0, pub callados: i64 = 0, pub cortas: i64 = 0, pub repaso: i64 = 0, pub tope: bool = false, pub seguro: bool = true, pub sin_dar: i64 = 0, pub repasa: bool = false, pub a_medias: bool = false, pub recorrida: i64 = 0, pub parado: bool = false, pub por_confirmar: bool = false, pub luego: i64 = 0, pub partes: i64 = 0, pub hilos: i64 = 0, pub articulos: i64 = 0, pub leer: i64 = 0 }
 
 @derive(sql.Row)
 priv struct Cuenta { pub motivo: str, pub n: i64 }
@@ -608,7 +725,9 @@ priv struct Cuenta { pub motivo: str, pub n: i64 }
 priv fn desde_cuando_leer() -> i64 needs { sql.Db } fails { sql.Error } {
     let hilo = sql"SELECT coalesce(min(max(1, p.luego)), 0) FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.mirado = 1 AND b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.tuit NOT IN (SELECT post FROM tossed)".scalar<i64>()?
     let privados = tuits_privados()?
-    for c in sql"SELECT tuit AS motivo, max(1, luego) AS n ${sql.frag(SUELTAS)} ORDER BY luego LIMIT ${privados.len().to_i64() + 1}".query_as<Cuenta>()? { if !privados.contains(c.motivo) { return if hilo == 0 { c.n } else { std.num.min<i64>(hilo, c.n) } } }
+    let van = ajuste("x_dudas")?
+    let llenas: i64 = if van.ends_with("|$DUDAS_DIA") { std.num.parse_i64(van[0..van.find("|") ?? 0]) ?? 0 } else { 0 }
+    for c in sql"SELECT tuit AS motivo, max(1, luego, CASE WHEN clase = 1 THEN $llenas ELSE 0 END) AS n ${sql.frag(SUELTAS)} ORDER BY n LIMIT ${privados.len().to_i64() + 1}".query_as<Cuenta>()? { if !privados.contains(c.motivo) { return if hilo == 0 { c.n } else { std.num.min<i64>(hilo, c.n) } } }
     hilo
 }
 
@@ -640,9 +759,19 @@ pub fn cuentas_x() -> Cuentas needs { sql.Db } fails { sql.Error } {
         c.luego = if c.a_medias { std.num.min<i64>(c.luego, v.luego) } else { v.luego }
         c.a_medias = true
     }
-    c.recorrida = recorrida_entera("")?
+    let (cortas, repaso) = por_repasar()?
+    c.cortas = cortas
+    c.repaso = repaso
+    // Entera es que no quede nada por confirmar: ni una página corta, ni una que no se haya vuelto a ver.
+    let entera = recorrida_entera("")?
+    c.seguro = entera == 0 || se_puede_asegurar()?
+    c.tope = entera > 0 && (c.dudas > 0 || !c.seguro)
+    c.recorrida = if c.cortas > 0 || c.dudas > 0 || !c.seguro { 0 } else { entera }
     c
 }
+
+/// Lo que falta por saber de la lista, en dos palabras; vacío si nada. Se dice siempre, quepa lo que quepa.
+pub fn Cuentas.queda(c: Cuentas) -> str { if c.a_medias { "a medias" } else if c.callados > 0 || c.cortas > 0 || c.por_confirmar || c.repasa || !c.seguro { "algo por confirmar" } else { "" } }
 
 /// En una línea: hasta dónde se ha llegado y cuándo. X no dice cuántas hay, así que solo se habla de lo recorrido.
 pub fn Cuentas.dichas(c: Cuentas, ahora_ms: i64, l: Idioma) -> str {
@@ -650,7 +779,7 @@ pub fn Cuentas.dichas(c: Cuentas, ahora_ms: i64, l: Idioma) -> str {
     if c.repasa && c.por_completar() > 0 { return decir_en(l, "Completando lo antiguo: ${cifra(c.enteras)} de ${cifra(c.tengo)}") }
     let partes: Vec<str> = [if c.tengo == 1 { "1 publicación" } else { "${cifra(c.tengo)} publicaciones" }]
     if c.tengo == 0 { partes = [] }
-    if c.a_medias { partes.push("lista sin terminar") } else if c.repasa { partes.push("recorriendo la lista otra vez") } else if c.por_confirmar { partes.push("final de la lista por confirmar") } else if c.recorrida > 0 { partes.push("lista recorrida entera ${hace(ahora_ms, c.recorrida)}") }
-    for (n, una, varias) in [(c.no_existen, "1 ya no existe", "ya no existen"), (c.no_da, "1 no la enseña X", "no las enseña X"), (c.callados, "1 trozo de la lista por confirmar", "trozos de la lista por confirmar"), (c.dudas, "1 sin confirmar", "sin confirmar"), (c.raras, "1 no la entiendo aún", "no las entiendo aún"), (c.por_llegar, "1 está por llegar", "están por llegar"), (c.partes, "1 guardada en parte", "guardadas en parte"), (c.hilos, "1 hilo por traer", "hilos por traer"), (c.articulos, "1 artículo por traer", "artículos por traer"), (c.descartadas, "1 descartada", "descartadas")] { if n == 1 { partes.push(una.clone()) } else if n > 1 { partes.push("${cifra(n)} $varias") } }
+    if c.a_medias { partes.push("lista sin terminar") } else if c.repasa { partes.push("recorriendo la lista otra vez") } else if c.por_confirmar { partes.push("final de la lista por confirmar") } else if c.tope { partes.push("recorrido todo lo que X enseña") } else if c.recorrida > 0 { partes.push("lista recorrida entera ${hace(ahora_ms, c.recorrida)}") }
+    for (n, una, varias) in [(c.no_existen, "1 ya no existe", "ya no existen"), (c.no_da, "1 no la enseña X", "no las enseña X"), (c.callados, "1 trozo de la lista por confirmar", "trozos de la lista por confirmar"), (c.cortas, "1 página por repasar", "páginas por repasar"), (c.dudas, "1 sin confirmar", "sin confirmar"), (c.raras, "1 no la entiendo aún", "no las entiendo aún"), (c.por_llegar, "1 está por llegar", "están por llegar"), (c.partes, "1 guardada en parte", "guardadas en parte"), (c.hilos, "1 hilo por traer", "hilos por traer"), (c.articulos, "1 artículo por traer", "artículos por traer"), (c.descartadas, "1 descartada", "descartadas")] { if n == 1 { partes.push(una.clone()) } else if n > 1 { partes.push("${cifra(n)} $varias") } }
     std.text.join([decir_en(l, x) for x in partes], " · ")
 }

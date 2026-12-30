@@ -3,23 +3,81 @@
 namespace bloodmarq
 
 /// Lo que se sabe de la lista de una cuenta, además de sus puestos y sus tramos.
-priv const DE_CADA_UNA: [str; 4] = ["x_tapada", "x_indices", "x_saltos", "x_salto_ms"]
+priv const DE_CADA_UNA: [str; 5] = ["x_tapada", "x_indices", "x_sin_numeros", "x_saltos", "x_salto_ms"]
 
 /// X contesta a esta cuenta. Dice si es otra que la de antes; entonces se deja aparte lo de aquella y vuelve lo que se supiera de esta. De la cuenta solo
 /// queda una seña, no su número.
-pub fn cambiar_de_cuenta(cuenta: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let (suya, antes) = ("${numero_medio(cuenta)}", ajuste("x_cuenta")?)
+pub fn cambiar_de_cuenta(cuenta: str) -> bool needs { sql.Db } fails { sql.Error } { pasar_a("${numero_medio(cuenta)}")? }
+
+priv fn pasar_a(suya: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let antes = ajuste("x_cuenta")?
+    if !ajuste("x_ciegas")?.is_empty() { ajustar("x_ciegas", "")? }
     if suya == antes { return false }
     if antes.is_empty() { ajustar("x_cuenta", suya)?; return false }
     let (fuera, dentro) = ("@$antes|", "@$suya|")
-    for t in ["x_firmes", "x_tramos"] {
+    for t in ["x_firmes", "x_tramos", "x_cortas", "x_vuelta"] {
         let _ = sql"UPDATE ${sql.frag(t)} SET lista = $fuera || lista WHERE lista NOT LIKE '@%'".exec()?
         let _ = sql"UPDATE ${sql.frag(t)} SET lista = substr(lista, ${dentro.len().to_i64() + 1}) WHERE substr(lista, 1, ${dentro.len().to_i64()}) = $dentro".exec()?
     }
     for k in DE_CADA_UNA { ajustar("$k@$antes", ajuste(k)?)?; ajustar(k, ajuste("$k@$suya")?)? }
     // Los números de una lista no dicen nada del sitio en la otra. Y sus carpetas están por ver.
-    let _ = sql"DELETE FROM x_orden".exec()?
+    for t in ["x_orden", "x_quizas"] { let _ = sql"DELETE FROM ${sql.frag(t)}".exec()? }
     ajustar("x_carpetas", "0")?
     ajustar("x_cuenta", suya)?
     true
+}
+
+// Cuando X no dice de quién es
+
+/// Una página leída sin saber de qué cuenta es, para apuntarla cuando se sepa.
+@derive(Eq)
+pub struct Ciega_x { pub orden: Vec<x.Puesto> = [], pub sigue: str = "", pub pedido: str = "" }
+
+/// La cuenta que nunca ha dicho cuál es.
+priv const SIN_SENA: str = "0"
+priv const CIEGAS: i64 = 3
+
+/// Si no se sabe de qué cuenta es lo que llega. Darlo por de la última daría por visto lo que no se ha mirado: antes tiene que reconocerse alguna.
+priv fn a_ciegas(t: Tanda, p: x.Pagina) -> bool needs { sql.Db } fails { sql.Error } {
+    if t.sabida || !t.lista.is_empty() || ajuste("x_cuenta")?.is_empty() { return false }
+    if p.orden.is_empty() { return !t.ciegas.is_empty() }
+    let sin_numeros = p.orden.all({ o => o.indice.is_empty() })
+    for o in p.orden {
+        if sin_numeros { if firme_de("", o.id)? is .Some(_) { return false }; continue }
+        let de = sql"SELECT lista FROM x_firmes WHERE tuit = ${o.id} AND indice = ${o.indice} AND indice <> '' AND (lista = '' OR lista LIKE '@%|') ORDER BY lista LIMIT 1".scalar_opt<str>()? ?? continue
+        if !de.is_empty() { let _ = pasar_a(de[1..de.len() - 1])? }
+        return false
+    }
+    // Ya se ha visto que hay una que no lo dice: si no es ninguna de las conocidas, es ella.
+    if ajuste("x_cuenta")? != SIN_SENA && ajuste("x_sin_sena")? != "si" { return true }
+    let _ = pasar_a(SIN_SENA)?
+    false
+}
+
+/// Lo que trae entra; hasta dónde se ha leído se apuntará cuando se sepa en qué lista. Si pasan tres días sin reconocer a nadie, es otra cuenta.
+priv fn pagina_ciega(antes: Tanda, p: x.Pagina, pedido: str, dura: i64, ahora_ms: i64) -> Avance needs { sql.Db } fails { sql.Error } {
+    let t = antes.clone()
+    let nuevos = dejar_entrar(p.tuits, "", t.lote, "", dura, ahora_ms)?
+    apuntar_faltas(p.faltas)?
+    t.ciegas.push(Ciega_x { orden: p.orden.clone(), sigue: p.sigue.clone(), pedido: pedido.clone() })
+    t.viva = true
+    t.espera = p.sigue.clone()
+    if !p.sigue.is_empty() && t.ciegas.len() < PASO_REPASO { return Avance { tanda: t, manda: .Baja, nuevos } }
+    let van = ajuste("x_ciegas")?
+    let i = van.find("|") ?? 0
+    let (n, cuando) = (std.num.parse_i64(van[0..i]) ?? 0, std.num.parse_i64(van[std.num.min<u64>(i + 1, van.len())..van.len()]) ?? 0)
+    if t.empezo - cuando >= OTRO_DIA || cuando > t.empezo { n += 1; ajustar("x_ciegas", "$n|${t.empezo}")? }
+    if n >= CIEGAS { ajustar("x_sin_sena", "si")?; let _ = pasar_a(SIN_SENA)? }
+    Avance { tanda: t, manda: .Basta, nuevos }
+}
+
+/// Ya se sabe de quién es: lo leído hasta aquí se apunta como si acabara de llegar, y después esta.
+priv fn abrir_los_ojos(t: Tanda, leida: x.Pagina, con: str, dura: i64, ahora_ms: i64, de: str) -> Avance needs { sql.Db } fails { sql.Error } {
+    let r = Tanda { sabida: true, cuenta: t.cuenta.clone(), pedida: t.pedida, quedan: t.quedan, pedidas: t.pedidas, ..Tanda.nueva("", t.empezo) }
+    for c in t.ciegas {
+        let a = atender_pagina(r, x.Pagina { orden: c.orden.clone(), sigue: c.sigue.clone() }, c.pedido, 0, ahora_ms, de)?
+        if a.manda != .Baja { return Avance { nuevos: dejar_entrar(leida.sin_ajenas(), "", t.lote, "", dura, ahora_ms)?, manda: .Basta, ..a } }
+        r = a.tanda.clone()
+    }
+    atender_pagina(r, leida, con, dura, ahora_ms, de)?
 }

@@ -1,0 +1,276 @@
+/// Lo que X se deja dentro de una página no se nota al leer: la página llega con una menos y nada lo dice. Aquí se vuelve a mirar, sin prisa y sin pedir de más.
+///
+/// Una página que trae menos que las demás se apunta y se vuelve a pasar por ella otro día. Si trae alguna que faltaba, entra; si no, X no tiene más ahí, y
+/// consta para no volver a preguntarlo. Mientras quede alguna, la lista no se dice entera.
+///
+/// Y aunque nada parezca corto, una vez al mes se da una vuelta a la lista, unas pocas páginas cada vez: lo que se haya perdido por lo que sea, aparece.
+/// Repasar nunca cierra ni da por leído nada: solo encuentra.
+namespace bloodmarq
+
+/// `desde` y `hasta`, entre qué números va; con 0, X no numera y vale `ultima`. `pedido`, con qué se pide; vacío, está arriba del todo. `faltan`, cuántas menos
+/// traía, y `trae`, cuántas. `firme`, cuándo se comprobó que ahí no hay más. `tanda` y `va`, hasta dónde se ha vuelto a leer hoy; `nuevas` y `vistas`, qué ha salido.
+@derive(sql.Row, Eq, Show)
+priv struct Corta_x { pub id: i64, pub pedido: str, pub desde: i64, pub hasta: i64, pub ultima: str, pub trae: i64, pub faltan: i64, pub visto: i64, pub luego: i64, pub fallos: i64, pub tanda: i64, pub va: i64, pub nuevas: i64, pub vistas: i64 }
+priv const DE_CORTA: str = "SELECT id, pedido, desde, hasta, ultima, trae, faltan, visto, luego, fallos, tanda, va, nuevas, vistas FROM x_cortas"
+
+/// Por dónde va la vuelta: con qué se pide lo que sigue, y debajo de cuál. `a_pie`: X no deja seguir donde se quedó, y se da de una vez. `antes`, las veces que
+/// se ha acabado sin llegar abajo.
+@derive(sql.Row, Eq, Show)
+priv struct Vuelta_x { pub cursor: str, pub indice: i64, pub ultima: str, pub luego: i64, pub empezo: i64, pub fallos: i64, pub a_pie: i64, pub antes: i64 }
+
+/// Una página de esta tanda y cuántas traía.
+@derive(Eq)
+pub struct Hoja_x { pub pedido: str = "", pub desde: i64 = 0, pub hasta: i64 = 0, pub ultima: str = "", pub trae: u64 = 0 }
+
+/// Páginas que se repasan como mucho en una tanda, y cuántas de ellas son de la vuelta.
+priv const POR_REPASO: u64 = 8
+priv const DE_LA_VUELTA: u64 = 5
+/// Lo que se espera entre dos trozos de la vuelta, y entre dos vueltas.
+priv const ENTRE_TROZOS: i64 = 43_200_000
+pub const CADA_VUELTA: i64 = 2_592_000_000
+/// Páginas que hacen falta para creer que X las da ahora más pequeñas.
+priv const HOJAS: u64 = 8
+
+pub fn repaso_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_cortas(id INTEGER PRIMARY KEY, lista TEXT NOT NULL, pedido TEXT NOT NULL DEFAULT '', desde INTEGER NOT NULL DEFAULT 0, hasta INTEGER NOT NULL DEFAULT 0, ultima TEXT NOT NULL DEFAULT '', trae INTEGER NOT NULL DEFAULT 0, faltan INTEGER NOT NULL DEFAULT 0, visto INTEGER NOT NULL DEFAULT 0, luego INTEGER NOT NULL DEFAULT 0, fallos INTEGER NOT NULL DEFAULT 0, firme INTEGER NOT NULL DEFAULT 0, tanda INTEGER NOT NULL DEFAULT 0, va INTEGER NOT NULL DEFAULT 0, nuevas INTEGER NOT NULL DEFAULT 0, vistas INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS x_vuelta(lista TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '', indice INTEGER NOT NULL DEFAULT 0, ultima TEXT NOT NULL DEFAULT '', luego INTEGER NOT NULL DEFAULT 0, empezo INTEGER NOT NULL DEFAULT 0, fallos INTEGER NOT NULL DEFAULT 0, a_pie INTEGER NOT NULL DEFAULT 0, antes INTEGER NOT NULL DEFAULT 0);")?
+}
+
+/// Se va a volver a pasar por la lista: lo que hubiera por repasar saldrá entonces, y la vuelta se empieza de nuevo.
+priv fn olvidar_repaso(lista: str) needs { sql.Db } fails { sql.Error } { for t in ["x_cortas", "x_vuelta"] { let _ = sql"DELETE FROM ${sql.frag(t)} WHERE lista = $lista".exec()? } }
+
+/// Cuántas trae una página de las de X.
+priv fn talla_de_hoja() -> u64 needs { sql.Db } fails { sql.Error } { std.num.parse_u64(ajuste("x_hoja")?) ?? 0 }
+priv fn numero_x(indice: str) -> i64 { std.num.parse_i64(indice) ?? 0 }
+/// El número más bajo de una página; 0 si alguna no lo lleva.
+priv fn mas_baja(orden: [x.Puesto]) -> i64 { let n = std.i64.MAX; for o in orden { n = std.num.min<i64>(n, numero_x(o.indice)) }; if orden.is_empty() || n < 0 { 0 } else { n } }
+
+/// Las que hay que volver a mirar, y desde cuándo merece la pena; de la lista de los guardados.
+pub fn por_repasar() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM x_cortas WHERE lista = '' AND firme = 0".scalar<i64>()?
+    let luego = sql"SELECT coalesce(min(luego), 0) FROM (SELECT luego FROM x_cortas WHERE lista = '' AND firme = 0 UNION ALL SELECT luego FROM x_vuelta WHERE lista = '')".scalar<i64>()?
+    (n, luego)
+}
+
+/// Apunta lo que dice una página de lo que se está repasando, y si ella misma viene corta. `sitio`, lo que se sabía de cada una.
+priv fn mirar_cortas(mut t: Tanda, p: x.Pagina, pedido: str, sitio: [i64]) needs { sql.Db } fails { sql.Error } {
+    let n = p.orden.len()
+    if n == 0 || !t.lista.is_empty() || pedido == "dom" { return }
+    let (baja, alta) = (mas_baja(p.orden), std.i64.MIN)
+    for o in p.orden { alta = std.num.max<i64>(alta, numero_x(o.indice)) }
+    // Si va seguida de la anterior, lo que haya entre las dos también está visto.
+    let arriba = if t.viva && !t.rota && t.baja > 0 { std.num.max<i64>(t.baja, alta) } else { alta }
+    let hoja = std.num.max<u64>(talla_de_hoja()?, n)
+    let con = if pedido == "?" { "" } else { pedido.clone() }
+    for c in sql"${sql.frag(DE_CORTA)} WHERE lista = '' AND firme = 0 AND visto <> ${t.empezo}".query_as<Corta_x>()? {
+        let suya = !con.is_empty() && con == c.pedido
+        if baja == 0 || c.hasta == 0 {
+            if suya && (n >= hoja || p.orden.any({ o => o.id == c.ultima })) { let nuevas: i64 = 0; for s in sitio { if s == -2 { nuevas += 1 } }; resolver_corta(t, Corta_x { nuevas, vistas: n.to_i64(), ..c.clone() }, n >= hoja, (hoja - n).to_i64())? }
+            continue
+        }
+        let empieza = baja <= c.desde && (arriba >= c.desde || (suya && alta <= c.desde))
+        if !empieza && !(c.tanda == t.empezo && c.va == arriba && baja < c.va) { continue }
+        let v = if empieza { Corta_x { tanda: t.empezo, nuevas: 0, vistas: 0, ..c.clone() } } else { c.clone() }
+        v.va = baja
+        for i in 0..n { let k = numero_x(p.orden[i].indice); if k <= c.desde { if sitio[i] == -2 { v.nuevas += 1 }; if k >= c.hasta { v.vistas += 1 } } }
+        // La que estaba arriba del todo ya se puede pedir sola.
+        if empieza && c.pedido.is_empty() && !con.is_empty() { v.pedido = con.clone(); v.desde = arriba }
+        let _ = sql"UPDATE x_cortas SET tanda = ${v.tanda}, va = ${v.va}, nuevas = ${v.nuevas}, vistas = ${v.vistas}, pedido = ${v.pedido}, desde = ${v.desde} WHERE id = ${v.id}".exec()?
+        if baja <= c.hasta { resolver_corta(t, v, suya && n >= hoja, if suya { (hoja - n).to_i64() } else { c.faltan })? }
+    }
+    let esta = Hoja_x { pedido: con, desde: arriba, hasta: baja, ultima: p.orden[n - 1].id.clone(), trae: n }
+    let antes = talla_de_hoja()?
+    if n > antes {
+        // Traen más de lo que se creía: las de antes venían cortas.
+        ajustar("x_hoja", "$n")?
+        for h in t.hojas { if h.trae < n { apuntar_corta(t, h, n)? } }
+    } else if n < antes && !p.sigue.is_empty() { apuntar_corta(t, esta, antes)? }
+    t.hojas.push(esta)
+    if t.hojas.len() > HOJAS { t.hojas.drop_front(1) }
+    // Ocho seguidas y ninguna llega: es que X las da ahora más pequeñas.
+    if t.hojas.len() == HOJAS && t.hojas.all({ h => h.trae < antes }) {
+        let mayor: u64 = 0
+        for h in t.hojas { mayor = std.num.max<u64>(mayor, h.trae) }
+        ajustar("x_hoja", "$mayor")?
+        let _ = sql"DELETE FROM x_cortas WHERE lista = '' AND firme = 0 AND trae >= ${mayor.to_i64()}".exec()?
+    }
+}
+
+/// La lista se acaba aquí: lo que quedara por repasar justo encima ya está visto, aunque la última de entonces ya no esté.
+priv fn acabar_cortas(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    if !t.lista.is_empty() || !t.viva || t.rota || t.baja == 0 { return }
+    for c in sql"${sql.frag(DE_CORTA)} WHERE lista = '' AND firme = 0 AND hasta > 0 AND tanda = ${t.empezo} AND va = ${t.baja}".query_as<Corta_x>()? { resolver_corta(t, c, false, c.faltan)? }
+}
+
+/// Una página que trae menos que las demás. Lo que ya consta en ese trozo no se apunta dos veces.
+priv fn apuntar_corta(t: Tanda, h: Hoja_x, hoja: u64) needs { sql.Db } fails { sql.Error } {
+    let faltan = (hoja - h.trae).to_i64()
+    if h.hasta == 0 { if h.pedido.is_empty() || sql"SELECT EXISTS(SELECT 1 FROM x_cortas WHERE lista = '' AND ultima = ${h.ultima})".scalar<i64>()? != 0 { return } }
+    else if sql"SELECT coalesce(sum(faltan), 0) FROM x_cortas WHERE lista = '' AND hasta > 0 AND desde >= ${h.hasta} AND hasta <= ${h.desde}".scalar<i64>()? >= faltan { return }
+    let _ = sql"INSERT INTO x_cortas(lista, pedido, desde, hasta, ultima, trae, faltan, visto, luego) VALUES('', ${h.pedido}, ${if h.hasta == 0 { 0 } else { h.desde }}, ${h.hasta}, ${h.ultima}, ${h.trae.to_i64()}, $faltan, ${t.empezo}, ${t.empezo + OTRO_DIA})".exec()?
+}
+
+/// Se ha vuelto a leer entera. Solo vale si es otro día: X calla las mismas durante un rato.
+priv fn resolver_corta(t: Tanda, c: Corta_x, llena: bool, faltan: i64) needs { sql.Db } fails { sql.Error } {
+    if c.visto <= t.empezo && t.empezo - c.visto < OTRO_DIA { return }
+    // Ahora viene como las demás: lo que faltaba, si faltaba algo, ha entrado.
+    if llena { let _ = sql"DELETE FROM x_cortas WHERE id = ${c.id}".exec()?; return }
+    // Ha salido alguna, u hoy trae aún menos: X no está fina, y no se le puede creer que no haya más.
+    if c.nuevas > 0 || (c.vistas < c.trae && c.fallos < 3) { let _ = sql"UPDATE x_cortas SET visto = ${t.empezo}, luego = ${t.empezo + OTRO_DIA}, fallos = fallos + 1, trae = ${c.vistas}, tanda = 0 WHERE id = ${c.id}".exec()?; return }
+    let _ = sql"UPDATE x_cortas SET firme = ${t.empezo}, faltan = ${std.num.max<i64>(1, faltan)} WHERE id = ${c.id}".exec()?
+}
+
+/// La página corta que toca volver a mirar, si queda alguna y no se han repasado ya bastantes. `sanas`: solo las que no hayan fallado ya, que las otras pueden
+/// dejar sin hacer lo que vaya detrás.
+priv fn repasar_cortas(mut t: Tanda, sigue: str, sanas: bool = false) -> Option<Manda> needs { sql.Db } fails { sql.Error } {
+    if !t.lista.is_empty() || sigue.is_empty() || t.repasadas >= POR_REPASO { return .None }
+    let deja = !no_salta(t.empezo)?
+    for c in sql"${sql.frag(DE_CORTA)} WHERE lista = '' AND firme = 0 AND (luego <= ${t.empezo} OR luego > ${t.empezo + NADIE_ESPERA}) ORDER BY desde DESC, id".query_as<Corta_x>()? {
+        if t.con_cortas.contains(c.id) || (sanas && c.fallos > 0) { continue }
+        // Se está pasando por ella: basta con seguir bajando.
+        if c.tanda == t.empezo && c.va == t.baja && c.va > c.hasta { return .Some(ir_a_repasar(mut t, c.id, sigue, sigue)) }
+        if c.pedido.is_empty() || (!deja && c.pedido != sigue) { let _ = sql"UPDATE x_cortas SET luego = ${t.empezo + OTRO_DIA} WHERE id = ${c.id}".exec()?; continue }
+        t.ultima = ""
+        return .Some(ir_a_repasar(mut t, c.id, c.pedido, sigue))
+    }
+    .None
+}
+
+/// No queda nada por leer ni por confirmar: se aprovecha para dar un trozo más de la vuelta.
+priv fn dar_la_vuelta(mut t: Tanda, sigue: str) -> Manda needs { sql.Db } fails { sql.Error } {
+    if !t.lista.is_empty() || sigue.is_empty() { return .Basta }
+    let deja = !no_salta(t.empezo)?
+    // Mientras se esté acabando de leer, no hay vuelta que dar.
+    if t.repasadas >= DE_LA_VUELTA || sql"SELECT EXISTS(SELECT 1 FROM x_tramos WHERE lista = '' AND fondo = 0 AND mudas = 0)".scalar<i64>()? != 0 { return .Basta }
+    let v = vuelta()? ?? { let _ = sql"INSERT INTO x_vuelta(lista, luego) VALUES('', ${t.empezo + OTRO_DIA})".exec()?; return .Basta }
+    // Apuntada con el reloj adelantado: ya no dice nada.
+    if v.luego > t.empezo + CADA_VUELTA { let _ = sql"UPDATE x_vuelta SET luego = ${t.empezo + OTRO_DIA} WHERE lista = ''".exec()?; return .Basta }
+    if v.luego > t.empezo { return .Basta }
+    let a_pie = v.a_pie != 0 || !deja
+    if (a_pie || v.cursor.is_empty()) {
+        // Se empieza por arriba, siguiendo por donde se iba: si se ha saltado, otro día.
+        if t.ha_saltado { return .Basta }
+        v = Vuelta_x { cursor: sigue.clone(), indice: t.baja, ultima: t.ultima.clone(), empezo: t.empezo, a_pie: if a_pie { 1 } else { 0 }, ..v }
+        t.de_corrido = a_pie
+    }
+    let _ = sql"UPDATE x_vuelta SET cursor = ${v.cursor}, indice = ${v.indice}, ultima = ${v.ultima}, empezo = ${v.empezo}, a_pie = ${v.a_pie}, luego = ${t.empezo + ENTRE_TROZOS} WHERE lista = ''".exec()?
+    t.ultima = v.ultima.clone()
+    ir_a_repasar(mut t, 0, v.cursor, sigue)
+}
+priv fn vuelta() -> Option<Vuelta_x> needs { sql.Db } fails { sql.Error } { sql"SELECT cursor, indice, ultima, luego, empezo, fallos, a_pie, antes FROM x_vuelta WHERE lista = ''".query_opt<Vuelta_x>()? }
+
+priv fn ir_a_repasar(mut t: Tanda, cual: i64, con: str, sigue: str) -> Manda {
+    if cual != 0 { t.con_cortas.push(cual) }
+    t.corta = cual
+    t.modo = .Repaso
+    t.repasa = true
+    t.dentro = true
+    t.rota = false
+    t.meta = 0
+    t.espera = con.clone()
+    if con == sigue { return .Baja }
+    t.iba = Iba_x { tramo: t.tramo, dentro: t.dentro, rota: t.rota, indice: t.indice.clone() }
+    t.ha_saltado = true
+    t.saltos += 1
+    t.salta = true
+    t.viva = false
+    t.baja = 0
+    t.indice = ""
+    t.desde = sigue.clone()
+    .Salta(sigue.clone(), con.clone())
+}
+
+/// Ha llegado una página de las que se repasan. Lo que traiga y no se tuviera, entra en su sitio.
+priv fn pagina_repasada(antes: Tanda, p: x.Pagina, pedido: str, ahora_ms: i64) -> Avance needs { sql.Db } fails { sql.Error } {
+    let t = antes.clone()
+    t.repasadas += 1
+    let v: Option<Vuelta_x> = if t.corta == 0 { vuelta()? } else { .None }
+    if p.orden.is_empty() {
+        // Se calla y dice cómo seguir: se mira un poco más allá.
+        if !p.sigue.is_empty() && p.sigue != pedido && t.vacias < VANAS && t.corta == 0 { t.vacias += 1; t.viva = true; t.rota = true; t.espera = p.sigue.clone(); return Avance { tanda: t, manda: .Baja } }
+        if p.sigue.is_empty() || p.sigue == pedido { acabar_cortas(t)? }
+        if t.corta == 0 { acabar_vuelta(t)? } else { fallo_de_repaso(t)? }
+        return Avance { tanda: t, manda: .Basta }
+    }
+    t.vacias = 0
+    let huella = rev_de([o.id.clone() for o in p.orden], p.orden.len())
+    // Lo que venga tiene que ir por debajo de donde se iba. Si no, X no se acuerda de por dónde era.
+    let (baja, encima) = (mas_baja(p.orden), if t.corta != 0 { sql"SELECT desde FROM x_cortas WHERE id = ${t.corta}".scalar_opt<i64>()? ?? 0 } else if t.viva && t.baja > 0 { t.baja } else if v is .Some(x) { x.indice } else { 0 })
+    if ya_ha_salido(t, huella, pedido) || (baja > 0 && encima > 0 && baja > encima) {
+        let nuevos = guardar_pagina(t, p, 0, ahora_ms)?
+        fallo_de_repaso(t)?
+        return Avance { tanda: t, manda: .Basta, nuevos }
+    }
+    t.huellas.push(Huella_x { pagina: huella, con: pedido.clone(), saltos: t.saltos })
+    let sitio = siguen_en_su_sitio(mut t, p.orden)?
+    let nuevos = guardar_pagina(t, p, 0, ahora_ms)?
+    ordenar_como_x(p.orden, t.ultima, t.empezo)?
+    // La lista seguía por debajo de donde X dijo que acababa: se lee, y ya se dará la vuelta otro día.
+    let sigue_mas = anotar_repasadas(t, p.orden, sitio)?
+    mirar_cortas(mut t, p, pedido, sitio)?
+    let ultima = p.orden[p.orden.len() - 1].clone()
+    t.vista = ultima.id.clone()
+    t.ultima = ultima.id.clone()
+    t.indice = ultima.indice.clone()
+    t.baja = baja
+    t.viva = true
+    t.rota = false
+    t.espera = if p.sigue.is_empty() { "*" } else { p.sigue.clone() }
+    if t.corta == 0 { let _ = sql"UPDATE x_vuelta SET cursor = ${p.sigue}, indice = $baja, ultima = ${ultima.id}, fallos = 0 WHERE lista = ''".exec()? }
+    if sigue_mas { return Avance { tanda: t, manda: .Basta, nuevos } }
+    if p.sigue.is_empty() { if t.corta == 0 { acabar_vuelta(t)? } else { fallo_de_repaso(t)? }; return Avance { tanda: t, manda: .Basta, nuevos } }
+    let quedan = if t.corta == 0 { t.de_corrido || t.repasadas < POR_REPASO } else { t.repasadas < POR_REPASO && sql"SELECT EXISTS(SELECT 1 FROM x_cortas WHERE id = ${t.corta} AND firme = 0 AND tanda = ${t.empezo} AND hasta > 0 AND va > hasta)".scalar<i64>()? != 0 }
+    if quedan { return Avance { tanda: t, manda: .Baja, nuevos } }
+    if t.corta == 0 { return Avance { tanda: t, manda: .Basta, nuevos } }
+    // Ha venido, pero no dice nada de lo que se buscaba: que no se quede ahí para siempre.
+    if sql"SELECT EXISTS(SELECT 1 FROM x_cortas WHERE id = ${t.corta} AND firme = 0 AND luego <= ${t.empezo})".scalar<i64>()? != 0 { fallo_de_repaso(t)? }
+    // Se sigue desde donde se está, que ya no es donde se empezó a repasar.
+    t.tramo = if firme_de("", ultima.id)? is .Some(f) { f.tramo } else { 0 }
+    if t.tramo == 0 { return Avance { tanda: t, manda: .Basta, nuevos } }
+    let manda = siguiente_tramo(mut t, p.sigue)?
+    Avance { tanda: t, manda, nuevos }
+}
+
+/// Las que no constaban donde han salido pasan a estar en el tramo que cubre ese sitio. Dice si alguna va por debajo de donde acababa la lista.
+priv fn anotar_repasadas(t: Tanda, orden: [x.Puesto], sitio: [i64]) -> bool needs { sql.Db } fails { sql.Error } {
+    let ts = tramos_de("")?
+    let encima = firme_de("", t.ultima)?
+    let debajo = false
+    for i in 0..orden.len() {
+        let o = orden[i]
+        let f = firme_de("", o.id)?
+        if f is .Some(g) && (sitio[i] > 0 || g.indice == o.indice || g.indice.is_empty() || o.indice.is_empty()) { encima = f; continue }
+        let (tramo, puesto) = if encima is .Some(e) { (e.tramo, e.puesto) } else { (0i64, 0i64) }
+        if !o.indice.is_empty() {
+            tramo = 0
+            for v in ts { if (v.alto.is_empty() || !x.mayor(o.indice, v.alto)) && !x.mayor(v.indice, o.indice) { tramo = v.id } }
+            if !ts.is_empty() && x.mayor(ts[ts.len() - 1].indice, o.indice) { debajo = true }
+        } else if encima is .Some(_) && i > 0 && ts.any({ v => v.fondo > 0 && v.tras == orden[i - 1].id }) { debajo = true }
+        let _ = sql"INSERT INTO x_firmes(lista, tuit, puesto, indice, tramo, numerada) VALUES('', ${o.id}, $puesto, ${o.indice}, $tramo, ${t.empezo}) ON CONFLICT(lista, tuit) DO UPDATE SET puesto = excluded.puesto, indice = excluded.indice, tramo = excluded.tramo, numerada = excluded.numerada".exec()?
+        // Donde se dio por bueno que no había más, había.
+        if !o.indice.is_empty() { let _ = sql"DELETE FROM x_cortas WHERE lista = '' AND firme > 0 AND desde >= ${numero_x(o.indice)} AND hasta <= ${numero_x(o.indice)}".exec()? }
+    }
+    if debajo { let _ = sql"UPDATE x_tramos SET fondo = 0, veces = 0, vacia = 0, mudas = 0, atascos = 0, luego = 0 WHERE id = ${ts[ts.len() - 1].id}".exec()? }
+    debajo
+}
+
+/// Las veces que se intenta repasar una página que X no vuelve a dar. Lo que enseña ahí ya se tiene, y la vuelta seguirá pasando.
+priv const INTENTOS: i64 = 4
+
+/// No se ha podido repasar lo que tocaba. Otro día; y si la vuelta no puede seguir donde estaba, se dará de una vez, sin prisa.
+pub fn fallo_de_repaso(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    if t.corta != 0 { let _ = sql"UPDATE x_cortas SET fallos = fallos + 1, firme = CASE WHEN fallos >= $INTENTOS THEN ${t.empezo} ELSE 0 END, luego = ${t.empezo} + CASE WHEN fallos >= 2 THEN $SEMANA_X ELSE $OTRO_DIA END WHERE id = ${t.corta}".exec()?; return }
+    let v = vuelta()? ?? return
+    if v.fallos < 1 || t.viva { let _ = sql"UPDATE x_vuelta SET fallos = fallos + 1, luego = ${t.empezo + OTRO_DIA} WHERE lista = ''".exec()?; return }
+    let _ = sql"UPDATE x_vuelta SET cursor = '', indice = 0, ultima = '', fallos = 0, a_pie = 1, luego = ${std.num.max<i64>(t.empezo + OTRO_DIA, v.empezo + SEMANA_X)} WHERE lista = ''".exec()?
+}
+
+/// La vuelta ha llegado abajo. Si se ha acabado antes de donde acaba la lista, es X, que falla: se sigue otro día.
+priv fn acabar_vuelta(t: Tanda) needs { sql.Db } fails { sql.Error } {
+    acabar_cortas(t)?
+    let (ts, v) = (tramos_de("")?, vuelta()? ?? return)
+    let falta = if ts.is_empty() { false } else { let u = ts[ts.len() - 1]; if numero_x(u.indice) > 0 && v.indice > 0 { v.indice > numero_x(u.indice) } else { v.ultima != u.tras } }
+    // Nada más saltar y ni una: lo que pasa es que ya no se acuerda del cursor.
+    if falta && !t.viva { return fallo_de_repaso(t)? }
+    if falta && v.antes < 2 { let _ = sql"UPDATE x_vuelta SET antes = antes + 1, luego = ${t.empezo + OTRO_DIA} WHERE lista = ''".exec()?; return }
+    let _ = sql"UPDATE x_vuelta SET cursor = '', indice = 0, ultima = '', fallos = 0, a_pie = 0, antes = 0, luego = ${t.empezo + CADA_VUELTA} WHERE lista = ''".exec()?
+}

@@ -64,6 +64,87 @@ priv fn pide_vaciar_chino(texto: str) -> bool {
     hay && ["清空", "倒掉", "清理", "清除"].any({ v => texto.contains(v) }) && !["不要", "别", "不用", "如果", "怎么", "会不会", "是否"].any({ n => texto.contains(n) })
 }
 
+/// Si pide quitar un enlace, y no una etiqueta, una nota u otra cosa suya.
+pub fn pide_tirar(texto: str) -> bool {
+    let ps = en_palabras(texto)
+    if ps.any({ p => ["etiquet", "tag", "nota", "note", "favorit", "subray", "highlight", "record", "remind", "aviso", "portada", "cover", "leid", "marca"].any({ x => p.starts_with(x) }) }) { return false }
+    if ["标签", "笔记", "备注", "收藏标记", "高亮", "提醒", "封面", "不要", "别"].any({ x => texto.contains(x) }) { return false }
+    if ["删", "丢", "扔", "移除", "去掉"].any({ x => texto.contains(x) }) { return true }
+    for i in 0..ps.len() {
+        let verbo = BORRAR.any({ v => ps[i].starts_with(v) }) || ["tira", "tiralo", "tirala", "tiralos", "tiralas", "tirar", "trash", "bin"].any({ v => ps[i] == v }) || (ps[i] == "papelera" && i > 1)
+        if verbo && ![ps[k].clone() for k in i.saturating_sub(3)..i].any({ p => NO_LO_PIDEN.any({ n => n == p }) }) { return true }
+    }
+    false
+}
+
+/// La orden que cumple lo que ha pedido la persona. Un modelo pequeño, con «quita la paella, ya no la quiero», la saca de su colección o la mueve a una llamada
+/// «papelera», y dice que ya no está. Si se le corrige, a veces no repite la orden y lo dice igual: por eso se cambia aquí, antes de mirar permisos.
+pub fn quitar_es_tirar(q: agent.ToolCall) -> agent.ToolCall needs { sql.Db } {
+    if q.name != "mover_enlaces" { return q.clone() }
+    let a = std.json.decode<Argumentos>(q.arguments_json) ?? return q.clone()
+    let c = a.coleccion.clone() ?? ""
+    let dicho = lo_pedido()
+    if (a.modo ?? "").is_empty() && de_donde_se_saca(dicho, a.ids.clone() ?? [], c) is .Some(de) {
+        return agent.ToolCall { arguments_json: std.json.encode(Sacar { ids: a.ids.clone() ?? [], modo: "quitar", coleccion: de }), ..q.clone() }
+    }
+    let tira = if (a.modo ?? "") == "quitar" { !habla_de_coleccion(dicho, c) } else { es_papelera(c) && (buscar_coleccion(c) ?? .None) is .None }
+    if !tira || !pide_tirar(dicho) { return q.clone() }
+    // Sin su `modo` ni su colección: tirar no los mira.
+    agent.ToolCall { name: "tirar_enlaces", arguments_json: std.json.encode(Tirar { ids: a.ids.clone() ?? [], consulta: a.consulta.clone() ?? "", pedido: dicho }), ..q.clone() }
+}
+@derive(std.Json)
+priv struct Sacar { ids: Vec<i64>, modo: str, coleccion: str }
+
+/// De qué colección pide sacarlos, si el modelo los iba a mover a otra que ella no ha dicho: con «saca la paella de Cocina» la movía a Cocina, o a una nueva
+/// llamada «Paella». Si dice a dónde, «sácala de Cocina y ponla en Arte», es mover.
+fn de_donde_se_saca(dicho: str, ids: [i64], a_donde: str) -> Option<str> needs { sql.Db } {
+    let ps = en_palabras(dicho)
+    if ids.is_empty() || !(ps.any({ p => p.starts_with("saca") || p.starts_with("quita") || p == "take" || p == "remove" }) || dicho.contains("移出") || dicho.contains("拿出")) { return .None }
+    let suya = ((library.get(ids[0]) ?? .None) ?? return .None).collection
+    for id in ids { if ((library.get(id) ?? .None) ?? return .None).collection != suya { return .None } }
+    if suya == 0 { return .None }
+    let ruta = ruta_coleccion(suya, library.collections() ?? return .None)
+    // Tiene que nombrarla: sin eso no se sabe de dónde.
+    if !sale_el_nombre(ps, dicho, ruta) { return .None }
+    let es_la_suya = (buscar_coleccion(a_donde) ?? .None) is .Some(x) && x == suya
+    if es_la_suya || !dice_a_donde(ps, dicho, a_donde) { .Some(ruta) } else { .None }
+}
+
+/// Si ese nombre va detrás de «a», «en», «to»…: es un destino, y no el enlace del que se habla.
+priv fn dice_a_donde(ps: [str], dicho: str, nombre: str) -> bool {
+    for n in en_palabras(nombre.replace("/", " ")) {
+        if n.byte(0) >= 128 { if ["到$n", "进$n", "到「$n", "到“$n", "放$n"].any({ x => dicho.contains(x) }) { return true }; continue }
+        for i in 0..ps.len() { if ps[i] == n && [ps[k].clone() for k in i.saturating_sub(3)..i].any({ p => ["a", "al", "en", "to", "into", "in"].any({ x => x == p }) }) { return true } }
+    }
+    false
+}
+
+/// Una colección con algo dentro solo se borra si se ha pedido borrarla. Un modelo pequeño, con «saca la paella de Cocina», borraba Cocina.
+fn puede_borrar_coleccion(nombre: str) -> bool needs { sql.Db } {
+    let dicho = lo_pedido()
+    if dicho.trim().is_empty() || dice_que_si([dicho.clone()]) || pide_borrar_coleccion(dicho, nombre) { return true }
+    let id = (buscar_coleccion(nombre) ?? .None) ?? return true
+    let hija = (library.collections() ?? return false).any({ x => x.parent == id })
+    !hija && (library.count(.Collection(id)) ?? 1) == 0
+}
+
+/// «Borra la colección Cocina» o «borra Cocina», pero no «quita la paella de Cocina»: detrás de «de» no es lo que se borra.
+pub fn pide_borrar_coleccion(dicho: str, nombre: str) -> bool {
+    if (dicho.contains("删") || dicho.contains("移除")) && !dicho.contains("从") && !dicho.contains("里") && (["收藏夹", "合集", "集合", "文件夹", "分类"].any({ x => dicho.contains(x) }) || dicho.contains(nombre.trim())) { return true }
+    let ps = en_palabras(dicho)
+    if !ps.any({ p => BORRAR.any({ v => p.starts_with(v) }) }) { return false }
+    let suyas = en_palabras(nombre.replace("/", " "))
+    for i in 0..ps.len() {
+        let es = ["coleccion", "carpeta", "collection", "folder"].any({ x => ps[i].starts_with(x) }) || suyas.any({ n => n.len() > 2 && n == ps[i] })
+        if es && ![ps[k].clone() for k in i.saturating_sub(3)..i].any({ p => ["de", "del", "from", "of"].any({ x => x == p }) }) { return true }
+    }
+    false
+}
+const NO_BORRA_COLECCION: str = "La persona no ha pedido borrar esa colección, y tiene cosas dentro. No está hecho. Para sacar un enlace de ella, llama a cambiar_enlaces con la acción «quitar», sus ids y esa colección."
+
+@derive(std.Json)
+priv struct Tirar { ids: Vec<i64>, consulta: str, pedido: str }
+
 /// Si una cita está, palabra por palabra, en lo que ha escrito la persona. El modelo decide qué le han pedido, pero tiene que poder señalarlo.
 pub fn lo_dijo(cita: str, dicho: str) -> bool {
     let c = " ${std.text.join(en_palabras(cita), " ")} "

@@ -1,0 +1,292 @@
+/// Cuánto lleva cada cosa: cuándo nació un repositorio o un modelo, cuándo cambió por última vez y cuándo se guardó en X. Se pregunta a GitHub y a Hugging Face, sin
+/// cuenta, poco a poco y de fondo.
+namespace bloodmarq
+
+/// Lo que se sabe de una fuente vale una semana; una vez abierta su ficha, un día.
+priv const SEMANA_MS: i64 = 604_800_000
+priv const DIA_FUENTE_MS: i64 = 86_400_000
+/// GitHub deja diez búsquedas por minuto sin cuenta, y el asistente también busca.
+priv const RESPIRO_S: i64 = 12
+/// Lo que cabe en una búsqueda suya.
+priv const CABEN: u64 = 250
+
+@derive(std.Json)
+priv struct Licencia_gh { @std.Json(default: true) spdx_id: Option<str> }
+@derive(std.Json)
+priv struct Repo_gh { full_name: str, @std.Json(default: true) created_at: Option<str>, @std.Json(default: true) pushed_at: Option<str>, @std.Json(default: true) stargazers_count: i64, @std.Json(default: true) archived: bool, @std.Json(default: true) license: Option<Licencia_gh> }
+@derive(std.Json)
+priv struct Repos_gh { @std.Json(default: true) items: Vec<Repo_gh> }
+@derive(std.Json)
+priv struct Modelo_hf { @std.Json(default: true) createdAt: Option<str>, @std.Json(default: true) lastModified: Option<str>, @std.Json(default: true) likes: i64 }
+
+/// «2026-12-29T23:56:31Z» en milisegundos; 0 si no es una hora.
+pub fn hora_iso(t: str) -> i64 {
+    let dia = dia_iso(t)
+    if dia == 0 || t.len() < 19 || !t.is_char_boundary(19) || !t.is_char_boundary(11) { return dia }
+    let n: Vec<i64> = [std.num.parse_i64(x) ?? -1 for x in t[11..19].clone().split(":")]
+    if n.len() != 3 || n.any({ x => x < 0 || x > 60 }) { return dia }
+    dia + n[0] * 3_600_000 + n[1] * 60_000 + n[2] * 1000
+}
+
+priv fn Repo_gh.fuente(r: Repo_gh, id: i64, ahora_ms: i64) -> library.Source {
+    // GitHub dice «NOASSERTION» cuando no sabe cuál es.
+    let l = if r.license is .Some(x) { (x.spdx_id ?? "").replace("NOASSERTION", "").clone() } else { "" }
+    library.Source { id, kind: "github", name: r.full_name.clone(), born_ms: hora_iso(r.created_at ?? ""), changed_ms: hora_iso(r.pushed_at ?? ""), stars: r.stargazers_count, archived: r.archived, license: l, checked_ms: ahora_ms }
+}
+
+/// Los nombres que caben en una sola búsqueda, por orden.
+pub fn caben_en_una(nombres: [str]) -> u64 {
+    let largo = "fork:true".len()
+    for i in 0..nombres.len() { largo += nombres[i].len() + 6; if largo > CABEN { return i } }
+    nombres.len()
+}
+
+/// Lo que ha contestado GitHub, junto a cada enlace que lo pedía. Uno que ha cambiado de nombre no sale: se pregunta suelto.
+pub fn casar_repos(json: str, pedidos: [(i64, str)], ahora_ms: i64) -> Vec<library.Source> {
+    let g = std.json.decode<Repos_gh>(json) ?? return []
+    let out: Vec<library.Source> = []
+    for (id, nombre) in pedidos { for r in g.items { if std.text.lower(r.full_name) == std.text.lower(nombre) { out.push(r.fuente(id, ahora_ms)); break } } }
+    out
+}
+
+priv fn cuerpo(r: macos.Respuesta) -> str { std.text.from_utf8_slice(r.cuerpo) ?? "" }
+
+/// Pregunta por uno solo. Nada si no hay red o hay que esperar; con su `kind` vacío, si ese sitio dice que no existe.
+priv fn mirar_una(id: i64, clase: str, nombre: str) -> Option<library.Source> needs { macos.Sys, std.sys.Clock } {
+    let url = if clase == "github" { "https://api.github.com/repos/$nombre" } else { "https://huggingface.co/api/${if nombre.starts_with("datasets/") || nombre.starts_with("spaces/") { "" } else { "models/" }}$nombre" }
+    let r = macos.obtener(url, 3_000_000, 15_000) ?? return .None
+    if r.estado == 404 || r.estado == 401 || r.estado == 451 { return .Some(library.Source { id }) }
+    if r.estado != 200 { return .None }
+    if clase == "github" { return .Some((std.json.decode<Repo_gh>(cuerpo(r)) ?? return .None).fuente(id, ahora())) }
+    let m = std.json.decode<Modelo_hf>(cuerpo(r)) ?? return .None
+    .Some(library.Source { id, kind: "hf", name: nombre.clone(), born_ms: hora_iso(m.createdAt ?? ""), changed_ms: hora_iso(m.lastModified ?? ""), stars: m.likes, checked_ms: ahora() })
+}
+
+priv fn apuntar(id: i64, clase: str, nombre: str, f: library.Source) needs { sql.Db, std.sys.Clock } { if f.kind.is_empty() { library.source_checked(id, clase, nombre, ahora()) ?? () } else { library.set_source(f) ?? () } }
+
+priv fn trozo_entre(t: str, a: str, b: str) -> str { let i = (t.find(a) ?? return "") + a.len(); let j = t.find_from(b, i) ?? return ""; t[i..j].trim().clone() }
+
+/// La última versión de un repositorio, de su lista pública: («v1.2», cuándo). Vacía si no publica ninguna.
+pub fn version_en(atom: str) -> (str, i64) {
+    let e = atom.find("<entry>") ?? return ("", 0)
+    let uno = atom[e..atom.len()].clone()
+    let enlace = trozo_entre(uno, "/releases/tag/", "\"")
+    (recortar(std.text.from_utf8(std.enc.percent_decode_bytes(std.bytes.of_str(enlace)) ?? []) ?? enlace, 40), hora_iso(trozo_entre(uno, "<updated>", "</updated>")))
+}
+
+/// Al abrir la ficha de uno: lo que falte o tenga más de un día, y su última versión. Devuelve si ha cambiado algo.
+pub fn mirar_fuente(id: i64) -> bool needs { sql.Db, macos.Sys, std.sys.Clock } {
+    let b = (library.get(id) ?? .None) ?? return false
+    if b.source == DE_TOR || b.deleted_ms != 0 { return false }
+    let (clase, nombre) = library.source_in(b.url) ?? return false
+    let suya = (library.sources_of([id]) ?? Map.new()).lookup(id)
+    let fresca = if suya is .Some(f) { ahora() - f.checked_ms < DIA_FUENTE_MS && (f.release_ms != 0 || f.kind != "github") } else { false }
+    if fresca { return false }
+    if !(suya is .Some(f) && ahora() - f.checked_ms < DIA_FUENTE_MS && f.born_ms != 0) { apuntar(id, clase, nombre, mirar_una(id, clase, nombre) ?? return false) }
+    if clase == "github" {
+        if (try macos.obtener("https://github.com/$nombre/releases.atom", 2_000_000, 15_000)) is .Ok(r) { if r.estado == 200 { let (v, ms) = version_en(cuerpo(r)); if ms > 0 { library.set_release(id, v, ms) ?? () } } }
+    }
+    true
+}
+
+@derive(sql.Row)
+priv struct En_x { pub cuenta: str, pub id: i64, pub publicada: i64, pub llego: i64 }
+
+/// Cuándo se guardó en X cada cosa, por su sitio en la lista. Con dos cuentas, cada una tiene la suya.
+pub fn estimar_guardadas() needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(i64, i64)> = []
+    let tanda: Vec<(i64, i64, i64)> = []
+    let de = ""
+    for f in sql"SELECT coalesce((SELECT min(f.lista) FROM x_firmes f WHERE f.tuit = v.tuit AND f.lista >= '@' AND f.lista < 'A'), '') AS cuenta, b.id AS id, CASE WHEN CAST(v.tuit AS INTEGER) > 4398046511104 THEN (CAST(v.tuit AS INTEGER) >> 22) + 1288834974657 ELSE 0 END AS publicada, b.created_ms AS llego FROM x_vistos v JOIN bookmarks b ON b.id = v.marcador ORDER BY 1, CASE WHEN v.cuando > 0 THEN v.cuando ELSE b.created_ms END, length(v.tuit), v.tuit".query_as<En_x>()? {
+        if f.cuenta != de { out.append_copy(library.saved_by_order(tanda)); tanda = []; de = f.cuenta.clone() }
+        tanda.push((f.id, f.publicada, f.llego))
+    }
+    out.append_copy(library.saved_by_order(tanda))
+    library.set_saved_in_x(out)?
+}
+
+/// Pone al día las fuentes de fondo: por tandas las de GitHub, de una en una las demás.
+pub fn fuentes_siempre(canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    std.sys.Clock.sleep(std.time.seconds(8))
+    let contadas: i64 = -1
+    while true {
+        let hay = sql"SELECT count(*) + coalesce(max(cuando), 0) FROM x_vistos".scalar<i64>() ?? 0
+        if hay != contadas { contadas = hay; estimar_guardadas() ?? (); let _ = canal.try_send(.Fuentes([])) }
+        let faltan = library.sources_to_check(ahora(), SEMANA_MS, DE_TOR, ajuste("fuentes_ya") ?? "", 40) ?? []
+        if faltan.is_empty() { std.sys.Clock.sleep(std.time.seconds(60)); continue }
+        let (repos, sueltas): (Vec<(i64, str)>, Vec<(i64, str, str)>) = ([], [])
+        for f in faltan { match library.source_in(f.url) {
+            .Some(("github", n)) => repos.push((f.id, n.clone()))
+            .Some((c, n)) => sueltas.push((f.id, c.clone(), n.clone()))
+            // Un tema, un perfil o una página de ayuda no tienen edad.
+            .None => library.source_checked(f.id, "", "", ahora()) ?? ()
+        } }
+        let vistas: Vec<i64> = []
+        if !repos.is_empty() {
+            let n = std.num.max<u64>(1, caben_en_una([r.1.clone() for r in repos]))
+            repos.truncate(n)
+            let q = "${std.text.join(["repo:${r.1}" for r in repos], " ")} fork:true"
+            let r = macos.obtener("https://api.github.com/search/repositories?q=${codificar(q)}&per_page=100", 6_000_000, 20_000) ?? { std.sys.Clock.sleep(std.time.seconds(120)); continue }
+            // Con un 422 no existe ninguno de ellos; con lo demás, toca esperar.
+            if r.estado != 200 && r.estado != 422 { std.sys.Clock.sleep(std.time.seconds(90)); continue }
+            let hechos = casar_repos(cuerpo(r), repos, ahora())
+            for h in hechos { library.set_source(h) ?? (); vistas.push(h.id) }
+            let antes: Vec<(i64, str, str)> = [(r.0, "github", r.1.clone()) for r in repos if !vistas.contains(r.0)]
+            for x in sueltas { antes.push(x.clone()) }
+            sueltas = antes
+        }
+        let i: u64 = 0
+        for (id, clase, nombre) in sueltas {
+            if i >= 10 { break }
+            i += 1
+            std.sys.Clock.sleep(std.time.seconds(2))
+            // Si ese sitio pide esperar, a este se vuelve en una hora y se sigue con los demás: si no, se preguntaría siempre por los mismos.
+            if mirar_una(id, clase, nombre) is .Some(f) { apuntar(id, clase, nombre, f) } else { library.source_checked(id, clase, nombre, ahora() - SEMANA_MS + 3_600_000) ?? () }
+            vistas.push(id)
+        }
+        if !vistas.is_empty() { let _ = canal.try_send(.Fuentes(vistas)) }
+        std.sys.Clock.sleep(std.time.seconds(RESPIRO_S))
+    }
+}
+
+/// Cómo está de viva una fuente. Lo nuevo no es peor ni lo viejo está muerto: se dice cuánto lleva y si sigue cambiando, y decide quien lo mira.
+@derive(Copy, Eq)
+pub enum Vida { NoSeSabe, Archivada, Parada, Nueva, Madura, Viva }
+
+pub fn vida_de(f: library.Source, ahora_ms: i64) -> Vida {
+    if f.archived { return .Archivada }
+    if f.born_ms == 0 || f.changed_ms == 0 { return .NoSeSabe }
+    let (lleva, quieta) = (ahora_ms - f.born_ms, ahora_ms - f.changed_ms)
+    if quieta > 365 * DIA_FUENTE_MS { return .Parada }
+    if lleva < 120 * DIA_FUENTE_MS { return .Nueva }
+    // Un modelo no se toca una vez publicado: que no cambie no dice nada de él.
+    if lleva > 730 * DIA_FUENTE_MS && quieta < 120 * DIA_FUENTE_MS { .Madura } else { .Viva }
+}
+
+/// Lo mismo, en una frase. Un modelo publicado no cambia, así que de él no se dice que esté parado.
+pub fn decir_vida(f: library.Source, ahora_ms: i64) -> str {
+    match vida_de(f, ahora_ms) {
+        .Archivada => "Archivado: su autor ya no lo mantiene"
+        .Parada => if f.kind == "hf" { "" } else { "Sin cambios desde hace más de un año" }
+        .Nueva => "Muy nuevo: aún está empezando"
+        .Madura => "Con recorrido y al día"
+        .Viva => if f.kind == "hf" { "" } else { "En marcha" }
+        .NoSeSabe => ""
+    }
+}
+
+priv const MES_ES: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"]
+priv const MES_EN: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+/// «mar 2024»; en chino, «2024年3月».
+pub fn mes_corto(l: Idioma, ms: i64) -> str { let (a, m) = library.month_of(ms); match l { .Es => "${MES_ES[(m - 1).to_u64()]} $a", .En => "${MES_EN[(m - 1).to_u64()]} $a", .Zh => "${a}年${m}月" } }
+/// «12 mar 2024»; en chino, «2024年3月12日».
+pub fn dia_corto(l: Idioma, ms: i64) -> str {
+    let d = library.day_of(ms)
+    match l { .Es | .En => "$d ${mes_corto(l, ms)}", .Zh => "${mes_corto(l, ms)}${d}日" }
+}
+
+/// La edad que se enseña de un enlace en una lista: la de la fuente, que es lo que importa al elegir. De un repositorio, su último cambio. Si se ha pedido el orden
+/// en que se guardó, cuándo se guardó: con otra fecha parecería desordenada.
+pub fn Estado.edad(s: Estado, b: library.Bookmark, ahora_ms: i64) -> str {
+    let f = s.fuentes.lookup(b.id) ?? library.Source { id: b.id }
+    if s.orden is .Newest | .Oldest { return hace(ahora_ms, if f.saved_ms > 0 { f.saved_ms } else { b.created_ms }) }
+    if s.alcance is .Posts || s.orden is .PublishedNewest | .PublishedOldest { return hace(ahora_ms, s.fecha_de(b)) }
+    if f.archived { return "archivado" }
+    if f.changed_ms > 0 { return "act. ${hace(ahora_ms, f.changed_ms)}" }
+    hace(ahora_ms, if b.published_ms > 0 { b.published_ms } else { b.created_ms })
+}
+
+/// «Guardado en X hacia mar 2024 · aquí hace 2 días»: la línea de «Cuándo lo guardaste».
+pub fn Estado.guardado_a_la_vista(s: Estado, b: library.Bookmark, ahora_ms: i64) -> str {
+    if !s.ve(.Guardado) { return "" }
+    let l = Idioma.de(s.idioma)
+    let aqui = hace(ahora_ms, b.created_ms)
+    if s.fuentes.lookup(b.id) is .Some(f) && f.saved_ms > 0 { decir_en(l, "En X hacia ${mes_corto(l, f.saved_ms)} · aquí ${decir_en(l, aqui)}") } else { decir_en(l, "Guardado $aqui") }
+}
+
+/// Un momento de la vida de un enlace.
+pub struct Hito { pub ms: i64, pub que: str, pub icono: Icono, pub hacia: bool = false }
+
+/// La línea de tiempo entera, de lo más antiguo a lo más nuevo.
+pub fn hitos_de(b: library.Bookmark, f: library.Source) -> Vec<Hito> {
+    let out: Vec<Hito> = []
+    if f.born_ms > 0 { out.push(Hito { ms: f.born_ms, que: if f.kind == "hf" { "Modelo publicado" } else { "Creado" }, icono: .Gota }) }
+    if b.published_ms > 0 { out.push(Hito { ms: b.published_ms, que: if b.source == "x" { "Publicado en X" } else { "Publicado" }, icono: if b.source == "x" { .X } else { .Carta } }) }
+    if f.saved_ms > 0 { out.push(Hito { ms: f.saved_ms, que: "Guardado en X", icono: .Senal, hacia: true }) }
+    if f.release_ms > 0 { out.push(Hito { ms: f.release_ms, que: "Última versión", icono: .Zip }) }
+    if f.changed_ms > 0 { out.push(Hito { ms: f.changed_ms, que: "Último cambio", icono: .Reloj }) }
+    out.push(Hito { ms: b.created_ms, que: "Guardado aquí", icono: .Biblioteca })
+    out.sort_by { a, c => a.ms.cmp(c.ms) }
+    out
+}
+
+/// Lo que recibe el asistente de las fechas de un enlace: todas, con su nombre, y lo que dice de su madurez.
+pub fn fechas_para_el_modelo(b: library.Bookmark, f: library.Source, ahora_ms: i64) -> str {
+    let out: Vec<str> = []
+    if b.published_ms > 0 { out.push("publicado ${mes_escrito(b.published_ms)}") }
+    if f.saved_ms > 0 { out.push("guardado en X hacia ${mes_escrito(f.saved_ms)}") } else if b.published_ms == 0 { out.push("guardado ${hace(ahora_ms, b.created_ms)}") }
+    if f.born_ms > 0 {
+        out.push("${if f.kind == "hf" { "modelo" } else { "repositorio" }} de ${mes_escrito(f.born_ms)}, último cambio ${dia_escrito_iso(f.changed_ms)}")
+        if f.release_ms > 0 { out.push("versión ${f.release} (${mes_escrito(f.release_ms)})") }
+        out.push("${f.stars} ${if f.kind == "hf" { "me gusta" } else { "estrellas" }}")
+        if !f.license.is_empty() { out.push(f.license.clone()) }
+        let v = decir_vida(f, ahora_ms)
+        if !v.is_empty() { out.push(std.text.lower(v)) }
+    }
+    std.text.join(out, "; ")
+}
+pub fn dia_escrito_iso(ms: i64) -> str { let d = library.day_of(ms); "${mes_escrito(ms)}-${if d < 10 { "0" } else { "" }}$d" }
+
+/// Vuelve a leer lo que se sabe de esos enlaces, si están a la vista. Devuelve si hay algo que repintar.
+pub fn Estado.traer_fuentes(mut s: Estado, ids: [i64]) -> bool needs { sql.Db } {
+    let suyos: Vec<i64> = [b.id for b in s.filas if ids.is_empty() || ids.any({ i => i == b.id })]
+    if s.elegido != 0 && !suyos.contains(s.elegido) && (ids.is_empty() || ids.any({ i => i == s.elegido })) { suyos.push(s.elegido) }
+    if suyos.is_empty() { return false }
+    for (id, x) in (library.sources_of(suyos) ?? return false).entries() { s.fuentes.insert(id, x.clone()) }
+    true
+}
+
+/// Lo que se está viendo se pregunta antes que lo demás.
+pub fn Estado.adelantar_fuentes(mut s: Estado) needs { sql.Db } {
+    let ya: Vec<str> = []
+    for b in s.filas { if ya.len() < 30 && b.id > 0 && (b.site == "github.com" || b.site == "huggingface.co") && !(s.fuentes.get_view(b.id) is .Some(f) && f.checked_ms != 0) { ya.push("${b.id}") } }
+    if ya.is_empty() { return }
+    let dice = std.text.join(ya, ",")
+    if dice != s.fuentes_ya { ajustar("fuentes_ya", dice) ?? (); s.fuentes_ya = dice }
+}
+
+/// Al abrir la ficha se pregunta por lo que falte: cuánto lleva y su última versión.
+pub fn Estado.pedir_fuente(mut s: Estado, id: i64, trabajos: std.sync.Channel<Trabajo>) needs { sql.Db } {
+    if id == 0 { return }
+    let _ = s.traer_fuentes([id])
+    if (library.get(id) ?? .None) is .Some(b) && library.source_in(b.url) is .Some(_) { let _ = trabajos.try_send(.MirarFuente(id)) }
+}
+
+/// La línea de tiempo de la ficha: un hilo de sangre con cada momento, de lo más antiguo a lo más nuevo, y debajo qué dice eso de su madurez.
+fn ver_linea_de_tiempo(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, ahora_ms: i64, mut v: ui.View<Msg>) {
+    let f = s.fuentes.lookup(b.id) ?? library.Source { id: b.id }
+    let hitos = hitos_de(b, f)
+    v.col("linea-de-tiempo", ui.Box { gap: 0.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 }, style: v.style(ui.Style { bg: .Some(t.velo(0.045)), radius: 13.0, squircle: true }) }) { mut v =>
+        for i in 0..hitos.len() {
+            let h = hitos[i]
+            let que = di(t, h.que)
+            let cuando = "${if h.hacia { di(t, "hacia ${mes_corto(t.idioma, h.ms)}") } else { dia_corto(t.idioma, h.ms + s.desfase * 1000) }}"
+            v.row("h$i", ui.Box { h: .Fixed { pt: 25.0 }, gap: 7.0, align: .Center }) { mut v =>
+                v.stack("punto", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill }) { mut v =>
+                    // El hilo une cada momento con el siguiente, sin asomar por los extremos.
+                    let arriba: f32 = if i == 0 { 12.5 } else { 0.0 }
+                    let abajo: f32 = if i + 1 == hitos.len() { 12.5 } else { 25.0 }
+                    if abajo > arriba { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(8.25, arriba, 1.5, abajo - arriba), fill: t.sangre_fina.with_alpha(0.55), radius: 0.75 }) }
+                    v.col("sello", ui.Box { h: .Fill, justify: .Center }) { mut v => icono(mut v, p, "icono", h.icono, 18.0) }
+                }
+                v.text_box("que", que, .Fill, .Fixed { pt: 16.0 }, v.style(t.texto(12.5, 0u8, t.media)))
+                v.text("cuando", cuando, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.tinta)))
+                v.text_box("hace", di(t, hace(ahora_ms, h.ms)), .Fixed { pt: 77.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style { text_align: .Some(.Right), ..t.texto(12.0, 0u8, t.suave) }))
+            }
+            al_oido(mut v, "$que, $cuando")
+        }
+        let vida = decir_vida(f, ahora_ms)
+        let datos: Vec<str> = [x.clone() for x in [if vida.is_empty() { "" } else { di(t, vida) }, if f.stars > 0 { di(t, if f.kind == "hf" { "${cifra(f.stars)} me gusta" } else { "${cifra(f.stars)} estrellas" }) } else { "" }, if f.release.is_empty() { "" } else { di(t, "versión ${f.release}") }, f.license.clone()] if !x.is_empty()]
+        if !datos.is_empty() { v.spacer("aire", .Fill, .Fixed { pt: 6.0 }); v.text_box("vida", std.text.join(datos, " · "), .Fill, .Hug, v.style(ui.Style { ..t.texto(12.0, ui.FACE_MEDIUM, if vida_de(f, ahora_ms) is .Archivada | .Parada { t.acento_texto } else { t.media }) })) }
+    }
+}

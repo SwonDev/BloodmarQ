@@ -1,0 +1,105 @@
+/// La línea de tiempo de cada enlace: cuándo se guardó en X y, si lleva a un repositorio o a un modelo, cuándo nació, cuándo cambió por última vez y si
+/// sigue vivo. Cuándo se publicó y cuándo llegó aquí ya están en `bookmarks`.
+namespace library
+
+/// Lo que se sabe de la fuente. `kind` dice qué es, «github» o «hf», y `name`, cómo se llama allí. A cero, no se sabe.
+@derive(sql.Row)
+pub struct Source {
+    pub id: i64
+    pub kind: str = ""
+    pub name: str = ""
+    pub born_ms: i64 = 0
+    pub changed_ms: i64 = 0
+    pub release: str = ""
+    pub release_ms: i64 = 0
+    pub stars: i64 = 0
+    pub archived: bool = false
+    pub license: str = ""
+    pub checked_ms: i64 = 0
+    /// Cuándo se guardó en X; por el orden de la lista, así que es aproximado.
+    pub saved_ms: i64 = 0
+}
+
+fn prepare_timeline() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, born_ms INTEGER NOT NULL DEFAULT 0, changed_ms INTEGER NOT NULL DEFAULT 0, release TEXT NOT NULL DEFAULT '', release_ms INTEGER NOT NULL DEFAULT 0, stars INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, license TEXT NOT NULL DEFAULT '', checked_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS sources_changed ON sources(changed_ms) WHERE changed_ms <> 0; CREATE TABLE IF NOT EXISTS x_saved(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL);")?
+}
+
+/// Con las tablas de enlaces ya hechas: si uno se borra o lleva a otro sitio, lo que se sabía de su fuente ya no vale.
+fn watch_timeline() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS sin_fuente AFTER DELETE ON bookmarks BEGIN DELETE FROM sources WHERE id = old.id; DELETE FROM x_saved WHERE id = old.id; END; CREATE TRIGGER IF NOT EXISTS otra_fuente AFTER UPDATE OF url ON bookmarks WHEN old.url <> new.url BEGIN DELETE FROM sources WHERE id = old.id; END;")?
+}
+
+/// Lo que se sabe de esos enlaces, por su identificador. El que no tiene nada no sale.
+pub fn sources_of(ids: [i64]) -> Map<i64, Source> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Source> = Map.new()
+    if ids.is_empty() { return out }
+    let l = sql.frag(std.text.join(["$i" for i in ids], ","))
+    for s in sql"SELECT b.id AS id, coalesce(s.kind, '') AS kind, coalesce(s.name, '') AS name, coalesce(s.born_ms, 0) AS born_ms, coalesce(s.changed_ms, 0) AS changed_ms, coalesce(s.release, '') AS release, coalesce(s.release_ms, 0) AS release_ms, coalesce(s.stars, 0) AS stars, coalesce(s.archived, 0) AS archived, coalesce(s.license, '') AS license, coalesce(s.checked_ms, 0) AS checked_ms, coalesce(x.ms, 0) AS saved_ms FROM breves b LEFT JOIN sources s ON s.id = b.id LEFT JOIN x_saved x ON x.id = b.id WHERE b.id IN ($l) AND (s.id IS NOT NULL OR x.id IS NOT NULL)".query_as<Source>()? { out.insert(s.id, s.clone()) }
+    out
+}
+
+/// Guarda lo que ha dicho el sitio. La última versión se mira aparte y no se pierde al refrescar lo demás.
+pub fn set_source(s: Source) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sources(id, kind, name, born_ms, changed_ms, stars, archived, license, checked_ms) VALUES(${s.id}, ${s.kind}, ${s.name}, ${s.born_ms}, ${s.changed_ms}, ${s.stars}, ${s.archived}, ${s.license}, ${s.checked_ms}) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, name = excluded.name, born_ms = excluded.born_ms, changed_ms = excluded.changed_ms, stars = excluded.stars, archived = excluded.archived, license = excluded.license, checked_ms = excluded.checked_ms".exec()?
+}
+
+/// Se ha preguntado y no ha contestado con nada útil: lo que ya se sabía se queda.
+pub fn source_checked(id: i64, kind: str, name: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sources(id, kind, name, checked_ms) VALUES($id, $kind, $name, $now_ms) ON CONFLICT(id) DO UPDATE SET checked_ms = excluded.checked_ms".exec()?
+}
+
+/// Cuántos enlaces a repositorios y modelos no se han mirado todavía: de esos no se sabe si siguen vivos.
+pub fn sources_unknown(private_source: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM bookmarks b WHERE b.site IN ('github.com', 'huggingface.co') AND b.deleted_ms = 0 AND b.source <> $private_source AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = b.id AND (s.born_ms <> 0 OR s.kind = ''))".scalar<i64>()? }
+
+pub fn set_release(id: i64, name: str, ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sources SET release = $name, release_ms = $ms WHERE id = $id".exec()? }
+
+/// De qué repositorio o modelo es una dirección: («github», «dueño/nombre») o («hf», «datasets/dueño/nombre»). Las páginas que no son de ninguno, nada.
+pub fn source_in(url: str) -> Option<(str, str)> {
+    let u = (canonical_url(url) ?? return .None).replace("http://", "https://").replace("https://www.", "https://")
+    let gh = u.starts_with("https://github.com/")
+    if !gh && !u.starts_with("https://huggingface.co/") { return .None }
+    let camino = u[if gh { 19 } else { 23 }..u.len()].clone()
+    camino = camino[0..camino.find("?") ?? camino.len()].clone()
+    camino = camino[0..camino.find("#") ?? camino.len()].clone()
+    let ps: Vec<str> = [p.clone() for p in camino.split("/") if !p.is_empty()]
+    let grupo = ""
+    if !gh && ps.len() > 0 && (ps[0] == "datasets" || ps[0] == "spaces") { grupo = "${ps[0]}/"; ps.drop_front(1) }
+    if ps.len() < 2 { return .None }
+    let no: [str; 30] = ["orgs", "topics", "features", "marketplace", "sponsors", "settings", "search", "about", "trending", "collections", "apps", "login", "users", "explore", "enterprise", "stars", "customer-stories", "docs", "blog", "papers", "models", "learn", "posts", "join", "tasks", "organizations", "chat", "api", "pricing", "readme"]
+    let dueno = minusculas(ps[0])
+    if no.any({ x => x == dueno }) || !ps[0..2].all({ p => es_nombre(p) }) { return .None }
+    let nombre = if gh && ps[1].ends_with(".git") { ps[1][0..ps[1].len() - 4].clone() } else { ps[1].clone() }
+    .Some((if gh { "github" } else { "hf" }, "$grupo${ps[0]}/$nombre"))
+}
+priv fn es_nombre(p: str) -> bool { p.len() <= 100 && std.bytes.of_str(p).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' }) }
+
+@derive(sql.Row)
+pub struct To_check { pub id: i64, pub url: str }
+
+/// Los que llevan a uno de esos sitios y aún no se han mirado: primero los de `first`, escritos «3,8», luego lo último guardado, y después los que hace más de `every_ms`. Nunca lo guardado en privado.
+pub fn sources_to_check(now_ms: i64, every_ms: i64, private_source: str, first: str, limit: i64) -> Vec<To_check> needs { sql.Db } fails { sql.Error } {
+    let antes = sql.frag(std.text.join(["$i" for i in [std.num.parse_i64(x) ?? 0 for x in first.split(",")]], ","))
+    sql"SELECT b.id AS id, b.url AS url FROM bookmarks b LEFT JOIN sources s ON s.id = b.id WHERE b.site IN ('github.com', 'huggingface.co') AND b.deleted_ms = 0 AND b.source <> $private_source AND (s.id IS NULL OR s.checked_ms < ${now_ms - every_ms}) ORDER BY b.id NOT IN ($antes), s.id IS NOT NULL, CASE WHEN s.id IS NULL THEN -b.created_ms ELSE s.checked_ms END LIMIT $limit".query_as<To_check>()?
+}
+
+
+/// Cuándo se guardó cada cosa en X. X no lo dice, pero da la lista por orden: lo que está encima de algo publicado en marzo se guardó en marzo o después. Así que
+/// vale la fecha más nueva de todo lo que tiene debajo, que casi siempre es la del mismo día. `posts` va de lo primero que se guardó a lo último.
+pub fn saved_by_order(posts: [(i64, i64, i64)]) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let ya: Set<i64> = Set.new()
+    let techo: i64 = 0
+    for (id, publicado, llego) in posts {
+        if publicado > techo && publicado <= llego { techo = publicado }
+        // De varias publicaciones que llevan al mismo enlace cuenta la primera que se guardó.
+        if techo > 0 && ya.insert(id) { out.push((id, std.num.min<i64>(techo, llego))) }
+    }
+    out
+}
+
+pub fn set_saved_in_x(saved: [(i64, i64)]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM x_saved")?
+        for (id, ms) in saved { let _ = tx.exec(sql"INSERT INTO x_saved(id, ms) VALUES($id, $ms) ON CONFLICT(id) DO NOTHING")? }
+    })?
+}

@@ -92,7 +92,7 @@
 
 1. Download the <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) and drag the app to Applications.
 2. Open it. macOS will block it, because Apple hasn’t notarized it yet. Close the warning.
-3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. You only do this once.
+3. Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. macOS asks you to confirm, and maybe for your Mac’s password. The button stays there for an hour: if you don’t see it, open the app again. You only do this once.
 
 On first launch you pick a model to start with, in one click: the one recommended for your Mac, or a 3.4 GB one that’s ready sooner and uses less, but makes more mistakes. If you pick the first, the small one downloads too and answers you while the other arrives. If part of it is already on your Mac, even if LM Studio or Ollama put it there, it only downloads the rest. And if you already have Splash running Qwen4, it uses that.
 

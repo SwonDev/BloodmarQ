@@ -92,7 +92,7 @@
 
 1. Descarga el <a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><b>DMG</b></a> (162 MB) y arrastra la app a Aplicaciones.
 2. Ábrela. macOS la bloqueará, porque aún no está notarizada por Apple. Cierra el aviso.
-3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. Solo hace falta la primera vez.
+3. Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. macOS te pide confirmarlo, y quizá la contraseña del Mac. El botón está ahí durante una hora: si no lo ves, abre la app otra vez. Solo hace falta la primera vez.
 
 Al abrirla eliges con qué modelo empezar, con un toque: el recomendado para tu Mac o uno de 3,4 GB, que está listo antes y gasta menos, pero falla más. Con el primero, el pequeño se descarga también y te contesta mientras llega el otro. Si parte de él ya está en tu Mac, aunque la haya traído LM Studio u Ollama, solo baja lo que falta. Y si ya tienes Splash en marcha con Qwen4, usa ese.
 

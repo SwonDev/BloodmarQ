@@ -1,6 +1,6 @@
 /// Lo que se dice en los vídeos y pódcast guardados. Primero se busca escrito: subtítulos, la transcripción del pódcast o la que enseña YouTube. Si
-/// no lo está y la página da su propio audio a cualquiera, se trae y se pasa a texto en este Mac con el reconocimiento de voz de macOS, en un
-/// programa aparte (apps/bloodmarq-habla). Nada de cuentas, pagos ni protecciones: lo que el sitio no da sin más, se deja.
+/// no lo está y la página da su propio audio a cualquiera, se trae y se pasa a texto en este Mac, en un programa
+/// aparte (apps/bloodmarq-habla) y con el paquete de idioma que le toque (`lenguas.blood`). Nada de cuentas, pagos ni protecciones: lo que el sitio no da sin más, se deja.
 namespace bloodmarq
 
 /// Lo que ofrece una página para saber qué se dice en ella.
@@ -247,7 +247,10 @@ priv const MAX_HORAS: u64 = 4
 priv const MAX_MEDIO: u64 = 600_000_000
 priv const TROZO_MEDIO: u64 = 4_000_000
 
+/// Lo que se dijo hasta la 0.3.7, cuando escuchaba macOS: lo que se quedó sin transcribir por eso se vuelve a probar.
 priv const SIN_VOZ: str = "Para transcribirlo aquí hace falta macOS 26 o posterior."
+priv const SIN_IDIOMA: str = "macOS no sabe transcribir ese idioma."
+priv const OTRO_IDIOMA: str = "Se habla en un idioma que todavía no sé transcribir."
 priv const NO_LLEGA: str = "No se ha podido traer la transcripción. Prueba dentro de un rato."
 
 /// Si cabe lo que falta por traer dejando al Mac el mismo respiro que un vídeo. Hasta la primera respuesta no se sabe lo que pesa: `total` es 0.
@@ -295,9 +298,11 @@ pub fn anotar_habla(id: i64, como: Desenlace, ahora_ms: i64) needs { sql.Db } fa
 }
 
 /// El programa que escucha, que viaja con la app. Al desarrollar está entre las piezas.
-priv fn oidor() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn oidor() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let yo = std.sys.Process.self_path() ?? ""
-    for x in [yo.replace("/MacOS/BloodmarQ", "/Helpers/bloodmarq-habla").clone(), "${std.sys.Env.var("BLOODMARQ_PIEZAS") ?? ""}/bloodmarq-habla"] { if x != yo && (std.sys.Fs.exists(x) ?? false) { return .Some(x.clone()) } }
+    // La miniapp vive dentro de la app: vale la carpeta de la de fuera.
+    let dentro = if (try yo.find(".app/Contents/")) is .Ok(i) { "${yo[0..i]}.app/Contents/Helpers/bloodmarq-habla" } else { "" }
+    for x in [dentro, "${std.sys.Env.var("BLOODMARQ_PIEZAS") ?? ""}/bloodmarq-habla"] { if std.sys.Fs.exists(x) ?? false { return .Some(x.clone()) } }
     .None
 }
 
@@ -313,15 +318,14 @@ pub fn limpiar_habla(datos: str) needs { sql.Db, std.sys.Fs } {
 
 pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, http.HostLookup, macos.Sys } {
     let .Some(programa) = oidor() else { return }
-    let puede = (correr(programa, ["puede"], 20) ?? "").trim() == "si"
     let carpeta = std.path.join(datos, "habla")
     std.sys.Fs.make_dir_all(carpeta) ?? return
-    // Lo que ya estaba guardado antes de que la app supiera escuchar, y lo que esperaba a un macOS más nuevo.
+    // Lo que ya estaba guardado antes de que la app supiera escuchar, y lo que no se pudo cuando escuchaba macOS.
     let _ = sql"INSERT INTO hablas(id) SELECT id FROM bookmarks WHERE kind IN ('video', 'audio') AND url NOT LIKE 'https://x.com/%' AND url NOT LIKE 'https://twitter.com/%' AND deleted_ms = 0 AND id NOT IN (SELECT id FROM hablas)".exec() ?? 0
     // Lo que se quedó a medias al cerrar sigue ya.
     let _ = sql"UPDATE hablas SET despues = 0 WHERE estado = 'falta' AND pesa > 0".exec() ?? 0
     let _ = sql"UPDATE hablas SET estado = 'falta', intentos = 0, despues = 0 WHERE estado = 'nada' AND motivo = $NO_LLEGA".exec() ?? 0
-    if puede { let _ = sql"UPDATE hablas SET estado = 'falta', intentos = 0, despues = 0 WHERE estado = 'nada' AND motivo = $SIN_VOZ".exec() ?? 0 }
+    let _ = sql"UPDATE hablas SET estado = 'falta', intentos = 0, despues = 0 WHERE estado = 'nada' AND motivo IN ($SIN_VOZ, $SIN_IDIOMA)".exec() ?? 0
     limpiar_habla(datos)
     let quieto = false
     while true {
@@ -332,7 +336,7 @@ pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: st
         let foco = if urge != 0 { urge } else { std.num.parse_i64(ajuste("foco") ?? "0") ?? 0 }
         let .Some(h) = tomar_habla(foco, ahora()) ?? .None else { continue }
         quieto = false
-        let como = transcribir(h, programa, puede, datos, carpeta, canal) ?? .Luego
+        let como = transcribir(h, programa, datos, carpeta, canal) ?? .Luego
         anotar_habla(h.id, como, ahora()) ?? ()
         // Tras el último intento, o si se ha borrado mientras se escuchaba, lo que se trajo no se queda.
         limpiar_habla(datos)
@@ -340,14 +344,13 @@ pub fn escuchar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: st
     }
 }
 
-priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.HostLookup, macos.Sys } fails { sql.Error } {
+priv fn transcribir(h: Por_oir, programa: str, datos: str, carpeta: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.HostLookup, macos.Sys } fails { sql.Error } {
     if es_tuit(h.url) { return .Nada("") }
     // Un archivo de la persona ya está entero en el Mac: no hay nada que traer.
     if library.get(h.id)? is .Some(b) { if !b.file.is_empty() {
-        if !puede { return .Nada(SIN_VOZ.clone()) }
         let va = if habla_de(h.id)? is .Some(x) { x.hecho_ms } else { 0 }
         if va == 0 { library.begin_transcript(h.id, "", "")? }
-        return escuchar(h.id, programa, ["archivo", "${va.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", "-"], ruta_archivo(datos, b.file), "${h.title}. ${h.description}", canal)?
+        return escuchar(h.id, datos, programa, ["archivo", "${va.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", "-", carpeta_lenguas(datos), los_paquetes()], ruta_archivo(datos, b.file), "${h.title}. ${h.description}", canal)?
     } }
     let p = visitar(h.url) catch { Fallo.Estado(n) => return if n >= 500 || n == 429 { .Luego } else { .Nada("El sitio no deja ver esa página.") }, Fallo.Privada => return .Nada("El sitio no deja ver esa página."), Fallo.SinConexion => return .Espera, _ => return .Luego }
     let v = video_youtube(h.url)
@@ -355,7 +358,7 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
         // Solo si la página dice que los tiene: sin ellos, abrirla sería perder el tiempo.
         if !p.fuente.contains("\"captionTracks\"") { return .Nada("Este vídeo no trae subtítulos.") }
         library.begin_transcript(h.id, "", "")?
-        return escuchar(h.id, programa, ["youtube"], "https://www.youtube.com/watch?v=$v", "", canal)?
+        return escuchar(h.id, datos, programa, ["youtube"], "https://www.youtube.com/watch?v=$v", "", canal)?
     }
     let m = if p.fuente.is_empty() { Medios { audios: if (p.tipo.starts_with("audio/") || p.tipo.starts_with("video/")) && !extension_de(p.url).is_empty() { [h.url.clone()] } else { [] } } } else { medios_de(p.url, p.fuente) }
     let escritas = m.subtitulos.clone()
@@ -386,7 +389,6 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
     }
     if m.de_pago { return .Nada("Es de pago: no se transcribe.") }
     if medio.is_empty() { return .Nada("El sitio no ofrece subtítulos ni su audio.") }
-    if !puede { return .Nada(SIN_VOZ.clone()) }
     // Lo de otra vez no vale si ahora el audio es otro.
     let antes = habla_de(h.id)? ?? return .Luego
     let ruta = std.path.join(carpeta, "${h.id}${extension_de(medio)}")
@@ -397,7 +399,7 @@ priv fn transcribir(h: Por_oir, programa: str, puede: bool, datos: str, carpeta:
         antes.hecho_ms = 0
     }
     if traer_medio(h.id, medio, ruta)? is .Some(mal) { if mal is .Nada(_) { std.sys.Fs.remove(ruta) ?? () }; return mal }
-    let como = escuchar(h.id, programa, ["archivo", "${antes.hecho_ms.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", if m.idioma.is_empty() { "-" } else { m.idioma.clone() }], ruta, "${h.title}. ${h.description}", canal)?
+    let como = escuchar(h.id, datos, programa, ["archivo", "${antes.hecho_ms.to_f64() / 1000.0}", "${MAX_HORAS * 3600}", if m.idioma.is_empty() { "-" } else { m.idioma.clone() }, carpeta_lenguas(datos), los_paquetes()], ruta, "${h.title}. ${h.description}", canal)?
     if como is .Hecha | .Nada(_) { std.sys.Fs.remove(ruta) ?? () }
     como
 }
@@ -443,8 +445,21 @@ priv fn anadir(ruta: str, bytes: [u8], entero: bool) -> bool needs { std.sys.Fs 
     bien
 }
 
+/// Escucha y, si al programa le falta el paquete de esa lengua, se lo trae y sigue.
+priv fn escuchar(id: i64, datos: str, programa: str, args: [str], que: str, pista: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, macos.Sys } fails { sql.Error } {
+    // Las piezas de siempre, el paquete y, si estaba dañado, el paquete otra vez.
+    for _ in 0..4u64 {
+        let falta: Option<str> = .None
+        let como = escuchar_una(id, datos, programa, args, que, pista, canal, mut falta)?
+        let .Some(cual) = falta else { return como }
+        match traer_lenguas(datos, cual) { .Listo => (), .SinRed => return .Espera, .SinSitio => return .SinSitio, .NoExiste => return .Nada(OTRO_IDIOMA.clone()) }
+    }
+    .Luego
+}
+
 /// Pone el programa a escuchar `que`, una ruta o una dirección, y guarda lo que va diciendo: si se corta, la próxima vez sigue desde la última frase guardada.
-priv fn escuchar(id: i64, programa: str, args: [str], que: str, pista: str, canal: std.sync.Channel<Resultado>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+/// En `falta` dice qué paquete de idioma necesita; vacío, las piezas de siempre.
+priv fn escuchar_una(id: i64, datos: str, programa: str, args: [str], que: str, pista: str, canal: std.sync.Channel<Resultado>, mut falta: Option<str>) -> Desenlace needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     let cmd = std.sys.command(programa)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
@@ -478,6 +493,12 @@ priv fn escuchar(id: i64, programa: str, args: [str], que: str, pista: str, cana
             }
             let dura = o.f64_or("dura", 0.0) ?? 0.0
             if dura > 0.0 { let _ = sql"UPDATE hablas SET dura_ms = ${(dura * 1000.0).to_i64()} WHERE id = $id".exec()? }
+            if l.starts_with("{\"falta\"") {
+                let cual = dato(o, ["falta"])
+                if (o.bool_or("roto", false) ?? false) { tirar_lenguas(datos, cual) }
+                falta = .Some(cual)
+                return .Luego
+            }
             let fallo = dato(o, ["fallo"])
             if !fallo.is_empty() {
                 return match fallo {
@@ -485,9 +506,8 @@ priv fn escuchar(id: i64, programa: str, args: [str], que: str, pista: str, cana
                     "largo" => .Nada("Dura más de $MAX_HORAS horas: no se transcribe.")
                     "protegido" => .Nada("Está protegido contra copia: no se transcribe.")
                     "formato" => .Nada("Su audio está en un formato que macOS no abre.")
-                    "idioma" => .Nada("macOS no sabe transcribir ese idioma.")
+                    "idioma" => .Nada(OTRO_IDIOMA.clone())
                     "espera" => .Espera
-                    "sistema" => .Nada(SIN_VOZ.clone())
                     _ => .Luego
                 }
             }

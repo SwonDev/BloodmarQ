@@ -21,6 +21,10 @@ priv const FUNDE: i64 = 130
 /// La ventana de las gotas: las que se ven a la vez y lo que mide cada una. Cuelga de la barra de menús, en el rincón.
 priv const ANCHO_GOTAS: f32 = 352.0
 priv const A_LA_VEZ: u64 = 3
+/// La de dictar, y las letras que se leen de lo último que se ha dicho.
+priv const ANCHO_DICTADO: f32 = 460.0
+priv const ALTO_DICTADO: f32 = 76.0
+priv const LETRAS_DICTADO: u64 = 104
 priv const PIE_GOTAS: f32 = 34.0
 /// Lo que se deja a quien la enseña para que la guarde.
 priv const SIN_NADIE: i64 = 3000
@@ -28,7 +32,7 @@ priv const SIN_NADIE: i64 = 3000
 priv const DURA: i64 = 2200
 
 @derive(Copy, Eq)
-priv enum Ventana { Panel, Aviso, Gotas, Cancelada }
+priv enum Ventana { Panel, Aviso, Gotas, Cancelada, Dictado }
 
 priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(i64), AbreApp, Captura, Sesion, Pestanas, Late, Nada, Cancela(i64), CancelaTodas, Descancela, Guarda(i64), Para(i64), Sigue(i64), Elige(i64) }
 
@@ -46,7 +50,14 @@ priv struct Estado {
     escala: f64 = 1.0
     pantallas: Vec<macos.Pantalla> = []
     /// Las ventanas que ya se pueden ver, por el orden de `Ventana`: tienen sus figuras compiladas y están en su sitio.
-    puestas: [bool; 4] = [false, false, false, false]
+    puestas: [bool; 5] = [false, false, false, false, false]
+    /// Lo que se está dictando, y la tecla de hablar que está puesta, como se guarda en los ajustes.
+    dicta: bloodmarq.Dictando = bloodmarq.Dictando {}
+    hablar: str = "?"
+    hablar_mandos: u32 = 0
+    /// La app que estaba delante al empezar a dictar: solo ahí se teclea.
+    dicta_en: i64 = 0
+    permiso_pedido: str = "?"
     /// Desde cuándo se le espera, si aún no se ve.
     pedido_ms: i64 = 0
     /// Desde cuándo se ve el panel, y cuándo perdió el teclado: el clic en el icono que lo cierra llega después.
@@ -258,6 +269,41 @@ priv fn revisar_atajo(mut s: Estado) needs { sql.Db, macos.Sys } {
     } else { macos.quitar_atajo(); bloodmarq.ajustar("atajo_estado", "") ?? () }
 }
 
+/// Lo mismo con la de hablar. Además cuenta si macOS deja escribir en otros programas, que es permiso de la miniapp, y lo pide si la persona lo ha dicho.
+priv fn revisar_hablar(mut s: Estado) needs { sql.Db, std.sys.Env, macos.Sys } {
+    let quiere = bloodmarq.ajuste("hablar") ?? return
+    if quiere.is_empty() { quiere = bloodmarq.TECLA_HABLAR.clone() }
+    let pide = bloodmarq.ajuste("dictado_pide") ?? ""
+    if s.permiso_pedido == "?" { s.permiso_pedido = pide.clone() }
+    if pide != s.permiso_pedido { s.permiso_pedido = pide; if !bloodmarq.en_ensayo() { macos.pedir_escribir() } }
+    let puede = if macos.puede_escribir() { "si" } else { "no" }
+    if (bloodmarq.ajuste("dictado_permiso") ?? "") != puede { bloodmarq.ajustar("dictado_permiso", puede) ?? () }
+    if quiere == s.hablar { return }
+    s.hablar = quiere.clone()
+    s.hablar_mandos = if bloodmarq.leer_atajo(quiere) is .Some(a) { a.mandos } else { 0 }
+    if bloodmarq.leer_atajo(quiere) is .Some(a) { bloodmarq.ajustar("hablar_estado", if macos.poner_tecla_de_hablar(a.codigo, a.mandos) { "ok" } else { "ocupado" }) ?? () }
+    else { macos.quitar_tecla_de_hablar(); bloodmarq.ajustar("hablar_estado", "") ?? () }
+}
+
+priv fn mandar_dictado(ordenes: std.sync.Channel<bloodmarq.Orden_dictado>, move q: Option<bloodmarq.Orden_dictado>) { if move q is .Some(o) { let _ = ordenes.try_send(move o) } }
+
+/// Lo dicho, donde esté el cursor. Si macOS no deja, lo escribe la app si es la que está delante y, si no, se queda copiado: nada de lo dicho se pierde.
+priv fn entregar_dictado(mut s: Estado, t: str) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Stdio, macos.Sys } {
+    // Un ensayo no escribe en lo que la persona tenga delante ni le cambia lo copiado.
+    if bloodmarq.en_ensayo() { std.sys.Stdio.eprintln("dictado: $t"); if (std.sys.Env.var("BLOODMARQ_TECLEA") ?? "") != "si" { return } }
+    // Solo donde se empezó a hablar, y nunca en un campo de contraseña, que además no enseñaría lo que se escribe.
+    let en_su_sitio = macos.quien_esta_delante() == s.dicta_en
+    let secreto = macos.escribe_un_secreto()
+    if en_su_sitio && !secreto && macos.escribir_donde_sea(bloodmarq.con_su_espacio(t)) { return }
+    if en_su_sitio && bloodmarq.app_delante() && bloodmarq.dejar_dictado(bloodmarq.con_su_espacio(t), bloodmarq.ahora()) { return }
+    let _ = macos.copiar_texto(t)
+    s.cambios = macos.cambios_portapapeles()
+    let puede = macos.puede_escribir()
+    s.aviso = if secreto { "Copiado. En un campo de contraseña no escribo" } else if puede { "Copiado, porque has cambiado de app. Pégalo con ⌘V" } else { "Copiado: pégalo con ⌘V. Para que lo escriba yo, da permiso en Accesibilidad" }
+    s.aviso_ms = bloodmarq.ahora() + 2500
+    if !puede && (bloodmarq.ajuste("dictado_pedido") ?? "").is_empty() { bloodmarq.ajustar("dictado_pedido", "si") ?? (); macos.pedir_escribir() }
+}
+
 /// Abre el panel bajo el icono pulsado o, con el atajo, en medio de la pantalla en que se trabaja, listo para escribir.
 priv fn abrir(mut s: Estado, icono: Option<macos.Marco>) needs { sql.Db, macos.Sys } {
     macos.descubrirse()
@@ -306,6 +352,8 @@ priv fn colocar(mut s: Estado, w: Ventana, v: macos.Ventana, icono: Option<macos
         return
     }
     let (ps, aqui) = macos.las_pantallas()
+    // La de dictar sale abajo, en medio, por encima del Dock: no tapa lo que se escribe ni la barra de menús.
+    if w == .Dictado { let l = ps[aqui].libre; v.llevar(l.x + (l.w - m.w) / 2.0, l.y + 22.0); return }
     let va = macos.colgar_en(ps, aqui, icono).debajo(m.w, m.h, if w == .Gotas { 0.0 } else { HUECO })
     v.llevar(va.x, va.y)
 }
@@ -344,9 +392,10 @@ priv fn atender(mut s: Estado, m: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, s
 }
 
 /// Una vez por segundo: lo copiado, si la app no está delante. Con ella delante lo ofrece ella, en la misma ventana en que se está.
-priv fn vigilar(mut s: Estado) needs { sql.Db, std.sys.Clock, macos.Sys } {
+priv fn vigilar(mut s: Estado) needs { sql.Db, std.sys.Clock, std.sys.Env, macos.Sys } {
     s.viva = macos.esta_abierta(APP)
     revisar_atajo(mut s)
+    revisar_hablar(mut s)
     let n = macos.cambios_portapapeles()
     if n != s.cambios {
         s.cambios = n
@@ -365,7 +414,7 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
         v.row("aviso", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 16.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(t.elevada), color: .Some(t.tinta), radius: 16.0, squircle: true, border_w: 1.0, border: .Some(t.sangre) }) }) { mut v =>
             let entra = v.spring("entra", 1.0, motion.POP)
             bloodmarq.icono(mut v, p, "gota", .Gota, 22.0 + 6.0 * entra, 1.0 - ui.clamp01(entra) * 0.6)
-            v.text_box("texto", bloodmarq.di(t, s.aviso), .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.5, ui.FACE_SEMIBOLD, t.tinta)))
+            v.text_box("texto", bloodmarq.di(t, s.aviso), .Fill, if s.aviso_largo() { .Hug } else { .Fixed { pt: 18.0 } }, v.style(t.texto(13.5, ui.FACE_SEMIBOLD, t.tinta)))
             v.describe_live_polite()
             if s.leyendo { bloodmarq.vena(mut v, p, bloodmarq.Cauce.que_espera(v.now_ns), 92.0, 22.0) }
         }
@@ -381,6 +430,7 @@ priv fn dibujar(s: Estado, w: Ventana, mut v: ui.View<Msg>) {
         return
     }
     if w == .Gotas { dibujar_gotas(s, t, p, mut v); return }
+    if w == .Dictado { dibujar_dictado(s, t, p, mut v); return }
     // Hasta que su ventana se ve no empieza: lo primero es la gota asomando.
     let va: f32 = if s.abierto && s.visto_ms != 0 { 1.0 } else { 0.0 }
     let f = if s.calma() { Forma.quieta(s.alto) } else { Forma.de(ui.clamp01(v.spring("cae", va, CAE)), ui.clamp01(v.spring("se-abre", va, SE_ABRE)), s.boca, s.alto) }
@@ -507,6 +557,32 @@ priv fn dibujar_gotas(s: Estado, t: bloodmarq.Tema, p: bloodmarq.Pulso, mut v: u
     }
 }
 
+/// Lo que se ve mientras se habla: el micrófono se llena de sangre con la voz y al lado va saliendo lo dicho.
+priv fn dibujar_dictado(s: Estado, t: bloodmarq.Tema, p: bloodmarq.Pulso, mut v: ui.View<Msg>) {
+    let d = s.dicta
+    let voz = ui.clamp01(v.spring("voz", if d.fase == .Oye && !d.acaba { d.nivel } else { 0.0 }, motion.SWIFT))
+    let entra = ui.clamp01(v.spring("entra", 1.0, motion.POP))
+    v.stack("placa", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.elevada), color: .Some(t.tinta), radius: 22.0, squircle: true, clip_children: true, border_w: 1.0 + voz, border: .Some(ui.Color.mix_srgb(t.raya(0.18), t.sangre, 0.35 + 0.65 * voz)), opacity: entra }) }) { mut v =>
+        // La sangre cuelga del borde y baja con la voz.
+        v.stack("cornisa", ui.Box { h: .Fixed { pt: 40.0 } }) { mut v => bloodmarq.cortina(mut v, p, ui.Rect.new(-6.0, 0.0, ANCHO_DICTADO + 12.0, 40.0), 5.0 + 11.0 * voz, 0.8) }
+        v.decorative()
+        v.row("dictado", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 18.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.row("micro", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center }) { mut v => bloodmarq.icono(mut v, p, "icono", if d.acaba { .Pensando } else { .Microfono }, 36.0 + 7.0 * voz, voz, 0.18 + 0.82 * voz) }
+            v.decorative()
+            let dice = if d.fase == .Baja { bloodmarq.di(t, "Trayendo tu idioma. Es solo la primera vez") }
+                else if d.trae { bloodmarq.di(t, "Trayendo el idioma en que has hablado. Lo dicho está guardado") }
+            else if d.mudo { bloodmarq.di(t, "No me llega sonido: mira si el micrófono está silenciado") }
+                else if !d.texto.is_empty() { bloodmarq.cola_de(d.texto, LETRAS_DICTADO) }
+                else if d.fase == .Abre { bloodmarq.di(t, "Un momento") }
+                else if d.suelto { bloodmarq.di(t, "Te escucho. Pulsa otra vez para acabar o Escape para dejarlo") }
+                else { bloodmarq.di(t, "Te escucho. Suelta para escribirlo o pulsa Escape para dejarlo") }
+            v.text_box("texto", dice, .Fill, .Hug, v.style(t.texto(14.0, if d.texto.is_empty() { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD }, if d.texto.is_empty() { t.media } else { t.tinta })))
+            v.describe_live_polite()
+            if d.fase == .Baja || d.trae { bloodmarq.vena(mut v, p, bloodmarq.Cauce.que_espera(v.now_ns), 92.0, 22.0) }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { bloodmarq.Maquina, std.tasks.PoolTasks, macos.Sys, ui.WindowHost, bloodmarq.Tintorero } {
         let datos = bloodmarq.carpeta()
@@ -522,6 +598,12 @@ pub fn main() -> u8 {
                 defer std.sync.Channel.release(move pedidos)
                 let hechas = std.sync.Channel.unbounded<bloodmarq.Pestanas>()
                 defer std.sync.Channel.release(move hechas)
+                let ordenes = std.sync.Channel.unbounded<bloodmarq.Orden_dictado>()
+                defer std.sync.Channel.release(move ordenes)
+                let dichos = std.sync.Channel.unbounded<bloodmarq.Oido_de>()
+                defer std.sync.Channel.release(move dichos)
+                let idiomas = std.sync.Channel.unbounded<(i64, str)>()
+                defer std.sync.Channel.release(move idiomas)
                 let sonidos = std.sync.Channel.unbounded<bloodmarq.Orden_sonido>()
                 defer std.sync.Channel.release(move sonidos)
                 scope {
@@ -532,7 +614,13 @@ pub fn main() -> u8 {
                     let altavoces = fork { bloodmarq.sonar_siempre(bloodmarq.carpeta_sonidos(), [.Cuelga, .Cae, .Caen, .Recoge], sonidos, bloodmarq.en_ensayo()) }
                     defer std.tasks.Task.join_ok(move altavoces)
                     defer std.sync.Channel.close(sonidos)
-                    vivir(datos, abierta, pedidos, hechas, sonidos)
+                    let dicta = fork { bloodmarq.dictar_siempre(datos, ordenes, dichos, idiomas) }
+                    let trae = fork { bloodmarq.traer_siempre(datos, idiomas, dichos, true) }
+                    defer std.tasks.Task.join_ok(move trae)
+                    defer std.sync.Channel.close(idiomas)
+                    defer std.tasks.Task.join_ok(move dicta)
+                    defer std.sync.Channel.close(ordenes)
+                    vivir(datos, abierta, pedidos, hechas, sonidos, ordenes, dichos)
                 }
             }
         }
@@ -572,6 +660,9 @@ priv fn traer_sellos_de_gotas(mut s: Estado, ventana: u64, dir: str) -> bool nee
     traidos
 }
 
+/// Los que explican algo no caben en un renglón.
+priv fn Estado.aviso_largo(s: Estado) -> bool { s.aviso.len() > 44 }
+
 /// Las ventanas solo existen mientras se ven: en reposo no queda nada de la tarjeta gráfica en memoria. El panel coge el teclado sin quitarle el sitio a la
 /// app que está delante.
 priv fn ventanas(s: Estado, mut sh: ui.app.Shell<Ventana, Msg>) {
@@ -580,9 +671,11 @@ priv fn ventanas(s: Estado, mut sh: ui.app.Shell<Ventana, Msg>) {
     let sale = !s.aviso.is_empty() && !s.abierto && s.gotas.is_empty()
     let ofrece = !s.canceladas.is_empty() && !s.abierto && s.gotas.is_empty()
     if ofrece { sh.window_with(.Cancelada, "BloodmarQ", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(ANCHO_GOTAS, 52.0) }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
-    if (sale && !ofrece) || !s.lista { sh.window_with(.Aviso, "Guardado", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(300.0, 52.0), ignores_mouse: true, visible: s.lista }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
+    if (sale && !ofrece) || !s.lista { sh.window_with(.Aviso, "Guardado", ui.app.WindowSpec { kind: .OverlayHud { size: if s.aviso_largo() { ui.Size.new(ANCHO_DICTADO, 66.0) } else { ui.Size.new(300.0, 52.0) }, ignores_mouse: true, visible: s.lista }, theme: bloodmarq.Tema.de(s.tema).token(), capacity: 256 }) }
     if !s.gotas.is_empty() { let k = std.num.max<u64>(s.filas_gotas, 1); let alto = caida(k) + (if k > 1 { PIE_GOTAS } else { 0.0 }); sh.window_with(.Gotas, "BloodmarQ", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(ANCHO_GOTAS, alto) }, theme: bloodmarq.Tema.de(s.tema).token(), motion: if s.quieto { .Reduced } else { .Full }, capacity: 512 }) }
-    if !s.gotas.is_empty() { sh.every("gotas", std.time.millis(if s.quieto { 200 } else if s.gotas.any({ c => c.fin != .Cuelga || c.llego_ms + 320 > s.dibuja_ms }) { 16 } else { 33 }), .Late) }
+    if s.dicta.fase != .Nada { sh.window_with(.Dictado, "BloodmarQ", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(ANCHO_DICTADO, ALTO_DICTADO), ignores_mouse: true }, theme: bloodmarq.Tema.de(s.tema).token(), motion: if s.quieto { .Reduced } else { .Full }, capacity: 256 }) }
+    if s.dicta.fase != .Nada { sh.every("dicta", std.time.millis(if s.quieto { 100 } else { 16 }), .Late) }
+    else if !s.gotas.is_empty() { sh.every("gotas", std.time.millis(if s.quieto { 200 } else if s.gotas.any({ c => c.fin != .Cuelga || c.llego_ms + 320 > s.dibuja_ms }) { 16 } else { 33 }), .Late) }
     else if s.abierto || s.se_va_ms != 0 || sale || ofrece { sh.every("latido", std.time.millis(if moviendose(s) { 16 } else { 42 }), .Late) } else if s.lista { sh.every("vigila", std.time.seconds(1), .Late) }
 }
 
@@ -604,7 +697,7 @@ priv fn renacer(datos: str, yo: str) needs { std.sys.Fs, std.sys.Process, std.sy
     if bloodmarq.en_que_archivo(datos).1 != 0 { let _ = bloodmarq.correr("/usr/bin/open", ["-n", "-g", yo[0..i + 4].clone()], 10) }
 }
 
-priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, hechas: std.sync.Channel<bloodmarq.Pestanas>, sonidos: std.sync.Channel<bloodmarq.Orden_sonido>) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
+priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, hechas: std.sync.Channel<bloodmarq.Pestanas>, sonidos: std.sync.Channel<bloodmarq.Orden_sonido>, ordenes: std.sync.Channel<bloodmarq.Orden_dictado>, dichos: std.sync.Channel<bloodmarq.Oido_de>) needs { bloodmarq.Maquina, macos.Sys, ui.WindowHost, bloodmarq.Tintorero, sql.Db } {
     let imagenes = std.path.join(datos, "imagenes")
     let s = Estado { cambios: macos.cambios_portapapeles(), sesion: macos.con_la_sesion() }
     releer(mut s)
@@ -613,6 +706,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
     r.set_quit_policy(.Explicit)
     let barra: Option<macos.Barra> = .None
     let encendido = false
+    let con_escape = false
     let mirada: i64 = 0
     let sonoro = bloodmarq.Sonoro {}
     let hablado = ""
@@ -637,6 +731,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
             barra = macos.Barra.poner("BloodmarQ")
             s.lista = true
             revisar_atajo(mut s)
+            revisar_hablar(mut s)
             // Las figuras se tiñen ya, con el icono puesto y nadie esperando: el primer clic no tiene nada que compilar.
             let _ = bloodmarq.templar()
             if std.sys.Env.var("BLOODMARQ_ATAJO") is .Some(_) { std.sys.Stdio.eprintln("atajo ${s.atajo_nombre}: ${if macos.fingir_atajo() { "llega" } else { "no llega" }}") }
@@ -649,7 +744,23 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
         if barra is .Some(b) {
             // Un segundo clic lo cierra. Si al pulsar ya se había ido por perder el teclado, tampoco se vuelve a abrir.
             if b.pulsada() is .Some(i) { if s.abierto { cerrar(mut s) } else if t - s.sin_foco_ms > 250 { abrir(mut s, .Some(i)); recolocar(mut s, mut r, b) }; r.invalidate_all() }
-            for recado in macos.recoger() { if recado[0] == "atajo" { if s.abierto { cerrar(mut s) } else { abrir(mut s, .None); recolocar(mut s, mut r, b) }; r.invalidate_all() } }
+            for recado in macos.recoger() {
+                match recado[0] {
+                    "atajo" => { if s.abierto { cerrar(mut s) } else { abrir(mut s, .None); recolocar(mut s, mut r, b) } }
+                    "habla" => { if s.dicta.fase == .Nada { s.quieto = (bloodmarq.ajuste("quieta") ?? "") == "si" || macos.reducir_movimiento(); releer(mut s); macos.descubrirse(); s.dicta_en = macos.quien_esta_delante() }; mandar_dictado(ordenes, s.dicta.pulsar(t)) }
+                    "suelta" => mandar_dictado(ordenes, s.dicta.soltar(t))
+                    "dejalo" => mandar_dictado(ordenes, s.dicta.dejar())
+                    _ => continue
+                }
+                r.invalidate_all()
+            }
+            while dichos.try_recv() is .Ok(x) {
+                if s.dicta.apuntar(x, t) is .Some(fin) { match fin { .Ok(dicho) => entregar_dictado(mut s, dicho), .Err(por) => { s.aviso = por; s.aviso_ms = t + 1500 } } }
+                r.invalidate_all()
+            }
+            if s.dicta.olvidado(t) { mandar_dictado(ordenes, s.dicta.pulsar(t)) }
+            // Escape es de los demás salvo mientras se habla.
+            if s.dicta.activo() != con_escape { con_escape = !con_escape; macos.escape_para_dejarlo(con_escape, s.hablar_mandos) }
             if s.abierto != encendido { encendido = s.abierto; b.encender(encendido) }
             // Se ha enchufado o quitado una pantalla, o ha cambiado de tamaño, con algo a la vista.
             if s.puestas.any({ x => x }) && macos.las_pantallas().0 != s.pantallas {
@@ -665,7 +776,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
         s.dibuja_ms = t
         let colgaban = s.gotas.len()
         if t - mirada > 900 && bloodmarq.en_que_archivo(datos) != abierta { renacer(datos, yo); return }
-        if t - mirada > 900 && toca_renacer(programa, que_programa(yo), s.abierto || s.se_va_ms != 0 || !s.gotas.is_empty() || !s.canceladas.is_empty() || s.leyendo) { renacer(datos, yo); return }
+        if t - mirada > 900 && toca_renacer(programa, que_programa(yo), s.abierto || s.se_va_ms != 0 || !s.gotas.is_empty() || !s.canceladas.is_empty() || s.leyendo || s.dicta.fase != .Nada) { renacer(datos, yo); return }
         if s.abierto && s.visto_ms == 0 {
             if s.pedido_ms == 0 { s.pedido_ms = t }
             else if t - s.pedido_ms > NO_SALE && t - nace > 3 * NO_SALE { bloodmarq.ajustar("barra_abre", "$t") ?? (); renacer(datos, yo); return }
@@ -678,7 +789,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
         if !gestos.is_empty() {
             let g = gestos[0].split(" ")
             let que = if g.len() > 1 { g[1].clone() } else { "" }
-            let suyo = ["pulsa", "atajo", "tecla", "clic"].any({ x => x == que })
+            let suyo = ["pulsa", "atajo", "tecla", "clic", "habla", "suelta", "dejalo"].any({ x => x == que })
             if (suyo || !s.gotas.is_empty() || !s.canceladas.is_empty()) && (t - nace).to_f64() > (std.num.parse_f64(g[0]) ?? 0.0) * 1000.0 {
                 gestos.drop_front(1)
                 let n = [std.num.parse_i64(x) ?? 0 for x in g]
@@ -686,6 +797,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
                 match que {
                     "pulsa" => if barra is .Some(b) { b.fingir() }
                     "atajo" => { let _ = macos.fingir_atajo() }
+                    "habla" | "suelta" | "dejalo" => macos.fingir_recado(que)
                     "tecla" => macos.fingir_tecla(n[2].to_u64(), if n.len() > 3 { n[3].to_u64() } else { 0 })
                     "clic" => macos.fingir_clic(n[2].to_f64(), n[3].to_f64(), 0.0, 0)
                     _ => atender(mut s, match que { "para" => .Para(id), "sigue" => .Sigue(id), "guarda" => .Guarda(id), "todas" => .CancelaTodas, "deshaz" => .Descancela, _ => .Cancela(id) }, mut sobra)
@@ -704,7 +816,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
         r.sh.clear()
         ventanas(s, mut r.sh)
         r.reconcile_windows()
-        for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso), (2, .Gotas), (3, .Cancelada)] { if !r.is_open(w) { s.puestas[k] = false } else if !s.puestas[k] && s.lista {
+        for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso), (2, .Gotas), (3, .Cancelada), (4, .Dictado)] { if !r.is_open(w) { s.puestas[k] = false } else if !s.puestas[k] && s.lista {
             let _ = bloodmarq.tenir(r.window_handle(w))
             if macos.Ventana.de(r.window_handle(w)) is .Some(v) {
                 if w == .Panel { v.desnudar(); v.velo(if s.calma() { 0.0 } else { 1.0 }); ampliar(mut r, s.escala); if de_prueba { v.recibir() } }
@@ -737,7 +849,7 @@ priv fn ampliar(mut r: ui.app.Runner<Ventana, Msg>, k: f64) needs { ui.WindowHos
 }
 /// Vuelve a poner en su sitio las que ya se ven.
 priv fn recolocar(mut s: Estado, mut r: ui.app.Runner<Ventana, Msg>, b: macos.Barra) needs { macos.Sys, ui.WindowHost } {
-    for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso), (2, .Gotas), (3, .Cancelada)] { if s.puestas[k] && r.is_open(w) {
+    for (k, w) in [(0u64, Ventana.Panel), (1, .Aviso), (2, .Gotas), (3, .Cancelada), (4, .Dictado)] { if s.puestas[k] && r.is_open(w) {
         if w == .Panel { ampliar(mut r, s.escala) }
         if macos.Ventana.de(r.window_handle(w)) is .Some(v) { colocar(mut s, w, v, b.icono()); if w == .Panel && !s.calma() { v.velo(1.0) } }
     } }

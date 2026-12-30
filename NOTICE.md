@@ -7,8 +7,9 @@ BloodmarQ se publica con licencia Apache 2.0. La app incluye estos programas, co
 | [pi-blood](https://github.com/arhen/pi-blood) | Mueve al asistente | MIT; dentro lleva QuickJS (MIT) y gramáticas de highlight.js (BSD de 3 cláusulas) |
 | [Splash](https://github.com/incoai/splash) | Ejecuta el modelo | Apache 2.0 |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Ejecuta el modelo en los demás Mac | MIT |
+| [TinyASR](https://github.com/dkaraush/tinyasr) | Entiende la voz | Apache 2.0 |
 
-pi-blood se compila de sus fuentes con [un parche mínimo](empaquetado/pi-blood.patch) para la versión de Blood de este proyecto; los demás van sin modificar.
+pi-blood se compila de sus fuentes con [un parche mínimo](empaquetado/pi-blood.patch) para la versión de Blood de este proyecto; TinyASR se compila de las suyas, y los demás van tal como los publican sus autores.
 Quien prefiera [omp](https://github.com/can1357/oh-my-pi) (MIT) para mover al asistente lo elige en el menú, y entonces se descarga.
 
 La app lleva además la [lista pública de sufijos](https://publicsuffix.org) de Mozilla, con licencia [MPL 2.0](https://mozilla.org/MPL/2.0/), para saber de quién es cada sitio antes de proponer una contraseña. Va en `pkg/claves/sufijos.blood`, que conserva esa licencia: es la lista sin comentarios y sin las reglas de una sola palabra, hecha con `herramientas/sufijos.py`.
@@ -29,9 +30,8 @@ La dirección del navegador, que se coge entera y guarda lo empezado en cada pes
 
 Que la barra, el candado y lo que habla de «esta página» salgan del documento que ha llegado, y no del que se ha pedido (`pkg/macos/web.blood`), y qué enlaces de otras apps se admiten y cómo esperan su turno (`pkg/macos/de_fuera.blood`), parten también de Artery: `native/page_identity.blood`, `native/live_document.blood` y `native/system_sessions.blood`.
 El navegador retiene lo que se teclea pegado a un atajo (`pkg/macos/pestana.blood`) como lo hace [Artery](https://github.com/nyfeblade/Artery) ([MIT](licencias/Artery.txt), © 2026 Luke Horn).
-La forma de transcribir con el reconocimiento de voz de macOS (`herramientas/oido`) parte de la de [macml-blood](https://github.com/pottekkat/macml-blood) ([MIT](licencias/macml-blood.txt), © 2026 Navendu Pottekkat).
 El texto entero de cada una de esas licencias está en `licencias/` y viaja dentro de la app.
-Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia.
+Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su licencia. Los de la voz son los de [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (Apache 2.0), que incluyen el detector de voz [Silero VAD](https://github.com/snakers4/silero-vad) (MIT).
 
 Las portadas, los iconos y los nombres de otros proyectos que se ven en las capturas del README son de sus autores. Salen porque la app enseña lo que se guarda en ella; BloodmarQ no tiene relación con ellos.
 

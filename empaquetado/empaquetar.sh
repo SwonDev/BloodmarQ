@@ -39,11 +39,10 @@ codesign --sign - --force "$A/Contents/Helpers/bloodmarq-mcp"
 sh empaquetado/arnes.sh
 cp .tools/motor/pi-blood "$A/Contents/Helpers/pi-blood"
 codesign --sign - --force "$A/Contents/Helpers/pi-blood"
-# El que escucha los vídeos y pódcast. El reconocimiento de voz de macOS solo existe para Swift: esa pieza va a su lado, se compila con las herramientas
-# de Xcode y se carga al escuchar. En macOS 15 funciona, pero solo para leer transcripciones.
+# El que escucha los vídeos, los pódcast y lo que se dicta, con lo que entiende la voz a su lado: se carga solo al escuchar.
 .tools/blood/bin/blood build bloodmarq.habla.main -o "$A/Contents/Helpers/bloodmarq-habla"
-swiftc -O -swift-version 5 -parse-as-library -emit-library -module-name Oido -target arm64-apple-macosx15.0 -Xlinker -install_name -Xlinker @rpath/libbloodmarq-oido.dylib herramientas/oido/main.swift -o "$A/Contents/Helpers/libbloodmarq-oido.dylib"
-strip -x "$A/Contents/Helpers/libbloodmarq-oido.dylib"
+sh empaquetado/oido.sh
+cp .tools/motor/libbloodmarq-oido.dylib "$A/Contents/Helpers/"
 for f in libbloodmarq-oido.dylib bloodmarq-habla; do codesign --sign - --force "$A/Contents/Helpers/$f"; done
 # El que habla con los demás Mac de la persona por la red local.
 # Lleva dentro su versión, firmada con él: la clave de este Mac no se le pasa a una más antigua.
@@ -62,6 +61,7 @@ codesign --sign - --force --entitlements apps/bloodmarq-compartir/caja.plist "$E
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
 cp -R licencias "$A/Contents/Resources/licencias"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"
+cp .tools/motor/oido.LICENSE "$A/Contents/Resources/licencias/TinyASR.txt"
 # Los sonidos, en un solo sitio: la miniapp de la barra de menús los lee de aquí.
 cp -R apps/bloodmarq/sonidos "$A/Contents/Resources/sonidos"
 # Lo que ejecuta el modelo, para que funcione en un Mac sin nada: Splash y llama.cpp, en su última versión y comprobados con su suma.
@@ -79,8 +79,8 @@ mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 .tools/blood/bin/blood build bloodmarq.barra.main -o "$B/Contents/MacOS/BloodmarQ Barra"
 cp empaquetado/Info.plist "$B/Contents/"
 plutil -replace CFBundleIdentifier -string es.bloodmarq.barra "$B/Contents/Info.plist"; plutil -replace CFBundleExecutable -string "BloodmarQ Barra" "$B/Contents/Info.plist"; plutil -replace LSUIElement -bool true "$B/Contents/Info.plist"
-# El menú Servicios, ser el navegador del Mac y los permisos de las páginas son cosa de la app, no de la barra.
-for k in NSServices CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSMicrophoneUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
+# El menú Servicios, ser el navegador del Mac y los permisos de las páginas son cosa de la app, no de la barra. El micrófono sí: es quien dicta.
+for k in NSServices CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 codesign --sign "$F" --force "$B"
 cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
@@ -91,9 +91,9 @@ done
 # La app lee del Llavero la llave de las contraseñas: con «runtime», ningún otro programa se le puede colar dentro. A cambio hay que decir qué usa.
 R="--options runtime --entitlements empaquetado/permisos.plist"
 # Para qué pide cada permiso; en español ya lo dice Info.plist.
-permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n"NSCameraUsageDescription" = "%s";\n"NSMicrophoneUsageDescription" = "%s";\n"NSLocationUsageDescription" = "%s";\n' "$2" "$3" "$4" "$4" "$5" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
-permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network." "For the pages you allow in the browser. BloodmarQ uses it for nothing else." "For the pages you allow in the browser. BloodmarQ doesn't keep it."
-permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。" "供你在浏览器中允许的网页使用。BloodmarQ 不作其他用途。" "供你在浏览器中允许的网页使用。BloodmarQ 不会保存位置。"
+permisos() { for d in "$A" "$B"; do mkdir -p "$d/Contents/Resources/$1.lproj"; printf '"NSAppleEventsUsageDescription" = "%s";\n"NSLocalNetworkUsageDescription" = "%s";\n"NSCameraUsageDescription" = "%s";\n"NSMicrophoneUsageDescription" = "%s";\n"NSLocationUsageDescription" = "%s";\n' "$2" "$3" "$4" "$6" "$5" > "$d/Contents/Resources/$1.lproj/InfoPlist.strings"; done; }
+permisos en "To save the tabs you have open, only when you ask. BloodmarQ reads their titles and addresses, nothing else." "To find your other Macs and keep your library up to date on all of them. Nothing leaves your network." "For the pages you allow in the browser. BloodmarQ uses it for nothing else." "For the pages you allow in the browser. BloodmarQ doesn't keep it." "To dictate, and for the pages you allow. What you say is typed on this Mac: the audio is never saved or sent."
+permisos zh-Hans "仅在你要求时用于保存已打开的标签页。BloodmarQ 只读取标题和地址。" "用于查找你的其他 Mac，让每台上的书签库保持最新。任何内容都不会离开你的网络。" "供你在浏览器中允许的网页使用。BloodmarQ 不作其他用途。" "供你在浏览器中允许的网页使用。BloodmarQ 不会保存位置。" "用于听写，以及你允许的网页。语音只在这台 Mac 上转成文字，录音不会保存，也不会外传。"
 codesign --sign "$F" --force "$B"
 [ -z "$PUBLICAR" ] || {
   S=empaquetado/salida; L=$(mktemp -d)

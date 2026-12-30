@@ -96,6 +96,7 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 - No copia lo que pide entrar en una cuenta ni las páginas que se dibujan enteras con programas. Copias y archivos llegan hasta 5 GB; se cambia en Ajustes › Datos. La página del ejemplo es inventada; la copia la enseña la app.
 - Usa WebKit, el motor de Safari. No admite extensiones ni llaves de acceso.
 - Copia desde cualquier aplicación, con BloodmarQ o su miniapp de la barra de menús abierta. Espera unos segundos por si quieres cancelarlo, y la portada, el resumen, las etiquetas y la colección se ponen solos. También guarda de una vez las pestañas que tengas abiertas (Firefox no deja).
+- Dicta en cualquier app: mantén ⌃⌥V, habla y suelta. También puedes hablarle al asistente, con el micrófono de su caja. Entiende más de 70 idiomas y nota en cuál hablas; cada paquete ocupa unos 40 MB y se descarga solo: el tuyo, al instalar la app, y los demás, al oírlos. El micrófono solo está abierto mientras hablas, y el audio no se guarda ni sale de tu Mac.
 - X no permite que una app traiga tus guardados sola y podría limitar tu cuenta. Tú decides si lo hace, en Ajustes › Captura.
 - Ve a <b>Ajustes del Sistema › Privacidad y seguridad</b>, baja hasta el final y pulsa <b>Abrir igualmente</b>. macOS te pide confirmarlo, y quizá la contraseña del Mac. El botón está ahí durante una hora: si no lo ves, abre la app otra vez. Solo hace falta la primera vez.
 - <b>Lo que no hace:</b> no hay versión para iPhone, para Windows ni para Mac con Intel, y no comparte colecciones con otras personas. Las contraseñas no pasan a tus otros Mac ni van en la copia diaria: tienen la suya, con frase.
@@ -106,7 +107,7 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 <summary><b>Compilar</b></summary>
 <br>
 
-Hace falta un Mac con Apple silicon, Xcode 26 o posterior y conexión: el primer guion trae el compilador de Blood y el segundo, el motor de IA.
+Hace falta un Mac con Apple silicon, Xcode 26 o posterior, Rust y conexión: el primer guion trae el compilador de Blood y el segundo, el motor de IA.
 
 ```sh
 herramientas/preparar.sh

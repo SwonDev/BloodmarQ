@@ -96,6 +96,7 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 - It can’t copy pages behind a login, or pages drawn entirely by scripts. Copies and files stop at 5 GB; change it in Settings › Data. The example page is made up; the app is showing its copy.
 - It runs on WebKit, the engine behind Safari. No extensions and no passkeys.
 - Copy from any app, as long as BloodmarQ or its menu bar mini app is open. It waits a few seconds in case you want to cancel, and the cover, summary, tags and collection fill themselves in. It can also save all your open tabs at once (Firefox won’t allow it).
+- Dictate in any app: hold ⌃⌥V, talk and release. You can also talk to the assistant with the microphone in its box. It understands over 70 languages and notices which one you’re speaking; each pack takes about 40 MB and downloads by itself: yours when you install the app, the rest when it hears them. The microphone is only open while you talk, and the audio is never saved or sent anywhere.
 - X doesn’t allow apps to fetch your bookmarks on their own and could limit your account. You decide whether it does, in Settings › Capture.
 - Go to <b>System Settings › Privacy &amp; Security</b>, scroll to the bottom and click <b>Open Anyway</b>. macOS asks you to confirm, and maybe for your Mac’s password. The button stays there for an hour: if you don’t see it, open the app again. You only do this once.
 - <b>What it doesn’t do:</b> there’s no version for iPhone, Windows or Intel Macs, and you can’t share collections with other people. Passwords don’t sync to your other Macs and aren’t in the daily backup: they have their own, locked with a passphrase.
@@ -106,7 +107,7 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 <summary><b>Build</b></summary>
 <br>
 
-You need an Apple silicon Mac, Xcode 26 or later and a connection: the first script fetches the Blood compiler and the second one, the AI engine.
+You need an Apple silicon Mac, Xcode 26 or later, Rust and a connection: the first script fetches the Blood compiler and the second one, the AI engine.
 
 ```sh
 herramientas/preparar.sh

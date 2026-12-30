@@ -1,0 +1,208 @@
+/// Lo que se dice al micrófono, a texto mientras se dice. Este programa solo existe mientras se dicta: en reposo no hay modelo ni micrófono abiertos.
+/// El audio no se guarda en ninguna parte.
+namespace bloodmarq.habla
+
+/// Un formato de audio y lo que macOS da de cada trozo grabado.
+@derive(Copy) @repr(C) priv struct Formato { priv ritmo: f64, priv tipo: u32, priv marcas: u32, priv por_paquete: u32, priv marcos: u32, priv por_marco: u32, priv canales: u32, priv bits: u32, priv nada: u32 }
+/// Media décima de segundo por trozo, y tres segundos de margen por si el modelo se entretiene.
+priv const TROZO: u64 = RITMO / 20
+priv const TROZOS: u64 = 60
+/// Lo que se sigue escuchando tras soltar la tecla: la última sílaba viene de camino.
+priv const COLA_NS: u64 = 160_000_000
+/// Lo que se espera a que la app traiga el idioma en que se ha hablado, con lo dicho guardado en la memoria.
+priv const ESPERA_IDIOMA_NS: u64 = 180_000_000_000
+/// Nadie dicta tanto sin parar; más allá, se escribe lo que haya.
+priv const HASTA_DICTAR: u64 = 600 * RITMO
+/// Hasta aquí, al soltar se vuelve a escuchar entero, que acierta más. Tarda una centésima parte de lo que dura.
+priv const PARA_REPASAR: u64 = 90 * RITMO
+/// Con ruido seguido y ninguna frase cerrada, el motor vuelve a oírlo todo cada vez y crece sin parar: a los treinta segundos se empieza de nuevo.
+priv const SIN_CERRAR: u64 = 30 * RITMO
+/// Lo hablado que hace falta para fiarse de la lengua que parece, y cuánto hay que fiarse para dejar la de siempre. Con 120 voces reales en español, inglés
+/// y chino, cortadas a dos, cuatro y ocho segundos, por encima de 0,6 no se equivocó ninguna vez, ni eligiendo entre
+/// las 73 lenguas. A las que no son de la persona se les pide más.
+/// Cuándo se mira si se está hablando en otra lengua, para que lo que se va viendo ya salga en ella.
+priv const MIRADAS: [u64; 2] = [3 * RITMO, 6 * RITMO]
+priv const PARA_CAMBIAR: u64 = RITMO * 6 / 5
+priv const SEGURA: f32 = 0.6
+priv const AJENA: f32 = 0.8
+
+/// macOS lo llama con cada trozo; lo recoge el bucle, que va en el mismo hilo.
+@export("bloodmarq_habla_micro") pub fn micro(lista: Obj, _cola: u64, trozo: u64, _cuando: u64, _n: u32, _que: u64) needs { Sys } { Sys.lista_sumar(lista, Sys.entero(Sys.numero_clase(), trozo.to_i64())) }
+
+@derive(std.Json)
+priv struct Suceso { @std.Json(default: true) type: str, @std.Json(default: true) words: Vec<Palabra>, @std.Json(default: true) open: Vec<Palabra>, @std.Json(default: true) tail: Vec<Palabra> }
+
+/// Lo que se lleva oído: lo que ya no cambia y lo que todavía puede cambiar.
+struct Dictado { firme: str = "", vuela: str = "" }
+
+fn pegar(mut a: str, palabras: [Palabra]) {
+    for p in palabras {
+        let t = p.text.trim()
+        if t.is_empty() { continue }
+        if !a.is_empty() && !p.join { a.push(" ") }
+        a.push(t)
+    }
+}
+
+/// Cierto si ha cambiado algo.
+fn Dictado.sumar(mut d: Dictado, trozo: str) -> bool {
+    let antes = d.todo()
+    for s in std.json.decode<Vec<Suceso>>(trozo) ?? return false {
+        match s.type {
+            "commit" => { pegar(mut d.firme, s.words); d.vuela = "" }
+            "replace" => { d.firme = ""; pegar(mut d.firme, s.words); d.vuela = "" }
+            "partial" => { d.vuela = ""; pegar(mut d.vuela, s.open); pegar(mut d.vuela, s.tail) }
+            _ => ()
+        }
+    }
+    d.todo() != antes
+}
+
+/// Lo que estaba en el aire ya no cambia.
+fn Dictado.asentar(mut d: Dictado) { d.firme = d.todo(); d.vuela = "" }
+
+fn Dictado.todo(d: Dictado) -> str { if d.firme.is_empty() { d.vuela.clone() } else if d.vuela.is_empty() { d.firme.clone() } else { "${d.firme} ${d.vuela}" } }
+
+/// Lo fuerte que suena un trozo, de 0 a 1, como lo nota el oído: -50 dB es nada y -10 dB es hablar alto.
+fn nivel(x: [f32]) -> f32 {
+    if x.is_empty() { return 0.0 }
+    let suma: f32 = 0.0
+    for v in x { suma += v * v }
+    let db = 10.0f32 * std.f32.log10(suma / x.len().to_f32() + 1.0e-10)
+    std.f32.clamp((db + 50.0) / 40.0, 0.0, 1.0)
+}
+
+/// 0 si aún no se ha contestado, 1 o 2 si no se le deja y 3 si sí.
+priv fn puede(cola: u64) -> i64 needs { Sys } {
+    if cola == 0 || !marco(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation") { return 3 }
+    Sys.captura_permiso(Sys.clase(c"AVCaptureDevice") ?? return 3, texto("soun") ?? return 3)
+}
+
+/// `lengua` es en la que se suele hablar y `entre`, las que podrían ser. Por la entrada llega un «f» al soltar la tecla; si se cierra sin él, no se quiere.
+priv fn dictar(carpeta: str, paquetes: [str], lengua: str, entre: Vec<str>, orden: std.sync.Atomic<u64>) -> str needs { Sys, Oido, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let suyo = paquete_de(lengua, paquetes) ?? return "idioma"
+    if !listo(carpeta, suyo) || !(std.sys.Fs.exists("$carpeta/tinylid.bin") ?? false) { di("{\"falta\":${std.json.encode(suyo)}}"); return "falta" }
+    let m = Motor.nuevo() ?? return "sistema"
+    // El micrófono, antes que nada: mientras se abre el modelo ya se está hablando.
+    let lista = Sys.nuevo(Sys.lista_clase())
+    // En las pruebas, un archivo de números en lugar del micrófono, a su ritmo.
+    let de_mentira: Vec<u8> = if !(std.sys.Env.var("BLOODMARQ_DATOS") ?? "").is_empty() { std.sys.Fs.read(std.sys.Env.var("BLOODMARQ_MICRO") ?? "") ?? [] } else { [] }
+    let cola: u64 = 0
+    if de_mentira.is_empty() {
+        let f = Formato { ritmo: RITMO.to_f64(), tipo: 1_819_304_813, marcas: 9, por_paquete: 4, marcos: 1, por_marco: 4, canales: 1, bits: 32, nada: 0 }
+        if Sys.micro_abrir(f, Sys.micro_code().raw(), lista, Sys.bucle_de_ahora(), 0, 0, mut cola) != 0 || cola == 0 { return "micro" }
+        for _ in 0..TROZOS { let b: u64 = 0; if Sys.micro_trozo(cola, (TROZO * 4).to_u32(), mut b) == 0 { let _ = Sys.micro_poner(cola, b, 0, 0) } }
+        if Sys.micro_empezar(cola, 0) != 0 { let _ = Sys.micro_cerrar(cola, true); return "micro" }
+    }
+    let modo = texto("kCFRunLoopDefaultMode") ?? return "sistema"
+    let empieza = std.sys.Clock.now()
+    di("{\"oye\":true}")
+    // La primera vez, macOS pregunta si se le deja; mientras tanto solo llega silencio.
+    let permiso = puede(cola)
+    if permiso == 1 || permiso == 2 { let _ = Sys.micro_cerrar(cola, true); return "permiso" }
+    let modelo = abrir_modelo(m, carpeta, suyo, false, 4)
+    if modelo == 0 { if cola != 0 { let _ = Sys.micro_cerrar(cola, true) }; di("{\"falta\":${std.json.encode(suyo)},\"roto\":true}"); return "falta" }
+    let mal: Vec<u8> = [0u8 for _ in 0..256u64]
+    let sesion = Oido.sesion(m.f(c"tinyasr_session_new"), modelo, con_cero(lengua), 0, 0, 0, mut mal)
+    if sesion == 0 { if cola != 0 { let _ = Sys.micro_cerrar(cola, true) }; return "idioma" }
+    let oye = m.f(c"tinyasr_session_push")
+
+    let audio: Vec<f32> = []
+    let en = lengua.clone()
+    let (abierto, en_uso) = (modelo, suyo.clone())
+    let miradas: u64 = 0
+    let todas = todas_las_lenguas(paquetes)
+    let desde_firme: u64 = 0
+    let d = Dictado {}
+    let leido: u64 = 0
+    let pico: f32 = 0.0
+    let avisado = false
+    let soltada: u64 = 0
+    while true {
+        let r = Sys.reserva_abrir()
+        if cola != 0 { let _ = Sys.bucle_correr(modo, 0.03, true) } else { std.sys.Clock.sleep(std.time.millis(30)) }
+        let nuevo: Vec<f32> = []
+        while Sys.cuantos(lista) > 0 {
+            let b = Sys.decimal(Sys.en(lista, 0)).to_u64()
+            Sys.lista_quitar(lista, 0)
+            // Lo que ocupa, dónde está y cuánto lleva: los tres primeros datos de un AudioQueueBuffer.
+            let que = [0u64, 0, 0]
+            let _ = Sys.traer(mut que, b, 24)
+            let n = (que[2] & 0xFFFF_FFFF) / 4
+            if n > 0 { let x: Vec<f32> = [0.0f32 for _ in 0..n]; let _ = Sys.traer_audio(mut x, que[1], n * 4); nuevo.append_move(move x) }
+            let _ = Sys.micro_poner(cola, b, 0, 0)
+        }
+        if cola == 0 {
+            let toca = std.num.min<u64>((std.sys.Clock.now() - empieza) / 1_000_000 * RITMO / 1000, de_mentira.len() / 4)
+            for i in leido..toca { nuevo.push(std.f32.from_bits(de_mentira[i * 4].to_u32() | (de_mentira[i * 4 + 1].to_u32() << 8) | (de_mentira[i * 4 + 2].to_u32() << 16) | (de_mentira[i * 4 + 3].to_u32() << 24))) }
+            leido = toca
+        }
+        Reserva.cerrar(move r)
+        let pide = orden.load(.Acquire)
+        if pide == 2 { if cola != 0 { let _ = Sys.micro_cerrar(cola, true) }; return "cancelado" }
+        if pide == 1 && soltada == 0 { soltada = std.sys.Clock.now() }
+        let acaba = (soltada != 0 && std.sys.Clock.now() - soltada > COLA_NS) || audio.len() >= HASTA_DICTAR
+        if !nuevo.is_empty() {
+            for v in nuevo { let a = if v < 0.0 { -v } else { v }; if a > pico { pico = a } }
+            di("{\"nivel\":${nivel(nuevo)}}")
+            let firmes = d.firme.len()
+            if Oido.oye(oye, sesion, nuevo) is .Some(x) { if d.sumar(x) { di("{\"va\":${std.json.encode(d.todo())}}") } }
+            desde_firme = if d.firme.len() != firmes { 0 } else { desde_firme + nuevo.len() }
+            if desde_firme > SIN_CERRAR {
+                desde_firme = 0
+                let nueva = Oido.sesion(m.f(c"tinyasr_session_new"), abierto, con_cero(en), 0, 0, 0, mut mal)
+                if nueva != 0 { if Oido.calla(m.f(c"tinyasr_session_finish"), sesion) is .Some(x) { let _ = d.sumar(x) }; d.asentar(); Oido.soltar(m.f(c"tinyasr_session_free"), sesion); sesion = nueva }
+            }
+            audio.append_move(move nuevo)
+            if miradas < MIRADAS.len() && audio.len() >= MIRADAS[miradas] {
+                miradas += 1
+                if por_lo_que_suena(m, carpeta, audio, todas) is .Some((l, fe)) && fe >= (if entre.contains(l) { SEGURA } else { AJENA }) && l != en { if paquete_de(l, paquetes) is .Some(p) && listo(carpeta, p) {
+                    let otro = if p == en_uso { abierto } else { abrir_modelo(m, carpeta, p, false, 4) }
+                    let nueva = if otro == 0 { 0 } else { Oido.sesion(m.f(c"tinyasr_session_new"), otro, con_cero(l), 0, 0, 0, mut mal) }
+                    // Lo dicho hasta aquí se vuelve a oír en la buena.
+                    if nueva != 0 { Oido.soltar(m.f(c"tinyasr_session_free"), sesion); en = l; abierto = otro; en_uso = p; sesion = nueva; d = Dictado {}; if Oido.oye(oye, sesion, audio) is .Some(x) { if d.sumar(x) { di("{\"va\":${std.json.encode(d.todo())}}") } } }
+                } }
+            }
+        }
+        // Un micrófono silenciado no da ni ruido.
+        if !avisado && pico == 0.0 && std.sys.Clock.now() - empieza > 1_500_000_000 {
+            let como = puede(cola)
+            if como == 1 || como == 2 { let _ = Sys.micro_cerrar(cola, true); return "permiso" }
+            if como == 3 { avisado = true; di("{\"mudo\":true}") }
+        }
+        if acaba { break }
+    }
+    if cola != 0 { let _ = Sys.micro_cerrar(cola, true) }
+    if Oido.calla(m.f(c"tinyasr_session_finish"), sesion) is .Some(x) { let _ = d.sumar(x) }
+    let dice = d.todo()
+    let en_dicho = en.clone()
+    // ¿Y si esta vez hablaba en otra? Se oye entero otra vez, en la que sea.
+    if audio.len() >= PARA_CAMBIAR && audio.len() <= PARA_REPASAR {
+        if por_lo_que_suena(m, carpeta, audio, todas) is .Some((l, fe)) { if fe >= (if entre.contains(l) { SEGURA } else { AJENA }) { en = l } }
+        let paquete = paquete_de(en, paquetes) ?? en_uso.clone()
+        // Ese idioma aún no está: la app lo trae y lo dicho espera aquí. Escrito con el de siempre no se entendería nada.
+        if !listo(carpeta, paquete) {
+            di("{\"trae\":${std.json.encode(paquete)}}")
+            let desde = std.sys.Clock.now()
+            while !listo(carpeta, paquete) && std.sys.Clock.now() - desde < ESPERA_IDIOMA_NS {
+                if orden.load(.Acquire) >= 2 { return "cancelado" }
+                std.sys.Clock.sleep(std.time.millis(200))
+            }
+            if !listo(carpeta, paquete) { en = en_dicho.clone(); paquete = en_uso.clone() }
+        }
+        let otro = if paquete == en_uso { abierto } else if paquete == suyo { modelo } else { abrir_modelo(m, carpeta, paquete, false, 4) }
+        let a = if otro == 0 { 0 } else { Oido.archivo(m.f(c"tinyasr_file_new"), otro, con_cero(en), 0, mut mal) }
+        if a != 0 {
+            // Con un respiro delante y detrás: sin él se come lo que empieza o acaba a media palabra.
+            let aire: Vec<f32> = [0.0f32 for _ in 0..RITMO / 2]
+            for x in [aire[0..aire.len()], audio[0..audio.len()], aire[0..aire.len()]] { Oido.dar(m.f(c"tinyasr_file_push"), a, x) }
+            Oido.acabar(m.f(c"tinyasr_file_finish"), a)
+            let repaso = ""
+            while Oido.sigue(m.f(c"tinyasr_file_next"), a) is .Some(x) { pegar(mut repaso, std.json.decode<Vec<Palabra>>(x) ?? []) }
+            // Si el repaso se ha dejado media frase, vale lo que se fue oyendo.
+            if en != en_dicho || repaso.len() * 10 >= dice.len() * 7 { if !repaso.is_empty() { dice = repaso } }
+        }
+    }
+    di("{\"dice\":${std.json.encode(dice)},\"idioma\":${std.json.encode(en)}}")
+    ""
+}

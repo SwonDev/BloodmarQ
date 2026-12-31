@@ -84,11 +84,11 @@ mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources"
 cp empaquetado/Info.plist "$B/Contents/"
 plutil -replace CFBundleIdentifier -string es.bloodmarq.barra "$B/Contents/Info.plist"; plutil -replace CFBundleExecutable -string "BloodmarQ Barra" "$B/Contents/Info.plist"; plutil -replace LSUIElement -bool true "$B/Contents/Info.plist"
 # El menú Servicios, ser el navegador del Mac y los permisos de las páginas son cosa de la app, no de la barra. El micrófono sí: es quien dicta.
-for k in NSServices CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
+for k in NSServices NSAppleScriptEnabled OSAScriptingDefinition CFBundleURLTypes CFBundleDocumentTypes NSCameraUsageDescription NSLocationUsageDescription; do plutil -remove $k "$B/Contents/Info.plist"; done
 cp empaquetado/BloodmarQ.icns "$B/Contents/Resources/"
 # Tiene el micrófono y el permiso de escribir en otros programas: con «runtime», nadie se le cuela dentro para usarlos.
 codesign --sign "$F" --options runtime --entitlements empaquetado/permisos-barra.plist --force "$B"
-cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns "$A/Contents/Resources/"
+cp empaquetado/Info.plist "$A/Contents/"; cp empaquetado/BloodmarQ.icns empaquetado/BloodmarQ.sdef "$A/Contents/Resources/"
 # Cómo se llama en el menú Servicios, en cada idioma.
 for x in "es:Guardar en BloodmarQ" "en:Save to BloodmarQ" "zh-Hans:保存到 BloodmarQ"; do
   mkdir -p "$A/Contents/Resources/${x%%:*}.lproj"; printf '"Guardar en BloodmarQ" = "%s";\n' "${x#*:}" > "$A/Contents/Resources/${x%%:*}.lproj/ServicesMenu.strings"

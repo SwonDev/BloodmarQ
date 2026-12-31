@@ -1,0 +1,80 @@
+/// Lo que puede pedir otra app por AppleScript: solo metadatos públicos, guardar y abrir como la app.
+namespace bloodmarq
+
+priv const GUION_SECRETA: str = "https://secreto.es/diario"
+
+test "el recado de AppleScript se entiende sin confundir campos" {
+    let s = Estado {}
+    assert entender_recado(s, ["guion", "guardar", "7", "https://a.es/uno", "Recetas", "cocina", "por-leer"]) is .Some(m) && m is .Guion(que, token, datos) && que == "guardar" && token == "7" && datos.len() == 4 && datos[0] == "https://a.es/uno" && datos[1] == "Recetas" && datos[2] == "cocina" && datos[3] == "por-leer"
+    assert entender_recado(s, ["guion", "buscar", "1"]) is .None
+}
+
+test "buscar por AppleScript no saca lo privado, ni notas, ni más de cincuenta" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let _ = library.add(library.NewBookmark { url: "https://publico.es/uno", title: "Uno", note: "nota íntima", body: "cuerpo entero", tags: ["etiqueta"] }, 5)?
+        let _ = library.add(library.NewBookmark { url: GUION_SECRETA, title: "Diario", source: DE_TOR }, 5)?
+        let texto = buscar_para_guion("")
+        assert texto.contains("https://publico.es/uno") && texto.contains("Uno") && texto.contains("etiqueta")
+        assert !texto.contains("secreto.es") && !texto.contains("Diario")
+        assert !texto.contains("nota íntima") && !texto.contains("cuerpo entero")
+        // Buscar lo que solo está en privado tampoco lo encuentra.
+        assert !buscar_para_guion("Diario").contains("Diario")
+        for i in 0..55u64 { let _ = library.add(library.NewBookmark { url: "https://relleno.es/$i", title: "Relleno $i" }, 10 + i.to_i64())? }
+        assert buscar_para_guion("").split("\"url\"").len() == 51
+        assert buscar_para_guion("Relleno").split("\"url\"").len() == 51
+    }
+}
+
+test "guardar por AppleScript guarda como la app y no toca lo privado" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        let c = library.ensure_collection("Recetas", 0)?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let cmds = ui.Cmds.new<Msg>()
+        let s = Estado {}
+        // Una dirección que no es web se rechaza y no guarda nada.
+        assert guardar_para_guion(mut s, "no-es-una-direccion", "", [], trabajos, mut cmds) == "Esa dirección no es válida"
+        assert library.count(.All)? == 0
+        // Una colección que no existe se dice, no se crea sola.
+        assert guardar_para_guion(mut s, "https://receta.es/paella", "No existe", [], trabajos, mut cmds) == "No existe la colección «No existe»"
+        assert library.count(.All)? == 0
+        let dice = guardar_para_guion(mut s, "https://receta.es/paella", "Recetas", ["cocina", "  ", "por-leer"], trabajos, mut cmds)
+        assert dice.starts_with("Guardado")
+        let id = sql"SELECT id FROM bookmarks WHERE url = 'https://receta.es/paella'".scalar<i64>()?
+        assert sql"SELECT collection FROM bookmarks WHERE id = $id".scalar<i64>()? == c
+        let etiquetas = library.tags_of(id) ?? []
+        assert etiquetas.contains("cocina") && etiquetas.contains("por-leer") && !etiquetas.contains("")
+        // Guardar otra vez no la cambia de colección ni la duplica.
+        let otra = guardar_para_guion(mut s, "https://receta.es/paella", "", ["nueva"], trabajos, mut cmds)
+        assert otra == "Ya lo tenías guardado" && library.count(.All)? == 1
+        assert sql"SELECT collection FROM bookmarks WHERE id = $id".scalar<i64>()? == c
+        // Lo guardado en privado ni se toca ni se dice que sea privado.
+        let (oculta, _) = library.add(library.NewBookmark { url: GUION_SECRETA, title: "Mi diario", source: DE_TOR }, 5)?
+        assert guardar_para_guion(mut s, GUION_SECRETA, "Recetas", ["molesta"], trabajos, mut cmds) == otra
+        assert library.get(oculta)? is .Some(b) && b.title == "Mi diario" && b.collection == 0
+        assert !(library.tags_of(oculta) ?? []).contains("molesta")
+    }
+}
+
+test "abrir por AppleScript lo privado va a su pestaña privada y nunca al navegador de fuera" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        let (id, _) = library.add(library.NewBookmark { url: GUION_SECRETA, title: "Mi diario", source: DE_TOR }, 5)?
+        let s = Estado {}
+        let cmds = ui.Cmds.new<Msg>()
+        let dice = abrir_para_guion(mut s, GUION_SECRETA, mut cmds)
+        assert dice == "Abriendo el enlace"
+        assert s.web.pides.len() == 1 && s.web.pides[0] is .Nueva { privada, tor, .. } && privada && tor
+        assert s.web.pides[0] is .Nueva { url, .. } && url == GUION_SECRETA && id != 0
+        // Lo que no es una dirección web se rechaza.
+        let s2 = Estado {}
+        let cmds2 = ui.Cmds.new<Msg>()
+        assert abrir_para_guion(mut s2, "ftp://algo", mut cmds2) == "Esa dirección no es válida" && s2.web.pides.is_empty()
+    }
+}

@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/swondev/bloodmarq.svg)](https://bloodpkg.org/pkg/swondev/bloodmarq/)
+
 <p align="center"><img src="arte/portada-es.webp" width="100%" alt="BloodmarQ. La biblioteca de la app con enlaces de Blood, Codex, Zed, opencode, Hex, Ghostty, Raycast y Claude Code"></p>
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="290" alt="Descargar para Mac"></a><br><sub>Gratis y de código abierto · Apple silicon · macOS 15 o posterior</sub><br><sub><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.zh.md">中文</a></sub></p>

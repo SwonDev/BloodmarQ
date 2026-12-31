@@ -7,12 +7,14 @@ pub struct Lamina { pub id: ui.ImageId, pub w: f32, pub h: f32, pub uso: u64, pu
 
 /// Cuántas se conservan aunque ya no se vean, para que volver atrás no parpadee.
 priv const RESERVA: u64 = 48
+/// Cuántos artículos conservan su lámina grande al cerrarlos o pasar a otro: volver a ellos no parpadea y lo demás se suelta.
+const RECIENTES: u64 = 3
 /// Cuántas se encargan a la vez. Con pocas, al bajar deprisa no se forma cola de lo que ya ha pasado.
 priv const EN_CURSO: u64 = 8
-/// Cuántas se suben a la gráfica por fotograma.
-priv const POR_TURNO: u64 = 6
 /// Las que caben en la gráfica con holgura: el motor admite mil veinticuatro texturas y cada portada puede llevar dos.
 priv const TOPE_LAMINAS: u64 = 400
+/// Lo que pueden ocupar en la gráfica las láminas guardadas sin verse; por encima se sueltan las más viejas, que se releen del disco si vuelven.
+priv const TOPE_BYTES: u64 = 128_000_000
 /// Un encargo sin respuesta en este tiempo se da por perdido y se puede volver a hacer.
 priv const PERDIDO_NS: u64 = 8_000_000_000
 
@@ -40,6 +42,8 @@ pub fn revelar_siempre(encargos: std.sync.Channel<Encargo>, listas: std.sync.Cha
 }
 
 pub fn clave_portada(id: i64, grande: bool) -> str { if grande { "g$id" } else { "p$id" } }
+/// La lámina del lector va aparte de las de la lista: abrir un artículo no la amplía ni al volver se suelta la de su tarjeta.
+pub fn clave_lector(id: i64) -> str { "r$id" }
 pub fn clave_sitio(sitio: str) -> str { "s$sitio" }
 
 pub fn archivo_portada(dir: str, id: i64) -> str { std.path.join(dir, "e$id.jpg") }
@@ -62,9 +66,9 @@ pub fn lado_para(ancho: f32, portada: (i64, i64)) -> u64 {
     std.num.min<u64>(1600, ((lado / 96.0).ceil() * 96.0).to_u64())
 }
 
-priv fn pedir(s: Estado, b: library.Bookmark, grande: bool, ancho: f32, dir: str, mut quiero: Vec<Encargo>) {
+priv fn pedir(s: Estado, b: library.Bookmark, grande: bool, ancho: f32, dir: str, mut quiero: Vec<Encargo>, lector: bool = false) {
     let medida = s.portadas.lookup(b.id) ?? (0, 0)
-    if (grande || s.vista != .Titulares) && medida.0 > 0 && (s.ve(.Portada) || b.id == s.elegido || b.id == s.leyendo) { quiero.push(Encargo { clave: clave_portada(b.id, grande), ruta: ruta_portada(s.datos, dir, b), lado: if grande { lado_para(ancho * s.escala.to_f32(), medida) } else { 200 } }) }
+    if (lector || grande || s.vista != .Titulares) && medida.0 > 0 && (s.ve(.Portada) || b.id == s.elegido || b.id == s.leyendo) { quiero.push(Encargo { clave: if lector { clave_lector(b.id) } else { clave_portada(b.id, grande) }, ruta: ruta_portada(s.datos, dir, b), lado: if lector || grande { lado_para(ancho * s.escala.to_f32(), medida) } else { 200 } }) }
     if s.firmas.lookup(b.row()) is .Some(f) { if !f.foto.is_empty() { quiero.push(Encargo { clave: "x-${numero_medio(f.foto)}", ruta: archivo_medio(dir, f.foto), lado: LADO_CARA }) } }
     if archivo_sitio(dir, b.site) is .Some(a) { quiero.push(Encargo { clave: clave_sitio(b.site), ruta: a, lado: 96 }) }
 }
@@ -74,30 +78,22 @@ priv fn pedir(s: Estado, b: library.Bookmark, grande: bool, ancho: f32, dir: str
 pub fn surtir(mut s: Estado, ventana: u64, dir: str, encargos: std.sync.Channel<Encargo>, listas: std.sync.Channel<Revelada>) -> bool needs { ui.WindowHost } {
     if ventana == 0 { return false }
     s.turno += 1
+    if s.leyendo > 0 { recordar_lectura(mut s, s.leyendo) }
     if s.olvidar_laminas {
         s.olvidar_laminas = false
         let todas: Vec<str> = [k.clone() for (k, _) in s.laminas.entries()]
         for k in todas { soltar(mut s, ventana, k) }
     }
     let t = ui.WindowHost.now_ns()
-    let perdidos: Vec<str> = [k.clone() for (k, desde) in s.encargadas.entries() if t.saturating_sub(desde) > PERDIDO_NS]
-    for k in perdidos { let _ = s.encargadas.remove(k) }
-    let nuevas: u64 = 0
-    while nuevas < POR_TURNO {
-        let .Ok(r) = listas.try_recv() else { break }
-        nuevas += 1
-        let _ = s.encargadas.remove(r.clave)
-        colgar(mut s, ventana, r)
-    }
     let (_, alto) = s.area()
     let quiero: Vec<Encargo> = []
     let grande = s.vista is .Tarjetas | .Mosaico
     let (_, columna) = s.columnas()
     let cols = repartir(s)
     for col in cols { let (a, b) = a_la_vista(col, s.desplazado, alto); for k in a..b { if s.vista == .Seguida { encargos_de_publicada(s, s.filas[col[k].i], dir, mut quiero); continue }; pedir(s, s.filas[col[k].i], grande, columna, dir, mut quiero) } }
-    if s.elegido != 0 { if s.fila(s.elegido) is .Some(b) { pedir(s, b, true, if s.lectura is .Some(_) { 760.0 } else { std.num.max<f32>(columna, 330.0) }, dir, mut quiero) } }
+    if s.elegido != 0 { if s.fila(s.elegido) is .Some(b) { if s.leyendo == b.id { pedir(s, b, true, 760.0, dir, mut quiero, true) } else { pedir(s, b, true, if s.lectura is .Some(_) { 760.0 } else { std.num.max<f32>(columna, 330.0) }, dir, mut quiero) } } }
     // El que se lee puede no estar en la lista ni en la ficha: se llega a él desde un subrayado o desde la conversación.
-    if s.leyendo != 0 && s.leyendo != s.elegido { if s.fila(s.leyendo) is .Some(b) { pedir(s, b, true, 760.0, dir, mut quiero) } }
+    if s.leyendo != 0 && s.leyendo != s.elegido { if s.fila(s.leyendo) is .Some(b) { pedir(s, b, true, 760.0, dir, mut quiero, true) } }
     if s.publicacion is .Some(x) { if s.fila(x.marcador) is .Some(b) { for e in encargos_de(x, b, s.leyendo != 0, dir) { quiero.push(e.clone()) } } }
     encargos_de_visor(s, dir, mut quiero)
     if s.menu_ctx is .Some(m) && m.pagina == .Quien { for k in m.desde..std.num.min<u64>(m.filas.len(), m.desde + 24) { if m.filas[k].cara is .Some((foto, _)) && !foto.is_empty() { quiero.push(Encargo { clave: "x-${numero_medio(foto)}", ruta: archivo_medio(dir, foto), lado: LADO_CARA }) } } }
@@ -108,6 +104,18 @@ pub fn surtir(mut s: Estado, ventana: u64, dir: str, encargos: std.sync.Channel<
     let a_la_vista_ya = quiero.len()
     // La pantalla siguiente, para que al llegar ya esté.
     for col in cols { let (a, b) = a_la_vista(col, s.desplazado + alto, alto); for k in a..b { if s.vista == .Seguida { encargos_de_publicada(s, s.filas[col[k].i], dir, mut quiero); continue }; pedir(s, s.filas[col[k].i], grande, columna, dir, mut quiero) } }
+    let nuevas: u64 = 0
+    // Se recogen todas las que hayan llegado, aunque ya no se quieran: así no se quedan descodificadas en el canal ni se vuelven a pedir por creerlas perdidas.
+    while true {
+        let .Ok(r) = listas.try_recv() else { break }
+        let _ = s.encargadas.remove(r.clave)
+        if !s.guarda_lamina(r.clave.clone(), quiero) { continue }
+        nuevas += 1
+        colgar(mut s, ventana, r)
+    }
+    // Solo lo que sigue sin respuesta pasado su tiempo se da por perdido y se vuelve a pedir.
+    let perdidos: Vec<str> = [k.clone() for (k, desde) in s.encargadas.entries() if t.saturating_sub(desde) > PERDIDO_NS]
+    for k in perdidos { let _ = s.encargadas.remove(k) }
     let faltan = false
     for k in 0..quiero.len() {
         let e = quiero[k]
@@ -117,12 +125,16 @@ pub fn surtir(mut s: Estado, ventana: u64, dir: str, encargos: std.sync.Channel<
         s.encargadas.insert(e.clave.clone(), t)
         let _ = encargos.try_send(Encargo { clave: e.clave.clone(), ruta: e.ruta.clone(), lado: e.lado })
     }
+    // Al cerrar un artículo o pasar a otro se quedan los tres últimos y lo demás se suelta.
+    soltar_articulos_viejos(mut s, ventana, quiero)
     if s.laminas.len() > RESERVA + quiero.len() {
         let viejas: Vec<str> = [k.clone() for (k, l) in s.laminas.entries() if l.uso + 60 < s.turno]
         for k in viejas { soltar(mut s, ventana, k) }
     }
     // Al bajar muy deprisa entran más de las que da tiempo a jubilar.
     if s.laminas.len() > TOPE_LAMINAS { aliviar(mut s, ventana, TOPE_LAMINAS) }
+    // Las que ya no se ven tampoco pueden crecer sin tope: se sueltan las más viejas hasta caber.
+    for k in sobran_por_bytes(s.laminas.entries(), s.turno, TOPE_BYTES) { soltar(mut s, ventana, k) }
     // Mientras falte alguna, o esté apareciendo, la ventana tiene que seguir dando vueltas aunque no esté delante.
     s.faltan_laminas = faltan
     s.cargando = faltan || s.laminas.entries().any({ x => x.1.nacida + 6 > s.turno && !x.1.id.is_none() })
@@ -168,7 +180,8 @@ priv fn colgar(mut s: Estado, ventana: u64, r: Revelada) needs { ui.WindowHost }
         let n = i.rgba.len()
         l.maciza = n >= 16 && i.w > 1 && [3u64, i.w * 4 - 1, n - i.w * 4 + 3, n - 1].all({ k => k < n && i.rgba[k] > 250 })
         // La grande que releva a la de la fila ocupa su sitio sin más: con velo, la portada se apagaba un instante.
-        let releva = anterior is .Some(_) || (r.clave.starts_with("g") && s.lamina("p${r.clave[1..r.clave.len()]}") is .Some(_))
+        let del_lector = if articulo_de_clave(r.clave) is .Some(id) { s.lamina(clave_portada(id, true)) is .Some(_) || s.lamina(clave_portada(id, false)) is .Some(_) } else { false }
+        let releva = anterior is .Some(_) || (r.clave.starts_with("g") && s.lamina("p${r.clave[1..r.clave.len()]}") is .Some(_)) || del_lector
         l.nacida = if releva { 0 } else { s.turno }
         l.borde = rgb((i.rgba[0].to_u32() << 16) | (i.rgba[1].to_u32() << 8) | i.rgba[2].to_u32())
         if !r.difusa.is_empty() { l.difusa = ui.ImageId { raw: ui.WindowHost.image(ventana, 0, r.difusa, MOTAS, MOTAS).to_u32() } }
@@ -232,6 +245,69 @@ pub fn casi_invisible(rgba: [u8]) -> (bool, bool) {
     }
     let nada = oscuros * 60 < rgba.len() / 4
     (nada && huecos * 20 < rgba.len() / 4 || oscuros + claros == 0, nada)
+}
+
+/// El número de enlace de una lámina del lector (`r<id>`), si la clave es una.
+pub fn articulo_de_clave(clave: str) -> Option<i64> {
+    if !clave.starts_with("r") || clave.len() < 2 { return .None }
+    for b in std.bytes.of_str(clave[1..clave.len()]) { if !std.text.is_ascii_digit(b) { return .None } }
+    .Some(std.num.parse_i64(clave[1..clave.len()]) ?? return .None)
+}
+
+/// Apunta un artículo como el último leído, sin repetirlo, y solo se recuerdan los tres últimos.
+pub fn recordar_lectura(mut s: Estado, id: i64) {
+    if id <= 0 || (!s.ultimas_leidas.is_empty() && s.ultimas_leidas[0] == id) { return }
+    let queda: Vec<i64> = [id]
+    for x in s.ultimas_leidas { if x != id && queda.len() < RECIENTES { queda.push(x) } }
+    s.ultimas_leidas = queda
+}
+
+/// Bytes que ocupa en la gráfica una lámina: su imagen y, si la lleva, la difusa que rellena los lados.
+pub fn bytes_lamina(l: Lamina) -> u64 {
+    let imagen = if l.id.is_none() { 0 } else { (l.w * l.h * 4.0).to_u64() }
+    imagen + if l.difusa.is_none() { 0 } else { MOTAS * MOTAS * 4 }
+}
+
+/// Claves que hay que soltar para que las láminas quepan en `tope` bytes: primero las que llevan más tiempo sin pedirse. Las pedidas en `turno` no se tocan.
+pub fn sobran_por_bytes(laminas: Vec<(str, Lamina)>, turno: u64, tope: u64) -> Vec<str> {
+    let total: u64 = 0
+    let viejas: Vec<(u64, str, u64)> = []
+    for (k, l) in laminas {
+        let b = bytes_lamina(l)
+        total += b
+        if l.uso < turno { viejas.push((l.uso, k.clone(), b)) }
+    }
+    if total <= tope { return [] }
+    viejas.sort_by { a, b => a.0.cmp(b.0) }
+    let sobran: Vec<str> = []
+    for (_, k, b) in viejas {
+        if total <= tope { break }
+        total -= b
+        sobran.push(k.clone())
+    }
+    sobran
+}
+
+/// Si una lámina del lector se conserva: las de los tres últimos artículos y las pedidas en este fotograma.
+fn Estado.guarda_lamina(s: Estado, clave: str, quiero: [Encargo]) -> bool {
+    let .Some(id) = articulo_de_clave(clave) else { return true }
+    s.ultimas_leidas.contains(id) || quiero.any({ e => e.clave == clave })
+}
+
+/// Suelta las láminas del lector que ya no son de los tres últimos ni se piden ahora. Las portadas de la lista (`g`/`p`) no se tocan.
+pub fn soltar_articulos_viejos(mut s: Estado, ventana: u64, quiero: [Encargo]) needs { ui.WindowHost } {
+    let claves: Vec<str> = [k.clone() for (k, _) in s.laminas.entries()]
+    for k in claves {
+        let .Some(id) = articulo_de_clave(k) else { continue }
+        if s.ultimas_leidas.contains(id) {
+            // Los tres últimos no se jubilan por tiempo mientras sigan en la reserva.
+            if s.laminas.lookup(k) is .Some(l) { if l.uso < s.turno { s.laminas.insert(k.clone(), Lamina { uso: s.turno, ..l }) } }
+            continue
+        }
+        if quiero.any({ e => e.clave == k }) { continue }
+        soltar(mut s, ventana, k)
+        let _ = s.encargadas.remove(k)
+    }
 }
 
 pub fn soltar(mut s: Estado, ventana: u64, clave: str) needs { ui.WindowHost } {

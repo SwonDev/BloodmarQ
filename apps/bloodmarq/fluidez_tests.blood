@@ -143,6 +143,63 @@ test "soltar ofrece deshacerlo, y una segunda suelta idéntica no ofrece deshace
     }
 }
 
+test "tras cuarenta artículos solo quedan guardadas las láminas del lector de los tres últimos, y las portadas de la lista no se tocan" {
+    provide { ui.WindowHost } {
+        let s = Estado {}
+        for i in 1..=50u64 {
+            s.laminas.insert("p$i", Lamina { id: ui.ImageId { raw: i.to_u32() }, w: 384.0, h: 256.0, uso: 1, lado: 384 })
+            s.laminas.insert(clave_portada(i.to_i64(), true), Lamina { id: ui.ImageId { raw: (500 + i).to_u32() }, w: 960.0, h: 640.0, uso: 1, lado: 960 })
+        }
+        for i in 1..=40u64 {
+            s.turno += 1
+            s.leyendo = i.to_i64()
+            recordar_lectura(mut s, s.leyendo)
+            s.laminas.insert(clave_lector(i.to_i64()), Lamina { id: ui.ImageId { raw: (1000 + i).to_u32() }, w: 1600.0, h: 900.0, uso: s.turno, lado: 1600, difusa: ui.ImageId { raw: (2000 + i).to_u32() } })
+            s.formas.insert(clave_lector(i.to_i64()), 0.5625)
+            soltar_articulos_viejos(mut s, 1, [])
+        }
+        for i in 1..=50u64 {
+            assert s.laminas.lookup("p$i") is .Some(_) && s.laminas.lookup(clave_portada(i.to_i64(), true)) is .Some(_)
+        }
+        let guardadas: Vec<str> = [k.clone() for (k, _) in s.laminas.entries() if articulo_de_clave(k) is .Some(_)]
+        assert guardadas.len() == 3 && s.laminas.lookup(clave_lector(38)) is .Some(_) && s.laminas.lookup(clave_lector(39)) is .Some(_) && s.laminas.lookup(clave_lector(40)) is .Some(_)
+        let bytes: u64 = 0
+        for (k, l) in s.laminas.entries() { if articulo_de_clave(k) is .Some(_) { bytes += bytes_lamina(l) } }
+        assert bytes == 3 * (1600 * 900 * 4 + 24 * 24 * 4)
+        // La forma de cada imagen se conserva aunque su lámina se suelte, para que el hueco no cambie al volver.
+        assert s.formas.lookup(clave_lector(38)) is .Some(_) && s.formas.lookup(clave_lector(1)) is .Some(_)
+    }
+}
+
+test "la lámina del lector pedida en el fotograma no se suelta, y un resultado atrasado de otro artículo no se sube" {
+    provide { ui.WindowHost } {
+        let s = Estado {}
+        for i in 1..=5u64 { recordar_lectura(mut s, i.to_i64()) }
+        for i in 1..=5u64 {
+            s.laminas.insert(clave_lector(i.to_i64()), Lamina { id: ui.ImageId { raw: i.to_u32() }, w: 1600.0, h: 900.0, uso: 1, lado: 1600 })
+            s.laminas.insert(clave_portada(i.to_i64(), true), Lamina { id: ui.ImageId { raw: (100 + i).to_u32() }, w: 640.0, h: 400.0, uso: 1, lado: 640 })
+        }
+        let quiero: Vec<Encargo> = [Encargo { clave: clave_lector(1), ruta: "/x/e1.jpg", lado: 384 }]
+        soltar_articulos_viejos(mut s, 1, quiero)
+        assert s.laminas.lookup(clave_lector(1)) is .Some(_) && s.laminas.lookup(clave_lector(2)) is .None && s.laminas.lookup(clave_lector(3)) is .Some(_) && s.laminas.lookup(clave_lector(4)) is .Some(_) && s.laminas.lookup(clave_lector(5)) is .Some(_)
+        // Las portadas de la lista en mosaico o tarjetas no son del lector: no se sueltan ni se descartan.
+        for i in 1..=5u64 { assert s.laminas.lookup(clave_portada(i.to_i64(), true)) is .Some(_) }
+        assert s.guarda_lamina(clave_portada(2, true), quiero) && s.guarda_lamina(clave_lector(3), quiero) && s.guarda_lamina(clave_portada(2, false), quiero) && s.guarda_lamina(clave_lector(1), quiero) && !s.guarda_lamina(clave_lector(2), quiero)
+    }
+}
+
+test "los resultados atrasados de artículos viejos se vacían del canal sin subirlos, aunque pasen de seis" {
+    provide { ui.WindowHost } {
+        let s = Estado {}
+        recordar_lectura(mut s, 41)
+        let (encargos, listas) = (std.sync.Channel.unbounded<Encargo>(), std.sync.Channel.unbounded<Revelada>())
+        defer { std.sync.Channel.release(move encargos); std.sync.Channel.release(move listas) }
+        for i in 1..=40u64 { let _ = listas.try_send(Revelada { clave: clave_lector(i.to_i64()), lado: 1536, ruta: "", imagen: .None }) }
+        let _ = surtir(mut s, 1, "", encargos, listas)
+        assert s.laminas.is_empty() && listas.try_recv() is .Err(_)
+    }
+}
+
 test "con algo entre manos, lo que llega solo espera" {
     let s = Estado {}
     let t: u64 = 10_000_000_000
@@ -151,4 +208,110 @@ test "con algo entre manos, lo que llega solo espera" {
     assert s.en_mano(t) && !s.en_mano(t + 1_000_000_000)
     s.soltando = 1
     assert s.en_mano(t + 1_000_000_000)
+}
+
+test "bajar y subir en Mosaico y Tarjetas no vuelve a encargar nada de la reserva" {
+    provide { ui.WindowHost } {
+        let (encargos, listas) = (std.sync.Channel.unbounded<Encargo>(), std.sync.Channel.unbounded<Revelada>())
+        defer { std.sync.Channel.release(move encargos); std.sync.Channel.release(move listas) }
+        for vista in [Vista.Mosaico, .Tarjetas] {
+            let s = llena(40, vista)
+            for i in 1..=40u64 { s.portadas.insert(i.to_i64(), (1200, 800)) }
+            let (_, columna) = s.columnas()
+            let lado = lado_para(columna * s.escala.to_f32(), (1200, 800))
+            let claves: Vec<str> = []
+            for i in 1..=40u64 {
+                let k = clave_portada(i.to_i64(), true)
+                claves.push(k.clone())
+                s.laminas.insert(k.clone(), Lamina { id: ui.ImageId { raw: i.to_u32() }, w: lado.to_f32(), h: lado.to_f32() * 800.0 / 1200.0, uso: 1, lado, de: rev_de([archivo_portada("/d", i.to_i64())], 0) })
+            }
+            let _ = surtir(mut s, 1, "/d", encargos, listas)
+            while true { let .Ok(_) = encargos.try_recv() else { break } }
+            s.desplazado = 900.0
+            let _ = surtir(mut s, 1, "/d", encargos, listas)
+            for k in claves { assert s.laminas.lookup(k) is .Some(_) }
+            while true { let .Ok(_) = encargos.try_recv() else { break } }
+            s.desplazado = 0.0
+            let _ = surtir(mut s, 1, "/d", encargos, listas)
+            let pedidas: Vec<str> = []
+            while true {
+                let .Ok(e) = encargos.try_recv() else { break }
+                pedidas.push(e.clave.clone())
+            }
+            assert pedidas.is_empty()
+            for k in claves { assert s.laminas.lookup(k) is .Some(_) }
+        }
+    }
+}
+
+test "al leer se pide la lámina del lector aparte, y la portada de la lista sigue con la suya" {
+    provide { ui.WindowHost } {
+        let s = llena(8, .Mosaico)
+        s.portadas.insert(3, (1200, 700))
+        s.elegido = 3
+        s.leyendo = 3
+        let (encargos, listas) = (std.sync.Channel.unbounded<Encargo>(), std.sync.Channel.unbounded<Revelada>())
+        defer { std.sync.Channel.release(move encargos); std.sync.Channel.release(move listas) }
+        let _ = surtir(mut s, 1, "/d", encargos, listas)
+        let (lado_lector, lado_lista): (u64, u64) = (0, 0)
+        while true {
+            let .Ok(e) = encargos.try_recv() else { break }
+            if e.clave == clave_lector(3) { lado_lector = e.lado }
+            if e.clave == clave_portada(3, true) { lado_lista = e.lado }
+        }
+        assert lado_lector > 0 && lado_lista > 0 && lado_lector > lado_lista
+    }
+}
+
+/// Cuatro portadas de un megabyte (500 × 500 × 4 bytes); la última es la de este fotograma.
+priv fn cuatro_laminas() -> Vec<(str, Lamina)> {
+    let l: Vec<(str, Lamina)> = [
+        ("a", Lamina { id: ui.ImageId { raw: 1u32 }, w: 500.0, h: 500.0, uso: 1 }),
+        ("b", Lamina { id: ui.ImageId { raw: 1u32 }, w: 500.0, h: 500.0, uso: 2 }),
+        ("c", Lamina { id: ui.ImageId { raw: 1u32 }, w: 500.0, h: 500.0, uso: 3 }),
+        ("d", Lamina { id: ui.ImageId { raw: 1u32 }, w: 500.0, h: 500.0, uso: 4 }),
+    ]
+    l
+}
+
+test "las portadas guardadas sin verse no pasan de su presupuesto en la gráfica: se sueltan primero las más viejas" {
+    assert bytes_lamina(cuatro_laminas()[0].1) == 1_000_000
+    // Por encima de dos megabytes se van las más viejas hasta caber.
+    let sobran = sobran_por_bytes(cuatro_laminas(), 4, 2_000_000)
+    assert sobran.len() == 2 && sobran[0] == "a" && sobran[1] == "b"
+    // La de este fotograma no se suelta aunque ella sola pase del tope.
+    let apurado = sobran_por_bytes(cuatro_laminas(), 4, 500_000)
+    assert apurado.len() == 3 && apurado[0] == "a" && apurado[1] == "b" && apurado[2] == "c"
+    // Si todo cabe, no se suelta nada; y la difusa también cuenta.
+    assert sobran_por_bytes(cuatro_laminas(), 4, 4_000_000).is_empty()
+    assert bytes_lamina(Lamina { id: ui.ImageId.none(), w: 0.0, h: 0.0, uso: 1, difusa: ui.ImageId { raw: 2u32 } }) == MOTAS * MOTAS * 4
+}
+
+test "los resultados que ya están en el canal se recogen todos aunque su encargo haya vencido, y no se piden otra vez" {
+    provide { ui.WindowHost } {
+        let s = llena(7, .Mosaico)
+        s.ancho = 2400.0
+        s.alto = 1800.0
+        for i in 1..=7u64 { s.portadas.insert(i.to_i64(), (1200, 800)) }
+        let (encargos, listas) = (std.sync.Channel.unbounded<Encargo>(), std.sync.Channel.unbounded<Revelada>())
+        defer { std.sync.Channel.release(move encargos); std.sync.Channel.release(move listas) }
+        // La primera vuelta llena el tope de encargos: las portadas que caben y el icono del sitio.
+        let _ = surtir(mut s, 1, "/d", encargos, listas)
+        let pedidas: Vec<(str, str, u64)> = []
+        while true {
+            let .Ok(e) = encargos.try_recv() else { break }
+            pedidas.push((e.clave.clone(), e.ruta.clone(), e.lado))
+        }
+        assert pedidas.len() == 8 && pedidas.any({ x => x.0.starts_with("g") })
+        // Todas han llegado al canal, pero la app lleva más de ocho segundos sin recogerlas: sus encargos vencen.
+        for (k, ruta, lado) in pedidas {
+            s.encargadas.insert(k.clone(), 1)
+            let _ = listas.try_send(Revelada { clave: k.clone(), lado, ruta: ruta.clone(), imagen: .None })
+        }
+        let _ = surtir(mut s, 1, "/d", encargos, listas)
+        assert listas.try_recv() is .Err(_)
+        assert encargos.try_recv() is .Err(_)
+        assert s.encargadas.is_empty()
+        assert s.laminas.len() == 8
+    }
 }

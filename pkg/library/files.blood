@@ -111,16 +111,18 @@ pub fn set_file_ms(id: i64, ms: i64) needs { sql.Db } fails { sql.Error } { let 
 pub fn close_door(file: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM file_doors WHERE file = $file".exec()? }
 
 /// Lo guardado en `seen` ha cambiado y ahora es `file`. Si el enlace sigue siendo el que se abrió, pasa a ser esto; si entretanto es ya otra cosa —llegó una
-/// versión de otro Mac—, se quedan los dos. Devuelve de quién es ahora y si se ha partido.
+/// versión de otro Mac—, se quedan los dos. Lo que estaba en la papelera sigue en ella, con lo último que se guardó. Devuelve de quién es ahora, 0 si ya no es de nadie, y si se ha partido.
 pub fn new_version(seen: Watched, file: str, bytes: i64, ms: i64, now_ms: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> (i64, bool) {
         let b = tx.query_opt<Bookmark>(sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE id = ${seen.bookmark}")?
+        // Se borró para siempre mientras se miraba: no vuelve.
+        if b is .None { return (0, false) }
         // Otro hilo ha mirado a la vez y ya lo ha puesto: no se ha cambiado en dos sitios.
-        if b is .Some(x) && x.deleted_ms == 0 && x.file.starts_with(file[0..64]) {
+        if b is .Some(x) && x.file.starts_with(file[0..64]) {
             let _ = tx.exec(sql"UPDATE file_doors SET sha = ${file[0..64].clone()}, bytes = $bytes, ms = $ms WHERE file = ${seen.file} AND file <> $file")?
             return (x.id, false)
         }
-        let sigue = b is .Some(x) && x.deleted_ms == 0 && x.file.starts_with(seen.sha)
+        let sigue = b is .Some(x) && x.file.starts_with(seen.sha)
         // La que tenía el enlace puede estar abierta también.
         if b is .Some(x) && sigue && x.file != seen.file { let _ = tx.exec(sql"INSERT INTO file_doors(file, bookmark, sha, bytes, ms, since_ms) SELECT ${x.file}, bookmark, ${x.file[0..64].clone()}, bytes, ms, $now_ms FROM stored_files WHERE bookmark = ${x.id} ON CONFLICT(file) DO NOTHING")? }
         let id = if sigue { seen.bookmark } else { partir_archivo(mut tx, b, file, now_ms)? }
@@ -135,12 +137,17 @@ pub fn new_version(seen: Watched, file: str, bytes: i64, ms: i64, now_ms: i64) -
     })?
 }
 
-/// Otro enlace para una versión que no cabe en el suyo, con sus etiquetas y en su sitio.
+/// Otro enlace para una versión que no cabe en el suyo, con lo que la persona le puso y en su sitio: si es la papelera, también.
 priv fn partir_archivo(mut tx: sql.Tx, de: Option<Bookmark>, file: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let url = "$DE_ARCHIVO${file[0..64]}.${extension(file)}"
     let (titulo, clase, origen, sitio, cuerpo) = if de is .Some(b) { (b.title.clone(), b.kind.clone(), b.source.clone(), b.collection, tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = ${b.id}")?.map({ move x => x.name.clone() }) ?? "") } else { (file[65..file.len()].clone(), "document", "archivo", 0i64, "") }
     let id = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, own_title, site, collection, source, kind, file, body, created_ms, updated_ms) VALUES($url, ${duplicate_key(url)}, $titulo, 2, ${site_of(url)}, $sitio, $origen, $clase, $file, $cuerpo, $now_ms, $now_ms) RETURNING id")?.id
-    if de is .Some(b) { let suyas = etiquetas_en(mut tx, b.id)?; poner_etiquetas(mut tx, id, suyas)? }
+    if de is .Some(b) {
+        let suyas = etiquetas_en(mut tx, b.id)?
+        poner_etiquetas(mut tx, id, suyas)?
+        let _ = tx.exec(sql"UPDATE bookmarks SET note = ${b.note}, description = ${b.description}, favorite = ${b.favorite}, deleted_ms = ${b.deleted_ms} WHERE id = $id")?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_collections(bookmark, collection) SELECT $id, collection FROM bookmark_collections WHERE bookmark = ${b.id}")?
+    }
     id
 }
 
@@ -228,6 +235,8 @@ priv fn borrar_guardado(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Er
     let _ = tx.exec(sql"DELETE FROM stored_files WHERE bookmark = $id")?
     let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id")?
     let _ = tx.exec(sql"DELETE FROM chapters WHERE bookmark = $id")?
+    // Ni sus versiones viejas: su número puede ser mañana de otro enlace, y lo que se guardara en ellas le llegaría a él.
+    let _ = tx.exec(sql"DELETE FROM file_doors WHERE bookmark = $id")?
 }
 
 @derive(sql.Row)

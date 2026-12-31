@@ -7,6 +7,8 @@ export BLOOD_DB="$ROOT/.blood-db"
 export TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 DATOS="$TMPDIR/datos"; mkdir -p "$DATOS"
+# El servidor espera la biblioteca que estrenó la app; aquí se la deja en blanco y él la estrena solo.
+touch "$DATOS/biblioteca.sqlite"
 export BLOODMARQ_DATOS="$DATOS"
 BIN="$TMPDIR/bloodmarq-mcp"
 
@@ -125,6 +127,15 @@ assert texto_resultado(activa)["total"] == 1
 
 invalida = llamada(13, "create_bookmark", {"url": "ftp://example.com/no"})
 assert invalida.get("isError") is True
+
+# Un ping, un JSON roto y una herramienta que no existe se contestan sin que el servidor se cierre.
+enviar({"jsonrpc": "2.0", "id": 14, "method": "ping"})
+assert responder()["result"] == {}
+proceso.stdin.write('{"jsonrpc": "2.0", id: 15, method: "ping"}\n')
+proceso.stdin.flush()
+assert "error" in responder()
+enviar({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "no_existe"}})
+assert "error" in responder()
 
 proceso.stdin.close()
 assert proceso.wait(timeout=10) == 0

@@ -1,5 +1,5 @@
 /// Encargos que el asistente repite solo: «cada mañana ordena lo nuevo». Se ejecutan con la app abierta; si a su hora estaba cerrada, al
-/// abrirla ese mismo día.
+/// abrirla se recupera la ocurrencia más reciente, una sola vez.
 namespace bloodmarq
 
 /// `dia` es 0 para el lunes y 6 para el domingo; -1, todos los días. `hora` son minutos desde medianoche, en hora local.
@@ -7,29 +7,51 @@ namespace bloodmarq
 pub struct Rutina { pub id: i64, pub texto: str, pub dia: i64, pub hora: i64, pub hecha: i64 }
 
 pub fn rutinas_migrar() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rutinas(id INTEGER PRIMARY KEY, texto TEXT NOT NULL, dia INTEGER NOT NULL, hora INTEGER NOT NULL, hecha INTEGER NOT NULL DEFAULT 0);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS rutinas(id INTEGER PRIMARY KEY, texto TEXT NOT NULL, dia INTEGER NOT NULL, hora INTEGER NOT NULL, hecha INTEGER NOT NULL DEFAULT 0, borrada INTEGER NOT NULL DEFAULT 0);")?
+    if !library.columns_of("rutinas")?.contains("borrada") { sql.exec_script("ALTER TABLE rutinas ADD COLUMN borrada INTEGER NOT NULL DEFAULT 0;")? }
 }
+/// Las que se quitaron la vez anterior: ya no hay nada que deshacer.
+pub fn olvidar_rutinas_quitadas() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM rutinas WHERE borrada = 1".exec()? }
 
-pub fn rutinas() -> Vec<Rutina> needs { sql.Db } fails { sql.Error } { sql"SELECT id, texto, dia, hora, hecha FROM rutinas ORDER BY hora, id".query_as<Rutina>()? }
+pub fn rutinas() -> Vec<Rutina> needs { sql.Db } fails { sql.Error } { sql"SELECT id, texto, dia, hora, hecha FROM rutinas WHERE borrada = 0 ORDER BY hora, id".query_as<Rutina>()? }
+
+/// La última ocurrencia que ya debería haber sonado, según el día y la hora local.
+priv fn ultima_ocurrencia(local: i64, dia: i64, hora: i64) -> i64 {
+    let hoy = dia_local(local)
+    if dia < 0 {
+        if minutos_de(local) >= hora { hoy } else { hoy - 1 }
+    } else {
+        let atras = resto(semana_local(local) - dia, 7)
+        let dia_atras = hoy - atras
+        if atras == 0 && minutos_de(local) < hora { dia_atras - 7 } else { dia_atras }
+    }
+}
 
 /// `local` es la hora de ahora en este Mac. La de hoy no se ejecuta si su hora ya ha pasado al crearla.
 pub fn crear_rutina(texto: str, dia: i64, hora: i64, local: i64) needs { sql.Db } fails { sql.Error } {
-    let hoy = dia_local(local)
-    let hecha = if minutos_de(local) >= hora { hoy } else { hoy - 1 }
+    // Al crearla no se ejecuta una ocurrencia ya pasada; la próxima sí queda pendiente.
+    let hecha = ultima_ocurrencia(local, dia, hora)
     let _ = sql"INSERT INTO rutinas(texto, dia, hora, hecha) VALUES($texto, $dia, $hora, $hecha)".exec()?
 }
 
-pub fn quitar_rutina(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"DELETE FROM rutinas WHERE id = $id".exec()? > 0 }
+/// Se aparta, y se borra del todo la próxima vez que se abra la app: hasta entonces se puede deshacer.
+pub fn quitar_rutina(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"UPDATE rutinas SET borrada = 1 WHERE id = $id AND borrada = 0".exec()? > 0 }
+
+pub fn restaurar_rutina(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"UPDATE rutinas SET borrada = 0 WHERE id = $id AND borrada = 1".exec()? > 0 }
 
 /// La que toca ahora. Queda apuntada como hecha antes de empezar: si falla, no se repite en bucle.
 pub fn tomar_rutina(local: i64) -> Option<Rutina> needs { sql.Db } fails { sql.Error } {
     let r = la_que_toca(local)? ?? return .None
-    let _ = sql"UPDATE rutinas SET hecha = ${dia_local(local)} WHERE id = ${r.id}".exec()?
-    .Some(r)
+    let hoy = dia_local(local)
+    if sql"UPDATE rutinas SET hecha = $hoy WHERE id = ${r.id} AND borrada = 0 AND hecha < $hoy".exec()? > 0 { .Some(r) } else { .None }
 }
 
+/// Si la app estuvo cerrada, se recupera la última que se perdió, y no todas. El mismo día en que toca se espera a su hora: con una vez vale.
 pub fn la_que_toca(local: i64) -> Option<Rutina> needs { sql.Db } fails { sql.Error } {
-    for r in rutinas()? { if r.hecha < dia_local(local) && (r.dia < 0 || r.dia == semana_local(local)) && minutos_de(local) >= r.hora { return .Some(r.clone()) } }
+    for r in rutinas()? {
+        if (r.dia < 0 || r.dia == semana_local(local)) && minutos_de(local) < r.hora { continue }
+        if r.hecha < ultima_ocurrencia(local, r.dia, r.hora) { return .Some(r.clone()) }
+    }
     .None
 }
 

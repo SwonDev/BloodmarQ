@@ -31,6 +31,13 @@ priv fn cambiar(mut s: Estado, mut cmds: ui.Cmds<Msg>, r: Result<(), sql.Error>)
     hecho
 }
 
+/// La haya quitado la persona o el asistente, se puede devolver.
+fn avisar_rutina_quitada(mut s: Estado, id: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    s.rutinas = rutinas() ?? []
+    avisar(mut s, "Rutina quitada", mut cmds)
+    ofrecer(mut s, "Deshacer", .RestaurarRutina(id), mut cmds)
+}
+
 /// Lo que puede tardar un mensaje sin que se note: dos fotogramas a 120 Hz.
 priv const ATASCO_MS: u64 = 16
 
@@ -102,7 +109,7 @@ priv fn apuntar_y_atender(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, 
     if msg is .Soltar && s.app_abierta && soltar_aparte(mut s) { return }
     if en_lote(s, msg) is .Some((ids, x)) { encargar_lote(mut s, ids, x, trabajos); return }
     let .Some(x) = cambio_previsto(s, msg) else { atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados); return }
-    let foto = match x.que { .Datos => try library.photo(x.ids), .Orden => try library.photo_order(x.ids), .Pliegues => try library.photo_folds(), .Repetidos => try library.photo_repeats(x.ids) }
+    let foto = match x.que { .Datos => try library.photo(x.ids), .Orden => try library.photo_order(x.ids), .Pliegues => try library.photo_folds(), .Repetidos => try library.photo_repeats(x.ids), .Textos => try library.photo_texts(x.ids) }
     let primero = s.siguiente_aviso
     atender_mensaje(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
     if foto is .Ok(f) {
@@ -341,7 +348,11 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .OtraDireccion(x) => { s.otra_direccion = move x; s.apuntar_direcciones() }
         .SumarDireccion => sumar_direccion(mut s, mut cmds)
-        .QuitarDireccion(u) => if s.elegido != 0 { if cambiar(mut s, mut cmds, try library.drop_address(s.elegido, u, ahora())) { avisar(mut s, "Dirección quitada", mut cmds) } }
+        .QuitarDireccion(u) => if s.elegido != 0 {
+            let quitada = library.drop_address(s.elegido, u, ahora()) ?? { fallar(mut s, "No se ha podido guardar el cambio", mut cmds); false }
+            recargar(mut s)
+            if quitada { avisar(mut s, "Dirección quitada", mut cmds) }
+        }
         .AbrirDireccion(u) => if sacar(mut s, u, if s.direcciones.any({ d => d.url == u }) { s.elegido } else { 0 }, mut cmds) == .NoPuede { avisar(mut s, "macOS no ha podido abrir el enlace", mut cmds) }
         .VerEditorEtiquetas => { s.ajustes = false; s.menu = false; s.menu_ctx = .None; s.editor = .Some(Editor_etiquetas {}); cmds.focus(id_buscar_etiqueta()) }
         .CerrarEditor => { s.editor = .None; cmds.focus(ui.Id.none()) }
@@ -652,12 +663,22 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         }
         .VerOriginal(si) => s.copia_original = si
         .TirarCopia(k) => {
-            let suya = ""
-            for c in s.copias_web { if c.id == k { suya = c.file.clone() } }
-            library.drop_copy(k) ?? { fallar(mut s, "No se ha podido borrar la copia", mut cmds); return }
-            if !suya.is_empty() { std.sys.Fs.remove(std.path.join(carpeta_paginas(s.datos), suya)) ?? () }
+            // El nombre se mira en la biblioteca: al juntarse con otro Mac puede ser otro que el de la lista de la ficha.
+            let suya = sql"SELECT file FROM page_copies WHERE id = $k".scalar_opt<str>() ?? { fallar(mut s, "No se ha podido borrar la copia", mut cmds); return }
+            let ruta = std.path.join(carpeta_paginas(s.datos), suya ?? "")
+            let presente = suya is .Some(_) && (std.sys.Fs.exists(ruta) ?? true)
+            // Se aparta antes de borrarla: si algo falla, sigue entera en su sitio.
+            let paso = "$ruta.borrando"
+            if presente { std.sys.Fs.rename(ruta, paso) ?? { fallar(mut s, "No se ha podido borrar la copia", mut cmds); return } }
+            library.drop_copy(k) ?? {
+                if presente { std.sys.Fs.rename(paso, ruta) ?? () }
+                fallar(mut s, "No se ha podido borrar la copia", mut cmds)
+                return
+            }
+            let quitado = !presente || (try std.sys.Fs.remove(paso)) is .Ok(_)
             s.copia = 0
             recargar(mut s)
+            if !quitado { fallar(mut s, "No se ha podido borrar el archivo de la copia, que ya no está en la biblioteca", mut cmds); return }
             avisar(mut s, "Copia borrada", mut cmds)
         }
         .Limite(k) => { let gb = LIMITES[std.num.min<u64>(k, LIMITES.len() - 1)]; if apuntar_gusto(mut s, "limite_guardado", "$gb", mut cmds) { s.limite = gb } }
@@ -672,7 +693,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             if p.nuevas > 0 { ofrecer_vuelta(mut s, .Deshacer) }
             if !p.sin_permiso.is_empty() { ofrecer(mut s, "Abrir Ajustes", .AbrirAutomatizacion, mut cmds) }
         }
-        .AbrirAutomatizacion => { let _ = macos.abrir("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") }
+        .AbrirAutomatizacion => { if !macos.abrir_permiso(.Automatizacion) { fallar(mut s, "No se ha podido abrir Ajustes del Sistema", mut cmds) } }
         .EnCompartir(si) => { if !apuntar_gusto(mut s, "compartir", if si { "si" } else { "" }, mut cmds) { return }; s.en_compartir = si; encargar(mut s, trabajos, .Compartir(si)) }
         .CopiarImportado(si) => { if !apuntar_gusto(mut s, "copiar_importado", if si { "" } else { "no" }, mut cmds) { return }; s.copiar_importado = si }
         .VerAqui(id) => if (library.get(id) ?? .None) is .Some(b) {
@@ -711,7 +732,12 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .PedirX => { s.equis.pide = true; if s.equis.fase != .Limitada { s.equis.hasta = 0 } }
         .CompletarX => { s.equis.pide = true; s.equis.todo = true; if s.equis.fase != .Limitada { s.equis.hasta = 0 } }
         .LeerTodoX(si) => { s.equis.leyendo_todo = si; if si { s.equis.hilo_toca = 0 } }
-        .RecorrerX => { recorrer_otra_vez() ?? (); s.equis.cuentas = cuentas_x() ?? s.equis.cuentas; cmds.send(.CompletarX); if s.equis.fase != .Limitada { avisar(mut s, "Recorro tu lista de X desde arriba", mut cmds) } }
+        .RecorrerX => {
+            recorrer_otra_vez() ?? { fallar(mut s, "No se ha podido recorrer la lista de X", mut cmds); return }
+            s.equis.cuentas = cuentas_x() ?? s.equis.cuentas
+            cmds.send(.CompletarX)
+            if s.equis.fase != .Limitada { avisar(mut s, "Recorro tu lista de X desde arriba", mut cmds) }
+        }
         .ModoX(solos) => { s.elegir_modo_x(solos); if s.entrando_x { atender_guardados(mut s, .ModoX(solos), mut cmds) } }
         .VerSinEntender => { let _ = macos.abrir_ruta(archivo_sin_entender(s.datos)) }
         .MandoX(o) => s.equis.orden = o
@@ -950,7 +976,15 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
             s.editando_coleccion = false
             if cambiar(mut s, mut cmds, try library.trash_collection(id, ahora())) { avisar(mut s, if suyos.len() == 1 { "Colección tirada con 1 enlace" } else { "Colección tirada con ${cifra(suyos.len().to_i64())} enlaces" }, mut cmds) }
         }
-        .QuitarRutina(id) => { let _ = quitar_rutina(id) ?? false; s.rutinas = rutinas() ?? [] }
+        .QuitarRutina(id) => match try quitar_rutina(id) {
+            .Ok(si) => if si { avisar_rutina_quitada(mut s, id, mut cmds) } else { s.rutinas = rutinas() ?? [] }
+            .Err(_) => fallar(mut s, "No se ha podido quitar", mut cmds)
+        }
+        .RestaurarRutina(id) => {
+            if !(restaurar_rutina(id) ?? false) { fallar(mut s, "No se ha podido guardar el cambio", mut cmds); return }
+            s.rutinas = rutinas() ?? []
+            s.aviso = .None
+        }
         .Marcar(id) => {
             if s.marcados.contains(id) { s.marcados = [x for x in s.marcados if x != id] } else {
                 // El primero se suma al que ya estaba elegido, como en el Finder.
@@ -1183,7 +1217,7 @@ priv fn atender_mensaje(mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, tr
         .VerNovedades => { s.ajustes = false; s.lo_nuevo = .Some(contar_desde()) }
         .VerNovedad(i) => if s.lo_nuevo is .Some(desde) { let cosas = novedades_desde(desde); cmds.send(.CerrarNovedades); if i < cosas.len() { for m in cosas[i].va { cmds.send(m.clone()) } } }
         .CerrarNovedades => { if s.lo_nuevo is .Some(desde) { dar_por_vistas(desde) }; s.lo_nuevo = .None; cmds.focus(ui.Id.none()) }
-        .AbrirRedLocal => { let _ = macos.abrir("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") }
+        .AbrirRedLocal => { if !macos.abrir_permiso(.Red_local) { fallar(mut s, "No se ha podido abrir Ajustes del Sistema", mut cmds) } }
         .Vaciado(n) => {
             hacer_sonar(mut s, .Vacia)
             s.olvidar_laminas = true

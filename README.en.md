@@ -84,7 +84,7 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 | GitHub | Once a day to look for a new version, if the engine is missing, and when you ask it to search repositories |
 | Hugging Face | To download the models |
 | EasyList, Fanboy and uBlock Origin | The ad and tracker lists, only if you use the browser |
-| Tor Project | The first time you open a private tab |
+| Tor Project | The first time you open a private tab over Tor |
 | Your MCP servers | If the assistant uses them. Turn them off in Settings › Assistant |
 
 </details>

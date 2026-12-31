@@ -1,0 +1,118 @@
+namespace library
+
+test "una búsqueda guardada encuentra los suyos, con sin esta etiqueta y fechas relativas" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let t = std.sys.Clock.wall().ns / 1_000_000
+        let (a, _) = add(NewBookmark { url: "https://youtube.com/musica", title: "Música del viernes", tags: ["Weekly Links"] }, t)?
+        let (b, _) = add(NewBookmark { url: "https://b.es/2", title: "Con censura", tags: ["Weekly Links", "nsfw"] }, t)?
+        let (c, _) = add(NewBookmark { url: "https://c.es/3", title: "Viejo", tags: ["Weekly Links"] }, t - 30 * 86_400_000)?
+        let (e, _) = add(NewBookmark { url: "https://vimeo.com/v", title: "Vídeo con censura", tags: ["nsfw"] }, t)?
+        for id in [a, e] { set_kind(id, "video")? }
+        let semanal = create_saved_search("Semanal", "tag:\"Weekly Links\" created:week -#nsfw")?
+        let videos = create_saved_search("Vídeos", "type:video -etiqueta:nsfw")?
+        assert saved_searches()?.len() == 2 && saved_search(semanal)? is .Some(x) && x.query == "tag:\"Weekly Links\" created:week -#nsfw"
+        assert count_matching(.Saved(semanal), "", true)? == 1 && count(.Saved(semanal))? == 1
+        assert [x.id for x in list_sorted(.Saved(semanal), "", .Newest, true, 10, 0)?] == [a]
+        assert [x.id for x in list_sorted(.Saved(videos), "", .Newest, true, 10, 0)?] == [a]
+        // La fecha relativa se mide hoy: el de hace un mes no entra en la última semana.
+        let recientes = create_saved_search("Recientes", "created:week")?
+        assert count_matching(.Saved(recientes), "", true)? == 3
+        // Dentro de la vista se puede buscar más, y la regla se sigue cumpliendo.
+        assert [x.id for x in list_sorted(.Saved(semanal), "música", .Relevance, true, 10, 0)?] == [a]
+        assert list_sorted(.Saved(semanal), "censura", .Relevance, true, 10, 0)?.is_empty()
+        // Los recuentos salen para la navegación.
+        let cuentas = saved_search_counts()?
+        assert cuentas.len() == 3 && cuentas[0].id == semanal && cuentas[0].count == 1 && cuentas[2].count == 3
+        let _ = b; let _ = c
+    }
+}
+
+test "las búsquedas guardadas se crean, se editan, se renombran y se borran, y no se guarda una regla que no se entiende" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.es/1", title: "Pan", tags: ["masa"] }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://b.es/2", title: "Vino", tags: ["nsfw"] }, 2)?
+        let uno = create_saved_search("Con masa", "#masa")?
+        assert count_matching(.Saved(uno), "", true)? == 1 && [x.id for x in list_sorted(.Saved(uno), "", .Newest, true, 10, 0)?] == [a]
+        // Ni vacía, ni sin nombre, ni con un filtro inventado, ni con un nombre repetido aunque cambien tildes y mayúsculas.
+        assert (try create_saved_search("", "#masa")) is .Err(.Constraint) && (try create_saved_search("Otra", "  ")) is .Err(.Constraint)
+        assert (try create_saved_search("Otra", "color:azul")) is .Err(.Constraint) && (try create_saved_search("con masa", "#nsfw")) is .Err(.Constraint)
+        let dos = create_saved_search("Sin censura", "-#nsfw")?
+        assert count_matching(.Saved(dos), "", true)? == 1
+        // Cambiar la regla cambia lo que se ve, sin tocar los enlaces.
+        update_saved_search(dos, "Censura", "#nsfw")?
+        assert count_matching(.Saved(dos), "", true)? == 1 && [x.id for x in list_sorted(.Saved(dos), "", .Newest, true, 10, 0)?] == [b]
+        assert (try update_saved_search(dos, "CON MASA", "#nsfw")) is .Err(.Constraint)
+        rename_saved_search(uno, "Harina")?
+        assert saved_searches()?[0].name == "Harina" && saved_search(uno)? is .Some(x) && x.query == "#masa"
+        let tres = create_saved_search("Tres", "#masa")?
+        delete_saved_search(uno)?
+        assert saved_searches()?.len() == 2 && saved_search(uno)? is .None && count_matching(.Saved(uno), "", true)? == 0 && list_sorted(.Saved(uno), "", .Newest, true, 10, 0)?.is_empty()
+        // Crear después de borrar no adelanta a las que ya estaban.
+        delete_saved_search(dos)?
+        let cuatro = create_saved_search("Cuatro", "#nsfw")?
+        assert [x.id for x in saved_searches()?] == [tres, cuatro] && saved_searches()?[0].id < saved_searches()?[1].id
+        let _ = b
+    }
+}
+
+test "las búsquedas guardadas con el mismo puesto salen siempre en el mismo orden y al importar no se pisan" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = create_saved_search("Zeta", "#a")?
+        let b = create_saved_search("Alfa", "#b")?
+        let _ = (a, b)
+        // Dos creadas en Macs distintos pueden compartir puesto: desempata el nombre.
+        let _ = sql"UPDATE saved_searches SET position = 0".exec()?
+        assert [x.name.clone() for x in saved_searches()?] == ["Alfa", "Zeta"]
+        // Importar la misma, aunque cambien tildes y mayúsculas, no la repite; con otra regla se queda también sin pisar la que hay; una regla que no se entiende no entra.
+        assert !import_saved_search("Zeta", "#a")?
+        assert import_saved_search("zeta", "#otra")?
+        assert !import_saved_search("zeta", "#otra")?
+        let malo = import_saved_search("Nueva", "color:raro")?
+        assert !malo
+        assert import_saved_search("Nueva", "#c")?
+        let bs = saved_searches()?
+        assert bs.len() == 4 && bs[0].name == "Alfa" && bs[1].name == "Zeta" && bs[1].query == "#a" && bs[2].name == "Zeta 2" && bs[2].query == "#otra" && bs[3].name == "Nueva"
+    }
+}
+
+test "renombrar una colección citada actualiza la regla de sus búsquedas y no vacía la vista" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("Cocina", 0)?
+        let (a, _) = add(NewBookmark { url: "https://pan.es/1", title: "Pan", collection: c }, 1)?
+        let con = create_saved_search("Con cocina", "collection:Cocina")?
+        let sin = create_saved_search("Sin cocina", "-collection:Cocina")?
+        assert count_matching(.Saved(con), "", true)? == 1 && count_matching(.Saved(sin), "", true)? == 0
+        rename_collection(c, "Panadería")?
+        assert (saved_search(con)?.map({ move x => x.query.clone() }) ?? "") == "collection:Panadería"
+        assert (saved_search(sin)?.map({ move x => x.query.clone() }) ?? "") == "-collection:Panadería"
+        assert count_matching(.Saved(con), "", true)? == 1 && count_matching(.Saved(sin), "", true)? == 0
+        // Con espacio en el nombre se pone entre comillas para que siga siendo una sola condición.
+        rename_collection(c, "Panadería del barrio")?
+        assert (saved_search(con)?.map({ move x => x.query.clone() }) ?? "") == "collection:\"Panadería del barrio\""
+        assert count_matching(.Saved(con), "", true)? == 1 && [x.id for x in list_sorted(.Saved(con), "", .Newest, true, 10, 0)?] == [a]
+        let _ = a
+    }
+}
+
+test "una regla que cita una colección privada se calla y no se exporta, y deja de callarse cuando entra algo público" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let c = ensure_collection("Divorcio", 0)?
+        let _ = add_copy(NewBookmark { url: "https://secreto.onion/x", title: "Secreto", source: "tor", collection: c }, 1)?
+        let pub_ = ensure_collection("Cocina", 0)?
+        let _ = add(NewBookmark { url: "https://pan.es/1", title: "Pan", collection: pub_ }, 2)?
+        assert hushed_collection(c)?
+        assert regla_toca_privada("collection:Divorcio")?
+        assert regla_toca_privada("-collection:Divorcio")?
+        assert regla_toca_privada("collection:\"Divorcio\"")?
+        assert !regla_toca_privada("collection:Cocina")?
+        assert !regla_toca_privada("tag:#pan")?
+        // En cuanto entra algo público, la colección se cuenta y su regla deja de callarse.
+        let _ = add_copy(NewBookmark { url: "https://publico.es/x", title: "Público", collection: c }, 3)?
+        assert !hushed_collection(c)? && !regla_toca_privada("collection:Divorcio")?
+    }
+}

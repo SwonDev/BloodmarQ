@@ -1,0 +1,162 @@
+namespace bloodmarq
+
+/// Como llega de la ventana.
+priv fn al_llegar_buscada(mut s: Estado, move m: Msg) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+    let c = ui.Cmds.new<Msg>()
+    actualizar(mut s, move m, mut c, t, o, r)
+    std.sync.Channel.release(move t)
+    std.sync.Channel.release(move o)
+    std.sync.Channel.release(move r)
+}
+
+priv fn con_semana() -> (Estado, i64, i64) needs { sql.Db } fails { sql.Error } {
+    library.migrate()?
+    memoria_migrar()?
+    let ahora = sql"SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000".scalar<i64>()?
+    let (a, _) = library.add(library.NewBookmark { url: "https://youtube.com/musica", title: "Música del viernes", tags: ["Weekly Links"] }, ahora)?
+    let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Con censura", tags: ["Weekly Links", "nsfw"] }, ahora)?
+    let (c, _) = library.add(library.NewBookmark { url: "https://c.es/3", title: "Viejo", tags: ["Weekly Links"] }, ahora - 30 * 86_400_000)?
+    let (e, _) = library.add(library.NewBookmark { url: "https://vimeo.com/v", title: "Vídeo con censura", tags: ["nsfw"] }, ahora)?
+    for id in [a, e] { library.set_kind(id, "video")? }
+    let _ = (b, c)
+    let s = Estado {}
+    recargar(mut s)
+    (move s, a, e)
+}
+
+test "una búsqueda guardada se crea desde el editor, abre sola lo que cumple su regla y se cambia y se borra" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (s, a, e) = con_semana()?
+        let _ = e
+        // Buscar «música» y guardar esa búsqueda: el editor ya trae la regla puesta.
+        al_llegar_buscada(mut s, .Buscar("música"))
+        assert s.total == 1 && s.filas[0].id == a
+        al_llegar_buscada(mut s, .NuevaBuscada)
+        let .Some(ed) = s.editor_buscada else { assert false; return }
+        assert ed.id == 0 && ed.nombre == "Nueva búsqueda" && ed.consulta == "música" && ed.encuentra == 1
+        // La regla con sin esta etiqueta y fecha relativa se mide antes de guardarla.
+        al_llegar_buscada(mut s, .ConsultaBuscada("tag:\"Weekly Links\" created:week -#nsfw"))
+        let .Some(ed2) = s.editor_buscada else { assert false; return }
+        assert ed2.encuentra == 1
+        al_llegar_buscada(mut s, .NombreBuscada("Semanal"))
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        assert s.editor_buscada is .None && s.alcance is .Saved(1)
+        assert s.filas.len() == 1 && s.filas[0].id == a && s.total == 1
+        assert s.buscadas.len() == 1 && s.buscadas[0].name == "Semanal"
+        assert s.cuentas_buscadas.len() == 1 && s.cuentas_buscadas[0].count == 1
+        // En la navegación tiene su fila, su recuento y la regla como explicación.
+        let hay_fila = false; let clave_fila = ""; let nombre_fila = ""; let explica_fila = ""; let cuenta_fila: i64 = 0
+        for r in renglones(s) { if r is .Sitio(d) { if d.buscada == 1 { hay_fila = true; clave_fila = d.key.clone(); nombre_fila = d.nombre.clone(); explica_fila = d.explica.clone(); cuenta_fila = d.cuenta; assert d.alcance is .Saved(1) } } }
+        assert hay_fila && clave_fila == "b1" && nombre_fila == "Semanal" && cuenta_fila == 1 && explica_fila == "tag:\"Weekly Links\" created:week -#nsfw"
+        // Un hueco sin resultados tiene salida: editar la búsqueda.
+        assert salidas_del_vacio(s, 0).any({ x => x.1 == "Editar búsqueda" && x.2 is .EditarBuscada(1) })
+        // Buscar dentro de la vista no se salta su regla.
+        al_llegar_buscada(mut s, .Buscar("censura"))
+        assert s.total == 0 && s.filas.is_empty()
+        al_llegar_buscada(mut s, .Buscar(""))
+        assert s.filas.len() == 1
+        // Cambiar la regla cambia lo que se ve sin tocar los enlaces.
+        al_llegar_buscada(mut s, .EditarBuscada(1))
+        let .Some(ed3) = s.editor_buscada else { assert false; return }
+        assert ed3.id == 1 && ed3.nombre == "Semanal" && ed3.consulta == "tag:\"Weekly Links\" created:week -#nsfw" && ed3.encuentra == 1
+        al_llegar_buscada(mut s, .ConsultaBuscada("tag:\"Weekly Links\" -#nsfw"))
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        assert s.editor_buscada is .None && s.alcance is .Saved(1) && s.filas.len() == 2 && s.total == 2
+        assert s.titulo_alcance() == "Semanal"
+        al_llegar_buscada(mut s, .RenombrarBuscada(1, "Semanal y más"))
+        assert s.buscadas[0].name == "Semanal y más" && s.titulo_alcance() == "Semanal y más"
+        // No se guarda una regla que no se entiende ni un nombre repetido.
+        al_llegar_buscada(mut s, .NuevaBuscada)
+        al_llegar_buscada(mut s, .NombreBuscada("semanal y más"))
+        al_llegar_buscada(mut s, .ConsultaBuscada("color:azul"))
+        let .Some(ed4) = s.editor_buscada else { assert false; return }
+        assert !problema_buscada(ed4, s.buscadas, .Es).is_empty() && ed4.encuentra == -1
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        assert s.editor_buscada is .Some(_) && s.buscadas.len() == 1
+        al_llegar_buscada(mut s, .CerrarBuscada)
+        assert s.editor_buscada is .None
+        // Al borrarla desde su vista, se vuelve a Todos y su fila desaparece.
+        al_llegar_buscada(mut s, .Ir(.Saved(1)))
+        al_llegar_buscada(mut s, .BorrarBuscada(1))
+        assert s.alcance is .All && s.buscadas.is_empty() && s.cuentas_buscadas.is_empty() && s.filas.len() == 4
+        assert !renglones(s).any({ r => r is .Sitio(d) && d.buscada != 0 })
+    }
+}
+
+test "el menú de una búsqueda guardada la abre, la renombra, la exporta y el editor explica lo que falta" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Pan", tags: ["masa"] }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Vino", tags: ["nsfw"] }, 2)?
+        let id = library.create_saved_search("Con masa", "#masa")?
+        let otra = library.create_saved_search("Sin censura", "-#nsfw")?
+        let s = Estado {}
+        recargar(mut s)
+        assert s.buscadas.len() == 2 && s.cuentas_buscadas.len() == 2
+        assert renglones(s).any({ r => r is .Epigrafe(x) && x == "Búsquedas guardadas" })
+        // Contar de nuevo cambia cuando cambia la biblioteca.
+        let _ = library.add(library.NewBookmark { url: "https://c.es/3", title: "Más pan", tags: ["masa"] }, 3)?
+        recargar(mut s)
+        assert cuenta_de_buscada(s.cuentas_buscadas, id) == 2
+        // Si la búsqueda desaparece por fuera, la vista vuelve a Todos.
+        al_llegar_buscada(mut s, .Ir(.Saved(otra)))
+        match s.alcance { .Saved(x) => assert x == otra, _ => assert false }
+        library.delete_saved_search(otra)?
+        recargar(mut s)
+        assert s.alcance is .All
+        // Otra búsqueda viva con nombre distinto sirve para probar el choque de nombres.
+        let censura = library.create_saved_search("Sin censura", "-#nsfw")?
+        recargar(mut s)
+        // Menú principal: abrir, editar, renombrar, exportar y borrar; no pasa de ocho.
+        abrir_menu(mut s, .Buscada(id), 100.0, 100.0, false, 0)
+        let .Some(m) = s.menu_ctx else { assert false; return }
+        let titulos: Vec<str> = [o.titulo.clone() for o in m.filas if o.sirve()]
+        assert titulos == ["Abrir", "Cambiar el nombre…", "Editar búsqueda…", "Exportar…", "Borrar la búsqueda"]
+        assert s.menu_ctx is .Some(x) && x.titulo == "Con masa"
+        // Renombrar: propone el nombre nuevo, y avisa si ya existe.
+        ir_a_pagina(mut s, .Renombrar, 0)
+        assert s.menu_ctx is .Some(x) && x.texto == "Con masa"
+        if s.menu_ctx is .Some(x) { s.menu_ctx = .Some(Menu { texto: "Otra", ..x.clone() }) }
+        llenar_menu(mut s, 0)
+        assert s.menu_ctx is .Some(x) && x.filas.len() == 1
+        if s.menu_ctx is .Some(x) { match x.filas[0].ms[0] { .RenombrarBuscada(i, n) => assert i == id && n == "Otra", _ => assert false } }
+        if s.menu_ctx is .Some(x) { s.menu_ctx = .Some(Menu { texto: "sin censura", ..x.clone() }) }
+        llenar_menu(mut s, 0)
+        assert s.menu_ctx is .Some(x) && x.filas.len() == 1 && x.filas[0].clase == .Epigrafe
+        al_llegar_buscada(mut s, .CerrarMenu)
+        library.delete_saved_search(censura)?
+        recargar(mut s)
+        // Exportar lleva primero a su vista.
+        abrir_menu(mut s, .Buscada(id), 100.0, 100.0, false, 0)
+        ir_a_pagina(mut s, .Exportar, 0)
+        assert s.menu_ctx is .Some(x) && x.filas.len() > 0
+        if s.menu_ctx is .Some(x) { match x.filas[0].ms[0] { .Ir(.Saved(y)) => assert y == id, _ => assert false } }
+        al_llegar_buscada(mut s, .CerrarMenu)
+        // El editor dice qué falta y no guarda hasta que la regla se entiende.
+        al_llegar_buscada(mut s, .NuevaBuscada)
+        let .Some(ed) = s.editor_buscada else { assert false; return }
+        assert problema_buscada(ed, s.buscadas, .Es) == "Escribe una regla: por ejemplo, -#nsfw created:week"
+        al_llegar_buscada(mut s, .ConsultaBuscada("color:azul"))
+        if s.editor_buscada is .Some(x) { assert problema_buscada(x, s.buscadas, .Es) == "No se entiende «color:azul»" && anuncio_buscada(x, .Es) == "" }
+        al_llegar_buscada(mut s, .ConsultaBuscada("#masa"))
+        if s.editor_buscada is .Some(x) { assert anuncio_buscada(x, .Es) == "Encuentra 2 enlaces" }
+        al_llegar_buscada(mut s, .NombreBuscada("Con masa"))
+        if s.editor_buscada is .Some(x) { assert problema_buscada(x, s.buscadas, .Es) == "Ya hay una búsqueda guardada con ese nombre" }
+        al_llegar_buscada(mut s, .NombreBuscada("Solo pan"))
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        assert s.buscadas.len() == 2 && s.editor_buscada is .None
+        // Al borrar una desde el editor, se cierra y se queda donde estaba.
+        al_llegar_buscada(mut s, .EditarBuscada(id))
+        assert s.editor_buscada is .Some(_)
+        al_llegar_buscada(mut s, .BorrarBuscada(id))
+        assert s.editor_buscada is .None && s.buscadas.len() == 1 && s.buscadas[0].name == "Solo pan"
+        // Textos en los tres idiomas.
+        assert decir_en(.En, "Búsquedas guardadas") == "Saved searches" && decir_en(.Zh, "Búsquedas guardadas") == "已保存的搜索"
+        assert decir_en(.En, "Encuentra 2 enlaces") == "Finds 2 links" && decir_en(.En, "Encuentra 1 enlace") == "Finds 1 link"
+        assert decir_en(.En, "Búsqueda guardada Semanal") == "Saved search Semanal"
+        assert decir_en(.En, "No se entiende «color:azul»") == "“color:azul” isn’t understood"
+        let _ = (a, b)
+    }
+}

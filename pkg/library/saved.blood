@@ -1,0 +1,197 @@
+namespace library
+
+/// Una búsqueda guardada: un nombre y la regla que escribió la persona, con la misma gramática del buscador.
+@derive(sql.Row, Eq)
+pub struct SavedSearch {
+    pub id: i64,
+    pub name: str,
+    pub query: str,
+}
+
+/// Cuántos enlaces cumplen hoy una búsqueda guardada. Las fechas relativas se miden al contar.
+@derive(sql.Row, Copy, Eq)
+pub struct SavedCount {
+    pub id: i64,
+    pub count: i64,
+}
+
+@derive(sql.Row)
+priv struct SavedRow {
+    pub id: i64,
+    pub name: str,
+    pub query: str,
+    pub position: i64,
+}
+
+pub fn prepare_saved() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS saved_searches(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, query TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);")?
+}
+
+/// Las filas tal cual están guardadas: su nombre base es el que se escribió, aunque luego haya otra con el mismo.
+priv fn saved_rows() -> Vec<SavedRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, query, position FROM saved_searches ORDER BY position, name, id".query_as<SavedRow>()?
+    if rows.is_empty() { return rows }
+    let hay_sinc = sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_entes'".scalar<i64>()? > 0
+    let claves: Map<i64, str> = Map.new()
+    for r in rows { claves.insert(r.id, clave_buscada(hay_sinc, r.id)?) }
+    rows.sort_by { a, b =>
+        if a.position != b.position { a.position.cmp(b.position) }
+        else if a.name != b.name { std.text.cmp(a.name, b.name) }
+        else { std.text.cmp(claves.lookup(a.id) ?? "", claves.lookup(b.id) ?? "") }
+    }
+    rows
+}
+
+/// Su nombre en todos los Mac, para desempatar las que se llaman igual: el de su nombre de sincronía, o el suyo local si aún no lo tiene.
+priv fn clave_buscada(hay_sinc: bool, id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if hay_sinc {
+        if sql"SELECT uid FROM sinc_entes WHERE tipo = 's' AND id = $id AND muerto = 0 ORDER BY uid LIMIT 1".scalar_opt<str>()? is .Some(u) { if !u.is_empty() { return u } }
+    }
+    let s = "$id"
+    let ceros = "00000000000000000000"
+    if s.len() >= 20 { "~$s" } else { "~${ceros[0..20 - s.len()]}$s" }
+}
+
+/// Los nombres que se ven: con el mismo nombre base en varias Mac, la primera por su clave global se queda con él y las demás llevan detrás su número.
+/// Solo depende de lo que hay en todas partes, así que dos Mac enseñan lo mismo.
+priv fn nombres_visibles() -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
+    let rows = saved_rows()?
+    let hay_sinc = sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_entes'".scalar<i64>()? > 0
+    let normes: Vec<str> = []
+    let grupos: Vec<Vec<u64>> = []
+    for i in 0..rows.len() {
+        let k = sin_tildes(nombre_limpio(rows[i].name))
+        let pos: u64 = normes.len()
+        for j in 0..normes.len() { if normes[j] == k { pos = j; break } }
+        if pos < normes.len() { grupos[pos].push(i) } else { normes.push(k.clone()); grupos.push([i]) }
+    }
+    let ocupados: Map<str, bool> = Map.new()
+    for k in normes { ocupados.insert(k.clone(), true) }
+    let visibles: Map<i64, str> = Map.new()
+    for g in grupos {
+        let con: Vec<(str, u64)> = []
+        for i in g { con.push((clave_buscada(hay_sinc, rows[i].id)?, i)) }
+        con.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        let base = nombre_limpio(rows[con[0].1].name)
+        for i in 0..con.len() {
+            let fila = con[i].1
+            let nombre = if i == 0 { base.clone() } else {
+                let n: i64 = 2
+                let cual = ""
+                while true {
+                    let cand = "$base $n"
+                    if ocupados.lookup(sin_tildes(cand.clone())) is .None { cual = cand.clone(); break }
+                    n += 1
+                }
+                cual
+            }
+            ocupados.insert(sin_tildes(nombre.clone()), true)
+            visibles.insert(rows[fila].id, nombre)
+        }
+    }
+    visibles
+}
+
+/// En el orden en que se crearon, con el nombre que se ve.
+pub fn saved_searches() -> Vec<SavedSearch> needs { sql.Db } fails { sql.Error } {
+    let visibles = nombres_visibles()?
+    let out: Vec<SavedSearch> = []
+    for r in saved_rows()? { out.push(SavedSearch { id: r.id, name: visibles.lookup(r.id) ?? r.name.clone(), query: r.query.clone() }) }
+    out
+}
+
+/// Las búsquedas con el nombre base que tienen guardado, para llevarlas en un equipaje o en la sincronía sin perder cuál es cuál.
+pub fn saved_searches_base() -> Vec<SavedSearch> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SavedSearch> = []
+    for r in saved_rows()? { out.push(SavedSearch { id: r.id, name: r.name.clone(), query: r.query.clone() }) }
+    out
+}
+
+pub fn saved_search(id: i64) -> Option<SavedSearch> needs { sql.Db } fails { sql.Error } {
+    for b in saved_searches()? { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+/// Ni vacía ni con un filtro que no se entiende: una vista que no encontraría nada sería fingir que se ha guardado.
+priv fn comprueba_buscada(name: str, query: str) fails { sql.Error } {
+    if nombre_limpio(name).is_empty() || query.trim().is_empty() || !not_understood(query).is_empty() { fail sql.Error.Constraint }
+}
+
+priv fn nombre_de_buscada_libre(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let n = sin_tildes(nombre_limpio(name))
+    if saved_searches()?.any({ b => b.id != id && sin_tildes(b.name) == n }) { fail sql.Error.Constraint }
+}
+
+/// Crea una búsqueda guardada y devuelve su número.
+pub fn create_saved_search(name: str, query: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let limpio = nombre_limpio(name)
+    let q = query.trim().clone()
+    comprueba_buscada(limpio, q)?
+    nombre_de_buscada_libre(0, limpio)?
+    let pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM saved_searches".scalar<i64>()?
+    sql"INSERT INTO saved_searches(name, query, position) VALUES($limpio, $q, $pos) RETURNING id".returning_one<Id>()?.id
+}
+
+/// Cambia el nombre y la regla, sin tocar los enlaces: la vista se calcula al abrirla. Si el nombre que llega es el que se ve, se guarda el de siempre.
+pub fn update_saved_search(id: i64, name: str, query: str) needs { sql.Db } fails { sql.Error } {
+    let escrito = nombre_limpio(name)
+    let base = sql"SELECT name FROM saved_searches WHERE id = $id".scalar_opt<str>()? ?? escrito.clone()
+    let visible = saved_search(id)?
+    let limpio = if visible is .Some(b) && sin_tildes(nombre_limpio(b.name)) == sin_tildes(escrito.clone()) { base } else { escrito.clone() }
+    let q = query.trim().clone()
+    comprueba_buscada(limpio, q)?
+    nombre_de_buscada_libre(id, limpio)?
+    let _ = sql"UPDATE saved_searches SET name = $limpio, query = $q WHERE id = $id".exec()?
+}
+
+pub fn rename_saved_search(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let .Some(b) = saved_search(id)? else { return }
+    update_saved_search(id, name, b.query)?
+}
+
+pub fn delete_saved_search(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM saved_searches WHERE id = $id".exec()?
+}
+
+/// La búsqueda que trae un equipaje: si ya hay una con ese nombre, no se toca. Devuelve si ha entrado.
+pub fn import_saved_search(name: str, query: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if name.len() > 2000 || query.len() > 100_000 { return false }
+    let limpio = nombre_limpio(name)
+    let q = query.trim().clone()
+    if limpio.is_empty() || q.is_empty() || !not_understood(q).is_empty() { return false }
+    let n = sin_tildes(limpio)
+    // Si ya está con el mismo nombre base y la misma regla, no se repite. Con el mismo nombre y otra regla, se queda también: al verse, la segunda lleva detrás su número.
+    for b in saved_rows()? { if sin_tildes(nombre_limpio(b.name)) == n && b.query == q { return false } }
+    let pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM saved_searches".scalar<i64>()?
+    let _ = sql"INSERT INTO saved_searches(name, query, position) VALUES($limpio, $q, $pos)".exec()?
+    true
+}
+
+/// Las sumas de un tramo: cada búsqueda como una columna de ceros y unos. Se parten en tramos para no hacer árboles de expresión enormes.
+priv fn sumas_cuenta(cs: [sql.Query], i: u64, hasta: u64) -> sql.Query {
+    if i >= hasta { return sql.frag("''") }
+    if i + 1 == hasta { sql"CAST(coalesce(sum(CASE WHEN (${cs[i]}) THEN 1 ELSE 0 END), 0) AS TEXT)" }
+    else { sql"CAST(coalesce(sum(CASE WHEN (${cs[i]}) THEN 1 ELSE 0 END), 0) AS TEXT) || ',' || ${sumas_cuenta(cs, i + 1, hasta)}" }
+}
+
+/// El recuento de cada búsqueda guardada, con la regla delante. Se cuentan en pocas pasadas por los enlaces.
+pub fn saved_search_counts() -> Vec<SavedCount> needs { sql.Db } fails { sql.Error } {
+    let lista = saved_searches()?
+    let out: Vec<SavedCount> = []
+    if lista.is_empty() { return out }
+    let cs: Vec<sql.Query> = []
+    for b in lista {
+        let q = parse_query(b.query.clone())
+        let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, alternativas: [con_colecciones(g)? for g in q.alternativas], ..q.clone() }
+        cs.push(sql"deleted_ms = 0 AND (${filtro(r)})")
+    }
+    let desde = 0
+    while desde < cs.len() {
+        let hasta = std.num.min<u64>(desde + 16, cs.len())
+        let texto = sql"SELECT ${sumas_cuenta(cs, desde, hasta)} AS cuentas FROM bookmarks".scalar_opt<str>()? ?? ""
+        let partes = texto.split(",")
+        for j in 0..hasta - desde { out.push(SavedCount { id: lista[desde + j].id, count: std.num.parse_i64(partes[j].clone()) ?? 0 }) }
+        desde = hasta
+    }
+    out
+}

@@ -1,0 +1,187 @@
+/// Los enlaces `bmq:` de las notas: cada enlace tiene un nombre al azar que no dice nada de él y vale aunque cambie su dirección.
+namespace library
+
+test "un enlace citado tiene un nombre al azar que no revela nada y sigue valiendo si cambia la dirección" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        let token = bmq_de_id(pan)? ?? ""
+        assert token.starts_with("bmq:b") && bmq_nombre_valido(token[4..token.len()].clone())
+        assert !token.contains("pan.es") && !token.contains("Pan")
+        set_note(pag, "Mira [Pan]($token)", 3)?
+        let antes = (get(pag)? ?? fail sql.Error.NotFound).note
+        // Si el enlace cambia de dirección, su nombre es el mismo y la nota no se toca.
+        edit(pan, "https://pan.es/pan-nuevo", "Pan", "", "", 4)?
+        assert bmq_de_id(pan)? == .Some(token.clone()) && bmq_id(token.clone())? == .Some(pan)
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == antes
+        // Y si cambia el archivo de una versión nueva, también.
+        let (vieja, nueva) = ("a1b2c3d4".repeat(8), "d4c3b2a1".repeat(8))
+        let (doc, _) = add_file(NewFile { sha: vieja, name: "informe.pdf", title: "Informe", kind: "document", bytes: 5 }, 5)?
+        let suyo = bmq_de_id(doc)? ?? ""
+        set_note(doc, "Lee [Informe]($suyo)", 6)?
+        let vista = watched_files()?[0].clone()
+        assert new_version(vista, "$nueva/informe.pdf", 9, 20, 30)? == (doc, false)
+        assert bmq_de_id(doc)? == .Some(suyo.clone()) && bmq_id(suyo.clone())? == .Some(doc)
+        assert (get(doc)? ?? fail sql.Error.NotFound).note == "Lee [Informe]($suyo)"
+    }
+}
+
+test "un enlace privado citado desde una nota normal no deja su dirección ni su título en el vínculo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let pri = add_copy(NewBookmark { url: "https://secreto.onion/clinica?paciente=7", title: "Cita privada", source: "tor" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        let token = bmq_de_id(pri)? ?? ""
+        assert token.starts_with("bmq:b") && bmq_nombre_valido(token[4..token.len()].clone())
+        assert !token.contains("secreto") && !token.contains("onion") && !token.contains("clinica") && !token.contains("Cita")
+        set_note(pag, "Ver [Cita]($token)", 3)?
+        let nota = (get(pag)? ?? fail sql.Error.NotFound).note
+        assert nota == "Ver [Cita]($token)" && bmq_id(token)? == .Some(pri)
+        assert !nota.contains("secreto.onion") && !nota.contains("Cita privada")
+    }
+}
+
+test "un bmq: antiguo escrito en este Mac se cambia una vez por el nombre de su enlace y lo que no existe queda como texto" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        let vieja = "Mira [Pan](bmq:$pan) y [Nada](bmq:99)."
+        let _ = sql"UPDATE bookmarks SET note = $vieja WHERE id = $pag".exec()?
+        assert upgrade_pending()? is .Ligera
+        migrate()?
+        let token = bmq_de_id(pan)? ?? ""
+        let n = (get(pag)? ?? fail sql.Error.NotFound).note
+        assert n == "Mira [Pan]($token) y Nada." && bmq_id(token)? == .Some(pan)
+        assert upgrade_pending()? is .Nada
+        // Volver a migrar no la cambia otra vez.
+        migrate()?
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == n
+    }
+}
+
+test "upgrade_pending y la conversión reconocen exactamente los mismos bmq: antiguos" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        // Los que no son un enlace antiguo no dejan la biblioteca por poner al día.
+        for n in ["corta [Pan](bmq:12", "x [Pan](bmq:12abc)", "x [Pan](bmq:007)", "x [Pan](bmq:1 2)", "x [Pan](bmq:0)"] {
+            let _ = sql"UPDATE bookmarks SET note = $n WHERE id = $pag".exec()?
+            assert upgrade_pending()? is .Nada
+            migrate()?
+            migrate()?
+            assert upgrade_pending()? is .Nada && (get(pag)? ?? fail sql.Error.NotFound).note == n
+        }
+        // En cambio, uno con la forma exacta pide ponerse al día y se convierte.
+        let bien = "Mira [Pan](bmq:$pan)."
+        let _ = sql"UPDATE bookmarks SET note = $bien WHERE id = $pag".exec()?
+        assert upgrade_pending()? is .Ligera
+        migrate()?
+        let token = bmq_de_id(pan)? ?? ""
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == "Mira [Pan]($token)." && upgrade_pending()? is .Nada
+    }
+}
+
+test "una nota que entra con un bmq: con número se queda en texto sin vínculo y no coge el número de aquí" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = add(NewBookmark { url: "https://ajeno.es/1", title: "Ajeno" }, 1)?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 2)?
+        // Como la trae un ZIP de la 0.3.20: en el Mac de origen el 1 era «Pan», aquí es «Ajeno».
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página", note: "Mira [Pan](bmq:1)" }, 3)?
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == "Mira Pan"
+        assert upgrade_pending()? is .Nada
+        migrate()?
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == "Mira Pan"
+        let _ = pan
+        // Y un nombre de verdad que trae el ZIP se adopta y lleva a su enlace.
+        let nombre = "b000000000000000000000001"
+        assert bmq_adoptar(pag, nombre)? && bmq_id("bmq:$nombre")? == .Some(pag)
+    }
+}
+
+test "al juntar dos repetidos, el nombre del que se va lleva al que queda" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (uno, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let dos = add_copy(NewBookmark { url: "https://www.pan.es/pan/", title: "Pan copia" }, 2)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 3)?
+        assert dos != uno
+        let token = bmq_de_id(dos)? ?? ""
+        set_note(pag, "Mira [Pan]($token)", 4)?
+        let quedan = keepers_of([uno, dos])?
+        assert quedan.lookup(dos) == .Some(uno)
+        let tirados = trash_repeats([dos], 5)?
+        assert tirados == [dos]
+        assert bmq_id(token)? == .Some(uno)
+        assert (get(pag)? ?? fail sql.Error.NotFound).note == "Mira [Pan]($token)"
+    }
+}
+
+test "un nombre creado al citar un enlace público lo usa la sincronía al encenderla" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let token = bmq_de_id(pan)? ?? ""
+        let nombre = token[4..token.len()].clone()
+        sync_start("aaaaaaaaaaaaaaaa")?
+        while sync_seal(200)? {}
+        assert sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $pan".scalar<str>()? == nombre
+        assert bmq_id(token.clone())? == .Some(pan)
+    }
+}
+
+test "con la sincronía puesta, un enlace privado citado recibe un nombre local que no se apunta a la sincronía" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        sync_start("aaaaaaaaaaaaaaaa")?
+        let pri = add_copy(NewBookmark { url: "https://secreto.onion/clinica?paciente=7", title: "Cita privada", source: "tor" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        let token = bmq_de_id(pri)? ?? ""
+        assert token.starts_with("bmq:b") && bmq_nombre_valido(token[4..token.len()].clone())
+        assert !token.contains("secreto") && !token.contains("clinica") && !token.contains("Cita")
+        let nombre = token[4..token.len()].clone()
+        assert sql"SELECT count(*) FROM sinc_entes WHERE uid = $nombre AND tipo = 'b'".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM sinc_entes WHERE tipo = 'b' AND id = $pri".scalar<i64>()? == 0
+        set_note(pag, "Ver [Cita]($token)", 3)?
+        while sync_seal(200)? {}
+        assert sql"SELECT count(*) FROM sinc_entes WHERE tipo = 'b' AND id = $pri".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM sinc_celdas WHERE valor LIKE '%secreto.onion%'".scalar<i64>()? == 0
+        assert bmq_id(token.clone())? == .Some(pri)
+    }
+}
+
+test "un bmq: con número escrito ahora en una nota se guarda como el nombre de su enlace y no deja nada pendiente" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+        set_note(pag, "Mira [Pan](bmq:$pan) y [Nada](bmq:99).", 3)?
+        let token = bmq_de_id(pan)? ?? ""
+        let n = (get(pag)? ?? fail sql.Error.NotFound).note
+        assert token.starts_with("bmq:b") && n == "Mira [Pan]($token) y Nada."
+        assert upgrade_pending()? is .Nada && bmq_id(token)? == .Some(pan)
+    }
+}
+
+test "si el nombre al azar de un enlace ya está cogido, pide otro y no falla" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let m = nuevo_mac("/macs", "a", HOY)?
+        let (uno, pan) = provide { sql.sqlite.Open(en(mut m), .{}) } {
+            let (pan, _) = add(NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+            (bmq_de_id(pan)? ?? "", pan)
+        }
+        // Otra conexión: en las pruebas el azar de SQLite vuelve a empezar por el mismo nombre.
+        let (dos, pag) = provide { sql.sqlite.Open(en(mut m), .{}) } {
+            let (pag, _) = add(NewBookmark { url: "https://pag.es/1", title: "Página" }, 2)?
+            (bmq_de_id(pag)? ?? "", pag)
+        }
+        assert !uno.is_empty() && !dos.is_empty() && uno != dos
+        provide { sql.sqlite.Open(en(mut m), .{}) } {
+            assert bmq_id(uno.clone())? == .Some(pan) && bmq_id(dos.clone())? == .Some(pag)
+        }
+    }
+}

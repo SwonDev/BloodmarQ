@@ -1,0 +1,275 @@
+/// Los enlaces `bmq:` de las notas: cada enlace citado tiene un nombre propio al azar que no dice nada de él.
+/// Sirve el mismo que la sincronía da a las cosas; si no hay sincronía, se crea al citarlo y la sincronía lo usa después.
+namespace library
+
+@derive(sql.Row)
+priv struct Nota_con_bmq { pub id: i64, pub note: str }
+@derive(sql.Row)
+priv struct Nombre_bmq { pub nombre: str }
+@derive(sql.Row)
+priv struct Celda_nota { pub valor: str }
+@derive(sql.Row)
+priv struct Autor_sinc { pub autor: str }
+@derive(std.Json)
+priv struct Version_nota { q: str, h: i64, t: str }
+
+pub fn prepare_bmq() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS bookmark_names(nombre TEXT PRIMARY KEY, bookmark INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS por_nombre_enlace ON bookmark_names(bookmark); CREATE TABLE IF NOT EXISTS bmq_ajenas(bookmark INTEGER PRIMARY KEY);")?
+}
+
+fn sync_puesta(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_yo'")? > 0 }
+
+/// Si `x` tiene la forma de un nombre de enlace: «b» y 24 cifras hexadecimales.
+pub fn bmq_nombre_valido(x: str) -> bool {
+    let bs = std.bytes.of_str(x)
+    if bs.len() != 25 || x.byte(0) != 'b' { return false }
+    for i in 1..25 { let b = x.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// Si un `bmq:` lleva un nombre de los de ahora.
+pub fn bmq_es_nombre(va: str) -> bool { va.starts_with("bmq:") && bmq_nombre_valido(va[4..va.len()].trim().clone()) }
+
+/// Si un `bmq:` es de los que llevan a algún sitio: un número de los de antes o un nombre de ahora.
+pub fn bmq_valido(va: str) -> bool {
+    if !va.starts_with("bmq:") { return false }
+    let resto = va[4..va.len()].trim().clone()
+    if bmq_nombre_valido(resto) { return true }
+    (std.num.parse_i64(resto) ?? -1) >= 0
+}
+
+/// El nombre del enlace `id`, creándolo si aún no tiene. Con la sincronía puesta y un enlace público, es el suyo de la sincronía;
+/// si no, al azar y solo de este Mac. Un enlace privado nunca se apunta en la sincronía.
+priv fn bmq_de_id_en_tx(mut tx: sql.Tx, id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id")? is .None { return .None }
+    let en_sinc = sync_puesta(mut tx)?
+    if en_sinc {
+        if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id AND muerto = 0")? is .Some(e) {
+            let n = e.uid.clone()
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_names(nombre, bookmark) VALUES($n, $id)")?
+            return .Some(n)
+        }
+    }
+    if tx.query_opt<Nombre_bmq>(sql"SELECT nombre FROM bookmark_names WHERE bookmark = $id ORDER BY nombre LIMIT 1")? is .Some(x) {
+        let n = x.nombre.clone()
+        // Al encender la sincronía, ese nombre pasa a ser el suyo.
+        if en_sinc && !es_privado(mut tx, id)? {
+            if tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE uid = $n")? is .None {
+                let _ = tx.exec(sql"INSERT INTO sinc_entes(uid, tipo, id) VALUES($n, 'b', $id)")?
+            }
+        }
+        return .Some(n)
+    }
+    if en_sinc && !es_privado(mut tx, id)? {
+        let (n, _) = nombre_de(mut tx, "b", id)?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO bookmark_names(nombre, bookmark) VALUES($n, $id)")?
+        return .Some(n)
+    }
+    // Al azar puede salir uno que ya esté cogido; se pide otro hasta que sea libre.
+    let n = ""
+    let intento: u64 = 0
+    while n.is_empty() && intento < 1024u64 {
+        let c = tx.query_one<Uid>(sql"SELECT ('b' || lower(hex(randomblob(12)))) AS uid")?.uid
+        if tx.query_opt<Nombre_bmq>(sql"SELECT nombre FROM bookmark_names WHERE nombre = $c")? is .None {
+            let _ = tx.exec(sql"INSERT INTO bookmark_names(nombre, bookmark) VALUES($c, $id)")?
+            n = c.clone()
+        }
+        intento += 1
+    }
+    if n.is_empty() { fail sql.Error.UniqueViolation }
+    .Some(n)
+}
+
+/// El `bmq:` de un enlace de esta biblioteca, si existe.
+pub fn bmq_de_id(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let x = sql.tx_write(|mut tx: sql.Tx| -> Option<str> { bmq_de_id_en_tx(mut tx, id)? })?
+    if x is .Some(n) { .Some("bmq:$n") } else { .None }
+}
+
+/// A qué enlace de esta biblioteca lleva un `bmq:`; nada si no está.
+pub fn bmq_id(va: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let t = va.trim().clone()
+    if !t.starts_with("bmq:") { return .None }
+    let x = t[4..t.len()].trim().clone()
+    if x.is_empty() { return .None }
+    if bmq_nombre_valido(x) {
+        let sale: Option<i64> = sql.tx(|mut tx: sql.Tx| -> Option<i64> {
+            let out: Option<i64> = .None
+            if tx.query_opt<Id>(sql"SELECT bookmark AS id FROM bookmark_names WHERE nombre = $x")? is .Some(r) {
+                if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = ${r.id}")? is .Some(_) { out = .Some(r.id) }
+            }
+            if out is .None && sync_puesta(mut tx)? {
+                let u = nombre_final(mut tx, x.clone())?
+                let id = id_de(mut tx, u)?
+                if id != 0 { out = .Some(id) }
+            }
+            if out is .None {
+                if tx.query_opt<Id>(sql"SELECT id FROM sinc_entes WHERE uid = $x AND muerto = 0 AND id <> 0")? is .Some(e) { out = .Some(e.id) }
+            }
+            out
+        })?
+        return sale
+    }
+    let n = std.num.parse_i64(x.clone()) ?? -1
+    if n >= 0 && "$n" == x {
+        if sql"SELECT id FROM bookmarks WHERE id = $n".query_opt<Id>()? is .Some(_) { return .Some(n) }
+    }
+    .None
+}
+
+/// Los nombres de un enlace para llevarlos en el equipaje: los de aquí y los que la sincronía le ha dado.
+pub fn bmq_nombres(id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = [r.nombre.clone() for r in sql"SELECT nombre FROM bookmark_names WHERE bookmark = $id ORDER BY nombre".query_as<Nombre_bmq>()?]
+    if sync_on() && sql"SELECT count(*) FROM sqlite_schema WHERE name = 'sinc_celdas'".scalar<i64>()? > 0 {
+        let nombres: Vec<str> = []
+        for e in sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id AND muerto = 0".query_as<Uid>()? { nombres.push(e.uid.clone()) }
+        for a in sql"SELECT uid AS nombre FROM sinc_celdas WHERE campo = 'alias'".query_as<Nombre_bmq>()? { nombres.push(a.nombre.clone()) }
+        for n in nombres {
+            if out.contains(n) || !bmq_nombre_valido(n.clone()) { continue }
+            let u = sql.tx(|mut tx: sql.Tx| -> str { nombre_final(mut tx, n.clone())? })?
+            if sql"SELECT id FROM sinc_entes WHERE uid = $u AND tipo = 'b' AND id = $id AND muerto = 0".query_opt<Id>()? is .Some(_) { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+/// Adopta un nombre que trae un equipaje; si ya estaba, sigue llevando a su enlace.
+pub fn bmq_adoptar(id: i64, nombre: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !bmq_nombre_valido(nombre) { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id")? is .None { return }
+        let _ = tx.exec(sql"INSERT INTO bookmark_names(nombre, bookmark) VALUES($nombre, $id) ON CONFLICT(nombre) DO UPDATE SET bookmark = excluded.bookmark")?
+    })?
+    true
+}
+
+// Lo antiguo: [texto](bmq:12), con el número de este Mac.
+
+@derive(Copy, Eq)
+pub struct Bmq_viejo { pub inicio: u64, pub cierre: u64, pub fin: u64, pub id: i64 }
+
+/// El siguiente enlace `[texto](bmq:N)` con un número de los de antes; nada si no queda ninguno.
+/// Un número con ceros delante, letras, espacios o sin paréntesis de cierre no es un enlace de los de antes y se queda como está.
+priv fn bmq_viejo_en(note: str, desde: u64) -> Option<Bmq_viejo> {
+    let i = desde
+    while i < note.len() {
+        let a = note.find_from("[", i) ?? return .None
+        let r = note.find_from("](", a) ?? return .None
+        let cab = r + 2
+        if !note[cab..note.len()].starts_with("bmq:") { i = cab; continue }
+        let d = cab + 4
+        let j = d
+        while j < note.len() && note.byte(j) >= '0' && note.byte(j) <= '9' { j += 1 }
+        if j > d && j < note.len() && note.byte(j) == ')' && note.byte(d) != '0' {
+            let texto = note[d..j].clone()
+            let n = std.num.parse_i64(texto.clone()) ?? -1
+            if n > 0 && "$n" == texto { return .Some(Bmq_viejo { inicio: a, cierre: r, fin: j + 1, id: n }) }
+        }
+        i = r + 1
+    }
+    .None
+}
+
+/// Si una nota lleva algún enlace de los de antes.
+pub fn nota_con_bmq_viejo(note: str) -> bool { bmq_viejo_en(note, 0) is .Some(_) }
+
+/// La misma nota con los enlaces `bmq:N` de antes sin vínculo: se queda solo el texto que se leía.
+pub fn quitar_bmq_viejo(note: str) -> str {
+    if !note.contains("](bmq:") { return note.clone() }
+    let out = ""
+    let desde: u64 = 0
+    while true {
+        let .Some(v) = bmq_viejo_en(note, desde) else { break }
+        out.push(note[desde..v.inicio].clone())
+        out.push(note[v.inicio + 1..v.cierre].clone())
+        desde = v.fin
+    }
+    out.push(note[desde..note.len()].clone())
+    out
+}
+
+/// Convierte los enlaces de los de antes en nombres de ahora; el que ya no existe se queda como texto sin vínculo.
+priv fn convertir_bmq(mut tx: sql.Tx, note: str) -> str needs { sql.Db } fails { sql.Error } {
+    if !note.contains("](bmq:") { return note.clone() }
+    let out = ""
+    let desde: u64 = 0
+    while true {
+        let .Some(v) = bmq_viejo_en(note, desde) else { break }
+        out.push(note[desde..v.inicio].clone())
+        let etiqueta = note[v.inicio + 1..v.cierre].clone()
+        let suyo = bmq_de_id_en_tx(mut tx, v.id)?
+        if suyo is .Some(n) { out.push("[$etiqueta](bmq:$n)") } else { out.push(etiqueta) }
+        desde = v.fin
+    }
+    out.push(note[desde..note.len()].clone())
+    out
+}
+
+/// Si la nota de un enlace la escribió este Mac. Con la sincronía puesta, mirando quién puso sus versiones; una que llegó de otro Mac no se toca.
+priv fn nota_escrita_aqui(mut tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !sync_puesta(mut tx)? { return true }
+    let .Some(e) = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id AND muerto = 0")? else { return true }
+    let .Some(c) = tx.query_opt<Celda_nota>(sql"SELECT valor FROM sinc_celdas WHERE uid = ${e.uid} AND campo = 'nota'")? else { return true }
+    let vs = std.json.decode<Vec<Version_nota>>(c.valor) ?? return false
+    if vs.is_empty() { return false }
+    let .Some(yo) = tx.query_opt<Autor_sinc>(sql"SELECT autor FROM sinc_yo WHERE id = 1")? else { return false }
+    let autor = yo.autor.clone()
+    if autor.is_empty() { return false }
+    for v in vs { if !v.q.starts_with("$autor.") { return false } }
+    true
+}
+
+/// Si queda alguna nota por convertir que no se haya dado ya por ajena. Reconoce exactamente lo mismo que la conversión.
+pub fn hay_bmq_por_migrar() -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'bookmarks'".scalar<i64>()? == 0 { return false }
+    let hay_ajenas = sql"SELECT count(*) FROM sqlite_schema WHERE name = 'bmq_ajenas'".scalar<i64>()? > 0
+    let filas = if hay_ajenas {
+        sql"SELECT b.id AS id, b.note AS note FROM bookmarks b WHERE instr(b.note, '](bmq:') > 0 AND b.id NOT IN (SELECT bookmark FROM bmq_ajenas)".query_as<Nota_con_bmq>()?
+    } else {
+        sql"SELECT id, note FROM bookmarks WHERE instr(note, '](bmq:') > 0".query_as<Nota_con_bmq>()?
+    }
+    for f in filas { if nota_con_bmq_viejo(f.note) { return true } }
+    false
+}
+
+/// Pasa a nombre los enlaces de los de antes que quedaran en las notas escritas en este Mac. Los de otros Mac se quedan sin vínculo.
+pub fn migrar_enlaces_bmq() needs { sql.Db } fails { sql.Error } {
+    if !hay_bmq_por_migrar()? { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let filas = tx.query_as<Nota_con_bmq>(sql"SELECT id, note FROM bookmarks WHERE instr(note, '](bmq:') > 0 ORDER BY id")?
+        for f in filas {
+            if !nota_con_bmq_viejo(f.note) { continue }
+            if tx.query_opt<Id>(sql"SELECT bookmark AS id FROM bmq_ajenas WHERE bookmark = ${f.id}")? is .Some(_) { continue }
+            if !nota_escrita_aqui(mut tx, f.id)? {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO bmq_ajenas(bookmark) VALUES(${f.id})")?
+                continue
+            }
+            let nueva = convertir_bmq(mut tx, f.note.clone())?
+            if nueva != f.note {
+                let _ = tx.exec(sql"UPDATE bookmarks SET note = $nueva WHERE id = ${f.id}")?
+                reindexar(mut tx, f.id)?
+            }
+        }
+    })?
+}
+
+/// Arregla lo que se acaba de escribir en la nota de un enlace: los números de este Mac pasan a nombres; en una nota que llegó de fuera, el número se queda sin vínculo.
+priv fn arreglar_nota_bmq(mut tx: sql.Tx, id: i64, nota: str) -> str needs { sql.Db } fails { sql.Error } {
+    let ajena = tx.query_opt<Id>(sql"SELECT bookmark AS id FROM bmq_ajenas WHERE bookmark = $id")? is .Some(_)
+    if !nota_con_bmq_viejo(nota) {
+        if ajena { let _ = tx.exec(sql"DELETE FROM bmq_ajenas WHERE bookmark = $id")? }
+        return nota.clone()
+    }
+    if ajena {
+        let nueva = quitar_bmq_viejo(nota)
+        let _ = tx.exec(sql"DELETE FROM bmq_ajenas WHERE bookmark = $id")?
+        return nueva
+    }
+    convertir_bmq(mut tx, nota)?
+}
+
+/// Marca o desmarca que la nota de un enlace que llega de fuera trae números sin saber de quién son.
+priv fn marcar_bmq_ajena(mut tx: sql.Tx, id: i64, nota: str) needs { sql.Db } fails { sql.Error } {
+    if nota_con_bmq_viejo(nota) { let _ = tx.exec(sql"INSERT OR IGNORE INTO bmq_ajenas(bookmark) VALUES($id)")? }
+    else { let _ = tx.exec(sql"DELETE FROM bmq_ajenas WHERE bookmark = $id")? }
+}

@@ -24,7 +24,27 @@ priv struct SavedRow {
 }
 
 pub fn prepare_saved() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS saved_searches(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, query TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS saved_searches(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, query TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, refs TEXT NOT NULL DEFAULT '');")?
+    if !columns_of("saved_searches")?.contains("refs") { sql.exec_script("ALTER TABLE saved_searches ADD COLUMN refs TEXT NOT NULL DEFAULT '';")? }
+}
+
+/// Las colecciones que cita una búsqueda guardada, por su nombre y por su número, para que renombrarlas no la deje vacía.
+pub fn saved_search_refs(id: i64) -> Vec<SavedRef> needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = sql"SELECT refs FROM saved_searches WHERE id = $id".scalar_opt<str>()? else { return [] }
+    if t.is_empty() { [] } else { std.json.decode<Vec<SavedRef>>(t) ?? [] }
+}
+
+/// Pone al día las referencias de las búsquedas guardadas por versiones anteriores, que solo citaban las colecciones por su nombre.
+pub fn atar_buscadas() needs { sql.Db } fails { sql.Error } {
+    for b in saved_rows()? {
+        let t = sql"SELECT refs FROM saved_searches WHERE id = ${b.id}".scalar_opt<str>()? ?? ""
+        if !t.is_empty() { continue }
+        let nada: Vec<SavedRef> = []
+        let refs = atar_regla(b.query, nada)?
+        if refs.is_empty() { continue }
+        let refs_txt = std.json.encode(refs)
+        let _ = sql"UPDATE saved_searches SET refs = $refs_txt WHERE id = ${b.id}".exec()?
+    }
 }
 
 /// Las filas tal cual están guardadas: su nombre base es el que se escribió, aunque luego haya otra con el mismo.
@@ -129,7 +149,9 @@ pub fn create_saved_search(name: str, query: str) -> i64 needs { sql.Db } fails 
     comprueba_buscada(limpio, q)?
     nombre_de_buscada_libre(0, limpio)?
     let pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM saved_searches".scalar<i64>()?
-    sql"INSERT INTO saved_searches(name, query, position) VALUES($limpio, $q, $pos) RETURNING id".returning_one<Id>()?.id
+    let previas: Vec<SavedRef> = []
+    let refs_txt = std.json.encode(atar_regla(q, previas)?)
+    sql"INSERT INTO saved_searches(name, query, position, refs) VALUES($limpio, $q, $pos, $refs_txt) RETURNING id".returning_one<Id>()?.id
 }
 
 /// Cambia el nombre y la regla, sin tocar los enlaces: la vista se calcula al abrirla. Si el nombre que llega es el que se ve, se guarda el de siempre.
@@ -141,7 +163,8 @@ pub fn update_saved_search(id: i64, name: str, query: str) needs { sql.Db } fail
     let q = query.trim().clone()
     comprueba_buscada(limpio, q)?
     nombre_de_buscada_libre(id, limpio)?
-    let _ = sql"UPDATE saved_searches SET name = $limpio, query = $q WHERE id = $id".exec()?
+    let refs_txt = std.json.encode(atar_regla(q, saved_search_refs(id)?)?)
+    let _ = sql"UPDATE saved_searches SET name = $limpio, query = $q, refs = $refs_txt WHERE id = $id".exec()?
 }
 
 pub fn rename_saved_search(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
@@ -163,8 +186,29 @@ pub fn import_saved_search(name: str, query: str) -> bool needs { sql.Db } fails
     // Si ya está con el mismo nombre base y la misma regla, no se repite. Con el mismo nombre y otra regla, se queda también: al verse, la segunda lleva detrás su número.
     for b in saved_rows()? { if sin_tildes(nombre_limpio(b.name)) == n && b.query == q { return false } }
     let pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM saved_searches".scalar<i64>()?
-    let _ = sql"INSERT INTO saved_searches(name, query, position) VALUES($limpio, $q, $pos)".exec()?
+    let previas: Vec<SavedRef> = []
+    let refs_txt = std.json.encode(atar_regla(q, previas)?)
+    let _ = sql"INSERT INTO saved_searches(name, query, position, refs) VALUES($limpio, $q, $pos, $refs_txt)".exec()?
     true
+}
+
+@derive(sql.Row)
+priv struct Buscada_id { pub id: i64 }
+
+/// Coloca una búsqueda guardada delante de `antes` (0, al final), dándole a cada una su puesto en orden.
+pub fn move_saved_search(id: i64, antes: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let otras = tx.query_as<Buscada_id>(sql"SELECT id FROM saved_searches WHERE id <> $id ORDER BY position, name, id")?
+        if tx.query_opt<Buscada_id>(sql"SELECT id FROM saved_searches WHERE id = $id")? is .None { return }
+        let ids: Vec<i64> = []
+        let puesta = false
+        for r in otras {
+            if !puesta && r.id == antes { ids.push(id); puesta = true }
+            ids.push(r.id)
+        }
+        if !puesta { ids.push(id) }
+        for i in 0..ids.len() { let _ = tx.exec(sql"UPDATE saved_searches SET position = $i WHERE id = ${ids[i]}")? }
+    })?
 }
 
 /// Las sumas de un tramo: cada búsqueda como una columna de ceros y unos. Se parten en tramos para no hacer árboles de expresión enormes.
@@ -182,7 +226,8 @@ pub fn saved_search_counts() -> Vec<SavedCount> needs { sql.Db } fails { sql.Err
     let cs: Vec<sql.Query> = []
     for b in lista {
         let q = parse_query(b.query.clone())
-        let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, alternativas: [con_colecciones(g)? for g in q.alternativas], ..q.clone() }
+        let refs = saved_search_refs(b.id)?
+        let r = ParsedQuery { exige: con_colecciones_con(q.exige, refs)?, excluye: con_colecciones_con(q.excluye, refs)?, alternativas: [con_colecciones_con(g, refs)? for g in q.alternativas], ..q.clone() }
         cs.push(sql"deleted_ms = 0 AND (${filtro(r)})")
     }
     let desde = 0

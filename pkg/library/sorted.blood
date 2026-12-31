@@ -22,18 +22,67 @@ priv fn nombradas(nombre: str, todas: [Collection]) -> Vec<i64> {
     if justas.is_empty() { [c.id for c in todas if sin_tildes(c.name).contains(n)] } else { justas }
 }
 
-/// Cambia «colección:Cocina» por los números de esa colección y de las que contiene. Una carpeta conserva además su nombre.
-priv fn con_colecciones(condiciones: [(str, str)]) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+/// Una colección citada en una regla guardada: su nombre y el número que tenía cuando se guardó.
+@derive(std.Json, Eq)
+pub struct SavedRef {
+    pub col: str,
+    pub val: str,
+    pub id: i64,
+}
+
+/// Cambia «colección:Cocina» por los números de esa colección y de las que contiene. Con `refs`, se usan los números que ya tenía atados la
+/// búsqueda guardada, aunque la colección se haya renombrado; si no hay ninguno, se buscan por su nombre. Una carpeta conserva además su nombre.
+priv fn con_colecciones_con(condiciones: [(str, str)], refs: [SavedRef]) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    // Casi ninguna búsqueda cita colecciones: solo entonces se leen.
+    if !condiciones.any({ x => x.0 == "collection" || x.0 == "folder" }) { return [x.clone() for x in condiciones] }
+    let todas = collections()?
     let out: Vec<(str, str)> = []
     for (c, v) in condiciones {
         if c != "collection" && c != "folder" { out.push((c.clone(), v.clone())); continue }
-        let ids: Vec<i64> = nombradas(v, collections()?)
+        let n = sin_tildes(v)
+        let ids: Vec<i64> = [r.id for r in refs if r.col == c && sin_tildes(r.val) == n && r.id > 0]
+        if ids.is_empty() { ids = nombradas(v, todas) }
         for i in ids.clone() { for h in descendientes(i)? { ids.push(h) } }
         if ids.is_empty() && es_bandeja(v) { ids.push(0) }
         let suyas = if ids.is_empty() { "-1" } else { std.text.join(["$i" for i in ids], ",") }
         out.push(if c == "folder" { ("folder", "$suyas|$v") } else { ("en", suyas) })
     }
     out
+}
+
+priv fn con_colecciones(condiciones: [(str, str)]) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let nada: Vec<SavedRef> = []
+    con_colecciones_con(condiciones, nada)?
+}
+
+/// Ata cada colección que cita una regla a su número, conservando las que ya estaban atadas por su nombre en `previas`. Si una no existe,
+/// queda en -1 y se sigue buscando por su nombre: puede llegar después, creada aquí o en el otro Mac.
+pub fn atar_regla_en(query: str, previas: [SavedRef], todas: [Collection]) -> Vec<SavedRef> {
+    let q = parse_query(query)
+    let grupos: Vec<Vec<(str, str)>> = [q.exige, q.excluye]
+    for g in q.alternativas { grupos.push(g.clone()) }
+    let out: Vec<SavedRef> = []
+    for grupo in grupos { for (c, v) in grupo {
+        if (c != "collection" && c != "folder") || es_bandeja(v) { continue }
+        let n = sin_tildes(v)
+        let ya: Vec<SavedRef> = []
+        for r in previas { if r.col == c && sin_tildes(r.val) == n { ya.push(SavedRef { col: r.col.clone(), val: r.val.clone(), id: r.id }) } }
+        if !ya.is_empty() {
+            for r in ya { if !out.any({ x => x.col == r.col && x.val == r.val && x.id == r.id }) { out.push(r.clone()) } }
+            continue
+        }
+        let ids = nombradas(v, todas)
+        if ids.is_empty() {
+            if !out.any({ x => x.col == c && x.val == v && x.id == -1 }) { out.push(SavedRef { col: c.clone(), val: v.clone(), id: -1 }) }
+        } else {
+            for id in ids { if !out.any({ x => x.col == c && x.val == v && x.id == id }) { out.push(SavedRef { col: c.clone(), val: v.clone(), id }) } }
+        }
+    }}
+    out
+}
+
+pub fn atar_regla(query: str, previas: [SavedRef]) -> Vec<SavedRef> needs { sql.Db } fails { sql.Error } {
+    atar_regla_en(query, previas, collections()?)
 }
 
 /// Los enlaces de un alcance que cumplen una consulta, como condición de SQL.
@@ -51,7 +100,8 @@ priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool, secrets: bool = tr
         .Saved(id) => {
             let .Some(b) = saved_search(id)? else { return sql"1 = 0" }
             let qs = parse_query(b.query)
-            let r = ParsedQuery { exige: con_colecciones(qs.exige)?, excluye: con_colecciones(qs.excluye)?, alternativas: [con_colecciones(g)? for g in qs.alternativas], ..qs.clone() }
+            let refs = saved_search_refs(id)?
+            let r = ParsedQuery { exige: con_colecciones_con(qs.exige, refs)?, excluye: con_colecciones_con(qs.excluye, refs)?, alternativas: [con_colecciones_con(g, refs)? for g in qs.alternativas], ..qs.clone() }
             sql"deleted_ms = 0 AND (${filtro(r)})"
         }
         .Duplicates => sql"id IN (${sql.frag(COPIAS)})"

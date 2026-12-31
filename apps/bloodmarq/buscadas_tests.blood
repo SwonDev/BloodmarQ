@@ -165,3 +165,152 @@ test "una búsqueda nueva se propone con lo que se ha buscado" {
     for (q, n) in [("cocina", "Cocina"), ("#masa madre", "Masa madre"), ("site:nasa.gov luna", "Nasa.gov luna"), ("\"masa madre\" -#nsfw", "Masa madre"), ("-#nsfw", ""), ("", "")] { std.test.assert_msg(nombre_propuesto(q) == n, "$q: ${nombre_propuesto(q)}") }
     assert icono_buscada("zzz") == .Busqueda && icono_buscada("Cocina") == icono_para("Cocina")
 }
+
+/// Dónde empieza en la ventana la fila de una búsqueda guardada en la navegación.
+priv fn y_fila_buscada(s: Estado, id: i64) -> f32 {
+    let y: f32 = CORNISA + 12.0 - s.nav_rodada
+    for l in renglones(s) {
+        if l is .Sitio(d) { if d.buscada == id { return y } }
+        y += l.alto(s)
+    }
+    -1.0
+}
+
+test "deshacer y rehacer una búsqueda guardada la devuelve a su puesto y a su vista" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = library.add(library.NewBookmark { url: "https://pan.es/1", title: "Pan", tags: ["masa"] }, 1)?
+        let _ = library.add(library.NewBookmark { url: "https://vino.es/2", title: "Vino", tags: ["nsfw"] }, 2)?
+        let _ = library.add(library.NewBookmark { url: "https://hogaza.es/3", title: "Hogaza", tags: ["masa"] }, 3)?
+        let id_a = library.create_saved_search("Con masa", "#masa")?
+        let id_b = library.create_saved_search("Sin censura", "-#nsfw")?
+        let s = Estado {}
+        recargar(mut s)
+        assert [x.id for x in s.buscadas] == [id_a, id_b]
+        // Renombrar se deshace y devuelve el nombre; al deshacer se va a verla.
+        al_llegar_buscada(mut s, .RenombrarBuscada(id_b, "Sin"))
+        assert s.buscadas[1].name == "Sin" && s.alcance is .All
+        al_llegar_buscada(mut s, .Deshacer)
+        assert s.buscadas[1].name == "Sin censura" && s.alcance is .Saved(id_b)
+        assert s.aviso is .Some(x) && x.texto == "Deshecho: Renombrar una búsqueda"
+        al_llegar_buscada(mut s, .Rehacer)
+        assert s.buscadas[1].name == "Sin" && s.alcance is .Saved(id_b)
+        // Cambiar la regla se deshace y vuelve lo que encontraba.
+        al_llegar_buscada(mut s, .EditarBuscada(id_b))
+        al_llegar_buscada(mut s, .ConsultaBuscada("#nsfw"))
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        assert (library.saved_search(id_b)? ?? { assert false; return }).query == "#nsfw" && s.total == 1
+        al_llegar_buscada(mut s, .Deshacer)
+        assert (library.saved_search(id_b)? ?? { assert false; return }).query == "-#nsfw" && s.alcance is .Saved(id_b) && s.total == 2
+        // Crear se deshace: se va de la lista y la vista vuelve a Todos; rehacer la trae a su puesto.
+        al_llegar_buscada(mut s, .NuevaBuscada)
+        al_llegar_buscada(mut s, .NombreBuscada("Solo pan"))
+        al_llegar_buscada(mut s, .ConsultaBuscada("Pan"))
+        al_llegar_buscada(mut s, .GuardarBuscada)
+        let id_c = s.buscadas[2].id
+        assert s.buscadas.len() == 3 && s.alcance is .Saved(id_c)
+        al_llegar_buscada(mut s, .Deshacer)
+        assert s.buscadas.len() == 2 && library.saved_search(id_c)? is .None && s.alcance is .All
+        al_llegar_buscada(mut s, .Rehacer)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c] && s.alcance is .Saved(id_c)
+        // Borrar la del medio se deshace: vuelve con su puesto, su regla y su recuento.
+        al_llegar_buscada(mut s, .Ir(.Saved(id_b)))
+        al_llegar_buscada(mut s, .BorrarBuscada(id_b))
+        assert [x.id for x in s.buscadas] == [id_a, id_c] && s.alcance is .All && library.saved_search(id_b)? is .None
+        al_llegar_buscada(mut s, .Deshacer)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c] && s.alcance is .Saved(id_b)
+        assert s.total == 2 && cuenta_de_buscada(s.cuentas_buscadas, id_b) == 2
+        assert s.aviso is .Some(x) && x.texto == "Deshecho: Borrar una búsqueda"
+        al_llegar_buscada(mut s, .Rehacer)
+        assert [x.id for x in s.buscadas] == [id_a, id_c] && s.alcance is .All && library.saved_search(id_b)? is .None
+        // Textos en los tres idiomas.
+        assert decir_en(.En, "Guardar una búsqueda") == "Save a search" && decir_en(.Zh, "Borrar una búsqueda") == "删除搜索"
+        assert decir_en(.En, "Mover una búsqueda") == "Move a search" && decir_en(.Zh, "Búsqueda movida") == "已移动搜索"
+    }
+}
+
+test "con la app abierta, la regla del editor se cuenta fuera del hilo y solo vale la última" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = library.add(library.NewBookmark { url: "https://pan.es/1", title: "Pan", tags: ["masa"] }, 1)?
+        let _ = library.add(library.NewBookmark { url: "https://vino.es/2", title: "Vino", tags: ["nsfw"] }, 2)?
+        let s = Estado { app_abierta: true }
+        let (trabajos, ordenes, resultados) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+        defer { std.sync.Channel.release(move trabajos); std.sync.Channel.release(move ordenes); std.sync.Channel.release(move resultados) }
+        let cmds = ui.Cmds.new<Msg>()
+        actualizar(mut s, .NuevaBuscada, mut cmds, trabajos, ordenes, resultados)
+        let t1 = s.medida_turno
+        actualizar(mut s, .ConsultaBuscada("#masa"), mut cmds, trabajos, ordenes, resultados)
+        let t2 = s.medida_turno
+        assert s.editor_buscada is .Some(e) && e.encuentra == -1 && t2 > t1
+        // Aún no se ha encargado nada: espera a que se deje de teclear.
+        assert trabajos.try_recv() is .Err(_)
+        actualizar(mut s, .MedirBuscada(t2), mut cmds, trabajos, ordenes, resultados)
+        let .Ok(m1) = trabajos.try_recv() else { assert false; return }
+        let .MedirBuscada(turno1, regla1) = m1 else { assert false; return }
+        assert turno1 == t2 && regla1 == "#masa"
+        actualizar(mut s, .MedidaBuscada(t2, 2), mut cmds, trabajos, ordenes, resultados)
+        assert s.editor_buscada is .Some(e) && e.encuentra == 2
+        // Una respuesta de un turno viejo no pisa lo que se está escribiendo ahora.
+        actualizar(mut s, .ConsultaBuscada("#nsfw"), mut cmds, trabajos, ordenes, resultados)
+        let t3 = s.medida_turno
+        actualizar(mut s, .MedidaBuscada(t2, 99), mut cmds, trabajos, ordenes, resultados)
+        assert s.editor_buscada is .Some(e) && e.encuentra == -1
+        actualizar(mut s, .MedirBuscada(t2), mut cmds, trabajos, ordenes, resultados)
+        assert trabajos.try_recv() is .Err(_)
+        actualizar(mut s, .MedirBuscada(t3), mut cmds, trabajos, ordenes, resultados)
+        let .Ok(m2) = trabajos.try_recv() else { assert false; return }
+        let .MedirBuscada(turno2, regla2) = m2 else { assert false; return }
+        assert turno2 == t3 && regla2 == "#nsfw"
+        actualizar(mut s, .MedidaBuscada(t3, 1), mut cmds, trabajos, ordenes, resultados)
+        assert s.editor_buscada is .Some(e) && e.encuentra == 1
+        // Una regla que no se entiende no se cuenta: se queda sin anuncio.
+        actualizar(mut s, .ConsultaBuscada("color:azul"), mut cmds, trabajos, ordenes, resultados)
+        let t4 = s.medida_turno
+        actualizar(mut s, .MedirBuscada(t4), mut cmds, trabajos, ordenes, resultados)
+        assert s.editor_buscada is .Some(e) && e.encuentra == -1 && trabajos.try_recv() is .Err(_)
+    }
+}
+
+test "una búsqueda guardada se reordena arrastrando en la navegación y se deshace volviendo a su puesto" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = library.add(library.NewBookmark { url: "https://pan.es/1", title: "Pan", tags: ["masa"] }, 1)?
+        let id_a = library.create_saved_search("Alfa", "#masa")?
+        let id_b = library.create_saved_search("Beta", "-#masa")?
+        let id_c = library.create_saved_search("Gamma", "#otra")?
+        let s = Estado {}
+        recargar(mut s)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c]
+        let y_a = y_fila_buscada(s, id_a)
+        assert y_a > 0.0
+        // Arrastrar la última a la mitad de arriba de la primera la pone delante.
+        al_llegar_buscada(mut s, .ArrastrarBuscada(id_c, 100.0, y_a + s.paso() * 0.25))
+        let .Some(arr) = s.arrastre else { assert false; return }
+        assert arr.buscada == id_c && destino_bajo(s, arr) is .None
+        let .Some(h) = hueco_buscada(s, arr) else { assert false; return }
+        assert h.antes == id_a
+        al_llegar_buscada(mut s, .Soltar)
+        assert [x.id for x in s.buscadas] == [id_c, id_a, id_b] && s.aviso is .Some(x) && x.texto == "Búsqueda movida"
+        // Deshacer la devuelve a su puesto y rehacer la vuelve a delante.
+        al_llegar_buscada(mut s, .Deshacer)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c] && s.aviso is .Some(x) && x.texto == "Deshecho: Mover una búsqueda"
+        al_llegar_buscada(mut s, .Rehacer)
+        assert [x.id for x in s.buscadas] == [id_c, id_a, id_b]
+        // Soltarla en la mitad de abajo de la última la manda al final.
+        let y_b = y_fila_buscada(s, id_b)
+        al_llegar_buscada(mut s, .ArrastrarBuscada(id_c, 100.0, y_b + s.paso() * 0.75))
+        al_llegar_buscada(mut s, .Soltar)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c]
+        // Soltarla sobre sí misma no ofrece hueco ni cambia nada.
+        let y_c = y_fila_buscada(s, id_c)
+        al_llegar_buscada(mut s, .ArrastrarBuscada(id_c, 100.0, y_c + s.paso() * 0.25))
+        let .Some(arr2) = s.arrastre else { assert false; return }
+        assert hueco_buscada(s, arr2) is .None
+        al_llegar_buscada(mut s, .Soltar)
+        assert [x.id for x in s.buscadas] == [id_a, id_b, id_c]
+    }
+}

@@ -11,7 +11,7 @@ pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pli
 
 /// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo. `done` son los datos que han vuelto a su sitio: con cero no se ha deshecho nada. `posts`, las
 /// publicaciones de X que han vuelto o se han vuelto a tirar sueltas.
-pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0, pub files: Vec<(str, str)> = [], pub posts: Vec<str> = [] }
+pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0, pub files: Vec<(str, str)> = [], pub posts: Vec<str> = [], pub buscadas: Vec<i64> = [] }
 
 /// Lo que se desharía o reharía ahora: en cuántos apuntes está y cuánto ocupan, que es lo que se tardará.
 @derive(sql.Row)
@@ -29,6 +29,9 @@ priv struct FilaTurnoHist { pub voz: str, pub texto: str, pub creado_ms: i64 }
 /// Los turnos van en su orden y sin número: al borrarlos, el suyo lo coge el siguiente que se escriba en cualquier charla.
 @derive(std.Json)
 priv struct CharlaEntera { fila: FilaCharla, turnos: Vec<FilaTurnoHist> }
+
+@derive(std.Json, sql.Row)
+priv struct FilaBuscada { pub id: i64, pub name: str, pub query: str, pub position: i64, pub refs: str = "" }
 
 @derive(std.Json, sql.Row)
 priv struct FilaSubrayado { pub id: i64, pub bookmark: i64, pub text: str, pub note: str, pub color: str, pub created_ms: i64 }
@@ -148,6 +151,7 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
     for t in tx.query_as<Tossed>(sql"SELECT t.post AS post, p.bookmark AS bookmark, t.at_ms AS at_ms FROM posts p JOIN tossed t ON t.post = p.post WHERE p.bookmark IN ($l)")? { m.insert("t|${t.post}|${t.bookmark}", "${t.at_ms}") }
     for h in tx.query_as<FilaSubrayado>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark IN ($l)")? { m.insert("h|${h.id}|fila", escribir_subrayado(h, ancla_en(mut tx, h.id)?)) }
     for c in tx.query_as<FilaColeccion>(sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded FROM collections")? { m.insert("c|${c.id}|fila", std.json.encode(c)) }
+    for b in tx.query_as<FilaBuscada>(sql"SELECT id, name, query, position, refs FROM saved_searches")? { m.insert("z|${b.id}|fila", std.json.encode(b)) }
     Photo { cells: m, ids: [i for i in ids] }
 }
 
@@ -339,11 +343,13 @@ pub fn undo_step(p: Pending, back: bool, now_ms: i64, mut r: Undone) needs { sql
         let estaban = foto_en(mut tx, dentro)?
         aplicar(mut tx, cambios, back, now_ms, mut r)?
         if r.done == antes { let _ = tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")? } else { let _ = tx.exec(sql"UPDATE history SET undone = $back WHERE id = ${x.id}")? }
-        // Una colección que no se haya podido devolver no deja enlaces en ninguna parte.
-        let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE collection NOT IN (SELECT id FROM collections) AND bookmark NOT IN (SELECT id FROM breves WHERE deleted_ms < 0)")?
-        for suelto in tx.query_as<Id>(sql"SELECT id FROM breves WHERE collection <> 0 AND deleted_ms >= 0 AND collection NOT IN (SELECT id FROM collections)")? { let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE id = ${suelto.id}")? }
-        ascender(mut tx)?
-        if cambios.any({ x => x.c.starts_with("c|") }) { enderezar(mut tx)? }
+        // Solo lo que toca colecciones o dónde están los enlaces puede dejarlos en ninguna parte; deshacer lo demás no recorre la biblioteca.
+        if cambios.any({ x => x.c.starts_with("c|") || (x.c.starts_with("b|") && x.c.ends_with("|in")) }) {
+            let _ = tx.exec(sql"DELETE FROM bookmark_collections WHERE collection NOT IN (SELECT id FROM collections) AND bookmark NOT IN (SELECT id FROM breves WHERE deleted_ms < 0)")?
+            for suelto in tx.query_as<Id>(sql"SELECT id FROM breves WHERE collection <> 0 AND deleted_ms >= 0 AND collection NOT IN (SELECT id FROM collections)")? { let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE id = ${suelto.id}")? }
+            ascender(mut tx)?
+            if cambios.any({ x => x.c.starts_with("c|") }) { enderezar(mut tx)? }
+        }
         // Se suman al apunte: quien lo ande al revés los devuelve a ella.
         if !dentro.is_empty() {
             let estan = foto_en(mut tx, dentro)?
@@ -491,6 +497,17 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
                 let c = std.json.decode<FilaColeccion>(pone) ?? continue
                 // Si sigue ahí se retoca en su sitio: así conserva su vista, su orden y si estaba plegada.
                 let _ = tx.exec(sql"INSERT INTO collections(id, name, parent, position, icon, view, sort, hide, expanded) VALUES($id, ${c.name}, ${c.parent}, ${c.position}, ${c.icon}, ${c.view}, ${c.sort}, ${c.hide}, ${c.expanded}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent = excluded.parent, position = excluded.position, icon = excluded.icon")?
+            } else if x.c.starts_with("z|") {
+                let previo = tx.query_opt<FilaBuscada>(sql"SELECT id, name, query, position, refs FROM saved_searches WHERE id = $id")?
+                if pone.is_empty() {
+                    let _ = tx.exec(sql"DELETE FROM saved_searches WHERE id = $id")?
+                    if previo is .Some(_) && !r.buscadas.contains(id) { r.buscadas.push(id) }
+                } else {
+                    let b = std.json.decode<FilaBuscada>(pone) ?? continue
+                    let _ = tx.exec(sql"INSERT INTO saved_searches(id, name, query, position, refs) VALUES($id, ${b.name}, ${b.query}, ${b.position}, ${b.refs}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, query = excluded.query, position = excluded.position, refs = excluded.refs")?
+                    let distinto = match previo { .Some(p) => p.name != b.name || p.query != b.query || p.refs != b.refs, _ => true }
+                    if distinto && !r.buscadas.contains(id) { r.buscadas.push(id) }
+                }
             } else if x.c.starts_with("k|") {
                 if !ocupado { let _ = tx.exec(sql"DELETE FROM page_copies WHERE id = $id")? }
                 if !pone.is_empty() {

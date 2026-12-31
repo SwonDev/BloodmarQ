@@ -222,6 +222,98 @@ test "comparar una copia de fuera suelta lo que trajo, sin dejarlo en el Mac" {
     }
 }
 
+/// Un Llavero de mentira para probar los cortes entre el Llavero y el sobre de las copias.
+struct Frases_mentira { activa: str = "", viejas: Vec<str> = [], falla: bool = false, no_olvidar: bool = false, no_limpiar: bool = false }
+service Mando_frases {
+    fn falla(si: bool)
+    fn no_olvidar(si: bool)
+    fn no_limpiar(si: bool)
+    fn pone(frase: str)
+    fn olvidar_todo()
+}
+layer Frases_falsas(): Frases, Mando_frases {
+    let l: std.sync.Shared<std.sync.Mutex<Frases_mentira>> = std.sync.Shared.new_mutex<Frases_mentira>(Frases_mentira {})
+    fn todas() -> Vec<str> { l.with_mutex<Frases_mentira, Vec<str>>({ mut x => {
+        let out: Vec<str> = []
+        if !x.activa.is_empty() { out.push(x.activa.clone()) }
+        for v in x.viejas { if !out.contains(v) { out.push(v.clone()) } }
+        out
+    } }) }
+    fn recordar(frase: str) -> bool { l.with_mutex<Frases_mentira, bool>({ mut x => {
+        if x.falla { return false }
+        if !x.activa.is_empty() && x.activa != frase { x.viejas.push(x.activa.clone()) }
+        x.activa = frase.clone()
+        true
+    } }) }
+    fn olvidar() { l.with_mutex<Frases_mentira, ()>({ mut x => if !x.no_olvidar { x.activa = ""; x.viejas = [] } }) }
+    fn olvidar_viejas() { l.with_mutex<Frases_mentira, ()>({ mut x => if !x.no_limpiar { x.viejas = [] } }) }
+    fn falla(si: bool) { l.with_mutex<Frases_mentira, ()>({ mut x => x.falla = si }) }
+    fn no_olvidar(si: bool) { l.with_mutex<Frases_mentira, ()>({ mut x => x.no_olvidar = si }) }
+    fn no_limpiar(si: bool) { l.with_mutex<Frases_mentira, ()>({ mut x => x.no_limpiar = si }) }
+    fn pone(frase: str) { l.with_mutex<Frases_mentira, ()>({ mut x => { x.activa = frase.clone(); x.viejas = [] } }) }
+    fn olvidar_todo() { l.with_mutex<Frases_mentira, ()>({ mut x => { x.activa = ""; x.viejas = []; x.falla = false; x.no_olvidar = false; x.no_limpiar = false } }) }
+}
+
+/// Abre lo que hay con las frases que recuerda el Llavero de mentira y devuelve cuántas copias salen, si al menos una vuelve entera.
+priv fn abre_y_cuenta(dir: str, id: str, sale: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Cofre, Frases } {
+    let a = abrir_con_frases(dir, id, Frases.todas()) ?? return 0
+    let cs = a.copias()
+    if cs.is_empty() { return 0 }
+    if (try a.traer_base(cs[0].i, sale)) is .Err(_) { return 0 }
+    cs.len()
+}
+
+test "cambiar la frase de las copias deja siempre una que abre lo que hay en cada corte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, Sin_parar } {
+        let tmp = std.r#test.TempDir.with_prefix("frase-corte")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        for d in ["mac", "disco", "restaura"] { std.sys.Fs.make_dir_all("$raiz/$d")? }
+        let datos = "$raiz/mac"
+        let a = estrenar_almacen("$raiz/disco", datos, "", .Es)?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } { let _ = sembrar(datos)?; let _ = a.hacer(datos, NACE_F)? }
+        let s0 = Sitio_fuera { dir: a.dir.clone(), id: a.id.clone(), frase: false }
+        let sale = "$raiz/restaura/x.sqlite"
+        provide { Frases_falsas } {
+            // Poner frase: si se corta al escribir el sobre, lo de antes sigue abriéndose.
+            assert correr("/bin/chmod", ["555", a.dir.clone()], 5) is .Some(_)
+            assert (try poner_frase_con(datos, s0.clone(), "frase uno")) is .Err(_)
+            assert correr("/bin/chmod", ["755", a.dir.clone()], 5) is .Some(_)
+            assert abre_y_cuenta(a.dir, a.id, sale) == 1
+            let s1 = poner_frase_con(datos, s0.clone(), "frase uno")?
+            assert s1.frase && abre_y_cuenta(a.dir, a.id, sale) == 1
+            // Si el Llavero guarda otra frase, la que escribe la persona y abre el sobre se acepta y sustituye a la mala.
+            Mando_frases.pone("frase equivocada")
+            let s1b = poner_frase_con(datos, s1.clone(), "frase uno")?
+            assert Frases.todas() == ["frase uno"] && abre_y_cuenta(a.dir, a.id, sale) == 1
+            // De una frase a otra: si se corta al escribir el sobre, la vieja sigue abriendo.
+            assert correr("/bin/chmod", ["555", a.dir.clone()], 5) is .Some(_)
+            assert (try poner_frase_con(datos, s1.clone(), "frase dos")) is .Err(_)
+            assert correr("/bin/chmod", ["755", a.dir.clone()], 5) is .Some(_)
+            assert Frases.todas().contains("frase uno") && Frases.todas().contains("frase dos")
+            assert abre_y_cuenta(a.dir, a.id, sale) == 1
+            // Si se corta después de escribir el sobre y antes de quitar la vieja, la nueva ya abre.
+            Mando_frases.no_limpiar(true)
+            let s2 = poner_frase_con(datos, s1.clone(), "frase dos")?
+            assert s2.frase && Frases.todas().contains("frase uno") && abre_y_cuenta(a.dir, a.id, sale) == 1
+            Mando_frases.no_limpiar(false)
+            // Quitar la frase: si se corta antes del sobre, la vieja sigue abriendo.
+            assert correr("/bin/chmod", ["555", a.dir.clone()], 5) is .Some(_)
+            assert (try poner_frase_con(datos, s2.clone(), "")) is .Err(_)
+            assert correr("/bin/chmod", ["755", a.dir.clone()], 5) is .Some(_)
+            assert abre_y_cuenta(a.dir, a.id, sale) == 1
+            // Si se corta después del sobre y antes de olvidar la frase, la copia en claro abre.
+            Mando_frases.no_olvidar(true)
+            let s3 = poner_frase_con(datos, s2.clone(), "")?
+            assert !s3.frase && abre_y_cuenta(a.dir, a.id, sale) > 0
+            Mando_frases.no_olvidar(false)
+            Frases.olvidar()
+            assert Frases.todas().is_empty() && abre_y_cuenta(a.dir, a.id, sale) > 0
+            Mando_frases.olvidar_todo()
+        }
+    }
+}
+
 test "la frase de las copias se mide en letras, no en bytes" {
     assert !frase_larga("ñññññ") && !frase_larga("   corta   ") && frase_larga("abcdefghij") && frase_larga("ññññññññññ")
 }
@@ -241,5 +333,77 @@ test "el índice de fuera rechaza fechas imposibles, copias sin paquetes, paquet
         let relleno = std.text.join(Vec.filled<str>(4_000_001, " "), "")
         std.sys.Fs.write(ruta, std.bytes.of_str("$bueno$relleno"))?
         assert a.leer_indice(ruta) is .None
+    }
+}
+
+priv fn corre_perl(script: str, copia: str, sale: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/perl")
+    for x in [script.clone(), copia.clone(), sale.clone()] { std.sys.arg(mut cmd, x) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = std.sys.Process.run_status(cmd) ?? return (false, "")
+    if r.timed_out || !(r.status is .Code { code: 0 }) { return (false, "$r.stdout$r.stderr") }
+    (true, "$r.stdout$r.stderr")
+}
+
+priv fn zip_rec(dir: str, zip: str, nombre: str, texto: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    std.sys.Fs.write("$dir/$nombre", std.bytes.of_str(texto)) ?? return false
+    let cmd = std.sys.command("/usr/bin/zip")
+    for x in ["-q", zip.clone(), nombre.clone()] { std.sys.arg(mut cmd, x) }
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let r = std.sys.Process.run_status(cmd) ?? return false
+    !r.timed_out && (r.status is .Code { code: 0 })
+}
+
+test "recuperar.pl salva lo que puede, dice qué falta y no escribe fuera de su carpeta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, Sin_parar } {
+        let tmp = std.r#test.TempDir.with_prefix("recuperar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        for d in ["mac", "disco", "sale", "malo", "malo2", "fuera"] { std.sys.Fs.make_dir_all("$raiz/$d")? }
+        let datos = "$raiz/mac"
+        let a = estrenar_almacen("$raiz/disco", datos, "", .Es)?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } { let _ = sembrar(datos)?; let _ = a.hacer(datos, NACE_F)? }
+        let script = "${a.dir}/recuperar.pl"
+        assert std.sys.Fs.exists(script) ?? false
+        let c = a.copias()[0]
+        // 1. Entera: la base y todos sus archivos, con el mismo contenido.
+        let (ok, dice) = corre_perl(script.clone(), c.ruta.clone(), "$raiz/sale")
+        assert ok && dice.contains("Listo en $raiz/sale")
+        assert (std.sys.Fs.exists("$raiz/sale/biblioteca.sqlite") ?? false) && backup.verify("$raiz/sale/biblioteca.sqlite")
+        assert !c.i.archivos.is_empty()
+        for ar in c.i.archivos {
+            let n = ar.n.clone()
+            let de = if std.sys.Fs.exists("$datos/copias/$n") ?? false { "$datos/copias/$n" } else { "$datos/$n" }
+            assert (std.sys.Fs.exists("$raiz/sale/$n") ?? false) && std.sys.Fs.read("$raiz/sale/$n")? == std.sys.Fs.read(de)?
+        }
+        // 2. Un nombre que sale de la carpeta no se escribe; la base se salva y se dice en claro.
+        let i = std.json.decode<Indice>(std.sys.Fs.read_text(c.ruta) ?? "") ?? { assert false; return }
+        let malo = Indice { ms: NACE_F - 1000, archivos: [Cosa_guardada { n: "../fuera/salió.txt", mide: 3, t: [0] }], ..i }
+        let ruta_mala = "${a.dir}/copias/2024-01-01-1.json"
+        std.sys.Fs.write(ruta_mala, std.bytes.of_str(std.json.encode(malo)))?
+        let (ok2, dice2) = corre_perl(script.clone(), ruta_mala.clone(), "$raiz/malo")
+        assert !ok2 && dice2.contains("no es seguro") && dice2.contains("Faltan o están dañados")
+        assert !(std.sys.Fs.exists("$raiz/fuera/salió.txt") ?? false) && (std.sys.Fs.exists("$raiz/malo/biblioteca.sqlite") ?? false)
+        std.sys.Fs.remove(ruta_mala)?
+        // 3. Un trozo con el nombre de la suma pero otro contenido no se une; la base buena sí sale.
+        let h1 = std.crypto.Sha256.new()
+        h1.update(std.bytes.of_str("hola"))
+        let bueno = std.enc.hex_str(h1.finish())[0..32].clone()
+        let h2 = std.crypto.Sha256.new()
+        h2.update(std.bytes.of_str("mundo"))
+        let malo_hash = std.enc.hex_str(h2.finish())[0..32].clone()
+        for d in ["copias", "trozos", "zip1", "zip2"] { std.sys.Fs.make_dir_all("$raiz/malo2/$d")? }
+        assert zip_rec("$raiz/malo2/zip1", "$raiz/malo2/trozos/1-1.zip", bueno.clone(), "hola")
+        assert zip_rec("$raiz/malo2/zip2", "$raiz/malo2/trozos/1-2.zip", malo_hash.clone(), "otras")
+        let ind = Indice { ms: NACE_F, dia: "2023-11-21", enlaces: 0, base: Cosa_guardada { n: "biblioteca.sqlite", mide: 4, t: [0] }, archivos: [Cosa_guardada { n: "archivos/$malo_hash/roto.txt", mide: 5, t: [1] }], paquetes: [Paquete { n: "1-1.zip", mide: 100, son: 1, t: [bueno.clone()] }, Paquete { n: "1-2.zip", mide: 100, son: 1, t: [malo_hash.clone()] }] }
+        std.sys.Fs.write("$raiz/malo2/copias/2023-11-21-1.json", std.bytes.of_str(std.json.encode(ind)))?
+        let (ok3, dice3) = corre_perl(script.clone(), "$raiz/malo2/copias/2023-11-21-1.json", "$raiz/malo2/sale")
+        assert !ok3 && dice3.contains("está dañado")
+        assert (std.sys.Fs.exists("$raiz/malo2/sale/biblioteca.sqlite") ?? false) && !(std.sys.Fs.exists("$raiz/malo2/sale/archivos/$malo_hash/roto.txt") ?? false)
+        assert (std.sys.Fs.read_text("$raiz/malo2/sale/biblioteca.sqlite") ?? "") == "hola"
     }
 }

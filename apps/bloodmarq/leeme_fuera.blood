@@ -4,15 +4,104 @@ namespace bloodmarq
 /// Con lo que trae cualquier Mac: Perl y unzip.
 const RECUPERAR: str = r#"#!/usr/bin/perl
 # perl recuperar.pl copias/<una copia>.json <carpeta nueva>
-use strict; use JSON::PP; use File::Path 'make_path'; use File::Basename;
-my ($copia, $sale) = @ARGV; die "perl recuperar.pl copias/<...>.json <carpeta nueva>\n" unless $sale;
-open(my $f, '<:raw', $copia) or die $!; my $i = decode_json(join '', <$f>); my @t;
-for my $p (@{$i->{paquetes}}) { push @t, [$p->{n}, $_] for @{$p->{t}} }
+# Salva lo que pueda: si falta un trozo o está dañado, lo dice en claro y sigue con lo demás.
+use strict; use warnings; use JSON::PP; use File::Path 'make_path'; use File::Basename; use Digest::SHA qw(sha256_hex);
+my ($copia, $sale) = @ARGV; die "perl recuperar.pl copias/<...>.json <carpeta nueva>\n" unless defined $sale && length $sale;
+open(my $f, '<:raw', $copia) or die "No se puede leer $copia: $!\n";
 my $de = dirname(dirname($copia));
-sub saca { my ($n, $c) = @_; make_path(dirname("$sale/$n")); open(my $o, '>:raw', "$sale/$n") or die $!;
-  for (@{$c->{t}}) { open(my $z, '-|', 'unzip', '-p', "$de/trozos/$t[$_][0]", $t[$_][1]) or die $!; binmode $z; local $/; print {$o} <$z> }
-  close $o; -s "$sale/$n" == $c->{mide} or die "Falta algo en $n\n" }
-saca('biblioteca.sqlite', $i->{base}); for (@{$i->{archivos}}) { my $n = $_->{n}; utf8::encode($n); saca($n, $_) }
+my $texto = do { local $/; <$f> };
+close $f;
+my $i = eval { decode_json($texto) };
+die "El índice no se entiende: $@\n" unless ref($i) eq 'HASH';
+die "El índice no es de una copia de BloodmarQ\n" unless ($i->{forma} // 0) == 1;
+my @t;
+my $paquetes = $i->{paquetes} // [];
+die "El índice no trae los paquetes\n" unless ref($paquetes) eq 'ARRAY';
+for my $p (@$paquetes) {
+    die "El índice nombra un paquete raro\n" unless ref($p) eq 'HASH' && defined $p->{n} && $p->{n} =~ /\A[0-9]+-[0-9]+(?:-r)?\.zip\z/ && ref($p->{t}) eq 'ARRAY';
+    for my $h (@{$p->{t}}) {
+        die "El índice nombra un trozo raro\n" unless defined $h && !ref($h) && $h =~ /\A[0-9a-f]{32}\z/;
+        push @t, [$p->{n}, $h];
+    }
+}
+sub nombre_seguro {
+    my ($n) = @_;
+    return 0 unless defined $n && !ref($n) && length($n) > 0;
+    return 0 if $n =~ /\0/ || $n =~ m{\A/} || $n =~ m{\\};
+    for my $p (split m{/}, $n, -1) { return 0 if $p eq '' || $p eq '.' || $p eq '..'; }
+    return 1;
+}
+sub sin_atajo {
+    my ($raiz, $rel) = @_;
+    my @p = split m{/}, $rel;
+    my $va = $raiz;
+    for my $k (0..$#p) {
+        $va .= "/$p[$k]";
+        return 0 if -l $va;
+        return 0 if $k < $#p && -e $va && !-d $va;
+    }
+    return 1;
+}
+sub saca {
+    my ($n, $c) = @_;
+    return (0, "el nombre no es seguro") unless nombre_seguro($n);
+    my $rel = $n;
+    utf8::encode($rel);
+    return (0, "el nombre se sale de la carpeta") unless nombre_seguro($rel);
+    return (0, "el índice no dice cuánto mide ni de qué trozos se hace") unless ref($c) eq 'HASH' && defined $c->{mide} && $c->{mide} =~ /\A[0-9]+\z/ && ref($c->{t}) eq 'ARRAY';
+    for my $k (@{$c->{t}}) {
+        return (0, "el índice nombra un trozo que no está") unless defined $k && !ref($k) && $k =~ /\A[0-9]+\z/ && $k < @t;
+    }
+    my $destino = "$sale/$rel";
+    my $paso = "$destino.parte";
+    return (0, "la ruta pasa por un atajo fuera de la carpeta") unless sin_atajo($sale, $rel) && sin_atajo($sale, "$rel.parte");
+    my $dir = dirname($destino);
+    eval { make_path($dir) unless -d $dir; 1 } or return (0, "no se puede crear la carpeta: $@");
+    return (0, "la ruta pasa por un atajo fuera de la carpeta") unless sin_atajo($sale, $rel);
+    open(my $o, '>:raw', $paso) or return (0, "no se puede escribir: $!");
+    my $malo = '';
+    for my $k (@{$c->{t}}) {
+        my ($pkg, $hash) = @{$t[$k]};
+        my $zip = "$de/trozos/$pkg";
+        $zip = "./$zip" if $zip !~ m{\A/};
+        if (!-f $zip) { $malo = "falta el paquete trozos/$pkg"; last; }
+        my $salida = '';
+        my $ok = 0;
+        if (open(my $z, '-|', 'unzip', '-p', $zip, $hash)) {
+            binmode $z;
+            $salida = do { local $/; <$z> };
+            $salida = '' unless defined $salida;
+            close $z;
+            $ok = 1 if $? == 0;
+        }
+        if (!$ok) { $malo = "falta o está dañado el trozo $hash en trozos/$pkg"; last; }
+        if (substr(sha256_hex($salida), 0, 32) ne $hash) { $malo = "el trozo $hash de trozos/$pkg está dañado"; last; }
+        if (!print {$o} $salida) { close $o; unlink $paso; return (0, "no se puede escribir: $!"); }
+    }
+    if (!close $o) { unlink $paso; return (0, "no se puede cerrar el archivo: $!"); }
+    if ($malo ne '') { unlink $paso; return (0, $malo); }
+    my $mide = -s $paso;
+    $mide = -1 unless defined $mide;
+    if ($mide != $c->{mide}) { unlink $paso; return (0, "falta algo: se esperaban $c->{mide} octetos y salen $mide"); }
+    if (!rename($paso, $destino)) { my $e = $!; unlink $paso; return (0, "no se puede poner en su sitio: $e"); }
+    return (1, $mide);
+}
+my @fallos;
+my @cosas = (['biblioteca.sqlite', $i->{base}]);
+my $archivos = $i->{archivos} // [];
+die "El índice no trae la lista de archivos\n" unless ref($archivos) eq 'ARRAY';
+for my $a (@$archivos) { push @cosas, [ref($a) eq 'HASH' ? $a->{n} : undef, $a]; }
+for my $cosa (@cosas) {
+    my ($n, $c) = @$cosa;
+    my $etiqueta = defined($n) && !ref($n) ? "$n" : '?';
+    my ($bien, $dice) = saca($n, $c);
+    if (!$bien) { push @fallos, "$etiqueta: $dice"; print STDERR "No se ha podido recuperar $etiqueta: $dice\n"; }
+}
+if (@fallos) {
+    print "Se ha salvado lo que se ha podido en $sale. Faltan o están dañados:\n";
+    print " - $_\n" for @fallos;
+    exit 1;
+}
 print "Listo en $sale\n";
 "#
 

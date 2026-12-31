@@ -1,0 +1,341 @@
+/// Lo que WebKit cuenta cuando la red falla de verdad, con un sitio de mentira en este Mac.
+/// Cada prueba levanta su propio sitio: una conexión por respuesta, y lo que se manda se cierra al mandarlo.
+namespace macos
+
+test "una página entera llega y no se grita nada" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                let _ = try {
+                    let quien = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move quien)
+                    let pedido = Vec.filled<u8>(4096, 0)
+                    let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+                    let cuerpo = std.bytes.of_str("<html><title>Hola</title><p>Texto</p></html>")
+                    let cabeceras = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${cuerpo.len()}\r\nConnection: close\r\n\r\n")
+                    std.os.send_all(quien, cabeceras)?
+                    std.os.send_all(quien, cuerpo)?
+                    std.sys.Clock.sleep(std.time.millis(80))
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/")
+            let vistos: Vec<str> = []
+            for _ in 0..100u64 {
+                for x in w.sucesos() { vistos.push(x.clone()) }
+                if vistos.any({ x => x.starts_with("FALLA") || x.starts_with("LLEGA") }) { break }
+                rodar(0.05)
+            }
+            rodar(0.3)
+            for x in w.sucesos() { vistos.push(x.clone()) }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(vistos.any({ x => x.starts_with("LLEGA") }) && !vistos.any({ x => x.starts_with("FALLA") }), std.text.join(vistos, " | "))
+            w.retirar()
+        }
+    }
+}
+
+test "un corte a mitad de la carga se cuenta como corte, y llega después de haber empezado" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                let _ = try {
+                    let quien = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move quien)
+                    let pedido = Vec.filled<u8>(4096, 0)
+                    let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+                    // Dice 100 y manda 5, y cierra: la página no llega entera.
+                    std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\nConnection: close\r\n\r\n<hola"))?
+                    std.sys.Clock.sleep(std.time.millis(80))
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/cortada")
+            let vistos: Vec<str> = []
+            let falla = ""
+            for _ in 0..100u64 {
+                for x in w.sucesos() { vistos.push(x.clone()); if x.starts_with("FALLA") { falla = x.clone() } }
+                if !falla.is_empty() { break }
+                rodar(0.05)
+            }
+            rodar(0.3)
+            for x in w.sucesos() { vistos.push(x.clone()) }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(falla.starts_with("FALLA\n-1005") && falla.contains("127.0.0.1:$puerto/cortada") && vistos.any({ x => x.starts_with("LLEGA") }), "vistos: ${std.text.join(vistos, " | ")}")
+            w.retirar()
+        }
+    }
+}
+
+test "parar la carga no se cuenta como fallo" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                let _ = try {
+                    let quien = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move quien)
+                    let pedido = Vec.filled<u8>(4096, 0)
+                    let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+                    // Contesta y deja la conexión abierta: la página se queda a medias esperando.
+                    std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n<hola"))?
+                    std.sys.Clock.sleep(std.time.millis(2500))
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/parada")
+            let llego = false
+            for _ in 0..100u64 {
+                for x in w.sucesos() { if x.starts_with("LLEGA") { llego = true } }
+                if llego { break }
+                rodar(0.05)
+            }
+            w.parar()
+            let fallas: Vec<str> = []
+            for _ in 0..40u64 {
+                for x in w.sucesos() { if x.starts_with("FALLA") { fallas.push(x.clone()) } }
+                if !fallas.is_empty() { break }
+                rodar(0.05)
+            }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(llego && fallas.is_empty(), "llegó: $llego; fallos: ${std.text.join(fallas, " | ")}")
+            w.retirar()
+        }
+    }
+}
+
+test "ir a otra página no cuenta la de antes como fallo" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                let _ = try {
+                    // La primera se queda a medias y abierta: llega la segunda antes de que cierre.
+                    let una = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move una)
+                    let pedido = Vec.filled<u8>(4096, 0)
+                    let _ = std.os.recv(una, mut pedido.items.slice_mut(0, 4096))?
+                    std.os.send_all(una, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n<una"))?
+                    std.sys.Clock.sleep(std.time.millis(2500))
+                    let dos = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move dos)
+                    let _ = std.os.recv(dos, mut pedido.items.slice_mut(0, 4096))?
+                    let cuerpo = std.bytes.of_str("<html><title>Dos</title><p>Segunda</p></html>")
+                    std.os.send_all(dos, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${cuerpo.len()}\r\nConnection: close\r\n\r\n"))?
+                    std.os.send_all(dos, cuerpo)?
+                    std.sys.Clock.sleep(std.time.millis(80))
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/primera")
+            let primera = false
+            for _ in 0..100u64 {
+                for x in w.sucesos() { if x.starts_with("LLEGA") { primera = true } }
+                if primera { break }
+                rodar(0.05)
+            }
+            assert w.visitar("http://127.0.0.1:$puerto/segunda")
+            let segunda = false
+            for _ in 0..100u64 {
+                for x in w.sucesos() { if x.starts_with("LLEGA") && x.contains("segunda") { segunda = true } }
+                if segunda { break }
+                rodar(0.05)
+            }
+            rodar(0.3)
+            let fallas: Vec<str> = []
+            for x in w.sucesos() { if x.starts_with("FALLA") { fallas.push(x.clone()) } }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(primera && segunda && fallas.is_empty(), "primera: $primera, segunda: $segunda; fallos: ${std.text.join(fallas, " | ")}")
+            w.retirar()
+        }
+    }
+}
+
+test "lo que se descarga no se cuenta como fallo" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                let _ = try {
+                    let quien = std.os.accept(oyente)?
+                    defer std.os.close_quiet(move quien)
+                    let pedido = Vec.filled<u8>(4096, 0)
+                    let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+                    std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=datos.txt\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndos4"))?
+                    std.sys.Clock.sleep(std.time.millis(80))
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/datos.txt")
+            let vistos: Vec<str> = []
+            for _ in 0..100u64 {
+                for x in w.sucesos() { vistos.push(x.clone()) }
+                if vistos.any({ x => x.starts_with("FALLA") || x.starts_with("SEBAJA") }) { break }
+                rodar(0.05)
+            }
+            rodar(0.3)
+            for x in w.sucesos() { vistos.push(x.clone()) }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(vistos.any({ x => x.starts_with("SEBAJA") }) && !vistos.any({ x => x.starts_with("FALLA") }), std.text.join(vistos, " | "))
+            w.retirar()
+        }
+    }
+}
+
+test "un formulario que se reenvía al reintentar no se manda dos veces" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let canales = std.sync.Channel.unbounded<str>()
+            defer std.sync.Channel.release(move canales)
+            let sitio = fork {
+                let pedido = Vec.filled<u8>(8192, 0)
+                let _ = try {
+                    // Atiende lo que llega, sin contar las conexiones: el formulario, el envío cortado a
+                    // mitad y el reintento entero. Lo demás (un favicon, por ejemplo) sale vacío.
+                    let hecho = false
+                    while !hecho {
+                        let quien = std.os.accept(oyente)?
+                        scope {
+                            defer std.os.close_quiet(move quien)
+                            let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 8192))?
+                            let visto = std.text.from_utf8_lossy(pedido).split("\n")[0]
+                            let _ = canales.try_send(visto.clone())
+                            if visto.starts_with("POST") {
+                                // El envío del formulario, cortado a mitad: el POST no llega entero.
+                                std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\nConnection: close\r\n\r\n<env"))?
+                                std.sys.Clock.sleep(std.time.millis(80))
+                            } else if visto.contains("/enviado") {
+                                // El reintento: entero, y dice cómo vino.
+                                let titulo = if visto.starts_with("GET") { "Reintento GET" } else { "Reintento POST" }
+                                let cuerpo = std.bytes.of_str("<html><title>$titulo</title><p>$visto</p></html>")
+                                std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${cuerpo.len()}\r\nConnection: close\r\n\r\n"))?
+                                std.os.send_all(quien, cuerpo)?
+                                std.sys.Clock.sleep(std.time.millis(80))
+                                hecho = true
+                            } else {
+                                let formulario = std.bytes.of_str("<html><title>Formulario</title><form method=\"post\" action=\"/enviado\"><input name=\"a\" value=\"1\"></form></html>")
+                                std.os.send_all(quien, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${formulario.len()}\r\nConnection: close\r\n\r\n"))?
+                                std.os.send_all(quien, formulario)?
+                                std.sys.Clock.sleep(std.time.millis(80))
+                            }
+                        }
+                    }
+                }
+            }
+            let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+            assert w.visitar("http://127.0.0.1:$puerto/")
+            let visto_formulario = false
+            for _ in 0..100u64 {
+                for x in w.sucesos() { if x.starts_with("LLEGA") { visto_formulario = true } }
+                if visto_formulario { break }
+                rodar(0.05)
+            }
+            w.ejecutar("document.forms[0].submit()")
+            let corto = false
+            for _ in 0..100u64 {
+                for x in w.sucesos() { if x.starts_with("FALLA\n-1005") { corto = true } }
+                if corto { break }
+                rodar(0.05)
+            }
+            // Como reintenta la app al volver la red: ir a la dirección que falló, no recargar.
+            assert w.visitar("http://127.0.0.1:$puerto/enviado")
+            // El título del reintento: «Reintento GET» si la app reintenta sin reenviar, «Reintento POST» si reenvía.
+            let titulo = ""
+            for _ in 0..200u64 {
+                let t = w.estado().titulo
+                if t.contains("Reintento") { titulo = t; break }
+                rodar(0.05)
+            }
+            std.tasks.Task.join_ok(move sitio)
+            let pedidos: Vec<str> = []
+            while canales.try_recv() is .Ok(x) { pedidos.push(x.clone()) }
+            std.test.assert_msg(visto_formulario && corto && titulo == "Reintento GET", "formulario: $visto_formulario, cortado: $corto, título: $titulo; pedidos: ${std.text.join(pedidos, " | ")}")
+            w.retirar()
+        }
+    }
+}
+test "un nombre que el resolvedor no puede preguntar no se culpa al nombre" {
+    provide { Sys, std.sys.Clock.Live } {
+        let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+        let largo = std.text.join(["x" for _ in 0..200], "")
+        // «Ese nombre no existe» y «no se ha podido preguntar» son avisos distintos, y llegan distintos:
+        // un nombre con guion bajo es NXDOMAIN; uno que el protocolo no admite hace fallar la pregunta.
+        let avisos: Vec<str> = []
+        for u in ["https://nombre_con_guion_bajo.invalid/", "https://$largo.invalid/"] {
+            for x in w.sucesos() { let _ = x }
+            assert w.visitar(u)
+            let aviso = ""
+            for _ in 0..200u64 {
+                for x in w.sucesos() { if x.starts_with("FALLA") { aviso = x.clone() } }
+                if !aviso.is_empty() { break }
+                rodar(0.05)
+            }
+            avisos.push(aviso.clone())
+        }
+        std.test.assert_msg(avisos.len() == 2 && avisos[0].contains("-1003") && avisos[1].contains("-1006"), "avisos: ${std.text.join(avisos, " | ").replace("\n", "/")}")
+        w.retirar()
+    }
+}
+
+test "el DNS que no contesta no se cuenta como «ese nombre no existe»" {
+    provide { Sys } {
+        // Un error como los que llegan: el -1003 de arriba con el del DNS debajo.
+        let .Some(sub) = error_falso("kNWErrorDomainDNS", -65552) else { assert false; return }
+        let .Some(arriba) = error_con(sub, -1003) else { assert false; return }
+        assert dns_sin_respuesta(arriba)
+        // «Ese registro no existe» y «ese nombre no existe» sí son que el nombre no existe.
+        let .Some(sub2) = error_falso("kNWErrorDomainDNS", -65554) else { assert false; return }
+        let .Some(no_registro) = error_con(sub2, -1003) else { assert false; return }
+        assert !dns_sin_respuesta(no_registro)
+        let .Some(sub3) = error_falso("kNWErrorDomainDNS", -65538) else { assert false; return }
+        let .Some(no_nombre) = error_con(sub3, -1003) else { assert false; return }
+        assert !dns_sin_respuesta(no_nombre)
+        // Otro dominio que no sea el del DNS (un certificado, por ejemplo) no es del router.
+        let .Some(sub4) = error_falso("kSecTrustDomain", -65552) else { assert false; return }
+        let .Some(otro_dominio) = error_con(sub4, -1003) else { assert false; return }
+        assert !dns_sin_respuesta(otro_dominio)
+        // Y en el aviso de la página, ese -1003 se vuelve el nuestro: -2001.
+        let .Some(w) = Web.pestana(Nueva_pestana { efimera: true }) else { assert false; return }
+        pes_falla(w.mando, Sys.selector(c"prueba"), w.vista, .None, arriba)
+        let vistos = w.sucesos()
+        std.test.assert_msg(vistos.any({ x => x.starts_with("FALLA\n-2001") }), std.text.join(vistos, " | "))
+        // Y el que sí es «no existe» se queda en -1003.
+        pes_falla(w.mando, Sys.selector(c"prueba"), w.vista, .None, no_registro)
+        let otros = w.sucesos()
+        std.test.assert_msg(otros.any({ x => x.starts_with("FALLA\n-1003") }), std.text.join(otros, " | "))
+        w.retirar()
+    }
+}
+
+/// Un NSError de mentira, para los que se prueban sin red.
+priv fn error_falso(dominio: str, codigo: i64) -> Option<Obj> needs { Sys } {
+    let d = texto(dominio)?
+    let vacio = Sys.nuevo(Sys.mapa_clase())
+    let c = Sys.clase(c"NSError")?
+    .Some(Sys.error_init(Sys.alloc(c), d, codigo, vacio)?)
+}
+
+/// Un -1003 de arriba que lleva el error de debajo en su userInfo.
+priv fn error_con(sub: Obj, codigo: i64) -> Option<Obj> needs { Sys } {
+    let clave = texto("NSUnderlyingError")?
+    let datos = Sys.nuevo(Sys.mapa_clase())
+    Sys.mapa_poner(datos, sub, clave)
+    let d = texto("NSURLErrorDomain")?
+    let c = Sys.clase(c"NSError")?
+    .Some(Sys.error_init(Sys.alloc(c), d, codigo, datos)?)
+}

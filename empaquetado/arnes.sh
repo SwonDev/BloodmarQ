@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."; RAIZ=$PWD; M=$RAIZ/.tools/motor; P=$RAIZ/empaquetado/pi-blood.patch; B=$RAIZ/.tools/blood/bin/blood
 DE=${PI_BLOOD_REPO:-https://github.com/arhen/pi-blood}
-R=467c054d32398ffdbe08579263fa4eff335f98c6
+R=29ad5c49f0d7d07a52c27bd4a5813d58aabc70c8 # 0.1.14-alpha
 SELLO="$R $(shasum -a 256 "$P" | cut -c1-64) $(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)"
 mkdir -p "$M"
 [ -x "$M/pi-blood" ] && [ "$(cat "$M/pi-blood.sello" 2>/dev/null)" = "$SELLO" ] && { echo "pi-blood ya está"; exit 0; }

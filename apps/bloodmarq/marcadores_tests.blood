@@ -1,0 +1,465 @@
+/// Pruebas de traer los marcadores de los navegadores del Mac.
+namespace bloodmarq
+
+priv fn item_con_url(items: [exchange.Item], url: str) -> exchange.Item {
+    for x in items { if x.url == url { return x.clone() } }
+    exchange.Item { url: "" }
+}
+
+priv fn resumen_de(r: Result<exchange.Summary, str>) -> exchange.Summary {
+    match r {
+        .Ok(x) => x.clone(),
+        .Err(_) => exchange.Summary { items: [], folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 },
+    }
+}
+
+priv fn tiene_fuente(fs: [Fuente_marcadores], navegador: str, perfil: str) -> bool {
+    fs.any({ f => f.navegador == navegador && f.perfil == perfil })
+}
+
+priv fn id_de_coleccion(cs: [library.Collection], nombre: str) -> i64 {
+    for c in cs { if c.name == nombre { return c.id } }
+    0
+}
+
+test "marcadores de Chromium: carpetas, fechas, repetidos y basura" {
+    let crudo = r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Barra","children":[{"type":"folder","name":"Trabajo","children":[{"type":"url","name":"Panadería","url":"https://pan.es/receta","date_added":"13350000000000000"},{"type":"folder","name":"Notas","children":[{"type":"url","name":"Vino","url":"http://vino.es/a b"}]}]},{"type":"url","name":"Suelto","url":"https://suelto.es/"},{"type":"url","name":"Pan sin nombre","url":"https://pan.es/receta"}]},"other":{"type":"folder","name":"Otros","children":[{"type":"folder","name":"Casa","children":[{"type":"url","name":"Pan otra vez","url":"https://www.pan.es/receta"}]}]}}}"#
+    let r = exchange.parse_chromium(std.bytes.of_str(crudo))?
+    assert r.items.len() == 4 && r.repeated == 1 && r.skipped == 0
+    let pan = item_con_url(r.items, "https://pan.es/receta")
+    assert pan.title == "Panadería" && pan.folder == ["Trabajo"] && pan.created_ms == 1_705_526_400_000
+    let vino = item_con_url(r.items, "http://vino.es/a%20b")
+    assert vino.folder == ["Trabajo", "Notas"] && vino.title == "Vino"
+    assert item_con_url(r.items, "https://suelto.es/").folder.is_empty()
+    // Con «www.» es la misma página: se junta y conserva la otra carpeta.
+    exchange.join_same(mut r, [library.duplicate_key(x.url) for x in r.items])
+    assert r.items.len() == 3 && r.repeated == 1 && r.folders == 3
+    let junto = item_con_url(r.items, "https://pan.es/receta")
+    assert junto.folder == ["Trabajo"] && junto.also.len() == 1 && junto.also[0] == ["Casa"]
+}
+
+test "marcadores de Safari: carpetas, lista de lectura y plist XML" {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Children</key>
+  <array>
+    <dict>
+      <key>Title</key><string>BookmarksBar</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict>
+          <key>Title</key><string>Recetas</string>
+          <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+          <key>Children</key>
+          <array>
+            <dict>
+              <key>URLString</key><string>https://cocina.es/paella?a=1&amp;b=2</string>
+              <key>URIDictionary</key><dict><key>title</key><string>Paella</string></dict>
+              <key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string>
+            </dict>
+            <dict>
+              <key>WebBookmarkType</key><string>WebBookmarkTypeProxy</string>
+            </dict>
+          </array>
+        </dict>
+        <dict>
+          <key>URLString</key><string>https://suelto.es</string>
+          <key>URIDictionary</key><dict><key>title</key><string>Con &amp; sin</string></dict>
+          <key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string>
+        </dict>
+      </array>
+    </dict>
+    <dict>
+      <key>Title</key><string>com.apple.ReadingList</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict>
+          <key>URLString</key><string>https://leer.es/largo</string>
+          <key>URIDictionary</key><dict><key>title</key><string>Un ensayo</string></dict>
+          <key>ReadingList</key><dict><key>DateAdded</key><real>700000000.5</real></dict>
+          <key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>"#
+    let r = exchange.parse_safari(std.bytes.of_str(xml), "Lista de lectura")?
+    assert r.items.len() == 3 && r.skipped == 0
+    let paella = item_con_url(r.items, "https://cocina.es/paella?a=1&b=2")
+    assert paella.title == "Paella" && paella.folder == ["Recetas"]
+    let suelto = item_con_url(r.items, "https://suelto.es")
+    assert suelto.title == "Con & sin" && suelto.folder.is_empty()
+    let leer = item_con_url(r.items, "https://leer.es/largo")
+    assert leer.title == "Un ensayo" && leer.folder == ["Lista de lectura"] && leer.created_ms == 1_678_307_200_000
+    // El mismo plist en inglés nombra la lista de lectura en inglés.
+    let en = exchange.parse_safari(std.bytes.of_str(xml), decir_en(Idioma.En, "Lista de lectura"))?
+    assert item_con_url(en.items, "https://leer.es/largo").folder == ["Reading List"]
+}
+
+priv fn bp_bytes(mut b: Vec<u8>, mut offs: Vec<u64>, cuerpo: Vec<u8>) {
+    offs.push(b.len())
+    for x in cuerpo { b.push(x) }
+}
+
+priv fn bp_ascii(lit: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let bs = std.bytes.of_str(lit)
+    if bs.len() < 15 {
+        b.push(0x50 + bs.len().to_u8())
+    } else {
+        b.push(0x5f)
+        b.push(0x10)
+        b.push(bs.len().to_u8())
+    }
+    for x in bs { b.push(x) }
+    b
+}
+
+priv fn bp_dict(claves: [u8], valores: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(0xd0 | claves.len().to_u8())
+    for r in claves { b.push(r) }
+    for r in valores { b.push(r) }
+    b
+}
+
+priv fn bp_array(refs: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(0xa0 | refs.len().to_u8())
+    for r in refs { b.push(r) }
+    b
+}
+
+test "marcadores de Safari en plist binario" {
+    let b: Vec<u8> = []
+    for x in std.bytes.of_str("bplist00") { b.push(x) }
+    let offs: Vec<u64> = []
+    bp_bytes(mut b, mut offs, bp_dict([1], [2]))
+    bp_bytes(mut b, mut offs, bp_ascii("Children"))
+    bp_bytes(mut b, mut offs, bp_array([3]))
+    bp_bytes(mut b, mut offs, bp_dict([4, 6], [5, 7]))
+    bp_bytes(mut b, mut offs, bp_ascii("Title"))
+    bp_bytes(mut b, mut offs, bp_ascii("com.apple.ReadingList"))
+    bp_bytes(mut b, mut offs, bp_ascii("Children"))
+    bp_bytes(mut b, mut offs, bp_array([8]))
+    bp_bytes(mut b, mut offs, bp_dict([9, 11, 13, 15], [10, 12, 14, 16]))
+    bp_bytes(mut b, mut offs, bp_ascii("URLString"))
+    bp_bytes(mut b, mut offs, bp_ascii("https://a.es/lista"))
+    bp_bytes(mut b, mut offs, bp_ascii("WebBookmarkType"))
+    bp_bytes(mut b, mut offs, bp_ascii("WebBookmarkTypeLeaf"))
+    bp_bytes(mut b, mut offs, bp_ascii("URIDictionary"))
+    bp_bytes(mut b, mut offs, bp_dict([17], [18]))
+    bp_bytes(mut b, mut offs, bp_ascii("ReadingList"))
+    bp_bytes(mut b, mut offs, bp_dict([19], [20]))
+    bp_bytes(mut b, mut offs, bp_ascii("title"))
+    bp_bytes(mut b, mut offs, bp_ascii("Guardado"))
+    bp_bytes(mut b, mut offs, bp_ascii("DateAdded"))
+    let fecha: Vec<u8> = [0x33, 0x41, 0xc4, 0xdc, 0x93, 0x80, 0x00, 0x00, 0x00]
+    bp_bytes(mut b, mut offs, fecha)
+    let tabla = b.len()
+    for o in offs {
+        b.push((o >> 8).to_u8())
+        b.push((o & 255).to_u8())
+    }
+    for _ in 0..6u64 { b.push(0) }
+    b.push(2)
+    b.push(1)
+    for _ in 0..7u64 { b.push(0) }
+    b.push(21)
+    for _ in 0..8u64 { b.push(0) }
+    for i in 0..8u64 { b.push(((tabla >> (8 * (7 - i))) & 255).to_u8()) }
+    let r = exchange.parse_safari(b, "Lista")?
+    assert r.items.len() == 1
+    let x = r.items[0]
+    assert x.url == "https://a.es/lista" && x.title == "Guardado" && x.folder == ["Lista"] && x.created_ms == 1_678_307_200_000
+}
+
+test "marcadores de Firefox: lee la copia con WAL, conserva carpetas y no toca el original" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-firefox")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let casa = "$raiz/casa"
+        let perfil = "$casa/Library/Application Support/Firefox/Profiles/ab12.default-release"
+        let fuente = "$perfil/places.sqlite"
+        std.sys.Fs.make_dir_all(perfil.clone())?
+        let datos = "$raiz/datos"
+        provide { sql.sqlite.Open(fuente.clone(), .{}) } {
+            sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT); CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title TEXT, dateAdded INTEGER, guid TEXT); INSERT INTO moz_bookmarks(id,type,fk,parent,position,title,dateAdded,guid) VALUES (1,2,0,0,0,'',0,'root________'),(2,2,0,1,0,'Bookmarks Menu',0,'menu________'),(3,2,0,1,1,'Bookmarks Toolbar',0,'toolbar_____'),(4,2,0,1,2,'Tags',0,'tags________'),(5,2,0,1,3,'Other Bookmarks',0,'unfiled_____'),(6,2,0,3,0,'Trabajo',0,'a'),(7,2,0,6,0,'Facturas',0,'b'),(8,1,1,7,0,'Factura luz',1700000000000000,'c'),(9,1,2,6,1,'',1690000000000000,'d'),(10,1,3,3,1,'Repetida',1710000000000000,'e'),(11,2,0,4,0,'facturas',0,'f'),(12,1,1,11,0,'Factura luz con etiqueta',1700000001000000,'g'); INSERT INTO moz_places(id,url,title) VALUES (1,'https://luz.es/factura','Luz'),(2,'https://casa.es/guia?x=1&y=2','Guía casera'),(3,'https://www.luz.es/factura','Otra luz');")?
+            assert std.sys.Fs.exists("$fuente-wal")?
+            let antes = std.sys.Fs.read(fuente.clone())?
+            let antes_wal = std.sys.Fs.read("$fuente-wal")?
+            let antes_shm = std.sys.Fs.read("$fuente-shm")?
+            let fs = fuentes(casa)
+            assert fs.len() == 1 && fs[0].navegador == "Firefox" && fs[0].perfil == "default-release" && fs[0].clase is .Firefox
+            let r = leer_fuente(fs[0].clone(), datos.clone(), Idioma.Es)
+            assert r is .Ok(_)
+            let s = resumen_de(r)
+            assert s.items.len() == 2 && s.repeated == 1 && s.skipped == 0
+            let luz = item_con_url(s.items, "https://luz.es/factura")
+            assert luz.title == "Factura luz" && luz.folder == ["Trabajo", "Facturas"] && luz.created_ms == 1_700_000_000_000
+            // Una etiqueta de Firefox es una etiqueta: no se vuelve una colección ni un enlace aparte.
+            assert luz.tags == ["facturas"] && luz.also.is_empty()
+            let guia = item_con_url(s.items, "https://casa.es/guia?x=1&y=2")
+            assert guia.title == "Guía casera" && guia.folder == ["Trabajo"] && guia.created_ms == 1_690_000_000_000
+            // El archivo y su WAL del navegador siguen exactamente como estaban.
+            assert std.sys.Fs.read(fuente.clone())? == antes
+            assert std.sys.Fs.read("$fuente-wal")? == antes_wal
+            assert std.sys.Fs.read("$fuente-shm")? == antes_shm
+            // La copia temporal y su carpeta no se quedan en los datos de la app.
+            assert !std.sys.Fs.exists("$datos/marcadores/lugares.sqlite")?
+            assert !std.sys.Fs.exists("$datos/marcadores/lugares.sqlite-wal")?
+            assert !std.sys.Fs.exists("$datos/marcadores/lugares.sqlite-shm")?
+            assert !std.sys.Fs.exists("$datos/marcadores")?
+        }
+    }
+}
+
+test "marcadores: fuentes encuentra los perfiles de cada navegador sin abrirlos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-fuentes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let casa = "$raiz/casa"
+        for rel in [
+            "Library/Application Support/Google/Chrome/Default/Bookmarks",
+            "Library/Application Support/Google/Chrome/Profile 1/Bookmarks",
+            "Library/Application Support/BraveSoftware/Brave-Browser/Default/Bookmarks",
+            "Library/Application Support/Microsoft Edge/Default/Bookmarks",
+            "Library/Application Support/com.operasoftware.Opera/Bookmarks",
+            "Library/Application Support/Vivaldi/Default/Bookmarks",
+            "Library/Safari/Bookmarks.plist",
+            "Library/Application Support/Firefox/Profiles/ab12.default-release/places.sqlite",
+            "Library/Application Support/zen/Profiles/ff99.default/places.sqlite",
+            "Library/Application Support/LibreWolf/Profiles/cc.default/places.sqlite"
+        ] {
+            let ruta = "$casa/$rel"
+            let i = ruta.rfind("/") ?? 0
+            std.sys.Fs.make_dir_all(ruta[0..i].clone())?
+            std.sys.Fs.write(ruta, std.bytes.of_str("x"))?
+        }
+        let fs = fuentes(casa)
+        assert fs.len() == 10
+        assert tiene_fuente(fs, "Chrome", "Default") && tiene_fuente(fs, "Chrome", "Profile 1")
+        assert tiene_fuente(fs, "Brave", "Default") && tiene_fuente(fs, "Edge", "Default")
+        assert tiene_fuente(fs, "Opera", "") && tiene_fuente(fs, "Vivaldi", "Default")
+        assert tiene_fuente(fs, "Safari", "")
+        assert tiene_fuente(fs, "Firefox", "default-release") && tiene_fuente(fs, "Zen", "default") && tiene_fuente(fs, "LibreWolf", "default")
+        let opera = fs.find({ f => f.navegador == "Opera" })
+        assert opera is .Some(o) && o.ruta.ends_with("/com.operasoftware.Opera/Bookmarks") && o.clase is .Chromium
+        // Safari reciente puede tener sus marcadores dentro de su contenedor.
+        let casa2 = "$raiz/casa2"
+        let en_container = "$casa2/Library/Containers/com.apple.Safari/Data/Library/Safari/Bookmarks.plist"
+        let j = en_container.rfind("/") ?? 0
+        std.sys.Fs.make_dir_all(en_container[0..j].clone())?
+        std.sys.Fs.write(en_container.clone(), std.bytes.of_str("x"))?
+        let fs2 = fuentes(casa2)
+        assert fs2.len() == 1 && fs2[0].navegador == "Safari" && fs2[0].clase is .Safari && fs2[0].ruta == en_container
+    }
+}
+
+test "importar marcadores conserva carpetas, no duplica y se deshace" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let crudo = r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Barra","children":[{"type":"folder","name":"Trabajo","children":[{"type":"folder","name":"Recetas","children":[{"type":"url","name":"Pan","url":"https://pan.es/receta"}]}]},{"type":"folder","name":"Casa","children":[{"type":"url","name":"Pan en casa","url":"https://www.pan.es/receta"}]},{"type":"url","name":"Vino","url":"https://vino.es/"}]}}}"#
+        let r = exchange.parse_chromium(std.bytes.of_str(crudo))?
+        exchange.join_same(mut r, [library.duplicate_key(x.url) for x in r.items])
+        assert r.items.len() == 2 && r.repeated == 0
+        assert importar(r, 1_798_500_000_000, canal, "/d") == Importados { nuevos: 2 }
+        assert library.count(.All)? == 2
+        let cs = library.collections()?
+        let recetas = id_de_coleccion(cs, "Recetas")
+        let casa = id_de_coleccion(cs, "Casa")
+        assert recetas != 0 && casa != 0 && camino(cs, recetas) == ["Trabajo", "Recetas"]
+        let en_recetas = library.list(.Collection(recetas), "", 10, 0)?
+        let en_casa = library.list(.Collection(casa), "", 10, 0)?
+        assert en_recetas.len() == 1 && en_casa.len() == 1
+        assert en_recetas[0].id == en_casa[0].id && en_recetas[0].url == "https://pan.es/receta"
+        // Deshacer devuelve la biblioteca a como estaba.
+        assert library.undo(1_798_500_001_000)? is .Some(d) && d.steps == 1
+        assert library.count(.All)? == 0 && library.collections()?.is_empty()
+    }
+}
+
+test "marcadores de Chromium: no trae la papelera y entra en las carpetas de Opera" {
+    let vivaldi = r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Barra","children":[{"type":"url","name":"Viva","url":"https://viva.es/"}]},"trash":{"type":"folder","name":"Papelera","children":[{"type":"url","name":"Borrado","url":"https://borrado.es/"}]}}}"#
+    let r = exchange.parse_chromium(std.bytes.of_str(vivaldi))?
+    assert r.items.len() == 1
+    assert item_con_url(r.items, "https://viva.es/").title == "Viva"
+    assert item_con_url(r.items, "https://borrado.es/").url.is_empty()
+    // Opera guarda sus raíces dentro de custom_root (speedDial, unsorted, userRoot) y su papelera dentro.
+    let opera = r#"{"roots":{"bookmark_bar":{"children":[]},"custom_root":{"speedDial":{"children":[{"type":"folder","name":"Speed Dials","children":[{"type":"url","name":"Marcado rápido","url":"https://rapido.es/"}]}]},"trash":{"children":[{"type":"url","name":"Fuera","url":"https://fuera.es/"}]},"unsorted":{"children":[{"type":"url","name":"Suelto","url":"https://suelto.es/"}]}}}}"#
+    let o = exchange.parse_chromium(std.bytes.of_str(opera))?
+    assert o.items.len() == 2
+    assert item_con_url(o.items, "https://rapido.es/").title == "Marcado rápido"
+    assert item_con_url(o.items, "https://suelto.es/").title == "Suelto"
+    assert item_con_url(o.items, "https://fuera.es/").url.is_empty()
+}
+
+test "marcadores de Safari: conserva las carpetas de primer nivel y la fecha de la lista de lectura" {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Children</key>
+  <array>
+    <dict>
+      <key>Title</key><string>BookmarksBar</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict><key>URLString</key><string>https://barra.es/</string><key>URIDictionary</key><dict><key>title</key><string>Barra</string></dict><key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string></dict>
+      </array>
+    </dict>
+    <dict>
+      <key>Title</key><string>BookmarksMenu</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict><key>URLString</key><string>https://menu.es/</string><key>URIDictionary</key><dict><key>title</key><string>Menú</string></dict><key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string></dict>
+      </array>
+    </dict>
+    <dict>
+      <key>Title</key><string>Recetas</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict>
+          <key>Title</key><string>Pan</string>
+          <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+          <key>Children</key>
+          <array>
+            <dict><key>URLString</key><string>https://pan.es/</string><key>URIDictionary</key><dict><key>title</key><string>Pan casero</string></dict><key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string></dict>
+          </array>
+        </dict>
+      </array>
+    </dict>
+    <dict>
+      <key>Title</key><string>com.apple.ReadingList</string>
+      <key>WebBookmarkType</key><string>WebBookmarkTypeList</string>
+      <key>Children</key>
+      <array>
+        <dict>
+          <key>URLString</key><string>https://leer.es/ensayo</string>
+          <key>URIDictionary</key><dict><key>title</key><string>Ensayo</string></dict>
+          <key>ReadingList</key><dict><key>DateAdded</key><date>2021-10-01T12:00:00Z</date></dict>
+          <key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>"#
+    let r = exchange.parse_safari(std.bytes.of_str(xml), "Lista de lectura")?
+    let pan = item_con_url(r.items, "https://pan.es/")
+    assert pan.folder == ["Recetas", "Pan"]
+    assert item_con_url(r.items, "https://barra.es/").folder.is_empty()
+    assert item_con_url(r.items, "https://menu.es/").folder.is_empty()
+    let leer = item_con_url(r.items, "https://leer.es/ensayo")
+    assert leer.folder == ["Lista de lectura"] && leer.created_ms == 1_633_089_600_000
+}
+
+test "marcadores: AccountBookmarks se lee y EncryptedBookmarks2 se explica con salida a HTML" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-cuenta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let casa = "$raiz/casa"
+        let perfil = "$casa/Library/Application Support/Google/Chrome/Default"
+        std.sys.Fs.make_dir_all(perfil.clone())?
+        let crudo = r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"De la cuenta","url":"https://cuenta.es/"}]}}}"#
+        std.sys.Fs.write("$perfil/AccountBookmarks", std.bytes.of_str(crudo))?
+        let fs = fuentes(casa.clone())
+        assert fs.len() == 1 && fs[0].navegador == "Chrome" && fs[0].perfil == "Default"
+        assert fs[0].ruta.ends_with("/AccountBookmarks")
+        let r = resumen_de(leer_fuente(fs[0].clone(), "$raiz/datos", Idioma.Es))
+        assert item_con_url(r.items, "https://cuenta.es/").title == "De la cuenta"
+        // Un perfil que solo tenga el archivo cifrado sigue apareciendo, con su explicación.
+        let cifrado = "$casa/Library/Application Support/BraveSoftware/Brave-Browser/Default"
+        std.sys.Fs.make_dir_all(cifrado.clone())?
+        std.sys.Fs.write("$cifrado/EncryptedBookmarks2", std.bytes.of_str("cifrado"))?
+        let todos = fuentes(casa)
+        assert todos.len() == 2
+        let valiente = todos.find({ f => f.navegador == "Brave" })
+        assert valiente is .Some(_)
+        let fallo = match valiente {
+            .Some(f) => match leer_fuente(f, "$raiz/datos", Idioma.Es) { .Err(m) => m.clone(), .Ok(_) => "" },
+            .None => "",
+        }
+        assert fallo.contains("HTML") && fallo.contains("cifr")
+    }
+}
+
+test "marcadores: Safari sin permiso se distingue de que no exista y pide Acceso total al disco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-permiso")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let casa = "$raiz/casa"
+        // Quien no usa Safari no ve ningún aviso.
+        assert fuentes(casa.clone()).is_empty()
+        let safari = "$casa/Library/Safari"
+        std.sys.Fs.make_dir_all(safari.clone())?
+        std.sys.Fs.write("$safari/Bookmarks.plist", std.bytes.of_str("x"))?
+        assert correr("/bin/chmod", ["000", safari.clone()], 5) is .Some(_)
+        defer { let _ = correr("/bin/chmod", ["755", safari.clone()], 5) }
+        let fs = fuentes(casa)
+        assert fs.len() == 1 && fs[0].navegador == "Safari" && fs[0].ruta.ends_with("/Library/Safari/Bookmarks.plist")
+        let fallo = match leer_fuente(fs[0].clone(), "$raiz/datos", Idioma.Es) { .Err(m) => m.clone(), .Ok(_) => "" }
+        assert fallo.contains("Acceso total al disco") && !fallo.contains("No se han podido leer")
+    }
+}
+
+test "marcadores: se puede cancelar a mitad de lectura" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys } {
+        let crudo = r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"Uno","url":"https://uno.es/"},{"type":"url","name":"Dos","url":"https://dos.es/"},{"type":"url","name":"Tres","url":"https://tres.es/"}]}}}"#
+        let estado: Vec<u64> = [0]
+        let r = try { exchange.parse_chromium_con(std.bytes.of_str(crudo), || -> bool { estado[0] += 1; estado[0] <= 2 })? }
+        assert r is .Err(.Cancelado)
+        let xml = r#"<?xml version="1.0"?><plist version="1.0"><dict><key>Children</key><array><dict><key>Title</key><string>Recetas</string><key>WebBookmarkType</key><string>WebBookmarkTypeList</string><key>Children</key><array><dict><key>URLString</key><string>https://uno.es/</string><key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string></dict></array></dict></array></dict></plist>"#
+        let r2 = try { exchange.parse_safari_con(std.bytes.of_str(xml), "Lista", || -> bool { false })? }
+        assert r2 is .Err(.Cancelado)
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-cancelar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        let ruta = "$raiz/Bookmarks"
+        std.sys.Fs.write(ruta.clone(), std.bytes.of_str(crudo))?
+        let f = Fuente_marcadores { id: ruta.clone(), navegador: "Chrome", perfil: "", ruta, clase: .Chromium }
+        let res = leer_fuente_con(f, "$raiz/datos", Idioma.Es, || -> bool { false })
+        let fallo = match res { .Err(m) => m.clone(), .Ok(_) => "" }
+        assert fallo == "Se ha cancelado la lectura de los marcadores"
+        // Firefox ni siquiera abre la base si ya se ha cancelado.
+        let ff = Fuente_marcadores { id: "$raiz/places.sqlite", navegador: "Firefox", perfil: "", ruta: "$raiz/places.sqlite", clase: .Firefox }
+        let res2 = leer_fuente_con(ff, "$raiz/datos", Idioma.Es, || -> bool { false })
+        let fallo2 = match res2 { .Err(m) => m.clone(), .Ok(_) => "" }
+        assert fallo2 == "Se ha cancelado la lectura de los marcadores"
+    }
+}
+
+test "marcadores: al abrir se borran los restos de Firefox y lo de ahora no" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("marcadores-restos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all("$datos/marcadores")?
+        std.sys.Fs.write("$datos/marcadores/lugares.sqlite", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$datos/marcadores/lugares.sqlite-wal", std.bytes.of_str("x"))?
+        barrer_restos(datos.clone(), ahora() + 60_000)
+        assert !std.sys.Fs.exists("$datos/marcadores/lugares.sqlite")?
+        assert !std.sys.Fs.exists("$datos/marcadores/lugares.sqlite-wal")?
+        assert !std.sys.Fs.exists("$datos/marcadores")?
+        std.sys.Fs.make_dir_all("$datos/marcadores")?
+        std.sys.Fs.write("$datos/marcadores/lugares.sqlite", std.bytes.of_str("x"))?
+        barrer_restos(datos.clone(), ahora() - 60_000)
+        assert std.sys.Fs.exists("$datos/marcadores/lugares.sqlite")?
+    }
+}

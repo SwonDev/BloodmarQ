@@ -1,0 +1,391 @@
+/// Traer los marcadores de los navegadores de este Mac sin exportar antes. Se leen sus archivos tal como están, sin abrirlos ni cambiarlos.
+namespace bloodmarq
+
+@derive(Copy, Eq, Show)
+pub enum Clase_marcadores { Chromium, Safari, Firefox }
+
+@derive(Eq, Show)
+pub struct Fuente_marcadores {
+    /// La ruta del archivo que se lee: sirve también para nombrar cada fila.
+    pub id: str
+    pub navegador: str
+    pub perfil: str
+    pub ruta: str
+    pub clase: Clase_marcadores
+    /// El archivo está cifrado: no se lee sin el Llavero, que no se toca.
+    pub cifrado: bool = false
+    /// Safari existe pero macOS no deja verlo sin Acceso total al disco.
+    pub sin_permiso: bool = false
+    /// Son los marcadores de la cuenta (AccountBookmarks).
+    pub cuenta: bool = false
+}
+
+@derive(Eq)
+pub struct Marcadores {
+    pub fuentes: Vec<Fuente_marcadores> = []
+    pub buscando: bool = true
+}
+
+priv const MAX_MARCADORES: u64 = 300_000_000
+/// Cada cuántas vueltas de lectura se consulta a la base si la persona ha pedido parar.
+pub const CADA_PARADA: u64 = 1024
+pub fn toca_mirar_parada(vueltas: u64) -> bool { vueltas % CADA_PARADA == 1 }
+priv const CANCELADA: str = "Se ha cancelado la lectura de los marcadores"
+priv const FALTA_ACCESO: str = "macOS no deja leer los marcadores de Safari: falta darle Acceso total al disco"
+pub const EXPLICA_MARCADORES: str = "Se leen sin cambiar nada, aunque el navegador esté abierto. Conservan sus carpetas y se pueden deshacer. El historial no se trae."
+
+/// Los que usan el mismo formato de archivo que Chrome, con su carpeta dentro de «Application Support».
+priv const CHROMIUM: [(str, str); 17] = [
+    ("Chrome", "Google/Chrome"), ("Chrome Beta", "Google/Chrome Beta"), ("Chrome Dev", "Google/Chrome Dev"), ("Chrome Canary", "Google/Chrome Canary"),
+    ("Chromium", "Chromium"), ("Brave", "BraveSoftware/Brave-Browser"), ("Brave Beta", "BraveSoftware/Brave-Browser-Beta"), ("Brave Nightly", "BraveSoftware/Brave-Browser-Nightly"),
+    ("Edge", "Microsoft Edge"), ("Edge Beta", "Microsoft Edge Beta"), ("Edge Dev", "Microsoft Edge Dev"), ("Edge Canary", "Microsoft Edge Canary"),
+    ("Vivaldi", "Vivaldi"), ("Opera", "com.operasoftware.Opera"), ("Opera GX", "com.operasoftware.OperaGX"), ("Arc", "Arc/User Data"), ("Dia", "Dia/User Data")
+]
+
+/// Firefox y los que guardan sus marcadores en «places.sqlite» como él.
+priv const FUEGOS: [(str, str); 5] = [("Firefox", "Firefox"), ("Zen", "zen"), ("LibreWolf", "LibreWolf"), ("Waterfox", "Waterfox"), ("Floorp", "floorp")]
+
+priv fn hay_archivo(ruta: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.stat(ruta)? }) {
+        .Ok(x) => x.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn es_permiso(e: std.sys.IoError) -> bool { e.kind is .Denied || e.kind is .NotPermitted }
+
+priv fn hay_carpeta(ruta: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.stat(ruta)? }) {
+        .Ok(x) => x.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// El nombre del perfil sin su identificador: `ab12cd.default-release` es `default-release`.
+/// Se parte por el primer punto, sin depender de `rfind`.
+priv fn nombre_perfil(nombre: str) -> str {
+    let partes = nombre.split(".")
+    let i = partes[0].len()
+    if partes.len() > 1 && i > 0 && i + 1 < nombre.len() { nombre[i + 1..nombre.len()].clone() } else { nombre.clone() }
+}
+
+priv fn hay_perfil_chromium(dir: str) -> bool needs { std.sys.Fs } {
+    hay_archivo("$dir/Bookmarks") || hay_archivo("$dir/AccountBookmarks") || hay_archivo("$dir/EncryptedBookmarks2") || hay_archivo("$dir/EncryptedAccountBookmarks2")
+}
+
+/// Anota los archivos de marcadores de un perfil de Chromium. Si hay copia en claro se usa esa; el cifrado solo se nombra cuando no la hay.
+priv fn anotar_chromium(mut out: Vec<Fuente_marcadores>, navegador: str, perfil: str, carpeta: str) needs { std.sys.Fs } {
+    let claro = "$carpeta/Bookmarks"
+    let cuenta = "$carpeta/AccountBookmarks"
+    let cifrado = if hay_archivo("$carpeta/EncryptedBookmarks2") { "$carpeta/EncryptedBookmarks2" } else if hay_archivo("$carpeta/EncryptedAccountBookmarks2") { "$carpeta/EncryptedAccountBookmarks2" } else { "" }
+    let hay_claro = false
+    if hay_archivo(claro.clone()) {
+        hay_claro = true
+        out.push(Fuente_marcadores { id: claro.clone(), navegador: navegador.clone(), perfil: perfil.clone(), ruta: claro, clase: .Chromium })
+    }
+    if hay_archivo(cuenta.clone()) {
+        hay_claro = true
+        out.push(Fuente_marcadores { id: cuenta.clone(), navegador: navegador.clone(), perfil: perfil.clone(), ruta: cuenta, clase: .Chromium, cuenta: true })
+    }
+    if !hay_claro && !cifrado.is_empty() {
+        out.push(Fuente_marcadores { id: cifrado.clone(), navegador: navegador.clone(), perfil: perfil.clone(), ruta: cifrado, clase: .Chromium, cifrado: true })
+    }
+}
+
+/// Todos los perfiles con marcadores que haya en este Mac. No los abre: solo mira qué archivos existen.
+pub fn fuentes(casa: str) -> Vec<Fuente_marcadores> needs { std.sys.Fs } {
+    let out: Vec<Fuente_marcadores> = []
+    if casa.is_empty() { return out }
+    let base = "$casa/Library/Application Support"
+    for (navegador, rel) in CHROMIUM {
+        let raiz = "$base/$rel"
+        if !hay_carpeta(raiz) { continue }
+        // Opera y Arc guardan el perfil directamente en la raíz.
+        if hay_perfil_chromium(raiz.clone()) {
+            anotar_chromium(mut out, navegador.clone(), "", raiz.clone())
+            continue
+        }
+        let perfiles: Vec<str> = []
+        for e in std.sys.Fs.list(raiz) ?? [] {
+            if e.kind is .Dir && !e.name.starts_with(".") && hay_perfil_chromium("$raiz/${e.name}") { perfiles.push(e.name.clone()) }
+        }
+        perfiles.sort_by(|a, b| -> Ordering { std.text.cmp(a, b) })
+        for p in perfiles {
+            let perfil = p.clone()
+            anotar_chromium(mut out, navegador.clone(), perfil.clone(), "$raiz/$perfil")
+        }
+    }
+    let hay_safari = false
+    for rel in ["Library/Safari/Bookmarks.plist", "Library/Containers/com.apple.Safari/Data/Library/Safari/Bookmarks.plist"] {
+        if hay_safari { break }
+        let ruta = "$casa/$rel"
+        match (try { std.sys.Fs.stat(ruta.clone())? }) {
+            .Ok(x) => if x.kind is .File {
+                out.push(Fuente_marcadores { id: ruta.clone(), navegador: "Safari".clone(), perfil: "", ruta, clase: .Safari })
+                hay_safari = true
+            },
+            .Err(e) => if es_permiso(e) {
+                // Solo se avisa si la carpeta de Safari existe: a quien no lo usa no le sale nada.
+                let padre = std.path.parent(ruta.clone()) ?? ""
+                if hay_carpeta(padre) {
+                    out.push(Fuente_marcadores { id: ruta.clone(), navegador: "Safari".clone(), perfil: "", ruta, clase: .Safari, sin_permiso: true })
+                    hay_safari = true
+                }
+            },
+        }
+    }
+    for (navegador, rel) in FUEGOS {
+        let raiz = "$base/$rel/Profiles"
+        if !hay_carpeta(raiz) { continue }
+        let perfiles: Vec<str> = []
+        for e in std.sys.Fs.list(raiz) ?? [] {
+            if e.kind is .Dir && !e.name.starts_with(".") && hay_archivo("$raiz/${e.name}/places.sqlite") { perfiles.push(e.name.clone()) }
+        }
+        perfiles.sort_by(|a, b| -> Ordering { std.text.cmp(a, b) })
+        for p in perfiles {
+            let nombre = p.clone()
+            let ruta = "$raiz/$nombre/places.sqlite"
+            out.push(Fuente_marcadores { id: ruta.clone(), navegador: navegador.clone(), perfil: nombre_perfil(nombre), ruta, clase: .Firefox })
+        }
+    }
+    out.sort_by(|a, b| -> Ordering {
+        let c = std.text.cmp(a.navegador, b.navegador)
+        if c is .Equal { std.text.cmp(a.perfil, b.perfil) } else { c }
+    })
+    out
+}
+
+/// Lo que dan de sí los marcadores de una fuente, listos para el importador de siempre: con carpetas, sin repetidos y con fecha.
+pub fn leer_fuente(f: Fuente_marcadores, datos: str, l: Idioma) -> Result<exchange.Summary, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    leer_fuente_con(f, datos, l, || -> bool { true })
+}
+
+/// Lo mismo, dejando de leer a mitad si `sigue` dice que no.
+pub fn leer_fuente_con(f: Fuente_marcadores, datos: str, l: Idioma, sigue: || -> bool) -> Result<exchange.Summary, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if f.sin_permiso { return .Err(FALTA_ACCESO) }
+    if f.cifrado { return .Err("No se pueden leer los marcadores de ${f.navegador}: están cifrados. Para traerlos, expórtalos a HTML desde el navegador e importa ese archivo aquí") }
+    if !sigue() { return .Err(CANCELADA) }
+    match f.clase {
+        .Chromium => leer_de_archivo(f, l, false, sigue),
+        .Safari => leer_de_archivo(f, l, true, sigue),
+        .Firefox => leer_de_firefox(f, datos, sigue),
+    }
+}
+
+priv fn con_duplicados(r: exchange.Summary) -> exchange.Summary {
+    // Con «www.» o sin él es la misma página: si vinieran por separado, el segundo perdería su carpeta.
+    let copia = r.clone()
+    exchange.join_same(mut copia, [library.duplicate_key(x.url) for x in copia.items])
+    copia
+}
+
+priv fn leer_de_archivo(f: Fuente_marcadores, l: Idioma, safari: bool, sigue: || -> bool) -> Result<exchange.Summary, str> needs { std.sys.Fs } {
+    let fallo = "No se han podido leer los marcadores de ${f.navegador}"
+    let tamano = match (try { std.sys.Fs.stat(f.ruta)? }) {
+        .Ok(x) => x.len,
+        .Err(e) => if safari && es_permiso(e) { return .Err(FALTA_ACCESO) } else { return .Err(fallo) },
+    }
+    if tamano > MAX_MARCADORES { return .Err(fallo) }
+    let bytes = match (try { std.sys.Fs.read(f.ruta)? }) {
+        .Ok(b) => b,
+        .Err(e) => if safari && es_permiso(e) { return .Err(FALTA_ACCESO) } else { return .Err(fallo) },
+    }
+    let r = match (try { if safari { exchange.parse_safari_con(bytes, decir_en(l, "Lista de lectura"), sigue)? } else { exchange.parse_chromium_con(bytes, sigue)? } }) {
+        .Ok(x) => x,
+        .Err(.Cancelado) => return .Err(CANCELADA),
+        .Err(_) => return .Err(fallo),
+    }
+    if r.items.is_empty() { return .Err("No hay ningún enlace en los marcadores de ${f.navegador}") }
+    .Ok(con_duplicados(r))
+}
+
+@derive(sql.Row)
+priv struct Fila_firefox { pub id: i64, pub tipo: i64, pub madre: i64, pub titulo: str, pub fecha: i64, pub guid: str, pub url: str, pub pagina: str }
+
+/// El camino de carpetas de un libro o carpeta de Firefox, sin sus carpetas de la raíz (menú, barra, etiquetas y otros).
+priv fn ruta_carpeta(id: i64, por_id: Map<i64, Fila_firefox>) -> Vec<str> {
+    let out: Vec<str> = []
+    let actual = id
+    let vueltas: u64 = 0
+    while actual != 0 && vueltas < 64 {
+        vueltas += 1
+        let .Some(f) = por_id.lookup(actual) else { break }
+        if !(f.madre == 0 || f.madre == 1) {
+            let nombre = f.titulo.trim().clone()
+            if !nombre.is_empty() { out.push(nombre) }
+        }
+        actual = f.madre
+    }
+    out.reverse()
+    out
+}
+
+priv fn es_direccion_web(url: str) -> bool {
+    let s = url.trim()
+    (s.starts_with("http://") && s.len() > 7) || (s.starts_with("https://") && s.len() > 8)
+}
+
+/// Si el enlace está dentro de la carpeta de etiquetas de Firefox, el nombre de su etiqueta; si no, vacío.
+priv fn etiqueta_firefox(madre: i64, raiz: i64, por_id: Map<i64, Fila_firefox>) -> str {
+    if raiz == 0 { return "" }
+    let actual = madre
+    let vueltas: u64 = 0
+    while actual != 0 && vueltas < 64 {
+        vueltas += 1
+        let .Some(f) = por_id.lookup(actual) else { break }
+        if f.id == raiz { return "" }
+        if f.madre == raiz { return f.titulo.trim().clone() }
+        actual = f.madre
+    }
+    ""
+}
+
+priv fn limpiar_copia(copia: str) needs { std.sys.Fs } {
+    for suf in ["", "-wal", "-shm"] { std.sys.Fs.remove("$copia$suf") ?? () }
+}
+
+/// Al acabar, la carpeta propia de la copia tampoco se queda vacía en los datos de la app.
+priv fn quitar_carpeta_copia(copia: str) needs { std.sys.Fs } {
+    limpiar_copia(copia.clone())
+    let dir = std.path.parent(copia) ?? ""
+    if !dir.is_empty() { std.sys.Fs.remove_tree(dir) ?? () }
+}
+
+priv fn copiar_para_leer(origen: str, copia: str) -> bool needs { std.sys.Fs } {
+    let hecho: Option<()> = try {
+        let _ = std.sys.Fs.copy_file_with(origen, copia.clone(), std.sys.CopyOptions {})?
+        // El WAL forma parte de lo que hay guardado ahora mismo: sin él faltarían los últimos cambios.
+        if std.sys.Fs.exists("$origen-wal") ?? false { let _ = std.sys.Fs.copy_file_with("$origen-wal", "$copia-wal", std.sys.CopyOptions {})? }
+        ()
+    }
+    hecho is .Some(_)
+}
+
+/// Firefox guarda marcadores e historial juntos. Se copian su base y su WAL a un temporal de la app, se leen solo las tablas de marcadores y se borra la copia: el original no se toca.
+priv fn leer_de_firefox(f: Fuente_marcadores, datos: str, sigue: || -> bool) -> Result<exchange.Summary, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fallo = "No se han podido leer los marcadores de ${f.navegador}"
+    if datos.is_empty() { return .Err(fallo) }
+    if !sigue() { return .Err(CANCELADA) }
+    let dir = std.path.join(datos, "marcadores")
+    std.sys.Fs.make_dir_all(dir.clone()) ?? return .Err(fallo)
+    let copia = std.path.join(dir, "lugares.sqlite")
+    limpiar_copia(copia.clone())
+    defer quitar_carpeta_copia(copia.clone())
+    if !copiar_para_leer(f.ruta, copia.clone()) { return .Err(fallo) }
+    if !sigue() { return .Err(CANCELADA) }
+    let filas: Vec<Fila_firefox> = []
+    let leido = false
+    for intento in 0..2 {
+        let r = try {
+            provide { sql.sqlite.Open(copia.clone(), .{ busy_ms: 1000 }) } {
+                sql"SELECT b.id AS id, b.type AS tipo, b.parent AS madre, COALESCE(b.title, '') AS titulo, b.dateAdded AS fecha, COALESCE(b.guid, '') AS guid, COALESCE(p.url, '') AS url, COALESCE(p.title, '') AS pagina FROM moz_bookmarks b LEFT JOIN moz_places p ON p.id = b.fk WHERE b.type IN (1, 2) ORDER BY b.id".query_as<Fila_firefox>()?
+            }
+        }
+        if r is .Ok(v) { filas = v; leido = true; break }
+        // Si el navegador estaba escribiendo justo mientras se copiaba, se prueba una vez más con una copia nueva.
+        if intento == 0 {
+            if !sigue() { return .Err(CANCELADA) }
+            limpiar_copia(copia.clone())
+            if !copiar_para_leer(f.ruta, copia.clone()) { break }
+        }
+    }
+    if !leido { return .Err(fallo) }
+    let por_id: Map<i64, Fila_firefox> = Map.new()
+    for fila in filas { por_id.insert(fila.id, fila.clone()) }
+    let raiz_etiquetas: i64 = 0
+    for fila in filas { if fila.guid == "tags________" { raiz_etiquetas = fila.id; break } }
+    // Cada etiqueta de Firefox es un enlace repetido dentro de su carpeta de etiquetas: se pasa a etiqueta del enlace de verdad.
+    let etiquetas: Map<str, Vec<str>> = Map.new()
+    for fila in filas {
+        if fila.tipo != 1 { continue }
+        let marca = etiqueta_firefox(fila.madre, raiz_etiquetas, por_id)
+        if marca.is_empty() { continue }
+        let u = fila.url.trim().clone()
+        let lista = etiquetas.lookup(u.clone()) ?? []
+        if !lista.any({ x => x == marca }) { lista.push(marca.clone()) }
+        etiquetas.insert(u, lista)
+    }
+    let carpetas: Map<i64, Vec<str>> = Map.new()
+    for fila in filas { if fila.tipo == 2 { carpetas.insert(fila.id, ruta_carpeta(fila.id, por_id)) } }
+    let items: Vec<exchange.Item> = []
+    let saltados: u64 = 0
+    for fila in filas {
+        if fila.tipo != 1 { continue }
+        // Solo está dentro de una etiqueta y en ninguna carpeta: se queda fuera a propósito, y así se dice en la hoja.
+        if !etiqueta_firefox(fila.madre, raiz_etiquetas, por_id).is_empty() { continue }
+        if !sigue() { return .Err(CANCELADA) }
+        let url = fila.url.trim().clone()
+        if !es_direccion_web(url) { saltados += 1; continue }
+        let titulo = if !fila.titulo.trim().is_empty() { fila.titulo.trim().clone() } else { fila.pagina.trim().clone() }
+        let carpeta = carpetas.lookup(fila.madre) ?? []
+        let tags = etiquetas.lookup(url.clone()) ?? []
+        // Firefox cuenta microsegundos desde 1970.
+        let fecha = if fila.fecha > 1_000_000_000_000 { fila.fecha / 1000 } else { 0 }
+        items.push(exchange.Item { url, title: titulo, folder: carpeta, tags, created_ms: fecha })
+    }
+    if items.is_empty() { return .Err("No hay ningún enlace en los marcadores de ${f.navegador}") }
+    let resumen = exchange.Summary { items, folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: saltados }
+    .Ok(con_duplicados(resumen))
+}
+
+/// La hoja con los navegadores que tienen marcadores en este Mac. Al elegir uno se leen y sale la confirmación de siempre.
+fn ver_marcadores(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let .Some(m) = s.marcadores else { return }
+    tapar(mut v, t, "tras-marcadores", 0.62, .CerrarMarcadores)
+    v.col("marcadores", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: CORNISA, right: 0.0, bottom: 20.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CerrarMarcadores)
+        v.col("hoja", ui.Box { w: .Fixed { pt: 480.0 }, h: .Fixed { pt: std.num.min<f32>(if m.fuentes.is_empty() || m.buscando { 360.0 } else { 520.0 }, s.alto - CORNISA - 40.0) }, gap: 10.0, pad: ui.Insets { left: 24.0, top: 14.0, right: 16.0, bottom: 12.0 }, style: v.style(ui.Style { overlay: true, clip_children: true, radius: 20.0, ..hoja_flotante(t) }) }) { mut v =>
+            v.row("cabeza", ui.Box { h: .Fixed { pt: 38.0 }, gap: 10.0, align: .Center }) { mut v =>
+                icono(mut v, p, "icono", .Marca, 27.0)
+                v.text_box("titulo", di(t, "Marcadores de los navegadores"), .Fill, .Fixed { pt: 25.0 }, v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
+                v.describe_heading()
+                boton_rotulo(s, mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .CerrarMarcadores, 1.0, "Esc")
+            }
+            v.text_box("explica", di(t, EXPLICA_MARCADORES), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.media)))
+            if m.buscando {
+                v.col("buscando", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    icono(mut v, p, "icono", .Marca, 52.0, 0.25)
+                    v.text("titulo", di(t, "Buscando navegadores…"), v.style(t.texto(14.0, ui.FACE_MEDIUM, t.media)))
+                }
+                return
+            }
+            if m.fuentes.is_empty() {
+                v.col("nada", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 40.0, top: 0.0, right: 48.0, bottom: 20.0 } }) { mut v =>
+                    icono(mut v, p, "icono", .Marca, 56.0, 0.2)
+                    v.text_box("como", di(t, "No hay navegadores con marcadores en este Mac"), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(13.5, ui.FACE_MEDIUM, t.media) }))
+                }
+                return
+            }
+            v.scroll("lista", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+                for f in m.fuentes {
+                    let cuenta = if f.cuenta { di(t, "Cuenta") } else { "" }
+                    let detalle = if f.sin_permiso {
+                        di(t, "macOS no deja leer Safari: dale Acceso total al disco")
+                    } else if f.cifrado {
+                        di(t, "Cifrado: expórtalos a HTML desde el navegador e impórtalos aquí")
+                    } else if !f.perfil.is_empty() && !cuenta.is_empty() {
+                        "${f.perfil} · ${cuenta}"
+                    } else if !f.perfil.is_empty() {
+                        f.perfil.clone()
+                    } else {
+                        cuenta.clone()
+                    }
+                    let nombre = if detalle.is_empty() { f.navegador.clone() } else { "${f.navegador} · ${detalle}" }
+                    v.row("f-${f.id}", ui.Box { h: .Fixed { pt: 44.0 }, gap: 11.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(t.control(false)) }) { mut v =>
+                        let vivo = v.spring("vivo", if encima(mut v) { 1.0 } else { 0.0 }, motion.POP)
+                        icono(mut v, p, "icono", .Marca, 21.0 + 1.5 * vivo, ui.clamp01(vivo))
+                        v.col("textos", ui.Box { gap: 1.0 }) { mut v =>
+                            v.text_box("navegador", f.navegador, .Fill, .Hug, v.style(t.texto(13.5, ui.FACE_MEDIUM, t.tinta)))
+                            if !detalle.is_empty() { v.text_box("perfil", detalle, .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.suave))) }
+                        }
+                        if f.sin_permiso {
+                            v.text_box("ajustes", di(t, "Abrir Ajustes"), .Hug, .Hug, v.style(t.texto(12.5, ui.FACE_SEMIBOLD, t.acento_texto)))
+                        }
+                    }
+                    if f.sin_permiso { v.on_click(.AbrirAccesoTotal) } else { v.on_click(.LeerMarcadores(f.clone())) }
+                    al_oido(mut v, nombre, ui.SELECTABLE)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,483 @@
+namespace exchange
+
+/// Lee el archivo «Bookmarks» de un navegador de la familia de Chromium: un árbol de carpetas con sus enlaces.
+pub fn parse_chromium(data: [u8]) -> Summary fails { Error } { parse_chromium_con(data, || -> bool { true })? }
+
+/// Lo mismo, pero dejando de leer en cuanto `sigue` dice que no. Una rama más honda que `MAX_NIVELES` se recorta sin tumbar el resto de la fuente.
+pub fn parse_chromium_con(data: [u8], sigue: || -> bool) -> Summary fails { Error } {
+    let _ = texto_utf8(data)?
+    let cur = std.json.Cursor.new(data[csv.bom_len(data)..])
+    let resumen = resumen_vacio()
+    while json_next_doc(mut cur)? is .Some(doc) {
+        if !sigue() { fail Error.Cancelado }
+        if json_kind(doc)? is .Object {
+            if json_campo_ci(doc, "roots")? is .Some(raices) {
+                if json_kind(raices)? is .Object {
+                    let it = raices
+                    while json_next_field(mut it)? is .Some(f) {
+                        if !sigue() { fail Error.Cancelado }
+                        let clave = json_key(f.key_raw)?
+                        // La papelera de Vivaldi no son marcadores vivos.
+                        if std.text.eq_ignore_ascii_case(clave, "trash") { continue }
+                        chromium_raiz(f.value, mut resumen, 1, sigue)?
+                    }
+                }
+            }
+        }
+    }
+    terminar_summary(mut resumen)
+    resumen
+}
+
+priv fn chromium_raiz(c: std.json.Cursor, mut resumen: Summary, nivel: u64, sigue: || -> bool) fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    if nivel > MAX_NIVELES { return }
+    if !(json_kind(c)? is .Object) { return }
+    if json_campo_ci(c, "children")? is .Some(hijos) {
+        chromium_hijos(hijos, [], mut resumen, nivel + 1, sigue)?
+        return
+    }
+    // Opera envuelve sus raíces un nivel más abajo en custom_root (speedDial, unsorted, userRoot y trash).
+    let it = c
+    while json_next_field(mut it)? is .Some(f) {
+        if !sigue() { fail Error.Cancelado }
+        let clave = json_key(f.key_raw)?
+        if std.text.eq_ignore_ascii_case(clave, "trash") { continue }
+        if json_kind(f.value)? is .Object { chromium_raiz(f.value, mut resumen, nivel + 1, sigue)? }
+    }
+}
+
+priv fn chromium_hijos(hijos: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nivel: u64, sigue: || -> bool) fails { Error } {
+    if nivel > MAX_NIVELES { return }
+    if !(json_kind(hijos)? is .Array) { return }
+    let it = hijos
+    while json_next_elem(mut it)? is .Some(e) {
+        if !sigue() { fail Error.Cancelado }
+        chromium_nodo(e, carpeta.clone(), mut resumen, nivel + 1, sigue)?
+    }
+}
+
+priv fn chromium_nodo(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nivel: u64, sigue: || -> bool) fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    if nivel > MAX_NIVELES { return }
+    if !(json_kind(c)? is .Object) { return }
+    let tipo = json_texto_ci(c, ["type"])?
+    let nombre = json_texto_ci(c, ["name"])?
+    let hijos = json_campo_ci(c, "children")?
+    if tipo == "folder" || (tipo.is_empty() && hijos is .Some(_)) {
+        let dentro = carpeta.clone()
+        if !nombre.is_empty() { dentro.push(nombre.clone()) }
+        if hijos is .Some(v) { chromium_hijos(v, dentro, mut resumen, nivel + 1, sigue)? }
+        return
+    }
+    let url = json_url(c)?
+    if url.is_empty() { return }
+    let fecha = if json_campo_ci(c, "date_added")? is .Some(v) { fecha_de_chrome(json_numero(v)?) } else { 0 }
+    agregar_item(mut resumen, Item { url, title: nombre.clone(), folder: carpeta.clone(), created_ms: fecha })
+}
+
+/// Lee «Bookmarks.plist» de Safari, en XML o binario. `lista_lectura` es el nombre que se da a la carpeta de la lista de lectura.
+pub fn parse_safari(data: [u8], lista_lectura: str) -> Summary fails { Error } { parse_safari_con(data, lista_lectura, || -> bool { true })? }
+
+/// Lo mismo, pero dejando de leer en cuanto `sigue` dice que no. Una rama más honda que `MAX_NIVELES` se recorta sin tumbar el resto de la fuente.
+pub fn parse_safari_con(data: [u8], lista_lectura: str, sigue: || -> bool) -> Summary fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    let json = plist_a_json(data, sigue)?
+    if !sigue() { fail Error.Cancelado }
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let doc = json_next_doc(mut cur)? ?? fail Error.Malformed("El plist está vacío")
+    let resumen = resumen_vacio()
+    if json_kind(doc)? is .Object {
+        if json_campo_ci(doc, "Children")? is .Some(hijos) {
+            safari_hijos(hijos, [], mut resumen, 1, lista_lectura, true, sigue)?
+        }
+    }
+    terminar_summary(mut resumen)
+    resumen
+}
+
+priv fn safari_hijos(hijos: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nivel: u64, lista_lectura: str, raiz: bool, sigue: || -> bool) fails { Error } {
+    if nivel > MAX_NIVELES { return }
+    if !(json_kind(hijos)? is .Array) { return }
+    let it = hijos
+    while json_next_elem(mut it)? is .Some(e) {
+        if !sigue() { fail Error.Cancelado }
+        safari_nodo(e, carpeta.clone(), mut resumen, nivel + 1, lista_lectura, raiz, sigue)?
+    }
+}
+
+priv fn safari_nodo(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nivel: u64, lista_lectura: str, raiz: bool, sigue: || -> bool) fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    if nivel > MAX_NIVELES { return }
+    if !(json_kind(c)? is .Object) { return }
+    let tipo = json_texto_ci(c, ["WebBookmarkType"])?
+    if tipo == "WebBookmarkTypeProxy" { return }
+    let url = json_texto_ci(c, ["URLString"])?
+    if !url.is_empty() {
+        let titulo = if json_campo_ci(c, "URIDictionary")? is .Some(d) {
+            if json_kind(d)? is .Object { json_texto_ci(d, ["title"])? } else { "" }
+        } else { "" }
+        if titulo.is_empty() { titulo = json_texto_ci(c, ["Title"])? }
+        let fecha: i64 = 0
+        if json_campo_ci(c, "ReadingList")? is .Some(rl) {
+            if json_kind(rl)? is .Object {
+                if json_campo_ci(rl, "DateAdded")? is .Some(v) {
+                    let seg = json_numero(v)?
+                    // La fecha de un plist de Mac cuenta los segundos desde 2001.
+                    if seg > 0 { fecha = (seg + 978_307_200) * 1000 }
+                }
+            }
+        }
+        agregar_item(mut resumen, Item { url, title: titulo, folder: carpeta.clone(), created_ms: fecha })
+        return
+    }
+    let hijas = json_campo_ci(c, "Children")?
+    if hijas is .None { return }
+    let titulo = json_texto_ci(c, ["Title"])?
+    let dentro = carpeta.clone()
+    if titulo == "com.apple.ReadingList" {
+        if !lista_lectura.is_empty() { dentro.push(lista_lectura.clone()) }
+    } else if !titulo.is_empty() {
+        // En la raíz solo se callan los dos nombres fijos de Safari; una carpeta puesta por la persona conserva el suyo.
+        let nombre_de_raiz = raiz && (titulo == "BookmarksBar" || titulo == "BookmarksMenu")
+        if !nombre_de_raiz { dentro.push(titulo.clone()) }
+    }
+    if hijas is .Some(h) { safari_hijos(h, dentro, mut resumen, nivel + 1, lista_lectura, false, sigue)? }
+}
+
+/// Un plist de Mac convertido a JSON para leerlo con el mismo recorrido que los demás.
+priv fn plist_a_json(data: [u8], sigue: || -> bool) -> str fails { Error } {
+    if data.len() >= 8 && data[0] == 'b' && data[1] == 'p' && data[2] == 'l' && data[3] == 'i' && data[4] == 's' && data[5] == 't' {
+        return bplist_json(data, sigue)?
+    }
+    let i: u64 = 0
+    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { i = 3 }
+    while i < data.len() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') { i += 1 }
+    if i < data.len() && data[i] == '<' { return xml_plist_json(data, sigue)? }
+    fail Error.Malformed("No es un archivo de marcadores de Safari")
+}
+
+// --- plist binario (bplist00) ---
+
+priv fn u_be(data: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    if n == 0 || n > 8 || at > data.len() || n > data.len() - at { fail Error.Malformed("plist binario dañado") }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+/// La longitud de un objeto de bplist: en el propio marcador o en un entero que va detrás. Devuelve también dónde empiezan sus datos.
+priv fn bplist_largo(data: [u8], pos: u64, info: u8) -> (u64, u64) fails { Error } {
+    if info < 15 { return (info.to_u64(), pos) }
+    if pos >= data.len() { fail Error.Malformed("plist binario dañado") }
+    let m = data[pos]
+    if (m >> 4) != 1 { fail Error.Malformed("plist binario dañado") }
+    let bits = (m & 0x0f).to_u64()
+    if bits > 3 { fail Error.Malformed("plist binario dañado") }
+    let n = 1u64 << bits
+    let v = u_be(data, pos + 1, n)?
+    (v, pos + 1 + n)
+}
+
+priv fn bplist_valor(data: [u8], tam_off: u64, tam_ref: u64, num: u64, tabla: u64, ref: u64, nivel: u64, sigue: || -> bool) -> str fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    // Lo que pasa de hondura se recorta a nulo: la rama se pierde, el resto del plist sigue entrando.
+    if nivel > MAX_NIVELES { return "null" }
+    if ref >= num { fail Error.Malformed("plist binario dañado") }
+    let offset = u_be(data, tabla + ref * tam_off, tam_off)?
+    if offset >= data.len() { fail Error.Malformed("plist binario dañado") }
+    let marker = data[offset]
+    let tipo = marker >> 4
+    let info = marker & 0x0f
+    if tipo == 0 {
+        if marker == 0x09 { return "true" }
+        if marker == 0x08 { return "false" }
+        return "null"
+    }
+    if tipo == 1 {
+        if info > 3 { fail Error.Malformed("plist binario dañado") }
+        let n = 1u64 << info.to_u64()
+        let v = u_be(data, offset + 1, n)?
+        return "${v.to_i64()}"
+    }
+    if tipo == 2 {
+        if info == 2 {
+            let bits = u_be(data, offset + 1, 4)?
+            let n = std.f32.from_bits(bits.to_u32()).to_f64().to_i64()
+            return "$n"
+        }
+        if info == 3 {
+            let bits = u_be(data, offset + 1, 8)?
+            let n = std.f64.from_bits(bits).to_i64()
+            return "$n"
+        }
+        fail Error.Malformed("plist binario dañado")
+    }
+    if tipo == 3 {
+        if info != 3 { return "null" }
+        let bits = u_be(data, offset + 1, 8)?
+        let n = std.f64.from_bits(bits).to_i64()
+        return "$n"
+    }
+    if tipo == 4 {
+        let (largo, inicio) = bplist_largo(data, offset + 1, info)?
+        if largo > data.len() || inicio > data.len() || largo > data.len() - inicio { fail Error.Malformed("plist binario dañado") }
+        return "null"
+    }
+    if tipo == 5 || tipo == 7 {
+        let (largo, inicio) = bplist_largo(data, offset + 1, info)?
+        if largo > data.len() || inicio > data.len() || largo > data.len() - inicio { fail Error.Malformed("plist binario dañado") }
+        let s = std.text.from_utf8_lossy(data[inicio..inicio + largo])
+        return std.json.encode<str>(s)
+    }
+    if tipo == 6 {
+        let (largo, inicio) = bplist_largo(data, offset + 1, info)?
+        if largo > data.len() / 2 { fail Error.Malformed("plist binario dañado") }
+        let s = utf16_be_utf8(data, inicio, largo)?
+        return std.json.encode<str>(s)
+    }
+    if tipo == 0xa || tipo == 0xc {
+        let (largo, inicio) = bplist_largo(data, offset + 1, info)?
+        if inicio > data.len() || largo > (data.len() - inicio) / tam_ref { fail Error.Malformed("plist binario dañado") }
+        let out = "["
+        let i: u64 = 0
+        while i < largo {
+            if i > 0 { out.push(",") }
+            if !sigue() { fail Error.Cancelado }
+            let r = u_be(data, inicio + i * tam_ref, tam_ref)?
+            if r >= num { fail Error.Malformed("plist binario dañado") }
+            out.push(bplist_valor(data, tam_off, tam_ref, num, tabla, r, nivel + 1, sigue)?)
+            i += 1
+        }
+        out.push("]")
+        return out
+    }
+    if tipo == 0xd {
+        let (largo, inicio) = bplist_largo(data, offset + 1, info)?
+        if inicio > data.len() || largo > (data.len() - inicio) / tam_ref / 2 { fail Error.Malformed("plist binario dañado") }
+        let out = "{"
+        let i: u64 = 0
+        while i < largo {
+            if i > 0 { out.push(",") }
+            let rk = u_be(data, inicio + i * tam_ref, tam_ref)?
+            let rv = u_be(data, inicio + (largo + i) * tam_ref, tam_ref)?
+            if rk >= num || rv >= num { fail Error.Malformed("plist binario dañado") }
+            if !sigue() { fail Error.Cancelado }
+            let clave = bplist_valor(data, tam_off, tam_ref, num, tabla, rk, nivel + 1, sigue)?
+            if clave.starts_with("\"") { out.push(clave) } else { out.push(std.json.encode<str>("")) }
+            out.push(":")
+            out.push(bplist_valor(data, tam_off, tam_ref, num, tabla, rv, nivel + 1, sigue)?)
+            i += 1
+        }
+        out.push("}")
+        return out
+    }
+    "null"
+}
+
+priv fn utf16_be_utf8(data: [u8], inicio: u64, unidades: u64) -> str fails { Error } {
+    if inicio > data.len() || unidades > (data.len() - inicio) / 2 { fail Error.Malformed("plist binario dañado") }
+    let out: str = ""
+    let i: u64 = 0
+    while i < unidades {
+        let a = data[inicio + i * 2].to_u32()
+        let b = data[inicio + i * 2 + 1].to_u32()
+        let c = (a << 8) | b
+        i += 1
+        let code = c
+        if c >= 0xd800 && c < 0xdc00 && i < unidades {
+            let d = (data[inicio + i * 2].to_u32() << 8) | data[inicio + i * 2 + 1].to_u32()
+            if d >= 0xdc00 && d < 0xe000 { code = 0x10000 + (c - 0xd800) * 1024 + (d - 0xdc00); i += 1 }
+        }
+        out.push_char(std.text.Char(if code >= 0xd800 && code < 0xe000 { 0xfffd } else { code }))
+    }
+    out
+}
+
+priv fn bplist_json(data: [u8], sigue: || -> bool) -> str fails { Error } {
+    if !sigue() { fail Error.Cancelado }
+    if data.len() < 40 { fail Error.Malformed("plist binario dañado") }
+    let t = data.len() - 32
+    let tam_off = data[t + 6].to_u64()
+    let tam_ref = data[t + 7].to_u64()
+    if tam_off != 1 && tam_off != 2 && tam_off != 4 && tam_off != 8 { fail Error.Malformed("plist binario dañado") }
+    if tam_ref != 1 && tam_ref != 2 && tam_ref != 4 && tam_ref != 8 { fail Error.Malformed("plist binario dañado") }
+    let num = u_be(data, t + 8, 8)?
+    let top = u_be(data, t + 16, 8)?
+    let tabla = u_be(data, t + 24, 8)?
+    if num == 0 || top >= num || tabla < 8 || tabla >= t { fail Error.Malformed("plist binario dañado") }
+    if num > (t - tabla) / tam_off { fail Error.Malformed("plist binario dañado") }
+    bplist_valor(data, tam_off, tam_ref, num, tabla, top, 0, sigue)?
+}
+
+// --- plist XML ---
+
+struct Marco_xml { dict: bool = false, primero: bool = true, clave: str = "" }
+
+priv fn abrir_valor(mut out: str, mut pila: Vec<Marco_xml>) {
+    if pila.is_empty() { return }
+    let i = pila.len() - 1
+    let m = pila[i].clone()
+    if m.dict {
+        if !m.primero { out.push(",") }
+        out.push(std.json.encode<str>(m.clave.clone()))
+        out.push(":")
+    } else if !m.primero {
+        out.push(",")
+    }
+    m.primero = false
+    pila[i] = m
+}
+
+priv fn poner_clave(mut pila: Vec<Marco_xml>, v: str) {
+    if pila.is_empty() { return }
+    let i = pila.len() - 1
+    let m = pila[i].clone()
+    if m.dict {
+        m.clave = v.clone()
+        pila[i] = m
+    }
+}
+
+priv fn numero_plist(crudo: str, real: bool) -> str {
+    let s = crudo.trim().clone()
+    if real {
+        let n = std.num.parse_f64(s) ?? 0.0
+        return "${n.to_i64()}"
+    }
+    let n = std.num.parse_i64(s) ?? 0
+    "$n"
+}
+
+priv fn fecha_de_plist(crudo: str) -> str {
+    let instante = try std.time.parse_rfc3339(crudo)
+    if instante is .Ok(t) { let seg = t.ns / 1_000_000_000 - 978_307_200; if seg > 0 { return "$seg" } }
+    "0"
+}
+
+priv fn xml_plist_json(data: [u8], sigue: || -> bool) -> str fails { Error } {
+    let _ = texto_utf8(data)?
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 300_000_000 })
+    scanner.push(data)
+    scanner.finish()
+    let out: str = ""
+    let pila: Vec<Marco_xml> = []
+    let texto = std.bytes.Bytes.new()
+    let tipo_valor: str = ""
+    // Lo que pasa de hondura se convierte en nulo y se salta hasta su cierre: la rama se pierde, el resto entra.
+    let saltar: u64 = 0
+    loop {
+        if !sigue() { fail Error.Cancelado }
+        let paso = try { scanner.next()? } catch { e => fail Error.Malformed("El plist XML está mal escrito o cortado") }
+        match paso {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                let nombre = xml_nombre(buf, token)
+                if saltar > 0 {
+                    if token.kind is .StartTag && (nombre == "dict" || nombre == "array") { saltar += 1 }
+                    else if token.kind is .EndTag && (nombre == "dict" || nombre == "array") { saltar -= 1 }
+                    continue
+                }
+                if token.kind is .StartTag {
+                    if nombre == "dict" {
+                        abrir_valor(mut out, mut pila)
+                        if pila.len() >= MAX_NIVELES { out.push("null"); saltar = 1 }
+                        else { out.push("{"); pila.push(Marco_xml { dict: true, primero: true, clave: "" }) }
+                    } else if nombre == "array" {
+                        abrir_valor(mut out, mut pila)
+                        if pila.len() >= MAX_NIVELES { out.push("null"); saltar = 1 }
+                        else { out.push("["); pila.push(Marco_xml { dict: false, primero: true, clave: "" }) }
+                    } else if nombre == "key" || nombre == "string" || nombre == "integer" || nombre == "real" || nombre == "date" {
+                        tipo_valor = nombre.clone()
+                        texto.clear()
+                    } else if nombre == "data" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("null")
+                    } else if nombre == "true" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("true")
+                    } else if nombre == "false" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("false")
+                    }
+                } else if token.kind is .EmptyTag {
+                    if (nombre == "dict" || nombre == "array") && pila.len() >= MAX_NIVELES {
+                        abrir_valor(mut out, mut pila)
+                        out.push("null")
+                    } else if nombre == "dict" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("{}")
+                    } else if nombre == "array" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("[]")
+                    } else if nombre == "key" {
+                        poner_clave(mut pila, "")
+                    } else if nombre == "string" {
+                        abrir_valor(mut out, mut pila)
+                        out.push(std.json.encode<str>(""))
+                    } else if nombre == "integer" || nombre == "real" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("0")
+                    } else if nombre == "true" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("true")
+                    } else if nombre == "false" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("false")
+                    } else if nombre == "date" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("0")
+                    } else if nombre == "data" {
+                        abrir_valor(mut out, mut pila)
+                        out.push("null")
+                    }
+                } else if token.kind is .Text || token.kind is .Cdata {
+                    if !tipo_valor.is_empty() { texto.push_bytes(token.content(buf)) }
+                } else if token.kind is .EndTag {
+                    if nombre == "dict" {
+                        out.push("}")
+                        if !pila.is_empty() { pila.truncate(pila.len() - 1) }
+                    } else if nombre == "array" {
+                        out.push("]")
+                        if !pila.is_empty() { pila.truncate(pila.len() - 1) }
+                    } else if nombre == "key" {
+                        if tipo_valor == "key" {
+                            let v = xml.decode(texto.view_of())
+                            poner_clave(mut pila, v)
+                            tipo_valor = ""
+                            texto.clear()
+                        }
+                    } else if nombre == "string" {
+                        if tipo_valor == "string" {
+                            let v = xml.decode(texto.view_of())
+                            abrir_valor(mut out, mut pila)
+                            out.push(std.json.encode<str>(v))
+                            tipo_valor = ""
+                            texto.clear()
+                        }
+                    } else if nombre == "integer" || nombre == "real" {
+                        if tipo_valor == nombre {
+                            let v = xml.decode(texto.view_of())
+                            abrir_valor(mut out, mut pila)
+                            out.push(numero_plist(v.trim().clone(), nombre == "real"))
+                            tipo_valor = ""
+                            texto.clear()
+                        }
+                    } else if nombre == "date" {
+                        if tipo_valor == "date" {
+                            let v = xml.decode(texto.view_of())
+                            abrir_valor(mut out, mut pila)
+                            out.push(fecha_de_plist(v.trim().clone()))
+                            tipo_valor = ""
+                            texto.clear()
+                        }
+                    }
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    if !pila.is_empty() { fail Error.Malformed("El plist XML está cortado") }
+    out
+}

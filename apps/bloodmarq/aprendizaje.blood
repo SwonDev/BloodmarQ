@@ -1,0 +1,685 @@
+/// Lo que el dictado aprende de las correcciones: pares de lo que oyó y lo que la persona escribió, con su idioma y su alcance.
+/// Solo se aprende dentro de BloodmarQ, de cambios locales en el mismo dictado recién escrito, y nunca sale de este Mac.
+namespace bloodmarq
+
+pub const CLAVE_CORRECCIONES: str = "dictado_correcciones"
+/// El tope del almacén entero, contado en bytes UTF-8 del JSON que se guarda.
+pub const MAX_CORRECCIONES_BYTES: u64 = 65_536
+/// Solo cuenta una edición hecha poco después de dictar.
+pub const VENTANA_CORRECCION_MS: i64 = 20_000
+/// Una candidata pendiente que nadie confirma en este plazo se va sola.
+pub const CADUCIDAD_PENDIENTE_MS: i64 = 30 * 24 * 60 * 60 * 1000
+/// Lo más largo que se guarda en cada lado de una corrección.
+pub const MAX_TROZO_CORRECCION: u64 = 240
+/// Parecido mínimo del trozo corregido para aceptar un término que no es palabra real (p. ej. Clode → Claude).
+pub const MIN_SIMILITUD_TERMINO: f32 = 0.65
+
+/// Una regla o candidata. alcance: termino (se cambia en cualquier frase) o frase (solo esa frase entera).
+@derive(std.Json, Eq)
+pub struct Correccion {
+    pub id: i64 = 0
+    pub idioma: str = "es"
+    pub oyo: str = ""
+    pub corrigio: str = ""
+    pub alcance: str = "frase"
+    pub veces: i64 = 0
+    pub activa: bool = false
+    pub manual: bool = false
+    pub ms: i64 = 0
+}
+
+/// El dictado que acaba de escribirse en la barra, para comparar luego lo que la persona cambia en ese mismo trozo.
+pub struct Dictado_recien {
+    pub idioma: str = "es"
+    /// Lo que ya había delante en la barra, exacto, para no tocar ni aprender de lo de antes.
+    pub prefijo: str = ""
+    pub original: str = ""
+    pub ms: i64 = 0
+}
+
+pub enum Que_correccion {
+    Editar(i64)
+    EscribeIdioma(str)
+    EscribeOyo(str)
+    EscribeCorrigio(str)
+    Guardar
+    Cancelar
+    Eliminar(i64)
+    Restaurar(Correccion)
+    RestaurarTodas(Vec<Correccion>)
+}
+
+/// El idioma tal como se guarda: minúsculas, es/en... y en chino se distingue la escritura si viene dicha.
+pub fn idioma_canonico(x: str) -> str {
+    let y = std.text.lower(x.trim().replace("_", "-")).clone()
+    if y.is_empty() { return "" }
+    if y.starts_with("zh-hans") { return "zh-hans" }
+    if y.starts_with("zh-hant") { return "zh-hant" }
+    let i = y.find("-") ?? y.len()
+    y[0..i].clone()
+}
+
+pub fn mismo_idioma(a: str, b: str) -> bool {
+    let x = idioma_canonico(a)
+    let z = idioma_canonico(b)
+    if x == z { return true }
+    (x == "zh" && z.starts_with("zh-")) || (z == "zh" && x.starts_with("zh-"))
+}
+
+// Texto y escalares
+
+priv fn cortes(t: str) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    let i = 0u64
+    while i < t.len() { let d = std.text.decode_char(t, i); i += d.len; out.push(i) }
+    out
+}
+
+priv fn escalar_en(t: str, cs: [u64], k: u64) -> u32 { std.text.scalar_at(t, cs[k]) }
+
+/// ¿Tiene algún ideograma chino o japonés, o kana? El hangul coreano no está cubierto.
+pub fn es_chino(t: str) -> bool {
+    let i = 0u64
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        let c: u32 = d.c
+        if (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FA1F) { return true }
+        i += d.len
+    }
+    false
+}
+
+priv fn prefijo_comun(a: str, ca: [u64], b: str, cb: [u64]) -> u64 {
+    let na = ca.len() - 1
+    let nb = cb.len() - 1
+    let n = std.num.min<u64>(na, nb)
+    let k = 0u64
+    while k < n && escalar_en(a, ca, k) == escalar_en(b, cb, k) { k += 1 }
+    k
+}
+
+priv fn sufijo_comun(a: str, ca: [u64], b: str, cb: [u64], tope: u64) -> u64 {
+    let na = ca.len() - 1
+    let nb = cb.len() - 1
+    let n = std.num.min<u64>(std.num.min<u64>(na, nb), tope)
+    let k = 0u64
+    while k < n && escalar_en(a, ca, na - 1 - k) == escalar_en(b, cb, nb - 1 - k) { k += 1 }
+    k
+}
+
+// Similaridad por caracteres (para pistas, nunca para cambiar la clave exacta)
+
+priv fn letras(t: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < t.len() { out.push(std.text.scalar_at(t, i)); i += std.num.max<u64>(1, std.text.decode_char(t, i).len) }
+    out
+}
+
+priv fn distancia(a: [u32], b: [u32]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    let prev: Vec<u64> = []
+    for j in 0..m + 1 { prev.push(j) }
+    for i in 1..=n {
+        let cur: Vec<u64> = [i]
+        for j in 1..=m {
+            let coste: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            let x = std.num.min<u64>(prev[j] + 1, cur[j - 1] + 1)
+            cur.push(std.num.min<u64>(x, prev[j - 1] + coste))
+        }
+        prev = cur
+    }
+    if m == 0 { n } else { prev[m] }
+}
+
+/// Similitud entre 0 y 1, sin distinguir mayúsculas.
+pub fn similitud(a: str, b: str) -> f32 {
+    let x = letras(std.text.lower(a))
+    let y = letras(std.text.lower(b))
+    let n = std.num.max<u64>(x.len(), y.len())
+    if n == 0 { return 1.0 }
+    1.0 - distancia(x, y).to_f32() / n.to_f32()
+}
+
+/// Pliega tildes y eñes a su letra base solo para medir parecido; el par guardado sigue siendo exacto.
+pub fn pliegue(t: str) -> str {
+    let x = std.text.lower(t)
+    for (de, a) in [("á", "a"), ("à", "a"), ("ä", "a"), ("â", "a"), ("ã", "a"), ("é", "e"), ("è", "e"), ("ë", "e"), ("ê", "e"), ("í", "i"), ("ì", "i"), ("ï", "i"), ("î", "i"), ("ó", "o"), ("ò", "o"), ("ö", "o"), ("ô", "o"), ("õ", "o"), ("ú", "u"), ("ù", "u"), ("ü", "u"), ("û", "u"), ("ñ", "n"), ("ç", "c")] {
+        if x.contains(de) { x = x.replace(de, a) }
+    }
+    x.clone()
+}
+
+priv fn sim_max(a: str, b: str) -> f32 {
+    let s = similitud(a, b)
+    let p = similitud(pliegue(a), pliegue(b))
+    if p > s { p } else { s }
+}
+
+// Palabras y signos
+
+priv struct Trozo { pub a: u64, pub b: u64 }
+
+priv fn es_espacio(c: u32) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+priv fn palabras_con_sitio(t: str) -> Vec<Trozo> {
+    let out: Vec<Trozo> = []
+    let i = 0u64
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        let c: u32 = d.c
+        if es_espacio(c) { i += d.len; continue }
+        let a = i
+        while i < t.len() {
+            let e = std.text.decode_char(t, i)
+            let ce: u32 = e.c
+            if es_espacio(ce) { break }
+            i += e.len
+        }
+        out.push(Trozo { a: a, b: i })
+    }
+    out
+}
+
+/// Signos que se caen al mirar si solo ha cambiado la puntuación. El apóstrofo no se cae: «its» e «it's» no son lo mismo.
+priv fn es_signo(c: u32) -> bool {
+    c == 46 || c == 44 || c == 59 || c == 58 || c == 33 || c == 63 || c == 161 || c == 191 || c == 8230 || c == 34 || c == 8220 || c == 8221 || c == 171 || c == 187 || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 12290 || c == 65292 || c == 12289 || c == 65281 || c == 65311 || c == 65307 || c == 65306
+}
+
+priv fn sin_signos(t: str) -> str {
+    let x = std.text.lower(t.trim())
+    let cs = cortes(x)
+    let n = cs.len() - 1
+    let out = ""
+    let espacio = true
+    for k in 0..n {
+        let c = escalar_en(x, cs, k)
+        if es_signo(c) { continue }
+        if es_espacio(c) {
+            if !espacio { out = "$out " }
+            espacio = true
+        } else {
+            out = "$out${x[cs[k]..cs[k + 1]]}"
+            espacio = false
+        }
+    }
+    out.trim().clone()
+}
+
+/// Quita espacios y signos de los bordes de un trozo cambiado, sin tocar lo de dentro.
+priv fn sin_bordes(t: str) -> str {
+    let cs = cortes(t)
+    let n = cs.len() - 1
+    let a = 0u64
+    while a < n {
+        let c = escalar_en(t, cs, a)
+        if es_espacio(c) || (es_signo(c) && c != 39 && c != 8217) { a += 1 } else { break }
+    }
+    let b = n
+    while b > a {
+        let c = escalar_en(t, cs, b - 1)
+        if es_espacio(c) || (es_signo(c) && c != 39 && c != 8217) { b -= 1 } else { break }
+    }
+    t[cs[a]..cs[b]].clone()
+}
+
+/// Palabras que no se cambian solas en cualquier frase: artículos, pronombres, preposiciones y homófonos muy comunes.
+pub fn protegida(p: str, idioma: str) -> bool {
+    let x = std.text.lower(p.trim())
+    let idi = idioma_canonico(idioma)
+    if idi.starts_with("zh") { return ["的", "了", "是", "不", "在", "再", "得", "地", "他", "她", "它"].any({ w => w == x }) }
+    if idi == "en" { return ["a", "an", "the", "to", "too", "two", "in", "on", "of", "and", "or", "is", "its", "it's", "it’s", "their", "there", "they're", "they’re"].any({ w => w == x }) }
+    if idi == "es" { return ["a", "de", "el", "él", "la", "lo", "se", "que", "y", "o", "no", "si", "sí", "tu", "tú", "mi", "mí"].any({ w => w == x }) }
+    false
+}
+
+/// Cuántas correcciones independientes hacen falta para que esta regla se aplique sola.
+pub fn minimas(r: Correccion) -> i64 {
+    if r.manual { return 1 }
+    if r.alcance == "termino" { 2 } else { 3 }
+}
+
+/// ¿Solo cambia el final de la palabra (commit/commits, mergea/mergeo)? Entonces no se generaliza.
+priv fn solo_cambia_el_final(a: str, b: str) -> bool {
+    let x = std.text.lower(a.trim())
+    let y = std.text.lower(b.trim())
+    let cx = cortes(x)
+    let cy = cortes(y)
+    let nx = cx.len() - 1
+    let ny = cy.len() - 1
+    if nx == 0 || ny == 0 { return false }
+    let n = std.num.min<u64>(nx, ny)
+    let k = 0u64
+    while k < n && escalar_en(x, cx, k) == escalar_en(y, cy, k) { k += 1 }
+    let rx = nx - k
+    let ry = ny - k
+    k >= 3 && rx <= 3 && ry <= 3 && k * 2 >= std.num.max<u64>(nx, ny)
+}
+
+/// Saca la corrección de un dictado recién editado en la barra, si el cambio es local y fiable. Nada si no lo es.
+pub fn sacar_correccion(v: Dictado_recien, barra: str, ahora_ms: i64) -> Option<Correccion> needs { macos.Sys } {
+    if ahora_ms < v.ms || ahora_ms - v.ms > VENTANA_CORRECCION_MS { return .None }
+    if v.original.is_empty() || !barra.starts_with(v.prefijo) { return .None }
+    let resto = barra[v.prefijo.len()..barra.len()].trim().clone()
+    if resto.is_empty() { return .None }
+    if v.original.len() > 4000 || resto.len() > 4000 { return .None }
+    if sin_signos(v.original) == sin_signos(resto) { return .None }
+    let base_idi = idioma_canonico(v.idioma)
+    let idi = if base_idi.is_empty() { "es".clone() } else { base_idi }
+    if es_chino(v.original) || es_chino(resto) {
+        let ca = cortes(v.original)
+        let cb = cortes(resto)
+        let na = ca.len() - 1
+        let nb = cb.len() - 1
+        let pre = prefijo_comun(v.original, ca, resto, cb)
+        let suf = sufijo_comun(v.original, ca, resto, cb, na - pre)
+        // Hace falta frase con contexto: no se aprende un carácter suelto ni una palabra de dos letras.
+        if na < 4 || nb < 4 || pre + suf >= na || pre + suf >= nb { return .None }
+        if similitud(v.original, resto) < 0.78 { return .None }
+        let oyo = v.original.trim().clone()
+        let corrigio = resto.trim().clone()
+        if std.bytes.of_str(oyo).len() > MAX_TROZO_CORRECCION || std.bytes.of_str(corrigio).len() > MAX_TROZO_CORRECCION { return .None }
+        return .Some(Correccion { idioma: idi, oyo: oyo, corrigio: corrigio, alcance: "frase", veces: 1, activa: false, manual: false, ms: ahora_ms, id: 0 })
+    }
+    let po = palabras_con_sitio(v.original)
+    let pn = palabras_con_sitio(resto)
+    if po.is_empty() || pn.is_empty() { return .None }
+    let np = std.num.min<u64>(po.len(), pn.len())
+    let pre = 0u64
+    while pre < np && v.original[po[pre].a..po[pre].b] == resto[pn[pre].a..pn[pre].b] { pre += 1 }
+    let suf = 0u64
+    while suf < np - pre && v.original[po[po.len() - 1 - suf].a..po[po.len() - 1 - suf].b] == resto[pn[pn.len() - 1 - suf].a..pn[pn.len() - 1 - suf].b] { suf += 1 }
+    if pre + suf >= po.len() || pre + suf >= pn.len() { return .None }
+    let old_ini = pre
+    let old_fin = po.len() - suf
+    let new_ini = pre
+    let new_fin = pn.len() - suf
+    let raw_old = v.original[po[old_ini].a..po[old_fin - 1].b].clone()
+    let raw_new = resto[pn[new_ini].a..pn[new_fin - 1].b].clone()
+    let span_old = sin_bordes(raw_old)
+    let span_new = sin_bordes(raw_new)
+    if span_old.is_empty() || span_new.is_empty() { return .None }
+    if sin_signos(span_old) == sin_signos(span_new) { return .None }
+    let completa = sim_max(v.original, resto)
+    if completa < 0.78 { return .None }
+    let trozo = sim_max(span_old, span_new)
+    let prot = protegida(span_old, idi)
+    let viejas = palabras_con_sitio(span_old).len()
+    let nuevas = palabras_con_sitio(span_new).len()
+    let juntan = viejas > 1 && nuevas == 1
+    let dic = macos.palabra_real_en(span_old, idi)
+    let final_solo = solo_cambia_el_final(span_old, span_new)
+    // Una regla de término solo si lo oído no es una palabra real del idioma; si macOS no tiene ese diccionario, solo frase exacta.
+    let termino = if prot || final_solo { false } else {
+        match dic {
+            .None => false,
+            .Some(oido_real) => {
+                if juntan {
+                    // Varias palabras que se juntan en una: la regla es la secuencia entera.
+                    !(macos.palabra_real_en(span_new, idi) ?? true)
+                } else {
+                    !(oido_real || macos.palabra_real_en_otra(span_old, idi))
+                }
+            }
+        }
+    }
+    if termino {
+        if trozo < MIN_SIMILITUD_TERMINO { return .None }
+        if std.bytes.of_str(span_old).len() > MAX_TROZO_CORRECCION || std.bytes.of_str(span_new).len() > MAX_TROZO_CORRECCION { return .None }
+        return .Some(Correccion { idioma: idi, oyo: span_old, corrigio: span_new, alcance: "termino", veces: 1, activa: false, manual: false, ms: ahora_ms, id: 0 })
+    }
+    // Una sola palabra sin contexto no hace regla automática.
+    if po.len() <= 1 || pn.len() <= 1 { return .None }
+    if trozo < 0.5 { return .None }
+    let oyo = v.original.trim().clone()
+    let corrigio = resto.trim().clone()
+    if std.bytes.of_str(oyo).len() > MAX_TROZO_CORRECCION || std.bytes.of_str(corrigio).len() > MAX_TROZO_CORRECCION { return .None }
+    .Some(Correccion { idioma: idi, oyo: oyo, corrigio: corrigio, alcance: "frase", veces: 1, activa: false, manual: false, ms: ahora_ms, id: 0 })
+}
+
+// Reglas: contar, promover y aplicar
+
+priv fn mismo_par(r: Correccion, c: Correccion) -> bool { mismo_idioma(r.idioma, c.idioma) && r.oyo == c.oyo && r.corrigio == c.corrigio && r.alcance == c.alcance }
+
+/// ¿La regla llevaba de lo que la persona acaba de escribir a lo que acaba de corregir? Entonces es la contraria.
+priv fn es_contraria(r: Correccion, c: Correccion) -> bool {
+    if !mismo_idioma(r.idioma, c.idioma) || r.oyo.is_empty() || r.corrigio.is_empty() || c.oyo.is_empty() || c.corrigio.is_empty() { return false }
+    if r.oyo == c.corrigio && r.corrigio == c.oyo { return true }
+    reemplazar_trozo(c.corrigio, r.oyo, r.corrigio) == c.oyo
+}
+
+/// Como registrar_en, y además devuelve las reglas que la corrección contraria ha quitado.
+pub fn registrar_en_detalle(rs: [Correccion], c: Correccion) -> (Vec<Correccion>, Vec<Correccion>) {
+    let out: Vec<Correccion> = []
+    let quitadas: Vec<Correccion> = []
+    let maxid = 0i64
+    for r in rs {
+        // Corregir al revés quita cualquier regla que cambiara esa palabra; no se apunta la contraria.
+        if es_contraria(r, c) { quitadas.push(r.clone()) } else { out.push(r.clone()) }
+        if r.id > maxid { maxid = r.id }
+    }
+    if !quitadas.is_empty() { return (out, quitadas) }
+    let choca = out.any({ r => mismo_idioma(r.idioma, c.idioma) && r.oyo == c.oyo && r.corrigio != c.corrigio })
+    let k = -1i64
+    for i in 0..out.len() { if mismo_par(out[i], c) { k = i.to_i64() } }
+    if k >= 0 {
+        let p = k.to_u64()
+        out[p].veces += 1
+        out[p].ms = c.ms
+        if out[p].manual {
+            out[p].activa = true
+        } else if choca {
+            out[p].activa = false
+        } else if out[p].veces >= minimas(out[p]) {
+            out[p].activa = true
+        }
+    } else {
+        let nuevo = Correccion { id: maxid + 1, idioma: c.idioma.clone(), oyo: c.oyo.clone(), corrigio: c.corrigio.clone(), alcance: c.alcance.clone(), veces: 1, activa: false, manual: false, ms: c.ms }
+        out.push(nuevo)
+    }
+    // Si hay dos destinos para la misma forma, ninguna regla automática queda activa.
+    if choca {
+        for i in 0..out.len() {
+            if !out[i].manual && mismo_idioma(out[i].idioma, c.idioma) && out[i].oyo == c.oyo { out[i].activa = false }
+        }
+    }
+    (out, quitadas)
+}
+
+pub fn registrar_en(rs: [Correccion], c: Correccion) -> Vec<Correccion> { registrar_en_detalle(rs, c).0 }
+
+fn alfa_antes(t: str, i: u64) -> bool {
+    if i == 0 { return false }
+    let a = t.floor_char_boundary(i - 1)
+    let c = std.text.decode_char(t, a).c
+    std.text.is_alphanumeric(c) || c == 95
+}
+
+fn alfa_despues(t: str, i: u64) -> bool {
+    if i >= t.len() { return false }
+    let c = std.text.decode_char(t, i).c
+    std.text.is_alphanumeric(c) || c == 95
+}
+
+/// Cambia un par exacto en un texto; en lenguas con espacios respeta los bordes de palabra.
+pub fn reemplazar_trozo(texto: str, viejo: str, nuevo: str) -> str {
+    if viejo.is_empty() { return texto.clone() }
+    let con_bordes = !es_chino(viejo)
+    let copiado = 0u64
+    let busca = 0u64
+    let out = ""
+    let hubo = false
+    while true {
+        if (try texto.find_from(viejo, busca)) is .Ok(pos) {
+            let fin = pos + viejo.len()
+            if !con_bordes || (!alfa_antes(texto, pos) && !alfa_despues(texto, fin)) {
+                out = "$out${texto[copiado..pos]}$nuevo"
+                copiado = fin
+                busca = fin
+                hubo = true
+                if busca >= texto.len() { break }
+            } else {
+                let paso = std.num.max<u64>(1, std.text.decode_char(texto, pos).len)
+                busca = pos + paso
+                if busca >= texto.len() { break }
+            }
+        } else { break }
+    }
+    if hubo { "$out${texto[copiado..texto.len()]}" } else { texto.clone() }
+}
+
+/// Aplica las reglas activas o manuales del mismo idioma, en orden, y devuelve también las que han cambiado algo.
+pub fn aplicar_reglas(texto: str, idioma: str, rs: [Correccion]) -> (str, Vec<Correccion>) {
+    let out = texto.clone()
+    let usadas: Vec<Correccion> = []
+    for r in rs {
+        if !(r.activa || r.manual) || !mismo_idioma(r.idioma, idioma) { continue }
+        if r.oyo.is_empty() || r.corrigio.is_empty() || r.oyo == r.corrigio { continue }
+        let cambiado = reemplazar_trozo(out, r.oyo, r.corrigio)
+        if cambiado != out { usadas.push(r.clone()); out = cambiado }
+    }
+    (out, usadas)
+}
+
+pub fn aplicar_correcciones(texto: str, idioma: str, rs: [Correccion]) -> str { aplicar_reglas(texto, idioma, rs).0 }
+
+pub fn corregir_al_dictar_con(texto: str, idioma: str) -> (str, Vec<Correccion>) needs { sql.Db } {
+    if !aprende() { return (texto.clone(), []) }
+    aplicar_reglas(texto, idioma, leer_correcciones())
+}
+
+pub fn corregir_al_dictar(texto: str, idioma: str) -> str needs { sql.Db } { corregir_al_dictar_con(texto, idioma).0 }
+
+// Almacén local, con tope de bytes del JSON entero
+
+pub fn texto_correcciones(rs: [Correccion]) -> str {
+    if rs.is_empty() { return "" }
+    std.json.encode<Vec<Correccion>>([rs[i].clone() for i in 0..rs.len()])
+}
+
+pub fn pesa_correcciones(rs: [Correccion]) -> u64 { std.bytes.of_str(texto_correcciones(rs)).len() }
+
+pub fn leer_correcciones() -> Vec<Correccion> needs { sql.Db } {
+    let x = ajuste(CLAVE_CORRECCIONES) ?? ""
+    if x.is_empty() { return [] }
+    std.json.decode<Vec<Correccion>>(x) ?? []
+}
+
+/// Las candidatas pendientes que nadie ha confirmado en el plazo se van; las activas y las manuales se quedan.
+pub fn caducar_pendientes(rs: [Correccion], ahora_ms: i64) -> Vec<Correccion> {
+    let out: Vec<Correccion> = []
+    for r in rs {
+        if r.activa || r.manual || ahora_ms - r.ms <= CADUCIDAD_PENDIENTE_MS { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Lo guardado sin las candidatas caducadas; si ha quitado alguna, también lo deja guardado.
+pub fn correcciones_al_dia(ahora_ms: i64) -> Vec<Correccion> needs { sql.Db } {
+    let todas = leer_correcciones()
+    let vigentes = caducar_pendientes(todas, ahora_ms)
+    if vigentes.len() != todas.len() { let _ = guardar_correcciones(vigentes.clone(), false) }
+    vigentes
+}
+
+/// Quita candidatas pendientes antiguas hasta caber; las activas y las manuales no se tocan.
+pub fn recortar_correcciones(entran: [Correccion]) -> Vec<Correccion> {
+    let out: Vec<Correccion> = []
+    for r in entran { out.push(r.clone()) }
+    while pesa_correcciones(out) > MAX_CORRECCIONES_BYTES {
+        let cual = -1i64
+        let menor = 0i64
+        for i in 0..out.len() {
+            if !out[i].activa && !out[i].manual {
+                if cual < 0 || out[i].ms < menor { cual = i.to_i64(); menor = out[i].ms }
+            }
+        }
+        if cual < 0 { break }
+        let sigue: Vec<Correccion> = []
+        for i in 0..out.len() { if i.to_i64() != cual { sigue.push(out[i].clone()) } }
+        out = sigue
+    }
+    out
+}
+
+/// Guarda si el JSON entero cabe en el tope. Con purgar, antes quita candidatas pendientes viejas.
+pub fn guardar_correcciones(rs: [Correccion], purgar: bool) -> bool needs { sql.Db } {
+    let out = if purgar { recortar_correcciones(rs) } else { [rs[i].clone() for i in 0..rs.len()] }
+    if pesa_correcciones(out) > MAX_CORRECCIONES_BYTES { return false }
+    (try ajustar(CLAVE_CORRECCIONES, texto_correcciones(out))) is .Ok(_)
+}
+
+/// Guarda la corrección y dice también qué reglas contrarias ha quitado, incluidas las manuales.
+pub fn anotar_correccion_con(c: Correccion) -> (bool, Vec<Correccion>) needs { sql.Db } {
+    if !aprende() { return (false, []) }
+    let rs = caducar_pendientes(leer_correcciones(), c.ms)
+    let (out, quitadas) = registrar_en_detalle(rs, c.clone())
+    if !guardar_correcciones(out, true) { return (false, []) }
+    // Si el almacén estaba lleno de reglas activas, la purga puede quitar la candidata nueva: no se dice que se aprendió.
+    let guardada = leer_correcciones().any({ r => mismo_idioma(r.idioma, c.idioma) && r.oyo == c.oyo && r.corrigio == c.corrigio && r.alcance == c.alcance })
+    (guardada || !quitadas.is_empty(), quitadas)
+}
+
+pub fn anotar_correccion(c: Correccion) -> bool needs { sql.Db } { anotar_correccion_con(c).0 }
+
+/// Guarda una candidata sacada de un dictado recién editado y las reglas contrarias que haya quitado.
+pub fn aprender_de_dictado_con(v: Dictado_recien, barra: str, ahora_ms: i64) -> (Option<Correccion>, Vec<Correccion>) needs { sql.Db, macos.Sys } {
+    if !aprende() { return (.None, []) }
+    let c = sacar_correccion(v, barra, ahora_ms) ?? return (.None, [])
+    let (hecho, quitadas) = anotar_correccion_con(c.clone())
+    if !hecho { return (.None, []) }
+    let quedado = leer_correcciones().any({ r => mismo_idioma(r.idioma, c.idioma) && r.oyo == c.oyo && r.corrigio == c.corrigio && r.alcance == c.alcance })
+    (if quedado { .Some(c) } else { .None }, quitadas)
+}
+
+/// Editar a mano deja la regla como manual y activa; si cambia el par, vuelve a contar desde una confirmación.
+pub fn editar_correccion(id: i64, idioma: str, oyo: str, corrigio: str, ahora_ms: i64) -> bool needs { sql.Db } {
+    let idi = idioma_canonico(idioma)
+    let o = oyo.trim().clone()
+    let c = corrigio.trim().clone()
+    if idi.is_empty() || o.is_empty() || c.is_empty() || o == c { return false }
+    if std.bytes.of_str(o).len() > MAX_TROZO_CORRECCION || std.bytes.of_str(c).len() > MAX_TROZO_CORRECCION { return false }
+    let rs = leer_correcciones()
+    let out: Vec<Correccion> = []
+    let hubo = false
+    for r in rs {
+        if r.id == id {
+            let cambio = idioma_canonico(r.idioma) != idi || r.oyo != o || r.corrigio != c
+            out.push(Correccion { id: r.id, idioma: idi.clone(), oyo: o.clone(), corrigio: c.clone(), alcance: r.alcance.clone(), veces: if cambio { 1 } else { r.veces }, activa: true, manual: true, ms: ahora_ms })
+            hubo = true
+        } else { out.push(r.clone()) }
+    }
+    if !hubo { return false }
+    for i in 0..out.len() {
+        if out[i].id != id && !out[i].manual && mismo_idioma(out[i].idioma, idi) && out[i].oyo == o && out[i].corrigio != c { out[i].activa = false }
+    }
+    guardar_correcciones(out, true)
+}
+
+pub fn eliminar_correccion(id: i64) -> bool needs { sql.Db } {
+    let rs = leer_correcciones()
+    let out: Vec<Correccion> = []
+    let hubo = false
+    for r in rs { if r.id == id { hubo = true } else { out.push(r.clone()) } }
+    if !hubo { return false }
+    guardar_correcciones(out, false)
+}
+
+/// Quita varias reglas por su número, como las que acaban de aplicarse al dictar, y devuelve las quitadas.
+pub fn quitar_correcciones(ids: [i64]) -> Vec<Correccion> needs { sql.Db } {
+    let rs = leer_correcciones()
+    let quitadas: Vec<Correccion> = []
+    let quedan: Vec<Correccion> = []
+    for r in rs { if ids.any({ x => x == r.id }) { quitadas.push(r.clone()) } else { quedan.push(r.clone()) } }
+    if quitadas.is_empty() { return [] }
+    if guardar_correcciones(quedan, false) { quitadas } else { [] }
+}
+
+/// Devuelve a la lista una regla que se acaba de quitar, con un número nuevo si hace falta.
+pub fn restaurar_correccion(c: Correccion) -> bool needs { sql.Db } {
+    let rs = leer_correcciones()
+    if rs.any({ r => mismo_idioma(r.idioma, c.idioma) && r.oyo == c.oyo && r.corrigio == c.corrigio && r.alcance == c.alcance }) { return true }
+    let out: Vec<Correccion> = []
+    let maxid = 0i64
+    for r in rs { out.push(r.clone()); if r.id > maxid { maxid = r.id } }
+    out.push(Correccion { id: maxid + 1, ..c.clone() })
+    guardar_correcciones(out, true)
+}
+
+// Lo recién dictado en la barra
+
+pub fn apuntar_recien(mut s: Estado, idioma: str, dicho: str, t: i64) {
+    if !s.aprende { s.voz.reciente = .None; return }
+    let antes = s.voz.antes.trim().clone()
+    let prefijo = if antes.is_empty() { "" } else { con_su_espacio(antes) }
+    let idi = idioma_canonico(idioma)
+    s.voz.reciente = .Some(Dictado_recien { idioma: if idi.is_empty() { "es".clone() } else { idi }, prefijo: prefijo, original: dicho.trim().clone(), ms: t })
+}
+
+/// Tras cada cambio en la barra: cancela si se borró, si cambió lo de antes o si pasó el plazo. Dice si conviene esperar a mirar.
+pub fn seguir_edicion(mut s: Estado, ahora_ms: i64) -> bool {
+    if s.aparte || s.web.privada() || !s.aprende { s.voz.reciente = .None; return false }
+    let .Some(v) = s.voz.reciente else { return false }
+    if ahora_ms < v.ms || ahora_ms - v.ms > VENTANA_CORRECCION_MS || !s.barra.starts_with(v.prefijo) { s.voz.reciente = .None; return false }
+    let resto = s.barra[v.prefijo.len()..s.barra.len()].trim().clone()
+    if resto.is_empty() { s.voz.reciente = .None; return false }
+    s.voz.reciente = .Some(Dictado_recien { idioma: v.idioma.clone(), prefijo: v.prefijo.clone(), original: v.original.clone(), ms: v.ms })
+    true
+}
+
+/// Mira lo corregido al enviar y dice si lo ha aprendido y qué reglas contrarias ha quitado.
+pub fn revisar_dictado_info(mut s: Estado, ahora_ms: i64) -> (bool, Vec<Correccion>) needs { sql.Db, macos.Sys } {
+    if s.aparte || s.web.privada() || !s.aprende || !aprende() { s.voz.reciente = .None; return (false, []) }
+    let .Some(v) = s.voz.reciente else { return (false, []) }
+    if ahora_ms < v.ms || ahora_ms - v.ms > VENTANA_CORRECCION_MS { s.voz.reciente = .None; return (false, []) }
+    if !s.barra.starts_with(v.prefijo) { s.voz.reciente = .None; return (false, []) }
+    let resto = s.barra[v.prefijo.len()..s.barra.len()].trim().clone()
+    if resto.is_empty() { s.voz.reciente = .None; return (false, []) }
+    if resto == v.original.trim() { return (false, []) }
+    let (aprendida, quitadas) = aprender_de_dictado_con(v.clone(), s.barra, ahora_ms)
+    if aprendida is .Some(_) || !quitadas.is_empty() {
+        s.voz.reciente = .None
+        if s.ajustes && s.ajustes_en == .Captura { s.correcciones = correcciones_al_dia(ahora_ms) }
+        return (true, quitadas)
+    }
+    (false, [])
+}
+
+priv fn texto_manual_quitada(manuales: [Correccion]) -> str {
+    if manuales.len() == 1 { "Se ha quitado la corrección manual «${manuales[0].oyo}» → «${manuales[0].corrigio}»".clone() } else { "Se han quitado ${manuales.len()} correcciones manuales".clone() }
+}
+
+/// Lo mismo al enviar desde la ventana: si una corrección contraria quita una regla manual, se dice y se puede deshacer.
+pub fn revisar_dictado_con(mut s: Estado, ahora_ms: i64, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, macos.Sys } {
+    let (hecho, quitadas) = revisar_dictado_info(mut s, ahora_ms)
+    let manuales: Vec<Correccion> = [r.clone() for r in quitadas if r.manual]
+    if !manuales.is_empty() {
+        avisar(mut s, texto_manual_quitada(manuales.clone()), mut cmds)
+        ofrecer(mut s, "Deshacer", .DeCorreccion(.RestaurarTodas(manuales)), mut cmds)
+    }
+    hecho
+}
+
+pub fn atender_correccion(mut s: Estado, move que: Que_correccion, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    let t = ahora()
+    match que {
+        .Editar(id) => {
+            for r in s.correcciones {
+                if r.id == id { s.correccion_editada = id; s.correccion_idioma = r.idioma.clone(); s.correccion_oyo = r.oyo.clone(); s.correccion_corrigio = r.corrigio.clone(); s.correccion_mal = "" }
+            }
+        }
+        .EscribeIdioma(x) => s.correccion_idioma = x,
+        .EscribeOyo(x) => s.correccion_oyo = x,
+        .EscribeCorrigio(x) => s.correccion_corrigio = x,
+        .Guardar => {
+            if editar_correccion(s.correccion_editada, s.correccion_idioma.clone(), s.correccion_oyo.clone(), s.correccion_corrigio.clone(), t) {
+                s.correcciones = correcciones_al_dia(t); s.correccion_editada = 0; s.correccion_mal = ""
+            } else { s.correccion_mal = "No se ha podido guardar la corrección" }
+        }
+        .Cancelar => { s.correccion_editada = 0; s.correccion_mal = "" }
+        .Eliminar(id) => {
+            let quitada: Option<Correccion> = .None
+            for r in s.correcciones { if r.id == id { quitada = .Some(r.clone()) } }
+            if eliminar_correccion(id) {
+                s.correcciones = correcciones_al_dia(t)
+                if s.correccion_editada == id { s.correccion_editada = 0 }
+                s.correccion_mal = ""
+                avisar(mut s, "Corrección quitada", mut cmds)
+                if quitada is .Some(r) { ofrecer(mut s, "Deshacer", .DeCorreccion(.Restaurar(r.clone())), mut cmds) }
+            } else { s.correccion_mal = "No se ha podido quitar la corrección" }
+        }
+        .Restaurar(r) => {
+            if restaurar_correccion(r) {
+                s.correcciones = correcciones_al_dia(t)
+                s.correccion_mal = ""
+            } else { s.correccion_mal = "No se ha podido guardar la corrección" }
+        }
+        .RestaurarTodas(rs) => {
+            let bien = true
+            for r in rs { if !restaurar_correccion(r) { bien = false } }
+            s.correcciones = correcciones_al_dia(t)
+            s.correccion_mal = if bien { "" } else { "No se ha podido guardar la corrección" }
+        }
+    }
+}

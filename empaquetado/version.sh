@@ -1,5 +1,6 @@
 #!/bin/sh
 # Cambia la versión de la app en todas partes a la vez.  Uso: empaquetado/version.sh 0.3.0 [megas del DMG] [megas de la app]
+# Lo primero, `herramientas/al_dia.sh`, por si algo de lo que lleva la app tiene versión nueva.
 # El número de compilación sube uno. Lo que ocupa se sabe después de empaquetar: con esos dos números lo pone en los tres README.
 set -eu
 cd "$(dirname "$0")/.."

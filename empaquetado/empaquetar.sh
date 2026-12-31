@@ -2,6 +2,7 @@
 # Compila la app optimizada y monta empaquetado/salida/BloodmarQ.app con firma local.  Uso: empaquetado/empaquetar.sh [publicar] [con-omp]
 # Con `publicar` prepara además lo que se sube a cada versión: el DMG, la app sin el motor, con la que se actualizan las que ya hay, y para las 0.2.0, que
 # buscan otro nombre, la app completa. Las dos últimas, con su firma al lado.
+# Antes de cada versión, `herramientas/al_dia.sh`: dice qué piezas de las que lleva la app tienen una más nueva.
 # Con `con-omp` mete también omp (350 MB). Sin él, quien lo elija en el menú se lo descarga.
 set -eu
 PUBLICAR= OMP=

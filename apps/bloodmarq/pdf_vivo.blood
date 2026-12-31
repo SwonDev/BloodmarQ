@@ -1,0 +1,347 @@
+/// Lo que el lector de PDF hace en cada vuelta de la ventana: recibe lo que ha llegado, sigue lo que se mueve y pide lo siguiente, siempre de una cosa en una y
+/// primero lo que se ve. Parado, no pide ni pinta nada.
+namespace bloodmarq
+
+/// Los píxeles que se conservan en la gráfica entre todas las hojas: unas cuantas pantallas.
+priv const FOTOS_PIXELES: f64 = 36_000_000.0
+priv const MINIS_MAX: u64 = 90
+priv const LADO_MINI: u64 = 320
+/// Lo que se espera sin ampliar más antes de volver a dibujar nítido.
+priv const REPOSO_AMPLIAR_NS: u64 = 130_000_000
+/// Lo que se está en una hoja escaneada antes de leerla: al pasar de largo no se lee ninguna.
+priv const REPOSO_OJO_NS: u64 = 600_000_000
+/// El lado con que se le da a Vision.
+priv const LADO_OJO: u64 = 2400
+/// Una pregunta sin respuesta en este tiempo se da por perdida. Quien pregunta se rinde antes.
+priv const OLVIDADA_NS: u64 = 60_000_000_000
+
+/// Lo que se ha pedido, para saber qué es lo que llega.
+@derive(Copy, Eq) pub enum Para_pdf { Ver, Mini, Ojo, Leer, Enlaces, Indice, Buscar, Anclar }
+@derive(Copy) pub struct Espera_pdf { pub sello: u32, pub ns: u64, pub para: Para_pdf, pub aspecto: u64, pub lado: u64, pub giro: u32 }
+
+fn id_lector_pdf() -> ui.Id { ui.key("raiz").child("cuerpo").child("panel").child("lista").child("contenido").child("lector") }
+fn id_hojas_pdf() -> ui.Id { id_lector_pdf().child("medio").child("hojas") }
+fn id_busca_pdf() -> ui.Id { id_lector_pdf().child("mandos").child("buscar").child("texto") }
+fn id_numero_pdf() -> ui.Id { id_lector_pdf().child("mandos").child("numero").child("escribe") }
+fn id_llave_pdf() -> ui.Id { id_hojas_pdf().child("llave").child("campo").child("texto") }
+
+/// Cuánto se rueda por vuelta al llevar lo elegido más allá del canto.
+priv fn tira_del_canto(y: f64, h: f64) -> f64 { if y < 28.0 { std.f64.clamp((y - 28.0) * 0.5, -34.0, 0.0) } else if y > h - 28.0 { std.f64.clamp((y - h + 28.0) * 0.5, 0.0, 34.0) } else { 0.0 } }
+
+pub fn mover_pdf(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>, pedidos: std.sync.Channel<Pide_pdf>, dichos: std.sync.Channel<Llega_pdf>) -> Vec<Msg> needs { ui.WindowHost, sql.Db, std.sys.Clock, macos.Sys } {
+    let ventana = r.window_handle(ui.app.MAIN)
+    // Al irse del documento por donde sea —el menú, otro enlace, el navegador—, se cierra.
+    if s.pdf.id != 0 && s.leyendo != s.pdf.id { cerrar_pdf(mut s); r.invalidate(ui.app.MAIN) }
+    for p in std.mem.take(mut s.pdf_pide) { let _ = pedidos.try_send(p.clone()) }
+    for i in std.mem.take(mut s.pdf_sobran) { if !i.is_none() { let _ = ui.WindowHost.release_image(ventana, i.raw.to_u64()) } }
+    let ns = r.now_ns()
+    let cambia = false
+    while dichos.try_recv() is .Ok(x) {
+        match x {
+            .Hoja(h) => if h.numero == s.pdf.numero && s.pdf.id != 0 { recibir_pdf(mut s, ventana, h, ns); cambia = true }
+            .Ojeada(o) => if o.numero == s.pdf.numero && s.pdf.id != 0 { poner_ojeado(mut s.pdf, o); cambia = true }
+        }
+    }
+    if s.pdf.id == 0 { return [] }
+    medir_pdf(mut s, mut r)
+    let (dedos, dobles) = macos.ampliado()
+    if s.pdf_dedos is .Some((era, veces)) && s.pdf.fase == .Listo {
+        if s.pdf.puntero is .Some((x, y)) {
+            if dedos != era { s.pdf.ampliar(std.f64.exp(dedos - era), x.to_f64(), y.to_f64(), ns); cambia = true }
+            if dobles != veces { doble_con_dos(mut s, x.to_f64(), ns); cambia = true }
+        }
+    }
+    s.pdf_dedos = .Some((dedos, dobles))
+    if s.pdf.avanzar(ns) { cambia = true }
+    // Llevar lo elegido hasta el canto baja el documento, más deprisa cuanto más se sale.
+    if s.pdf.llevando && s.pdf.puntero is .Some((x, y)) {
+        let tira = tira_del_canto(y.to_f64(), s.pdf.h)
+        if tira != 0.0 { s.pdf.y += tira; s.pdf.asentar(); s.pdf.llevar(x, y); cambia = true }
+    }
+    let i = s.pdf.actual()
+    if i != s.pdf.quieta { s.pdf.quieta = i; s.pdf.quieta_ns = ns; asomar_en_panel(mut s.pdf, false); cambia = true }
+    if llegar_a_donde_iba(mut s, ns) { cambia = true }
+    apuntar_el_puntero(mut s, ventana)
+    if s.pdf.espera is .Some(e) && ns.saturating_sub(e.ns) > OLVIDADA_NS { s.pdf.espera = .None }
+    if s.pdf.espera is .None { pedir_lo_siguiente(mut s, pedidos, ns) }
+    if s.pdf.turno % 32 == 0 { aligerar_pdf(mut s, ventana) }
+    s.pdf.turno += 1
+    if cambia { r.invalidate(ui.app.MAIN) }
+    let out: Vec<Msg> = std.mem.take(mut s.pdf_manda)
+    if seguir_pdf(mut s, ns) is .Some(m) { out.push(m.clone()) }
+    out
+}
+
+/// Si algo se mueve sin que nadie toque nada: hay que seguir dando vueltas.
+pub fn Estado.pdf_en_marcha(s: Estado) -> bool { s.pdf.id != 0 && (s.pdf.en_marcha() || (s.pdf.llevando && s.pdf.puntero is .Some((_, y)) && tira_del_canto(y.to_f64(), s.pdf.h) != 0.0)) }
+/// Y si dentro de un momento habrá algo que hacer: dibujar nítido lo ampliado o leer la hoja escaneada en la que se está.
+pub fn Estado.pdf_por_hacer(s: Estado, ns: u64) -> bool { s.pdf.id != 0 && s.pdf.fase == .Listo && (ns.saturating_sub(s.pdf.ampliado_ns) < REPOSO_AMPLIAR_NS * 2 || ns.saturating_sub(s.pdf.quieta_ns) < REPOSO_OJO_NS * 2) }
+
+priv fn medir_pdf(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, macos.Sys } {
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let cogida = r.take_slot(ix)
+    let hueco: Option<ui.Rect> = .None
+    if move cogida is .Some(w) { hueco = w.session.scene.rect_of(id_hojas_pdf()); r.restore_slot(ix, move w) }
+    let q = hueco ?? return
+    if macos.Ventana.de(s.lienzo) is .Some(w) { s.pdf.densidad = w.densidad() * s.escala }
+    s.pdf_arriba = q.y
+    if q.w.to_f64() != s.pdf.w || q.h.to_f64() != s.pdf.h { s.pdf.medir(q.w.to_f64(), q.h.to_f64()); r.invalidate(ui.app.MAIN) }
+}
+
+/// Como en Vista previa: dos toques con dos dedos acercan a donde se señala, y otra vez devuelven a como estaba.
+priv fn doble_con_dos(mut s: Estado, px: f64, ns: u64) {
+    let quieto = s.quieto
+    let ajustada = { let era = s.pdf.ajuste; s.pdf.ajuste = if s.pdf.sueltas { .Entera } else { .Ancho }; let e = s.pdf.escala_ajustada(); s.pdf.ajuste = era; e }
+    let _ = px
+    let cerca = s.pdf.escala() > ajustada * 1.05
+    s.pdf.ajuste = if cerca { if s.pdf.sueltas { .Entera } else { .Ancho } } else { .Suya }
+    let (x, y) = (s.pdf.x, s.pdf.y)
+    s.pdf.viajar(x, y, if cerca { ajustada } else { ajustada * 1.8 }, ns, quieto)
+}
+
+priv fn apuntar_el_puntero(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
+    let va: ui.PointerCursor = if s.menu_ctx is .Some(_) || s.con_hoja() { .Default } else if s.pdf.puntero is .Some((x, y)) {
+        if s.pdf.llevando { .Text } else if s.pdf.enlace_en(x, y) is .Some(e) && !(e.a is .Nada) { .Pointer } else if s.pdf.marca_en(x, y) != 0 { .Pointer } else if s.pdf.bajo(x, y) is .Some((h, a, b)) && s.pdf.planas.get_view(h) is .Some(p) && p.sobre(a, b) { .Text } else { .Default }
+    } else { .Default }
+    if va != s.pdf.flecha { s.pdf.flecha = va; let _ = ui.WindowHost.set_cursor(ventana, va.raw()) }
+}
+
+/// Lleva a donde se iba al abrir, en cuanto se sabe dónde es.
+priv fn llegar_a_donde_iba(mut s: Estado, ns: u64) -> bool {
+    if s.pdf.fase != .Listo || s.pdf.w <= 0.0 { return false }
+    if s.pdf.va_a_marca != 0 {
+        let id = s.pdf.va_a_marca
+        for m in s.pdf.marcas {
+            if m.id != id || m.ancla.trozos.is_empty() { continue }
+            let t = m.ancla.trozos[0]
+            if t.hoja >= s.pdf.medidas.len() || t.cajas.is_empty() { break }
+            let y = t.vistas(s.pdf.medidas[t.hoja], s.pdf.giro)[0][1].to_f64()
+            s.pdf.va_a_marca = 0
+            s.pdf.ir_a_hoja(t.hoja, .Some(y), ns, s.quieto)
+            s.sub_abierto = id
+            s.sub_y = 0.0
+            return true
+        }
+        // Ya se ha buscado en todo el documento y no está.
+        if s.pdf.por_anclar.is_empty() && s.pdf.anclando is .None { s.pdf.va_a_marca = 0; s.pdf_manda.push(.DePdf(.Avisa("Esa frase ya no está en el documento"))) }
+        return false
+    }
+    if s.pdf.va_a_hallada is .Some(k) && k < s.pdf.halladas.len() && s.pdf.planas.contains(s.pdf.halladas[k].hoja) { s.pdf.va_a_hallada = .None; let quieto = s.quieto; ir_a_hallada(mut s.pdf, k, ns, quieto); return true }
+    false
+}
+
+/// Por dónde se va: lo apunta, mueve la señal y avisa al llegar al final habiendo pasado por casi todo.
+priv fn seguir_pdf(mut s: Estado, ns: u64) -> Option<Msg> needs { sql.Db, std.sys.Clock } {
+    if s.lee.id != s.pdf.id || s.pdf.fase != .Listo || s.pdf.w <= 0.0 { return .None }
+    s.lee.retoma = 0.0
+    s.lee.larga = s.pdf.pila.alto > s.pdf.h * 1.4
+    s.lee.palabras = std.num.max<u64>(s.pdf.palabras, s.pdf.hojas() * 120)
+    let parte = s.pdf.parte()
+    s.lee.parte = parte
+    s.lee.pasar(parte)
+    // Una hoja más, ya quieta, queda apuntada: si el Mac se apaga se vuelve a ella.
+    if std.f32.abs(parte - s.lee.apuntada) * s.pdf.hojas().to_f32() >= 0.9 && ns.saturating_sub(s.pdf.quieta_ns) > 900_000_000 { s.lee.apuntada = parte; apuntar_lectura(s.lee, ahora()) ?? (); recordar_vista(s.pdf) ?? () }
+    if s.lee.larga && s.lee.leido() && !s.lee.acabada {
+        s.lee.acabada = true
+        let leido = if s.fila(s.leyendo) is .Some(b) { b.read } else { true }
+        if !leido && !s.quieto { s.goteo = Goteo { cual: s.goteo.cual + 1, x: s.nav + 10.0 + (s.pdf.w * 0.5).to_f32(), y: s.pdf_arriba + s.pdf.h.to_f32() * 0.4 } }
+        return .Some(.Acabar(s.leyendo))
+    }
+    .None
+}
+
+// Lo que llega
+
+priv fn recibir_pdf(mut s: Estado, ventana: u64, x: Del_lector, ns: u64) needs { ui.WindowHost, sql.Db } {
+    if x.d.que == pliego.ABRE { abierto_pdf(mut s, x, ns); return }
+    let e = s.pdf.espera ?? return
+    if e.sello != x.d.sello { return }
+    s.pdf.espera = .None
+    let hoja = x.d.hoja.to_u64()
+    // Se giró mientras tanto: esto era de como estaba antes.
+    if e.giro != s.pdf.giro && !(e.para is .Indice | .Anclar) { if e.para is .Buscar && s.pdf.buscando { s.pdf.halladas = []; s.pdf.sigue = .Some(0) }; return }
+    match e.para {
+        .Ver | .Mini => {
+            if e.aspecto != s.aspecto_pdf() { return }
+            if x.falla { if e.para == .Ver { let _ = s.pdf.rotas.insert(hoja) } else { s.pdf.minis.insert(hoja, Foto_pdf { id: ui.ImageId.none(), w: 1.0, h: 1.0, lado: e.lado, aspecto: e.aspecto, uso: s.pdf.turno }) }; return }
+            let id = ui.ImageId { raw: ui.WindowHost.image(ventana, 0, x.bytes, x.d.a.to_u64(), x.d.b.to_u64()).to_u32() }
+            if id.is_none() { aligerar_pdf(mut s, ventana); return }
+            let f = Foto_pdf { id, w: x.d.a.to_f32(), h: x.d.b.to_f32(), lado: e.lado, aspecto: e.aspecto, uso: s.pdf.turno, cubierta: x.d.c & pliego.CUBIERTA != 0 }
+            // La de antes se ve hasta este momento: no hay parpadeo.
+            let era = if e.para == .Ver { s.pdf.fotos.lookup(hoja) } else { s.pdf.minis.lookup(hoja) }
+            if e.para == .Ver { s.pdf.fotos.insert(hoja, f) } else { s.pdf.minis.insert(hoja, f) }
+            if era is .Some(v) { s.pdf_sobran.push(v.id) }
+        }
+        .Ojo => {
+            let _ = s.pdf.ojeadas.insert(hoja)
+            if x.falla { return }
+            // Una hoja en blanco no tiene nada que leer.
+            let algo = for i in 0..x.bytes.len() / 4 { if x.bytes[i * 4 + 3] > 40 { break true } } else { false }
+            if algo { s.pdf.ojeando = hoja + 1; s.pdf_pide.push(.Ojea(Pide_ojo { numero: s.pdf.numero, hoja, w: x.d.a.to_u64(), h: x.d.b.to_u64(), rgba: x.bytes.clone() })) }
+        }
+        .Leer => { s.pdf.planas.insert(hoja, pliego.Plana { letras: pliego.leer_letras(x.bytes) }); if s.pdf.anclando is .Some((_, _, hs)) && hs.len() == 1 && hs[0].hoja == hoja { anclar_por_frase(mut s) }; senalar_frase(mut s, hoja, ns) }
+        .Enlaces => { s.pdf.enlaces.insert(hoja, pliego.leer_enlaces(x.bytes)) }
+        .Indice => s.pdf.capitulos = .Some(pliego.leer_capitulos(x.bytes))
+        .Buscar => {
+            if x.falla { s.pdf.sigue = .None; return }
+            for h in pliego.leer_halladas(x.bytes) { if h.hoja < s.pdf.medidas.len() { s.pdf.halladas.push(h) } }
+            s.pdf.sigue = if x.d.b == 0 || s.pdf.halladas.len() >= 20_000 { .None } else { .Some(x.d.b.to_u64()) }
+            // Se señala la primera desde donde se está, sin esperar a las demás.
+            if s.pdf.cual is .None && !s.pdf.halladas.is_empty() && (s.pdf.sigue is .None || s.pdf.halladas[s.pdf.halladas.len() - 1].hoja >= s.pdf.actual()) { let k = hallada_desde(s.pdf); let quieto = s.quieto; ir_a_hallada(mut s.pdf, k, ns, quieto) }
+        }
+        .Anclar => if std.mem.take(mut s.pdf.anclando) is .Some((id, t, hs)) {
+            let todas = hs.clone()
+            for h in pliego.leer_halladas(x.bytes) { todas.push(h) }
+            s.pdf.ancla_sigue = if x.falla || x.d.b == 0 || todas.len() > 1 { .None } else { .Some(x.d.b.to_u64()) }
+            // Dos sitios donde podría ser, o ninguno: no se adivina.
+            if s.pdf.ancla_sigue is .None && todas.len() != 1 { return }
+            let primera = if todas.is_empty() { s.pdf.medidas.len() } else { todas[0].hoja }
+            s.pdf.anclando = .Some((id, t.clone(), todas))
+            if s.pdf.ancla_sigue is .None && s.pdf.planas.contains(primera) { anclar_por_frase(mut s) }
+        }
+    }
+}
+
+priv fn abierto_pdf(mut s: Estado, x: Del_lector, ns: u64) {
+    if x.falla || x.d.b == pliego.NO_SE_ABRE { s.pdf.fase = .Roto; return }
+    if x.d.b == pliego.CON_LLAVE { s.pdf.llave_mal = s.pdf.probada; s.pdf.probada = true; s.pdf.fase = .Llave; s.pdf_manda.push(.DePdf(.Enfoca)); return }
+    let ms = pliego.leer_medidas(x.bytes)
+    if ms.is_empty() { s.pdf.fase = .Roto; return }
+    s.pdf.medidas = if s.pdf.giro & 1 == 1 { [pliego.Medida { w: m.h, h: m.w } for m in ms] } else { ms }
+    s.pdf.fase = .Listo
+    let (x0, escala) = (s.pdf.x, s.pdf.pila.escala)
+    if s.pdf.w <= 0.0 { let (w, h) = s.area(); s.pdf.w = w.to_f64(); s.pdf.h = h.to_f64() }
+    s.pdf.recolocar(if s.pdf.ajuste == .Suya { escala } else { s.pdf.escala_ajustada() }, 0.0, 0.0)
+    if s.pdf.va_a_hoja is .Some(i) { s.pdf.y = s.pdf.altura_de(i, .None) } else { s.pdf.y = s.pdf.va_a_parte.to_f64() * std.f64.max(0.0, s.pdf.pila.alto - s.pdf.h) }
+    s.pdf.x = if s.pdf.ajuste == .Suya { x0 } else { 0.0 }
+    s.pdf.asentar()
+    if s.pdf.va_a_parte > EMPEZADA && s.pdf.va_a_parte < ACABADA && s.pdf.va_a_marca == 0 { s.pdf_manda.push(.Retomada) }
+    s.pdf.quieta_ns = ns
+    asomar_en_panel(mut s.pdf, true)
+}
+
+/// Al venir de una búsqueda, señala dónde lo dice en esa hoja.
+priv fn senalar_frase(mut s: Estado, hoja: u64, ns: u64) {
+    if s.pdf.va_a_frase.is_empty() || s.pdf.va_a_hoja != .Some(hoja) { return }
+    let p = s.pdf.planas.get_view(hoja) ?? return
+    let ps = palabras_de(std.mem.take(mut s.pdf.va_a_frase))
+    for n in [ps.len(), 5, 2, 1] {
+        let hay = pliego.buscar(p.letras, std.text.join([ps[k].clone() for k in 0..std.num.min<u64>(n, ps.len())], " "))
+        if hay.is_empty() { continue }
+        s.pdf.halladas = [pliego.Hallada { hoja, de: hay[0].0, a: hay[0].1 }]
+        let quieto = s.quieto
+        ir_a_hallada(mut s.pdf, 0, ns, quieto)
+        return
+    }
+}
+
+/// Con su única hoja ya leída, el sitio exacto de una frase subrayada: desde aquí no hay que volver a buscarla.
+priv fn anclar_por_frase(mut s: Estado) needs { sql.Db } {
+    let (id, t, hs) = std.mem.take(mut s.pdf.anclando) ?? return
+    s.pdf.ancla_sigue = .None
+    let h = hs[0].hoja
+    let p = s.pdf.planas.get_view(h) ?? return
+    let en = pliego.buscar(p.letras, t)
+    // Si la frase entera no está seguida, vale el principio por el que se encontró.
+    let (a, b) = if en.len() == 1 { en[0] } else { (hs[0].de, hs[0].a) }
+    let cajas = p.cajas(a, b)
+    if cajas.is_empty() { return }
+    let ancla = pliego.Ancla { suma: s.pdf.suma.clone(), trozos: [pliego.trozo_de(h, s.pdf.medidas[h], s.pdf.giro, cajas)] }
+    library.set_anchor(id, ancla.escribir()) ?? ()
+    s.pdf.marcas.push(Marca_pdf { id, ancla })
+}
+
+/// Las palabras que Vision ha visto, como si fueran letras del documento: se eligen, se copian y se subrayan igual.
+pub fn poner_ojeado(mut q: Lector_pdf, x: Del_ojo) {
+    q.ojeando = 0
+    if x.hoja >= q.medidas.len() || !x.bien { return }
+    q.planas.insert(x.hoja, plana_ojeada(x.palabras, q.medidas[x.hoja]))
+}
+pub fn plana_ojeada(ps: [macos.Leida_en], m: pliego.Medida) -> pliego.Plana {
+    let out = pliego.Plana {}
+    for p in ps {
+        let (x, y, w, h) = (p.x.to_f32() * m.w, p.y.to_f32() * m.h, p.w.to_f32() * m.w, p.h.to_f32() * m.h)
+        let n = std.num.max<u64>(1, std.text.char_count(p.dice)).to_f32()
+        let k: f32 = 0.0
+        for c in p.dice.chars() { out.letras.push(pliego.Letra { u: c, caja: [x + w * k / n, y, x + w * (k + 1.0) / n, y + h] }); k += 1.0 }
+        out.letras.push(pliego.Letra { u: if p.fin { 10 } else { 32 }, caja: [x + w, y, x + w, y + h] })
+    }
+    out
+}
+
+// Lo que se pide
+
+priv fn pedir_lo_siguiente(mut s: Estado, pedidos: std.sync.Channel<Pide_pdf>, ns: u64) {
+    if s.pdf.fase != .Listo || s.pdf.w <= 0.0 { return }
+    let (para, p, detras) = lo_siguiente(s, ns) ?? return
+    // Se apunta antes de mandarlo: si llega enseguida, ya se sabe qué es.
+    s.pdf.sello += 1
+    let q = pliego.Pide { sello: s.pdf.sello, giro: if para is .Anclar { s.pdf.giro } else { p.giro }, ..p }
+    s.pdf.espera = .Some(Espera_pdf { sello: q.sello, ns, para, aspecto: s.aspecto_pdf(), lado: p.lado.to_u64(), giro: s.pdf.giro })
+    if para is .Anclar && s.pdf.anclando is .None && !s.pdf.por_anclar.is_empty() { let (id, t) = s.pdf.por_anclar[0].clone(); s.pdf.por_anclar.drop_front(1); s.pdf.anclando = .Some((id, t, [])) }
+    if pedidos.try_send(.Pide { numero: s.pdf.numero, p: q, detras }) is .Err(_) { s.pdf.espera = .None }
+}
+
+/// El principio de una frase, que es con lo que se la busca.
+priv fn con_que_buscar(t: str) -> str { let ps = palabras_de(t.replace("\n", " ")); let n = std.num.min<u64>(ps.len(), 14); tijera.principio(std.text.join([ps[k].clone() for k in 0..n], " "), pliego.MAX_BUSCADO) }
+
+priv fn lo_siguiente(s: Estado, ns: u64) -> Option<(Para_pdf, pliego.Pide, str)> {
+    let q = s.pdf
+    let n = q.medidas.len()
+    let aspecto = s.aspecto_pdf()
+    let (papel, tinta) = s.papel_pdf()
+    let (a, b) = q.pila.entre(q.y, q.h)
+    let estirando = ns.saturating_sub(q.ampliado_ns) < REPOSO_AMPLIAR_NS || q.en_marcha() && q.viaje is .Some(v) && v.e0 != v.e1
+    // Desde la hoja que se mira hacia fuera: las que asoman, sus vecinas.
+    let i = q.actual()
+    let vistas: Vec<u64> = [i]
+    for k in a..std.num.min<u64>(b, n) { if k != i { vistas.push(k) } }
+    for k in vistas { if por_dibujar(q, k, aspecto, estirando, papel, tinta) is .Some(p) { return .Some((.Ver, p, "")) } }
+    if q.capitulos is .None { return .Some((.Indice, pliego.Pide { que: pliego.CAPITULOS }, "")) }
+    for k in vistas {
+        if !q.planas.contains(k) { return .Some((.Leer, pliego.Pide { que: pliego.LETRAS, hoja: k.to_u32(), giro: q.giro }, "")) }
+        if !q.enlaces.contains(k) { return .Some((.Enlaces, pliego.Pide { que: pliego.ENLACES, hoja: k.to_u32(), giro: q.giro }, "")) }
+    }
+    if q.anclando is .Some((_, _, hs)) && q.ancla_sigue is .None && hs.len() == 1 && !q.planas.contains(hs[0].hoja) { return .Some((.Leer, pliego.Pide { que: pliego.LETRAS, hoja: hs[0].hoja.to_u32(), giro: q.giro }, "")) }
+    // Las de al lado, para que al llegar ya estén; primero hacia donde se va.
+    if !estirando { for k in [b, a.saturating_sub(1), b + 1] { if k < n && !(k >= a && k < b) { if por_dibujar(q, k, aspecto, estirando, papel, tinta) is .Some(p) { return .Some((.Ver, p, "")) } } } }
+    if q.sigue is .Some(k) { return .Some((.Buscar, pliego.Pide { que: pliego.BUSCA, hoja: k.to_u32(), lado: 60, giro: q.giro }, tijera.principio(q.busca.trim(), pliego.MAX_BUSCADO))) }
+    if q.panel == .Hojas { for k in minis_a_la_vista(q) { let hecha = if q.minis.lookup(k) is .Some(f) { f.aspecto == aspecto } else { false }; if !hecha { return .Some((.Mini, pliego.Pide { que: pliego.DIBUJA, hoja: k.to_u32(), lado: LADO_MINI.to_u32(), giro: q.giro, papel, tinta }, "")) } } }
+    if q.anclando is .Some((_, t, _)) && q.ancla_sigue is .Some(k) { return .Some((.Anclar, pliego.Pide { que: pliego.BUSCA, hoja: k.to_u32(), lado: 60, giro: q.giro }, con_que_buscar(t))) }
+    if q.anclando is .None && !q.por_anclar.is_empty() { return .Some((.Anclar, pliego.Pide { que: pliego.BUSCA, lado: 60, giro: q.giro }, con_que_buscar(q.por_anclar[0].1))) }
+    // Una escaneada, solo si se está en ella un rato.
+    if q.ojeando == 0 && ns.saturating_sub(q.quieta_ns) > REPOSO_OJO_NS && !q.ojeadas.contains(i) && !q.rotas.contains(i) { if q.planas.get_view(i) is .Some(p) { if p.vacia() { return .Some((.Ojo, pliego.Pide { que: pliego.DIBUJA, hoja: i.to_u32(), lado: LADO_OJO.to_u32(), giro: q.giro }, "")) } } }
+    .None
+}
+
+/// Lo que hay que pedir para ver nítida esa hoja; nada, si ya lo está o no se puede.
+priv fn por_dibujar(q: Lector_pdf, k: u64, aspecto: u64, estirando: bool, papel: u32, tinta: u32) -> Option<pliego.Pide> {
+    if q.rotas.contains(k) { return .None }
+    let lado = pliego.lado_justo(q.medidas[k], q.escala() * q.densidad)
+    if q.fotos.lookup(k) is .Some(f) { if f.aspecto == aspecto && (f.lado == lado || estirando) { return .None } }
+    .Some(pliego.Pide { que: pliego.DIBUJA, hoja: k.to_u32(), lado: lado.to_u32(), giro: q.giro, papel, tinta })
+}
+
+priv fn a_distancia(k: u64, i: u64) -> u64 { if k > i { k - i } else { i - k } }
+
+priv fn minis_a_la_vista(q: Lector_pdf) -> Vec<u64> { let (a, b) = q.pila_minis().entre(q.rodado - 200.0, q.h + 400.0); [k for k in a..std.num.min<u64>(b, q.medidas.len())] }
+
+/// Suelta las hojas que quedan lejos cuando entre todas pasan de lo que se conserva, y las letras de las que ya no se tocan.
+priv fn aligerar_pdf(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
+    let i = s.pdf.actual()
+    let todas: Vec<(u64, u64, f64)> = [(a_distancia(k, i), k, (f.w * f.h).to_f64()) for (k, f) in s.pdf.fotos.entries()]
+    todas.sort_by { x, y => x.0.cmp(y.0) }
+    let suma = 0.0
+    for (d, k, px) in todas { suma += px; if d > 2 && suma > FOTOS_PIXELES || d > 12 { if s.pdf.fotos.remove(k) is .Some(f) { let _ = ui.WindowHost.release_image(ventana, f.id.raw.to_u64()) } } }
+    if s.pdf.minis.len() > MINIS_MAX {
+        let ven = minis_a_la_vista(s.pdf)
+        let sobran: Vec<u64> = [k for (k, _) in s.pdf.minis.entries() if !ven.contains(k)]
+        for k in sobran { if s.pdf.minis.remove(k) is .Some(f) { if !f.id.is_none() { let _ = ui.WindowHost.release_image(ventana, f.id.raw.to_u64()) } } }
+    }
+    if s.pdf.planas.len() > 24 {
+        let elegidas = s.pdf.elegido()
+        let sobran: Vec<u64> = [k for (k, _) in s.pdf.planas.entries() if a_distancia(k, i) > 8 && !(elegidas is .Some((x, y)) && k >= x.hoja && k <= y.hoja)]
+        // Lo leído por Vision se conserva: volver a leerlo cuesta.
+        for k in sobran { if !s.pdf.ojeadas.contains(k) { let _ = s.pdf.planas.remove(k); let _ = s.pdf.enlaces.remove(k) } }
+    }
+}

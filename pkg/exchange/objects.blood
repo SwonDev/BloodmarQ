@@ -49,6 +49,13 @@ priv fn json_texto_ci(c: std.json.Cursor, nombres: [str]) -> str fails { Error }
     ""
 }
 
+priv fn json_campo_alguno(c: std.json.Cursor, nombres: [str]) -> Option<std.json.Cursor> fails { Error } {
+    for nombre in nombres {
+        if json_campo_ci(c, nombre)? is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
 priv fn json_numero(c: std.json.Cursor) -> i64 fails { Error } {
     if json_kind(c)? is .Number {
         try { c.as_i64()? } catch { std.json.Bad { .. } => fail Error.Malformed("Número JSON malformado") }
@@ -99,13 +106,14 @@ priv fn json_etiquetas(c: std.json.Cursor) -> Vec<str> fails { Error } {
         if json_kind(v)? is .Array {
             let it = v
             while json_next_elem(mut it)? is .Some(e) {
-                let etiqueta = json_texto(e)?
+                let etiqueta = if json_kind(e)? is .Object { json_texto_ci(e, ["name", "title"])? } else { json_texto(e)? }
                 if !etiqueta.is_empty() { out.push(etiqueta) }
             }
             return out
         }
         let texto = json_texto(v)?
-        if texto.contains(",") { return etiquetas_desde(texto) }
+        if texto.trim().is_empty() { return out }
+        if texto.trim().starts_with("[") || texto.contains(",") || texto.contains("|") || texto.contains(";") { return etiquetas_desde(texto) }
         return dividir_espacios(texto)
     }
     out
@@ -132,9 +140,58 @@ priv fn json_url(c: std.json.Cursor) -> str fails { Error } {
 /// Chrome cuenta microsegundos desde 1601.
 priv fn fecha_de_chrome(n: i64) -> i64 { if n < 11_644_473_600_000_000 { 0 } else { n / 1000 - 11_644_473_600_000 } }
 
-priv fn agregar_objeto_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary) fails { Error } {
+/// Las listas de Karakeep traen sus nombres en el mismo archivo; el enlace solo lleva sus números.
+priv fn json_listas(c: std.json.Cursor, nombres: Map<str, str>) -> Vec<Vec<str>> fails { Error } {
+    let out: Vec<Vec<str>> = []
+    let campo = json_campo_ci(c, "lists")?
+    if campo is .None { return out }
+    let .Some(v) = campo else { return out }
+    if json_kind(v)? is .Array {
+        let it = v
+        while json_next_elem(mut it)? is .Some(e) {
+            let nombre = if json_kind(e)? is .Object {
+                json_texto_ci(e, ["name", "title"])?
+            } else {
+                let id = json_texto(e)?
+                if id.is_empty() { "" } else { nombres.lookup(id) ?? "" }
+            }
+            if !nombre.is_empty() { out.push([nombre]) }
+        }
+    }
+    out
+}
+
+priv fn json_leido(c: std.json.Cursor) -> bool fails { Error } {
+    for nombre in ["read", "seen", "archived"] {
+        if json_campo_ci(c, nombre)? is .Some(v) { if json_booleano(v)? { return true } }
+    }
+    if json_campo_ci(c, "state")? is .Some(v) { return leido_de(json_texto(v)?) }
+    false
+}
+
+priv fn completar_con(mut x: Item, base: Item) {
+    if x.title.is_empty() { x.title = base.title.clone() }
+    if x.description.is_empty() { x.description = base.description.clone() }
+    if x.note.is_empty() { x.note = base.note.clone() }
+    if x.folder.is_empty() {
+        x.folder = base.folder.clone()
+    } else if !base.folder.is_empty() && base.folder != x.folder && !x.also.contains(base.folder) {
+        x.also.push(base.folder.clone())
+    }
+    for f in base.also { if f != x.folder && !x.also.contains(f) { x.also.push(f.clone()) } }
+    for t in base.tags { if !x.tags.any({ y => std.text.lower(y) == std.text.lower(t) }) { x.tags.push(t.clone()) } }
+    if x.created_ms == 0 { x.created_ms = base.created_ms }
+    if !x.favorite && base.favorite { x.favorite = true }
+    if !x.read && base.read { x.read = true }
+    if x.cover.is_empty() { x.cover = base.cover.clone() }
+    if x.highlights.is_empty() { x.highlights = base.highlights.clone() }
+    if x.reminder_ms == 0 { x.reminder_ms = base.reminder_ms }
+    if x.published_ms == 0 { x.published_ms = base.published_ms }
+}
+
+/// Los metadatos de un objeto; si no tiene URL propia sirven para el objeto hijo que la lleve (Karakeep la guarda en content).
+priv fn item_de_objeto(c: std.json.Cursor, carpeta: Vec<str>, nombres: Map<str, str>, heredado: Option<Item>) -> Item fails { Error } {
     let url = json_url(c)?
-    if url.is_empty() { return }
     let titulo_explicito = json_texto_ci(c, ["title", "name"])?
     let descripcion_explicita = json_texto_ci(c, ["description"])?
     let resumen_texto = json_texto_ci(c, ["excerpt", "summary"])?
@@ -147,11 +204,12 @@ priv fn agregar_objeto_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: 
     // La API de Raindrop da la colección como un objeto con su nombre.
     if json_campo_ci(c, "collection")? is .Some(v) { if json_kind(v)? is .Object { let nombre = json_texto_ci(v, ["title"])?; if !nombre.is_empty() { extra.push(nombre) } } }
     for parte in extra { carpeta_item.push(parte.clone()) }
-    let fecha_campo = json_campo_ci(c, "time")?
-    if fecha_campo is .None { fecha_campo = json_campo_ci(c, "created")? }
-    if fecha_campo is .None { fecha_campo = json_campo_ci(c, "created_at")? }
-    if fecha_campo is .None { fecha_campo = json_campo_ci(c, "createdAt")? }
-    if fecha_campo is .None { fecha_campo = json_campo_ci(c, "timestamp")? }
+    let tambien: Vec<Vec<str>> = []
+    for l in json_listas(c, nombres.clone())? {
+        if l.is_empty() || l == carpeta_item || tambien.contains(l) { continue }
+        if carpeta_item.is_empty() { carpeta_item = l.clone() } else { tambien.push(l.clone()) }
+    }
+    let fecha_campo = json_campo_alguno(c, ["time", "created", "created_at", "createdAt", "timestamp", "savedAt", "saved_at", "savedat", "saved", "importDate", "import_date", "lastInteractionDate", "last interaction date"])?
     let fecha = if fecha_campo is .Some(v) { json_fecha(v)? } else if json_campo_ci(c, "date_added")? is .Some(v) { fecha_de_chrome(json_numero(v)?) } else { 0 }
     let favorito_campo = json_campo_ci(c, "favorite")?
     if favorito_campo is .None { favorito_campo = json_campo_ci(c, "favourite")? }
@@ -168,17 +226,22 @@ priv fn agregar_objeto_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: 
         favorite: favorito,
         cover: json_texto_ci(c, ["cover", "image", "image_url", "thumbnail"])?,
         highlights: json_marcas(c)?,
+        read: json_leido(c)?,
+        also: tambien,
     }
-    agregar_item(mut resumen, item)
+    if heredado is .Some(base) { completar_con(mut item, base) }
+    item
 }
 
 /// Ninguna exportación real anida tanto; un archivo hecho a mala idea agotaría la pila.
 priv const MAX_NIVELES: u64 = 64
 
-priv fn recorrer_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nivel: u64 = 0) fails { Error } {
+priv fn recorrer_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summary, nombres: Map<str, str>, heredado: Option<Item>, nivel: u64 = 0) fails { Error } {
     if nivel > MAX_NIVELES { fail Error.Malformed("JSON demasiado anidado") }
     if json_kind(c)? is .Object {
-        agregar_objeto_json(c, carpeta, mut resumen)?
+        let mio = item_de_objeto(c, carpeta.clone(), nombres.clone(), heredado)?
+        let tiene_url = !mio.url.is_empty()
+        if tiene_url { agregar_item(mut resumen, mio.clone()) }
         let it = c
         while json_next_field(mut it)? is .Some(f) {
             let clave = json_key(f.key_raw)?
@@ -189,19 +252,51 @@ priv fn recorrer_json(c: std.json.Cursor, carpeta: Vec<str>, mut resumen: Summar
                 let nombre = json_texto_ci(c, ["name", "title"])?
                 if !nombre.is_empty() { hija.push(nombre) }
             }
-            recorrer_json(f.value, hija, mut resumen, nivel + 1)?
+            let para_hijo: Option<Item> = if !tiene_url && json_kind(f.value)? is .Object { .Some(mio.clone()) } else { .None }
+            recorrer_json(f.value, hija, mut resumen, nombres.clone(), para_hijo, nivel + 1)?
         }
     } else if json_kind(c)? is .Array {
         let it = c
-        while json_next_elem(mut it)? is .Some(e) { recorrer_json(e, carpeta, mut resumen, nivel + 1)? }
+        while json_next_elem(mut it)? is .Some(e) { recorrer_json(e, carpeta.clone(), mut resumen, nombres.clone(), .None, nivel + 1)? }
+    }
+}
+
+/// Nombres de las listas de Karakeep, por su número, para que los enlaces puedan llevar su nombre.
+priv fn recoger_listas(c: std.json.Cursor, mut listas: Map<str, str>, nivel: u64 = 0) fails { Error } {
+    if nivel > MAX_NIVELES { fail Error.Malformed("JSON demasiado anidado") }
+    if json_kind(c)? is .Object {
+        let it = c
+        while json_next_field(mut it)? is .Some(f) {
+            let clave = json_key(f.key_raw)?
+            if std.text.eq_ignore_ascii_case(clave, "lists") && json_kind(f.value)? is .Array {
+                let arr = f.value
+                while json_next_elem(mut arr)? is .Some(e) {
+                    if json_kind(e)? is .Object {
+                        let id = json_texto_ci(e, ["id"])?
+                        let nombre = json_texto_ci(e, ["name", "title"])?
+                        if !id.is_empty() && !nombre.is_empty() { listas.insert(id.clone(), nombre.clone()) }
+                    }
+                }
+            }
+            recoger_listas(f.value, mut listas, nivel + 1)?
+        }
+    } else if json_kind(c)? is .Array {
+        let it = c
+        while json_next_elem(mut it)? is .Some(e) { recoger_listas(e, mut listas, nivel + 1)? }
     }
 }
 
 priv fn parse_json(data: [u8]) -> Summary fails { Error } {
     let _ = texto_utf8(data)?
-    let cur = std.json.Cursor.new(data[csv.bom_len(data)..])
+    let crudo = data[csv.bom_len(data)..]
+    let listas: Map<str, str> = Map.new()
+    if contiene_bytes_ci(crudo, "\"lists\"") {
+        let cur = std.json.Cursor.new(crudo)
+        while json_next_doc(mut cur)? is .Some(doc) { recoger_listas(doc, mut listas, 0)? }
+    }
+    let cur = std.json.Cursor.new(crudo)
     let resumen = resumen_vacio()
-    while json_next_doc(mut cur)? is .Some(doc) { recorrer_json(doc, [], mut resumen)? }
+    while json_next_doc(mut cur)? is .Some(doc) { recorrer_json(doc, [], mut resumen, listas.clone(), .None, 0)? }
     terminar_summary(mut resumen)
     resumen
 }

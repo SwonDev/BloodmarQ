@@ -18,6 +18,12 @@ priv const AHORA_NO: u8 = 4
 /// Junto a la app, que es donde cambiarlas es solo cruzar nombres, y donde la encuentra cualquiera que use este Mac.
 fn obra_de(app: str) -> str { std.path.join(std.path.parent(app) ?? "/", ".${std.path.file_name(app) ?? "BloodmarQ.app"}.obra") }
 
+/// El turno de la obra, en la carpeta que contiene la app: es el mismo aunque se canjee una versión por otra, y lo ven igual todos los usuarios del Mac.
+fn abrir_turno(app: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(std.path.parent(app) ?? "/", .Read) ?? return .None
+    .Some(f)
+}
+
 fn apuntar_estreno(obra: str, v: str, como: str = "puesta") needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("$obra/$DE_ESTRENO", std.bytes.of_str("$v $como"))? }
 
 /// La versión que está de estreno ahí; vacía si ninguna.
@@ -32,7 +38,9 @@ fn en_espera(obra: str) -> str needs { std.sys.Process, std.sys.Fs } {
 /// Quita lo que dejara a medias otra actualización, y nunca lo que hace falta para seguir o para volver atrás.
 fn limpiar_obra(app: str, obra: str) needs { std.sys.Process, std.sys.Fs } {
     if !(std.sys.Fs.exists("$app/Contents/MacOS/BloodmarQ") ?? false) { return }
-    let quedan: Vec<str> = if en_estreno(obra) == version_de(app) { [DE_ESTRENO.clone(), "guardia", "anterior", "BloodmarQ.app"] } else if !en_espera(obra).is_empty() { [EN_ESPERA.clone(), "BloodmarQ.app"] } else { [] }
+    let estreno = en_estreno(obra)
+    let en_paso = !estreno.is_empty() && estreno == version_de("$obra/BloodmarQ.app")
+    let quedan: Vec<str> = if estreno == version_de(app) { [DE_ESTRENO.clone(), "guardia", "anterior", "BloodmarQ.app"] } else if !en_espera(obra).is_empty() { if en_paso { [EN_ESPERA.clone(), DE_ESTRENO.clone(), "BloodmarQ.app"] } else { [EN_ESPERA.clone(), "BloodmarQ.app"] } } else { [] }
     if quedan.is_empty() { std.sys.Fs.remove_tree(obra) ?? (); return }
     for x in std.sys.Fs.list(obra) ?? [] { if !quedan.contains(x.name) { std.sys.Fs.remove_tree("$obra/${x.name}") ?? () } }
 }
@@ -94,7 +102,7 @@ priv fn cuanto_hay(base: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, 
 }
 
 /// Lo primero al arrancar. Si hay una versión lista, la pone y sigue ella con este mismo proceso. Si la que se estrenó no pudo y ha vuelto esta, devuelve cuál era.
-pub fn empezar_estreno() -> str needs { macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn empezar_estreno() -> str needs { std.sys.Clock, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (app, obra) = mi_estreno() ?? return ""
     if poner_la_lista(app, obra) {
         vigilar_aparte(app, obra)
@@ -113,6 +121,10 @@ pub fn empezar_estreno() -> str needs { macos.Sys, std.sys.Process, std.sys.Fs, 
 
 /// Pone en su sitio la que está lista y guarda esta. Falso si no hay ninguna o no se ha podido, y entonces todo sigue como estaba.
 fn poner_la_lista(app: str, obra: str) -> bool needs { macos.Sys, std.sys.Process, std.sys.Fs } {
+    // Un solo cambio de la obra a la vez: si otro la está actualizando o recogiendo, se deja para la próxima vez.
+    let turno = abrir_turno(app) ?? return false
+    defer std.sys.Fs.close_quiet(move turno)
+    std.sys.Fs.lock(turno, .ExclusiveNonBlocking) ?? return false
     let v = en_espera(obra)
     if v.is_empty() || !es_posterior(v, version_de(app)) { return false }
     // Se vuelve a mirar de quién es: ha estado ahí esperando, y cualquiera podría haber puesto otra. Si no vale se tira, para poder traerla otra vez.
@@ -138,7 +150,13 @@ priv fn vigilar_aparte(app: str, obra: str) needs { std.sys.Process } {
 enum Llegada { De_antes, Estrena(str), No_pudo(str) }
 
 /// Con qué se encuentra la app al arrancar sin nada que poner: si es la nueva, si es la de antes porque la nueva no pudo, o si no pasa nada. Lo que ya no sirve lo quita.
-fn como_se_estrena(app: str, obra: str) -> Llegada needs { std.sys.Process, std.sys.Fs } {
+fn como_se_estrena(app: str, obra: str) -> Llegada needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    if en_estreno(obra).is_empty() { return .De_antes }
+    // Quien lo tiene puede estar bajando una versión durante media hora, y esto es abrir la app: se le espera un momento y se sigue.
+    let turno = abrir_turno(app) ?? return .De_antes
+    defer std.sys.Fs.close_quiet(move turno)
+    let mio = false
+    for _ in 0..20 { if (try std.sys.Fs.lock(turno, .ExclusiveNonBlocking)) is .Ok(_) { mio = true; break }; std.sys.Clock.sleep(std.time.millis(100)) }
     let v = en_estreno(obra)
     if v.is_empty() { return .De_antes }
     if v == version_de(app) {
@@ -147,7 +165,8 @@ fn como_se_estrena(app: str, obra: str) -> Llegada needs { std.sys.Process, std.
     }
     // Es la de antes. La nueva no pudo solo si está ahí, quitada: si no, es que se cortó antes de llegar a ponerla.
     let quitada = version_de("$obra/anterior") == v
-    std.sys.Fs.remove_tree(obra) ?? ()
+    // Con otro trabajando en ella no se toca: la recogerá él.
+    if mio { std.sys.Fs.remove_tree(obra) ?? () }
     if quitada { .No_pudo(v) } else { .De_antes }
 }
 
@@ -174,7 +193,7 @@ pub fn acabar_estreno() needs { std.sys.Process, std.sys.Fs, std.sys.Env } { if 
 fn recoger_obra(app: str) needs { std.sys.Process, std.sys.Fs } {
     let obra = obra_de(app)
     if !(std.sys.Fs.exists(obra) ?? false) { return }
-    let turno = std.sys.Fs.open("$app/Contents/Info.plist", .Read) ?? return
+    let turno = abrir_turno(app) ?? return
     defer std.sys.Fs.close_quiet(move turno)
     std.sys.Fs.lock(turno, .ExclusiveNonBlocking) ?? return
     limpiar_obra(app, obra)

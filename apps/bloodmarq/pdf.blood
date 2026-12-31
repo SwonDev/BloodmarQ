@@ -24,6 +24,15 @@ priv struct Viaje_pdf { x0: f64, y0: f64, x1: f64, y1: f64, e0: f64, e1: f64, na
 @derive(Copy)
 priv struct Empuje_pdf { suma: f64 = 0.0, ultimo_ns: u64 = 0, gastado: bool = false, gastado_ns: u64 = 0, fuerza: f64 = 0.0 }
 
+/// En qué se está cuando se hace esperar: se dice, y corre la vena del tema.
+@derive(Copy, Eq, Show)
+pub enum Tarda_pdf { Abre, Dibuja, Ojea, Junta(u64, u64) }
+pub fn Tarda_pdf.parte(t: Tarda_pdf) -> Option<f32> { if t is .Junta(van, son) { .Some(van.to_f32() / std.num.max<u64>(1, son).to_f32()) } else { .None } }
+
+/// Lo que se hará con lo elegido en cuanto se tengan las letras de todas sus hojas.
+@derive(Eq)
+pub enum Luego_pdf { Copia, Subraya(str) }
+
 pub struct Marca_pdf { pub id: i64, pub ancla: pliego.Ancla }
 
 pub enum De_pdf {
@@ -84,6 +93,13 @@ pub struct Lector_pdf {
     /// Lo que se ha pedido y no ha llegado: se pide de una en una.
     priv sello: u32 = 0
     priv espera: Option<Espera_pdf> = .None
+    /// Desde cuándo se está abriendo.
+    pub abre_ns: u64 = 0
+    pub tarda: Option<Tarda_pdf> = .None
+    pub luego: Option<Luego_pdf> = .None
+    priv luego_ns: u64 = 0
+    /// Adónde lleva el enlace que se señala.
+    pub sobre: Option<pliego.Destino> = .None
     pub turno: u64 = 0
     pub panel: Panel_pdf = .Nada
     pub rodado: f64 = 0.0
@@ -320,6 +336,15 @@ pub fn Lector_pdf.texto_elegido(q: Lector_pdf) -> str {
     for h in a.hoja..b.hoja + 1 { if q.planas.get_view(h) is .Some(p) { if q.elegido_en(h) is .Some((x, y)) { let t = p.texto(x, y); if !t.is_empty() { partes.push(t) } } } }
     std.text.join(partes, " ")
 }
+/// La primera hoja de lo elegido de la que aún no se saben las letras, y si hay que leerla con Vision porque está escaneada.
+pub fn Lector_pdf.falta_por_leer(q: Lector_pdf) -> Option<(u64, bool)> {
+    let (a, b) = q.elegido() ?? return .None
+    for h in a.hoja..std.num.min<u64>(b.hoja + 1, q.medidas.len()) {
+        let p = q.planas.get_view(h) ?? return .Some((h, false))
+        if p.vacia() && !q.ojeadas.contains(h) { return .Some((h, true)) }
+    }
+    .None
+}
 /// Dónde está lo elegido, para guardarlo con su subrayado.
 pub fn Lector_pdf.ancla_elegida(q: Lector_pdf) -> pliego.Ancla {
     let out = pliego.Ancla { suma: q.suma.clone() }
@@ -327,7 +352,7 @@ pub fn Lector_pdf.ancla_elegida(q: Lector_pdf) -> pliego.Ancla {
     for h in a.hoja..b.hoja + 1 { if q.planas.get_view(h) is .Some(p) { if q.elegido_en(h) is .Some((x, y)) { let c = p.cajas(x, y); if !c.is_empty() { out.trozos.push(pliego.trozo_de(h, q.medidas[h], q.giro, c)) } } } }
     out
 }
-fn Lector_pdf.soltar_eleccion(mut q: Lector_pdf) { q.desde = .None; q.hasta = .None; q.llevando = false; q.de_origen = .None }
+fn Lector_pdf.soltar_eleccion(mut q: Lector_pdf) { q.luego = .None; q.desde = .None; q.hasta = .None; q.llevando = false; q.de_origen = .None }
 
 /// El subrayado que hay en un punto.
 pub fn Lector_pdf.marca_en(q: Lector_pdf, px: f32, py: f32) -> i64 {
@@ -385,7 +410,7 @@ priv fn recordar_vista(q: Lector_pdf) needs { sql.Db } fails { sql.Error } {
 fn abrir_pdf_de(mut s: Estado, id: i64, ruta: str, suma: str, marca: i64 = 0) needs { sql.Db, std.sys.Clock } {
     cerrar_pdf(mut s)
     let v = (sql"SELECT giro, escala, x FROM pdf_vistas WHERE id = $id".query_opt<Vista_pdf>() ?? .None) ?? Vista_pdf { giro: 0, escala: 0.0, x: 0.0 }
-    let q = Lector_pdf { id, numero: std.num.max<i64>(s.pdf.numero + 1, ahora()), ruta: ruta.clone(), suma: suma.clone(), fase: .Abre, giro: (v.giro & 3).to_u32(), sueltas: (ajuste("pdf_hojas") ?? "") == "sueltas", noche: (ajuste("pdf_noche") ?? "") == "si", ajuste: if v.escala > 0.0 { .Suya } else if (ajuste("pdf_ajuste") ?? "") == "entera" { .Entera } else { .Ancho }, x: v.x }
+    let q = Lector_pdf { id, numero: std.num.max<i64>(s.pdf.numero + 1, ahora()), ruta: ruta.clone(), suma: suma.clone(), fase: .Abre, giro: (v.giro & 3).to_u32(), abre_ns: std.perf.now_ns(), sueltas: (ajuste("pdf_hojas") ?? "") == "sueltas", noche: (ajuste("pdf_noche") ?? "") == "si", ajuste: if v.escala > 0.0 { .Suya } else if (ajuste("pdf_ajuste") ?? "") == "entera" { .Entera } else { .Ancho }, x: v.x }
     // Con su ampliación puesta desde antes de que llegue: así la primera hoja se dibuja una sola vez.
     if v.escala > 0.0 { q.pila.escala = std.f64.clamp(v.escala, AMPLIA_MENOS, AMPLIA_MAS) }
     q.panel = match ajuste("pdf_panel") ?? "" { "hojas" => .Hojas, "indice" => .Indice, _ => .Nada }
@@ -441,7 +466,7 @@ fn atender_pdf(mut s: Estado, move que: De_pdf, mut cmds: ui.Cmds<Msg>) needs { 
     let quieto = s.quieto
     match move que {
         .Rueda(dx, dy, amplia, x, y) => if amplia { s.pdf.ampliar(std.f64.exp(0.0 - dy.to_f64() * 0.006), x.to_f64(), y.to_f64(), ns) } else { s.pdf.rodar(dx.to_f64(), dy.to_f64(), ns, quieto) }
-        .Sale => if !s.pdf.llevando { s.pdf.puntero = .None }
+        .Sale => if !s.pdf.llevando { s.pdf.puntero = .None; s.pdf.sobre = .None }
         .Pulsa(x, y, toques, alarga) => {
             if s.sub_abierto != 0 { s.sub_abierto = 0 }
             let c = s.pdf.cursor_en(x, y) ?? { s.pdf.soltar_eleccion(); return }
@@ -523,8 +548,9 @@ fn atender_pdf(mut s: Estado, move que: De_pdf, mut cmds: ui.Cmds<Msg>) needs { 
             let k = if s.pdf.cual is .Some(c) { ((c + n).to_i64() + d).to_u64() % n } else { hallada_desde(s.pdf) }
             ir_a_hallada(mut s.pdf, k, ns, quieto)
         }
-        .Subraya(color) => subrayar_pdf(mut s, color, mut cmds)
-        .Copia => {
+        // De las hojas por las que se ha pasado de largo no se tienen las letras: se piden, y al llegar la última se hace. Nada se copia a medias.
+        .Subraya(color) => if s.pdf.falta_por_leer() is .Some(_) { s.pdf.luego = .Some(.Subraya(move color)); s.pdf.luego_ns = ns } else { subrayar_pdf(mut s, color, mut cmds) }
+        .Copia => if s.pdf.falta_por_leer() is .Some(_) { s.pdf.luego = .Some(.Copia); s.pdf.luego_ns = ns } else {
             let t = s.pdf.texto_elegido()
             if !t.is_empty() { cmds.send(.Copiar(t)) }
         }
@@ -587,7 +613,7 @@ priv fn ir_a_hallada(mut q: Lector_pdf, k: u64, ns: u64, quieto: bool) {
     if k >= q.halladas.len() { return }
     q.cual = .Some(k)
     let h = q.halladas[k]
-    let y = if q.planas.get_view(h.hoja) is .Some(p) { let c = p.cajas(h.de, h.a); if c.is_empty() { 0.0 } else { c[0][1].to_f64() } } else { -1.0 }
+    let y = if h.a == 0 && q.planas.contains(h.hoja) { 0.0 } else if q.planas.get_view(h.hoja) is .Some(p) { let c = p.cajas(h.de, h.a); if c.is_empty() { 0.0 } else { c[0][1].to_f64() } } else { -1.0 }
     // Si la letra aún no ha llegado se va a su hoja, y al llegar se afina.
     if y < 0.0 { q.va_a_hallada = .Some(k); q.ir_a_hoja(h.hoja, .None, ns, quieto) } else if !q.se_ve(h.hoja, y) { q.ir_a_hoja(h.hoja, .Some(y), ns, quieto) }
 }
@@ -604,8 +630,9 @@ priv fn subrayar_pdf(mut s: Estado, color: str, mut cmds: ui.Cmds<Msg>) needs { 
     let (texto, a) = (s.pdf.texto_elegido(), s.pdf.ancla_elegida())
     if texto.is_empty() || a.trozos.is_empty() { return }
     let c = if !color.is_empty() { color.clone() } else if s.color_sub.is_empty() { tinta_del_tema(s.tema) } else { s.color_sub.clone() }
+    if !a.cabe() { avisar(mut s, "Son demasiadas páginas para un solo subrayado. Elige menos", mut cmds); return }
     match try library.add_anchored(s.pdf.id, texto, c, a.escribir(), ahora()) {
-        .Ok(0) => avisar(mut s, "Este enlace ya tiene cien subrayados, y no caben más. Quita alguno para añadir otro", mut cmds)
+        .Ok(0) => avisar(mut s, "Este documento ya tiene dos mil subrayados, y no caben más. Quita alguno para añadir otro", mut cmds)
         .Ok(id) => {
             s.color_sub = c
             s.pdf.soltar_eleccion()

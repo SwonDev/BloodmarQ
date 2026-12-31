@@ -1,0 +1,387 @@
+/// Cómo se ve un PDF: sus mandos, las hojas, lo subrayado debajo de la letra, el índice y las miniaturas. Solo lee; todo cambio pasa por `atender_pdf`.
+namespace bloodmarq
+
+/// Aire por encima y a la izquierda del papel más lejano: el motor no admite márgenes negativos.
+priv const HOLGURA_PDF: f32 = 60_000.0
+priv const LIENZO_PDF: f32 = 60_000.0
+
+fn lector_pdf(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    // Mantiene la ventana pintando mientras se seca un subrayado.
+    let _ = v.spring("seca", (s.fresco_ns / 1_000_000 % 1_000_000).to_f32(), SECADO)
+    v.col("lector", ui.Box { h: .Fill }) { mut v =>
+        mandos_pdf(s, t, p, b, mut v)
+        v.row("medio", ui.Box { h: .Fill }) { mut v =>
+            let q = s.pdf
+            if q.fase == .Listo && q.panel != .Nada && cabe_panel(s) { panel_pdf(s, t, p, mut v) }
+            v.stack("hojas", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.fondo), clip_children: true }) }) { mut v =>
+                match q.fase {
+                    .Listo => hojas_pdf(s, t, p, mut v)
+                    .Llave => pedir_llave(s, t, p, mut v)
+                    .Roto => no_se_abre(t, p, b, mut v)
+                    // Abrir dura menos que un parpadeo: solo se dice algo si tarda.
+                    _ => v.col("abre", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => let va = v.spring("tarda", 1.0, motion.CAMERA); if va > 0.6 { icono(mut v, p, "icono", .Pensando, 58.0, 0.8) } }
+                }
+            }
+            if s.pdf.fase == .Listo { tocar_hojas(mut v) }
+        }
+    }
+}
+
+/// En una ventana estrecha, el panel no deja sitio a la hoja: no sale.
+fn cabe_panel(s: Estado) -> bool { s.area().0 > 560.0 }
+
+/// Todo lo que se hace con el puntero sobre las hojas. Quien pulsa se queda con él hasta que suelta, también fuera de la ventana.
+priv fn tocar_hojas(mut v: ui.View<Msg>) {
+    v.on_input { move e => match e.kind {
+        .Wheel { dx, dy, precise } => { let k: f32 = if precise { 1.0 } else { 34.0 }; .Send(.DePdf(.Rueda(dx * k, dy * k, e.mods.cmd || e.mods.ctrl, e.x, e.y))) }
+        .Down { button: .Left, clicks } => if e.mods.ctrl { .Send(.AbrirMenu(.Hoja_pdf, e.rect.x + e.x, e.rect.y + e.y)) } else { .Send(.DePdf(.Pulsa(e.x, e.y, clicks, e.mods.shift))) }
+        .Down { button: .Right, .. } => .Send(.AbrirMenu(.Hoja_pdf, e.rect.x + e.x, e.rect.y + e.y))
+        .Move => .Send(.DePdf(.Lleva_o_pasa(e.x, e.y)))
+        .Up { button: .Left } => .Send(.DePdf(.Suelta(e.x, e.y)))
+        .Leave | .Cancel => .Send(.DePdf(.Sale))
+        _ => .Pass
+    } }
+}
+
+fn teclas_pdf(s: Estado, mut v: ui.View<Msg>) {
+    if s.paleta is .Some(_) || s.menu_ctx is .Some(_) { return }
+    let (nada, cmd, may) = (ui.Mods {}, ui.Mods { cmd: true }, ui.Mods { shift: true })
+    let q = s.pdf
+    let alto = q.h - 48.0
+    v.key(.Char('f'), cmd, .DePdf(.Buscar(true)))
+    v.key(.Char('g'), cmd, .DePdf(.Otra(1)))
+    v.key(.Char('G'), ui.Mods { cmd: true, shift: true }, .DePdf(.Otra(-1)))
+    v.key(.Char('a'), cmd, .DePdf(.Todo))
+    v.key(.Char('['), cmd, .DePdf(.Vuelve))
+    if q.elegido() is .Some(_) { v.key(.Char('c'), cmd, .DePdf(.Copia)); v.key(.Enter, nada, .DePdf(.Subraya(""))) }
+    for m in [cmd, ui.Mods { cmd: true, shift: true }] { v.key(.Char('+'), m, .DePdf(.Amplia(1))); v.key(.Char('='), m, .DePdf(.Amplia(1))); v.key(.Char('-'), m, .DePdf(.Amplia(-1))) }
+    v.key(.Char('0'), cmd, .DePdf(.Ajusta(.Ancho)))
+    v.key(.Char('9'), cmd, .DePdf(.Ajusta(.Entera)))
+    v.key(.Space, nada, .DePdf(.Baja(alto)))
+    v.key(.Space, may, .DePdf(.Baja(0.0 - alto)))
+    v.key(.PageDown, nada, .DePdf(.Baja(alto)))
+    v.key(.PageUp, nada, .DePdf(.Baja(0.0 - alto)))
+    v.key(.Home, nada, .DePdf(.Baja(-1.0e9)))
+    v.key(.End, nada, .DePdf(.Baja(1.0e9)))
+    v.key(.Down, nada, .DePdf(.Baja(72.0)))
+    v.key(.Up, nada, .DePdf(.Baja(-72.0)))
+    v.key(.Right, nada, .DePdf(.Paso(1)))
+    v.key(.Left, nada, .DePdf(.Paso(-1)))
+    // Con ⇧ se elige con el teclado; con ⌥, de palabra en palabra.
+    for (k, d) in [(ui.KeyIn.Right, 1i64), (.Left, -1)] { v.key(k, may, .DePdf(.Cursor(d, false, true))); v.key(k, ui.Mods { shift: true, opt: true }, .DePdf(.Cursor(d, true, true))) }
+    for (k, d) in [(ui.KeyIn.Down, 1i64), (.Up, -1)] { v.key(k, may, .DePdf(.Renglon(d, true))) }
+    v.key(.Escape, nada, if s.sub_abierto != 0 { .AbrirSubrayado(0) } else if q.elegido() is .Some(_) { .DePdf(.Suelto) } else if q.buscando { .DePdf(.Buscar(false)) } else { .Leer(0) })
+}
+
+// Los mandos
+
+priv fn mandos_pdf(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let ancho = s.area().0
+    let listo = q.fase == .Listo
+    v.row("mandos", ui.Box { h: .Fixed { pt: MANDOS_LECTOR }, gap: 3.0, align: .Center, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        boton_rotulo(s, mut v, t, p, "volver", .Volver, di(t, "Volver a ${s.titulo_alcance()}"), false, .Leer(0), 1.0, "Esc")
+        if listo && cabe_panel(s) {
+            boton_rotulo(s, mut v, t, p, "miniaturas", .Capas, di(t, "Miniaturas"), q.panel == .Hojas, .DePdf(.Panel(.Hojas)))
+            if q.capitulos is .Some(c) && !c.is_empty() { boton_rotulo(s, mut v, t, p, "indice", .Libro, di(t, "Índice"), q.panel == .Indice, .DePdf(.Panel(.Indice))) }
+        }
+        if !q.atras.is_empty() && listo { boton_rotulo(s, mut v, t, p, "atras", .Rehacer, di(t, "Volver a donde estabas"), false, .DePdf(.Vuelve), 1.0, "⌘[") }
+        if ancho > 760.0 { v.text_box("titulo", una_linea(s.titulo(b), 90), .Fill, .Fixed { pt: 18.0 }, v.style(t.texto(13.0, ui.FACE_MEDIUM, t.media))) } else { v.space() }
+        if !listo { enlace_texto(mut v, t, "abrir", di(t, "Abrir con su app"), t.acento_texto, .Abrir(b.id)); return }
+        if q.buscando { buscador_pdf(s, t, p, mut v); return }
+        numero_pdf(s, t, p, b, mut v)
+        if ancho > 480.0 { boton_signo(s, mut v, t, "reducir", "−", di(t, "Reducir"), "⌘−", .DePdf(.Amplia(-1))) }
+        if ancho > 620.0 {
+            // Pulsarlo alterna entre lo ancho y la hoja entera.
+            let dice = "${std.f64.round(q.escala() * 100.0).to_i64()} %"
+            v.row("cuanto", ui.Box { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: v.style(t.control(false)) }) { mut v => v.text("texto", dice, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.media))) }
+            v.on_click(.DePdf(.Ajusta(if q.ajuste == .Ancho { .Entera } else { .Ancho })))
+            al_oido(mut v, "$dice. ${di(t, if q.ajuste == .Ancho { "Ver la página entera" } else { "Ajustar al ancho" })}")
+            con_rotulo(mut v, s, di(t, if q.ajuste == .Ancho { "Ver la página entera" } else { "Ajustar al ancho" }), if q.ajuste == .Ancho { "⌘9" } else { "⌘0" })
+        }
+        if ancho > 480.0 { boton_signo(s, mut v, t, "ampliar", "+", di(t, "Ampliar"), "⌘+", .DePdf(.Amplia(1))) }
+        if ancho > 540.0 { boton_rotulo(s, mut v, t, p, "sueltas", if q.sueltas { .Hoja } else { .VistaLista }, di(t, if q.sueltas { "Ver las páginas seguidas" } else { "Ver página a página" }), q.sueltas, .DePdf(.Sueltas)) }
+        if ancho > 680.0 { boton_rotulo(s, mut v, t, p, "girar", .Restaurar, di(t, "Girar a la derecha"), false, .DePdf(.Gira)) }
+        boton_rotulo(s, mut v, t, p, "noche", .Luna, di(t, if t.claro { "Papel del tema" } else { "Modo noche" }), q.noche, .DePdf(.Noche))
+        boton_rotulo(s, mut v, t, p, "buscar-en", .Busqueda, di(t, "Buscar en el documento"), false, .DePdf(.Buscar(true)), 1.0, "⌘F")
+        if ancho > 900.0 { enlace_texto(mut v, t, "abrir", di(t, "Abrir con su app"), t.acento_texto, .Abrir(b.id)) }
+    }
+}
+
+priv fn boton_signo(s: Estado, mut v: ui.View<Msg>, t: Tema, key: str, signo: str, nombre: str, teclas: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: v.style(t.control(false)) }) { mut v => v.text("signo", signo, v.style(t.texto(18.0, ui.FACE_MEDIUM, t.media))) }
+    v.on_click(move msg)
+    al_oido(mut v, nombre)
+    con_rotulo(mut v, s, nombre, teclas)
+}
+
+/// Por qué página se va, junto a la señal: lo que queda por leer es la sangre que le queda. Pulsarlo deja escribir a cuál ir.
+priv fn numero_pdf(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let (i, n) = (q.actual() + 1, q.hojas())
+    icono(mut v, p, "senal", .Senal, 22.0, 0.15, v.spring("queda", s.nivel_de(b), motion.SETTLE))
+    v.row("numero", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(if q.escribe_numero { marco_campo(t) } else { t.control(false) }) }) { mut v =>
+        if q.escribe_numero {
+            v.field("escribe", pista("$i"), q.numero_dice, ui.FieldSpec { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 26.0 }, style: v.style(campo(t, 13.0, q.numero_dice.is_empty())) }) { move x => .DePdf(.NumeroDice(move x)) }
+            v.on_key(.Enter, ui.Mods {}, .DePdf(.NumeroVa))
+            v.on_key(.Escape, ui.Mods {}, .DePdf(.Numero(false)))
+            v.text("de", "/ $n", v.style(t.texto(12.5, 0u8, t.suave)))
+        } else {
+            let dice = "$i / $n"
+            v.text_box("va", dice, .Fixed { pt: v.measure_text("$n / $n", letra(12.5, ui.FACE_MEDIUM)).ceil() + 2.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(12.5, ui.FACE_MEDIUM, t.media) }))
+        }
+    }
+    if !q.escribe_numero {
+        v.on_click(.DePdf(.Numero(true)))
+        al_oido(mut v, "${di(t, "Página $i de $n")}. ${di(t, "Ir a una página")}")
+        con_rotulo(mut v, s, di(t, "Ir a una página"))
+    }
+}
+
+priv fn buscador_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    v.row("buscar", ui.Box { w: .Fixed { pt: std.f32.clamp(s.area().0 - 330.0, 120.0, 260.0) }, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(marco_campo(t)) }) { mut v =>
+        icono(mut v, p, "lupa", .Busqueda, 18.0)
+        v.field("texto", pista(di(t, "Buscar en el documento")), q.busca, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(campo(t, 13.5, q.busca.is_empty())) }) { move x => .DePdf(.Busca(move x)) }
+        v.on_key(.Enter, ui.Mods {}, .DePdf(.Otra(1)))
+        v.on_key(.Enter, ui.Mods { shift: true }, .DePdf(.Otra(-1)))
+        v.on_key(.Escape, ui.Mods {}, .DePdf(.Buscar(false)))
+    }
+    let n = q.halladas.len()
+    let dice = if q.busca.trim().is_empty() { "" } else if n == 0 { di(t, if q.sigue is .Some(_) { "Buscando…" } else { "No lo dice" }) } else if q.cual is .Some(k) { di(t, "${cifra(k.to_i64() + 1)} de ${cifra(n.to_i64())}") } else { cifra(n.to_i64()) }
+    v.text_box("cuantas", dice, .Fixed { pt: 92.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style { text_align: .Some(.Center), ..t.texto(12.5, ui.FACE_MEDIUM, t.media) }))
+    v.describe_live_polite()
+    flecha_paso(mut v, t, "antes", "‹", di(t, "La anterior"), if n > 0 { .Some(.DePdf(.Otra(-1))) } else { .None })
+    flecha_paso(mut v, t, "despues", "›", di(t, "La siguiente"), if n > 0 { .Some(.DePdf(.Otra(1))) } else { .None })
+    boton_icono(mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .DePdf(.Buscar(false)))
+}
+
+// Las hojas
+
+priv fn hojas_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let (a, b) = q.pila.entre(q.y, q.h)
+    let fin = std.num.min<u64>(b, q.medidas.len())
+    // Un lienzo muy ancho y centrado: así una hoja ampliada puede empezar antes del borde.
+    v.row("lienzo", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.list("papeles", ui.Box { w: .Fixed { pt: LIENZO_PDF }, h: .Fill }, ui.ListAt { first: a, end: fin, anchor: a, top: 0.0 - HOLGURA_PDF, count: q.medidas.len(), ..ui.ListAt.none() }) { mut v =>
+            for i in a..fin { hoja_pdf(s, t, p, i, mut v) }
+        }
+    }
+    cinta_pdf(s, t, p, mut v)
+    if q.pila.alto > q.h + 1.0 { ver_recorrido(mut v, t, p, 6.0, q.h.to_f32() - 14.0, (q.h / q.pila.alto).to_f32(), q.parte()) }
+    if q.ojeando != 0 && q.ojeando == q.actual() + 1 { leyendo_hoja(t, p, mut v) }
+}
+
+/// A la rejilla de la pantalla: la letra dibujada a su tamaño se ve nítida solo si cada punto cae en el suyo.
+priv fn a_punto_fijo(x: f32, densidad: f64) -> f32 { (std.f64.round(x.to_f64() * densidad) / densidad).to_f32() }
+
+priv fn hoja_pdf(s: Estado, t: Tema, p: Pulso, i: u64, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let r = q.marco(i)
+    let aspecto = s.aspecto_pdf()
+    let papel = if q.noche { let (c, _) = s.papel_pdf(); rgb(c) } else { rgb(0xffffff) }
+    let foto: Option<Foto_pdf> = if q.fotos.lookup(i) is .Some(f) && f.aspecto == aspecto { .Some(f) } else if q.minis.lookup(i) is .Some(m) && m.aspecto == aspecto && !m.id.is_none() { .Some(m) } else { .None }
+    let (x, y) = (a_punto_fijo(r.x, q.densidad), a_punto_fijo(r.y, q.densidad))
+    // Cada una mide cero en la lista y se coloca con su margen.
+    v.stack("h$i", ui.Box { h: .Fixed { pt: 0.0 }, pad: ui.Insets { left: (LIENZO_PDF - q.w.to_f32()) * 0.5 + x, top: HOLGURA_PDF + y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("papel", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { bg: .Some(papel), radius: 2.0, border_w: 1.0, border: .Some(t.raya(if t.claro { 0.12 } else { 0.10 })), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: if t.claro { 0.14 } else { 0.42 }, clip_children: true }) }) { mut v =>
+            // Lo de debajo de la letra: subrayados, lo hallado y lo elegido.
+            let tapa = if foto is .Some(f) { f.cubierta } else { false }
+            if !tapa { pintar_debajo(s, t, i, papel, false, mut v) }
+            if foto is .Some(f) {
+                // A su tamaño justo mientras no se esté ampliando; la que viene de una miniatura se estira hasta que llega la buena.
+                let justa = std.f64.abs(f.w.to_f64() / q.densidad - r.w.to_f64()) < 1.5
+                v.image("tinta", if justa { ui.Size { w: (f.w.to_f64() / q.densidad).to_f32(), h: (f.h.to_f64() / q.densidad).to_f32() } } else { ui.Size { w: r.w, h: r.h } }, f.id)
+            } else if q.rotas.contains(i) { hoja_rota(t, p, papel, mut v) }
+            // Sobre una hoja que es toda imagen, lo de debajo no se vería: va encima, y deja leer.
+            if tapa { pintar_debajo(s, t, i, papel, true, mut v) }
+        }
+        al_oido(mut v, "${di(t, "Página ${i + 1} de ${q.hojas()}")}. ${if q.planas.get_view(i) is .Some(l) { recortar(l.texto(0, l.letras.len()), 4000) } else { "" }}")
+    }
+}
+
+/// Una hoja que nadie ha podido dibujar: se dice en ella y se sigue leyendo lo demás.
+priv fn hoja_rota(t: Tema, p: Pulso, papel: ui.Color, mut v: ui.View<Msg>) {
+    let _ = papel
+    v.col("rota", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        icono(mut v, p, "icono", .Roto, 44.0, 0.1)
+        v.text("dice", di(t, "Esta página no se puede enseñar"), v.style(t.texto(13.0, ui.FACE_MEDIUM, t.media)))
+    }
+}
+
+/// El color con que se ve un subrayado sobre el papel: la tinta del tema, aguada lo justo para que la letra se lea encima.
+priv fn aguada(c: ui.Color, papel: ui.Color, fuerza: f32, encima: bool) -> ui.Color { if encima { c.with_alpha(fuerza * 0.62) } else { ui.Color.mix_srgb(papel, c, fuerza) } }
+
+priv fn pintar_debajo(s: Estado, t: Tema, i: u64, papel: ui.Color, encima: bool, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let ns = v.now_ns
+    let e = q.escala().to_f32()
+    v.stack(if encima { "encima" } else { "debajo" }, ui.Box { h: .Fill, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        for m in q.marcas {
+            for x in m.ancla.trozos {
+                if x.hoja != i { continue }
+                let color = t.sangre_fina
+                for h in s.subrayados { if h.id == m.id { if tinta_de(h.color) is .Some(k) { color = Tema.de(k).sangre_fina } } }
+                let moja = s.humedo(m.id, ns)
+                let fuerza = (if m.id == s.sub_abierto { 0.50 } else { 0.32 }) + 0.30 * moja
+                for c in x.vistas(q.medidas[i], q.giro) {
+                    let (w, h) = ((c[2] - c[0]) * e, (c[3] - c[1]) * e)
+                    // El mismo brochazo que en un artículo: más denso abajo, donde se posa, y fresco cuelga un poco.
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c[0] * e - 2.0, c[1] * e - 1.0, w + 4.0, h + 2.0), fill: aguada(color, papel, fuerza, encima), radius: 3.0 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c[0] * e - 2.0, c[3] * e - 1.0, w + 4.0, 2.0 + 2.5 * moja), fill: aguada(color, papel, 0.92, encima), radius: 1.0 + 1.25 * moja })
+                }
+            }
+        }
+        if q.planas.get_view(i) is .Some(l) {
+            for k in 0..q.halladas.len() {
+                let h = q.halladas[k]
+                if h.hoja != i { continue }
+                let suya = q.cual == .Some(k)
+                for c in l.cajas(h.de, h.a) {
+                    let at = ui.Rect.new(c[0] * e - 2.0, c[1] * e - 1.5, (c[2] - c[0]) * e + 4.0, (c[3] - c[1]) * e + 3.0)
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: aguada(t.sangre_fina, papel, if suya { 0.42 } else { 0.16 }, encima), radius: 3.0, border_w: if suya { 1.5 } else { 0.0 }, border_color: t.sangre_fina })
+                }
+            }
+            if q.elegido_en(i) is .Some((a, b)) { for c in l.cajas(a, b) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c[0] * e - 1.0, c[1] * e - 1.0, (c[2] - c[0]) * e + 2.0, (c[3] - c[1]) * e + 2.0), fill: aguada(t.sangre_fina, papel, 0.27, encima), radius: 2.0 }) } }
+            // El cursor de texto, donde se ha dejado.
+            if q.elegido() is .None && q.hasta is .Some(c) && c.hoja == i && !q.llevando { if l.canto(c.letra) is .Some(k) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(k[0] * e - 0.75, k[1] * e - 1.0, 1.5, (k[3] - k[1]) * e + 2.0), fill: t.sangre_fina, radius: 0.75 }) } }
+        }
+    }
+    v.decorative()
+}
+
+/// Lo que se puede hacer con lo elegido, junto a ello: subrayarlo de un color o copiarlo.
+priv fn cinta_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    if q.llevando || q.en_marcha() || s.menu_ctx is .Some(_) { return }
+    let (a, b) = q.elegido() ?? return
+    // Encima del principio si se ve; si no, debajo del final.
+    let (x, y) = sitio_de_la_cinta(q, a, b) ?? return
+    let ancho: f32 = 5.0 * 34.0 + 5.0 * 2.0 + 44.0 + 14.0
+    let izquierda = std.f32.clamp(x - ancho * 0.5, 8.0, std.f32.max(8.0, q.w.to_f32() - ancho - 14.0))
+    v.stack("cinta", ui.Box { h: .Fill, pad: ui.Insets { left: izquierda, top: y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.row("placa", ui.Box { w: .Fixed { pt: ancho }, h: .Fixed { pt: 44.0 }, gap: 2.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { blocks_input: true, ..hoja_flotante(t) }) }) { mut v =>
+            for (nombre, i) in TINTAS {
+                v.row(nombre, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: v.style(t.control(false)) }) { mut v => let lado = v.spring("lado", if encima(mut v) { 23.0 } else { 18.0 }, motion.POP); icono(mut v, p.con_tinta(i), "gota", .Gota, lado, if encima(mut v) { 0.7 } else { 0.0 }) }
+                v.on_click(.DePdf(.Subraya(nombre.clone())))
+                al_oido(mut v, di(t, "Subrayar de $nombre"))
+            }
+            boton_rotulo(s, mut v, t, p, "copiar", .Portapapeles, di(t, "Copiar"), false, .DePdf(.Copia), 1.0, "⌘C")
+        }
+        v.on_input { move e => match e.kind { .Wheel { .. } => .Pass, .Down { .. } | .Move | .Up { .. } => .Take, _ => .Pass } }
+    }
+}
+/// El centro y la altura de la cinta; nada, si lo elegido no se ve.
+priv fn sitio_de_la_cinta(q: Lector_pdf, a: Cursor_pdf, b: Cursor_pdf) -> Option<(f32, f32)> {
+    let e = q.escala().to_f32()
+    let alto = q.h.to_f32()
+    if q.planas.get_view(a.hoja) is .Some(l) { if q.elegido_en(a.hoja) is .Some((x, y)) { let cs = l.cajas(x, y); if !cs.is_empty() { let r = q.marco(a.hoja); let arriba = r.y + cs[0][1] * e - 54.0; if arriba > 6.0 && arriba < alto - 50.0 { return .Some((r.x + (cs[0][0] + cs[0][2]) * 0.5 * e, arriba)) } } } }
+    if q.planas.get_view(b.hoja) is .Some(l) { if q.elegido_en(b.hoja) is .Some((x, y)) { let cs = l.cajas(x, y); if !cs.is_empty() { let c = cs[cs.len() - 1]; let r = q.marco(b.hoja); let abajo = r.y + c[3] * e + 10.0; if abajo > 6.0 && abajo < alto - 50.0 { return .Some((r.x + (c[0] + c[2]) * 0.5 * e, abajo)) } } } }
+    // Lo elegido ocupa más de lo que se ve.
+    if q.marco(a.hoja).y < alto && q.marco(b.hoja).y + q.marco(b.hoja).h > 0.0 { .Some((q.w.to_f32() * 0.5, 10.0)) } else { .None }
+}
+
+/// Mientras Vision mira una hoja escaneada. No tapa nada y se va sola.
+priv fn leyendo_hoja(t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    v.col("ojeando", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.row("placa", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(hoja_flotante(t)) }) { mut v =>
+            icono(mut v, p, "icono", .Ojo, 18.0, 0.6)
+            v.text("dice", di(t, "Leyendo lo que pone en esta página…"), v.style(t.texto(12.5, ui.FACE_MEDIUM, t.media)))
+        }
+        v.describe_live_polite()
+    }
+}
+
+// El panel
+
+priv fn panel_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    v.stack("panel-pdf", ui.Box { w: .Fixed { pt: if q.panel == .Hojas { ANCHO_HOJAS } else { ANCHO_INDICE } }, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => if q.panel == .Hojas { miniaturas_pdf(s, t, p, mut v) } else { indice_pdf(s, t, p, mut v) } }
+    v.on_input { move e => match e.kind { .Wheel { dy, precise, .. } => .Send(.DePdf(.RodarPanel(if precise { dy } else { dy * 34.0 }))), _ => .Pass } }
+}
+
+priv fn miniaturas_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let pila = q.pila_minis()
+    let va = q.actual()
+    let (a, b) = pila.entre(q.rodado - 8.0, q.h)
+    let fin = std.num.min<u64>(b, q.medidas.len())
+    let papel = if q.noche { rgb(s.papel_pdf().0) } else { rgb(0xffffff) }
+    let y0 = if a < pila.arriba.len() { pila.arriba[a] - q.rodado + 8.0 } else { 0.0 }
+    // La placa del tema dice por cuál se va, y viaja de una a otra.
+    v.list("minis", ui.Box { h: .Fill }, ui.ListAt { first: a, end: fin, anchor: a, top: 0.0 - HOLGURA_PDF, count: q.medidas.len(), ..ui.ListAt.none() }) { mut v =>
+        for i in a..fin {
+            let (w, h) = ((q.medidas[i].w.to_f64() * pila.escala).to_f32(), (q.medidas[i].h.to_f64() * pila.escala).to_f32())
+            v.stack("m$i", ui.Box { h: .Fixed { pt: 0.0 }, pad: ui.Insets { left: 0.0, top: HOLGURA_PDF + (pila.arriba[i] - pila.arriba[a] + y0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("caja", ui.Box { h: .Fixed { pt: h + PIE_MINI.to_f32() }, gap: 3.0, align: .Center }) { mut v =>
+                    v.stack("papel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(papel), radius: 2.0, border_w: if i == va { 2.0 } else { 1.0 }, border: .Some(if i == va { t.sangre_fina } else { t.raya(0.14) }), hover_border: .Some(t.sangre_fina), clip_children: true }) }) { mut v =>
+                        if q.minis.lookup(i) is .Some(f) && !f.id.is_none() && f.aspecto == s.aspecto_pdf() { v.image("tinta", ui.Size { w, h }, f.id) }
+                    }
+                    v.row("pie", ui.Box { h: .Fixed { pt: 15.0 }, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                        // Las que tienen algo subrayado llevan su gota.
+                        if q.marcas.any({ m => m.ancla.trozos.any({ x => x.hoja == i }) }) { icono(mut v, p, "gota", .Gota, 12.0) }
+                        v.text("n", "${i + 1}", v.style(t.texto(11.0, if i == va { ui.FACE_SEMIBOLD } else { 0u8 }, if i == va { t.acento_texto } else { t.suave })))
+                    }
+                }
+                v.on_click(.DePdf(.Hoja(i)))
+                al_oido(mut v, di(t, if i == va { "Página ${i + 1}, la que se ve" } else { "Ir a la página ${i + 1}" }))
+            }
+        }
+    }
+    let alto = pila.alto + 16.0
+    if alto > q.h { ver_recorrido(mut v, t, p, 6.0, q.h.to_f32() - 14.0, (q.h / alto).to_f32(), (q.rodado / (alto - q.h)).to_f32()) }
+}
+
+priv fn indice_pdf(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    let .Some(cs) = q.capitulos else { return }
+    let va = q.capitulo_actual()
+    let a = std.num.min<u64>((q.rodado / ALTO_CAPITULO).to_u64(), cs.len())
+    let fin = std.num.min<u64>(cs.len(), a + (q.h / ALTO_CAPITULO).to_u64() + 2)
+    v.list("indice", ui.Box { h: .Fill }, ui.ListAt { first: a, end: fin, anchor: a, top: 0.0 - HOLGURA_PDF, count: cs.len(), ..ui.ListAt.none() }) { mut v =>
+        for k in a..fin {
+            v.stack("c$k", ui.Box { h: .Fixed { pt: 0.0 }, pad: ui.Insets { left: 8.0, top: HOLGURA_PDF + (k.to_f64() * ALTO_CAPITULO - q.rodado + 6.0).to_f32(), right: 12.0, bottom: 0.0 } }) { mut v =>
+                v.row("fila", ui.Box { h: .Fixed { pt: ALTO_CAPITULO.to_f32() - 2.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0 + 14.0 * std.num.min<u64>(cs[k].nivel, 5).to_f32(), top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(t.control(k == va)) }) { mut v =>
+                    v.text_box("titulo", una_linea(cs[k].titulo, 90), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, if cs[k].nivel == 0 { ui.FACE_MEDIUM } else { 0u8 }, if k == va { t.tinta } else { t.media })))
+                    if cs[k].a is .Hoja { hoja, .. } { v.text("n", "${hoja + 1}", v.style(t.texto(11.5, 0u8, t.suave))) }
+                }
+                v.on_click(.DePdf(.Capitulo(k)))
+                al_oido(mut v, cs[k].titulo)
+            }
+        }
+    }
+    let alto = cs.len().to_f64() * ALTO_CAPITULO + 24.0
+    if alto > q.h { ver_recorrido(mut v, t, p, 6.0, q.h.to_f32() - 14.0, (q.h / alto).to_f32(), (q.rodado / (alto - q.h)).to_f32()) }
+}
+
+// Cuando no se abre
+
+priv fn pedir_llave(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let q = s.pdf
+    v.col("llave", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+        icono(mut v, p, "icono", .Candado, 76.0, 0.2, 0.6)
+        v.text("titulo", di(t, "Este documento pide contraseña"), v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
+        v.describe_heading()
+        v.text("explica", di(t, if q.llave_mal { "Esa no lo abre. Prueba otra vez" } else { "Se usa solo para abrirlo ahora: no se guarda en ningún sitio" }), v.style(t.texto(13.5, 0u8, if q.llave_mal { t.peligro() } else { t.media })))
+        v.describe_live_polite()
+        v.row("campo", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 38.0 }, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: v.style(ui.Style { bg: .Some(t.elevada), border_w: 1.0, border: .Some(t.raya(0.14)), radius: 10.0, squircle: true }) }) { mut v =>
+            v.text_field("texto", pista(di(t, "Contraseña")), q.tapada, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(campo(t, 13.5, q.tapada.value.is_empty())) }) { move y => .DePdf(.LlaveDice(move y)) }
+            v.on_key(.Enter, ui.Mods {}, .DePdf(.LlaveVa))
+            v.on_key(.Escape, ui.Mods {}, .Leer(0))
+        }
+        boton_sangre(mut v, t, p, "abrir", di(t, "Abrir"), 120.0, .DePdf(.LlaveVa))
+    }
+}
+
+priv fn no_se_abre(t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    v.col("roto", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        icono(mut v, p, "icono", .Roto, 96.0, 0.1)
+        v.text("titulo", di(t, "Este documento no se puede abrir"), v.style(t.texto(19.0, ui.FACE_BOLD, t.tinta)))
+        v.text("explica", di(t, "Está dañado, a medias o protegido de otra manera"), v.style(t.texto(13.5, 0u8, t.media)))
+        v.row("salidas", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            boton(mut v, t, p, "otra", .Restaurar, di(t, "Volver a intentarlo"), .DePdf(.Otra_vez))
+            boton(mut v, t, p, "app", .Abrir, di(t, "Abrir con su app"), .Abrir(b.id))
+        }
+    }
+}

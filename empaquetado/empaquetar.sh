@@ -44,6 +44,9 @@ codesign --sign - --force "$A/Contents/Helpers/pi-blood"
 sh empaquetado/oido.sh
 cp .tools/motor/libbloodmarq-oido.dylib "$A/Contents/Helpers/"
 for f in libbloodmarq-oido.dylib bloodmarq-habla; do codesign --sign - --force "$A/Contents/Helpers/$f"; done
+# El que lee los PDF, encerrado: es el único que mira por dentro un archivo que puede venir de cualquiera.
+.tools/blood/bin/blood build bloodmarq.pdf.main -o "$A/Contents/Helpers/bloodmarq-pdf"
+codesign --sign - --force "$A/Contents/Helpers/bloodmarq-pdf"
 # El que habla con los demás Mac de la persona por la red local.
 # Lleva dentro su versión, firmada con él: la clave de este Mac no se le pasa a una más antigua.
 V=$(mktemp); printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>es.bloodmarq.enlace</string><key>CFBundleVersion</key><string>%s</string></dict></plist>' "$(plutil -extract CFBundleShortVersionString raw empaquetado/Info.plist)" > "$V"

@@ -36,6 +36,9 @@ pub fn sin_repetir_nombres(ws: [Video_suyo]) -> u64 { let v: Set<str> = Set.new(
 priv struct De_enlace { id: i64, archivo: str }
 /// Cada vídeo con el enlace de su publicación.
 pub fn videos_con_enlace() -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } { [(r.id, r.archivo.clone()) for r in sql"SELECT v.marcador AS id, w.archivo AS archivo FROM x_videos w JOIN x_vistos v ON v.tuit = w.tuit WHERE v.tuit NOT IN (SELECT post FROM tossed)".query_as<De_enlace>()?] }
+/// Los que tiene cada enlace, para preguntarlo al pintar: lo que se guarda o se quita es de un enlace, aunque el archivo sea de varios.
+pub fn videos_por_enlace() -> Set<str> needs { sql.Db } fails { sql.Error } { let out: Set<str> = Set.new(); for (id, archivo) in videos_con_enlace()? { out.insert("$id/$archivo") }; out }
+pub fn Estado.tiene_video(s: Estado, id: i64, m: x.Medio) -> bool { m.video && s.videos_mac.contains("$id/${nombre_video(m.url)}") }
 /// Los de un enlace, sin los de las publicaciones tiradas.
 pub fn videos_de_enlace(id: i64) -> Vec<Video_suyo> needs { sql.Db } fails { sql.Error } { sql"SELECT w.tuit AS tuit, w.archivo AS archivo, w.pesa AS pesa, w.ms AS ms FROM x_videos w JOIN x_vistos v ON v.tuit = w.tuit WHERE v.marcador = $id AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY w.tuit, w.archivo".query_as<Video_suyo>()? }
 
@@ -114,17 +117,30 @@ priv fn es_mp4(ruta: str) -> bool needs { std.sys.Fs } {
 
 priv const QUITADO: str = ".quitado"
 
-/// Los quita la persona. Mientras se pueda deshacer, el archivo espera con otro nombre.
-pub fn quitar_videos(datos: str, id: i64) -> Vec<Video_suyo> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let suyos: Vec<Video_suyo> = []
-    for w in videos_de_enlace(id)? { for y in sql"SELECT tuit, archivo, pesa, ms FROM x_videos WHERE archivo = ${w.archivo}".query_as<Video_suyo>()? { if !suyos.any({ s => s == y }) { suyos.push(y.clone()) } } }
+/// Lo que dura a la vista el «Deshacer» de quitarlos, con un segundo de más. Mientras tanto ninguna limpieza se lleva lo quitado.
+priv const PLAZO_QUITADO_MS: i64 = (VIDA_AVISO * 2 + 1) * 1000
+
+/// Los quita la persona solo de este enlace. Si otro usa el mismo archivo, se queda; si no, espera con otro nombre para deshacer.
+pub fn quitar_videos(datos: str, id: i64) -> Vec<Video_suyo> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let suyos = videos_de_enlace(id)?
+    if !suyos.is_empty() { ajustar("videos_quitados", "${ahora()}")? }
     for w in suyos {
         let _ = sql"DELETE FROM x_videos WHERE tuit = ${w.tuit} AND archivo = ${w.archivo}".exec()?
         refichar(w.tuit)?
+    }
+    for w in suyos {
         let ruta = std.path.join(carpeta_videos(datos), w.archivo)
-        std.sys.Fs.rename(ruta, "$ruta$QUITADO") ?? ()
+        if sql"SELECT count(*) FROM x_videos WHERE archivo = ${w.archivo}".scalar<i64>()? == 0 {
+            std.sys.Fs.rename(ruta, "$ruta$QUITADO") ?? ()
+        }
     }
     suyos
+}
+/// Qué ha pasado al quitarlos: si otro enlace los usa, en el Mac siguen.
+pub fn decir_quitados(ws: [Video_suyo]) -> str needs { sql.Db } {
+    let uno = sin_repetir_nombres(ws) == 1
+    if ws.any({ w => (sql"SELECT count(*) FROM x_videos WHERE archivo = ${w.archivo}".scalar<i64>() ?? 0) > 0 }) { return if uno { "Vídeo quitado de este enlace. Otro lo usa y sigue en el Mac" } else { "Vídeos quitados de este enlace. Los que usa otro siguen en el Mac" } }
+    if uno { "Vídeo quitado del Mac" } else { "Vídeos quitados del Mac" }
 }
 pub fn devolver_videos(datos: str, ws: [Video_suyo]) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let todos = true
@@ -133,6 +149,8 @@ pub fn devolver_videos(datos: str, ws: [Video_suyo]) -> bool needs { sql.Db, std
         std.sys.Fs.rename("$ruta$QUITADO", ruta) ?? ()
         if std.sys.Fs.exists(ruta) ?? false { apuntar_video(w.tuit, w.archivo, w.pesa, w.ms)? } else { todos = false }
     }
+    // Solo se puede deshacer lo último: ya no hay nada que guardar para luego.
+    ajustar("videos_quitados", "")?
     todos
 }
 
@@ -140,14 +158,20 @@ pub fn devolver_videos(datos: str, ws: [Video_suyo]) -> bool needs { sql.Db, std
 /// vuelve a apuntar, y si no, ahí se queda. Pasa al volver a una copia de otro día, que no sabía de él.
 pub fn limpiar_videos(datos: str, ahora_ms: i64) needs { sql.Db, std.sys.Fs } {
     let dir = carpeta_videos(datos)
+    // Otro quitado después aún se puede deshacer aunque ya toque limpiar el primero.
+    let hace = ahora_ms - (std.num.parse_i64(ajuste("videos_quitados") ?? "") ?? 0)
+    let se_deshace = hace >= 0 && hace < PLAZO_QUITADO_MS
     let vaciados = sql"SELECT tuit, archivo, pesa, ms FROM x_videos WHERE tuit IN (SELECT tuit FROM x_vistos WHERE marcador = 0)".query_as<Video_suyo>() ?? return
     for w in vaciados {
         if (sql"DELETE FROM x_videos WHERE tuit = ${w.tuit} AND archivo = ${w.archivo}".exec() ?? 0) == 0 { continue }
-        if (sql"SELECT count(*) FROM x_videos WHERE archivo = ${w.archivo}".scalar<i64>() ?? 1) == 0 { std.sys.Fs.remove(std.path.join(dir, w.archivo)) ?? () }
+        if (sql"SELECT count(*) FROM x_videos WHERE archivo = ${w.archivo}".scalar<i64>() ?? 1) == 0 {
+            let ruta = std.path.join(dir, w.archivo)
+            if se_deshace { std.sys.Fs.rename(ruta, "$ruta$QUITADO") ?? () } else { std.sys.Fs.remove(ruta) ?? () }
+        }
     }
     let sueltos: Vec<str> = []
     for x in (std.sys.Fs.list(dir) ?? return) {
-        if x.name.ends_with(QUITADO) { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () }
+        if x.name.ends_with(QUITADO) { if !se_deshace { std.sys.Fs.remove(std.path.join(dir, x.name)) ?? () } }
         else if es_nombre_video(x.name) && (sql"SELECT count(*) FROM x_videos WHERE archivo = ${x.name}".scalar<i64>() ?? 1) == 0 { sueltos.push(x.name.clone()) }
     }
     reconocer_videos(datos, sueltos, ahora_ms) ?? ()

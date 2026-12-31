@@ -155,14 +155,75 @@ export default async function (pi) {
     return r.stdout;
   };
   const limpiar = (x) => x.replace(/<(?:\/(?:p|div|h\d|li|tr|a:p)>|br\b[^>]*>)/gi, "\n").replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, " ").replace(/&#(\d{1,6});/g, (_, n) => String.fromCodePoint(+n)).replace(/&amp;/g, "&").replace(/\n\s*\n\s*/g, "\n\n").trim();
+  const atributo = (x, n) => {
+    const m = x.match(new RegExp("(?:^|\\s)" + n + "=\"([^\"]*)\""));
+    return m ? m[1] : "";
+  };
+  const columna = (ref) => {
+    const m = /^([A-Z]+)/.exec(ref || "");
+    if (!m) return 0;
+    let n = 0;
+    for (const c of m[1]) n = n * 26 + c.charCodeAt(0) - 64;
+    return n;
+  };
+  const es_fecha = (id, formato) => {
+    if ([14, 15, 16, 17].includes(id)) return true;
+    const f = (formato || "").replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, "").replace(/\\./g, "");
+    return /[yd]/i.test(f);
+  };
+  const es_hora = (formato) => /[hs]/i.test((formato || "").replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, "").replace(/\\./g, ""));
+  const fecha = (numero, desde, con_hora) => {
+    if (!Number.isFinite(numero)) return "";
+    const entero = Math.floor(numero);
+    const base = desde ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 31);
+    const dias = desde ? entero : entero - (entero >= 60 ? 1 : 0);
+    const d = new Date(base + dias * 86400000 + Math.round((numero - entero) * 86400000));
+    const iso = d.toISOString();
+    return con_hora ? iso.slice(0, 10) + " " + iso.slice(11, 19) : iso.slice(0, 10);
+  };
   const hojas = async (f) => {
     const nombres = (await correr("/usr/bin/tar", ["-tf", f])).split("\n");
     const textos = nombres.includes("xl/sharedStrings.xml") ? (await correr("/usr/bin/unzip", ["-p", f, "xl/sharedStrings.xml"])).split(/<si\b[^>]*>/).slice(1).map(limpiar) : [];
+    const formatos = {}, estilos = [];
+    if (nombres.includes("xl/styles.xml")) {
+      const xml = await correr("/usr/bin/unzip", ["-p", f, "xl/styles.xml"]);
+      for (const m of xml.matchAll(/<numFmt\b([^>]*?)(?:\/>|>)/g)) formatos[atributo(m[1], "numFmtId")] = atributo(m[1], "formatCode");
+      const xfs = xml.match(/<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/);
+      if (xfs) for (const m of xfs[1].matchAll(/<xf\b([^>]*?)(?:\/>|>)/g)) estilos.push(Number(atributo(m[1], "numFmtId")) || 0);
+    }
+    const libro = nombres.includes("xl/workbook.xml") ? await correr("/usr/bin/unzip", ["-p", f, "xl/workbook.xml"]) : "";
+    const relacionesXml = nombres.includes("xl/_rels/workbook.xml.rels") ? await correr("/usr/bin/unzip", ["-p", f, "xl/_rels/workbook.xml.rels"]) : "";
+    const relaciones = {};
+    for (const m of relacionesXml.matchAll(/<Relationship\b([^>]*?)(?:\/>|>)/g)) {
+      const id = atributo(m[1], "Id"), destino = atributo(m[1], "Target");
+      if (id && destino) relaciones[id] = destino.startsWith("/") ? destino.slice(1) : destino.startsWith("xl/") ? destino : "xl/" + destino;
+    }
+    const pruebaFecha = libro.match(/<workbookPr\b([^>]*?)(?:\/>|>)/);
+    const desde1904 = pruebaFecha && ["1", "true"].includes(atributo(pruebaFecha[1], "date1904"));
+    const declaradas = [...libro.matchAll(/<sheet\b([^>]*?)(?:\/>|>)/g)].map((m) => ({ nombre: limpiar(atributo(m[1], "name")), ruta: relaciones[atributo(m[1], "r:id")] || "" })).filter((h) => nombres.includes(h.ruta));
+    const usados = new Set(declaradas.map((h) => h.ruta));
+    const archivos = declaradas.concat(nombres.filter((n) => /^xl\/worksheets\/[^/]+\.xml$/.test(n) && !usados.has(n)).sort((a, b) => a.length - b.length || (a < b ? -1 : 1)).map((n) => ({ nombre: n.slice(14, -4), ruta: n })));
     const salida = [];
-    for (const n of nombres.filter((n) => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort((a, b) => a.length - b.length || (a < b ? -1 : 1))) {
-      salida.push("# " + n.slice(14, -4));
-      for (const fila of (await correr("/usr/bin/unzip", ["-p", f, n])).split(/<row\b/).slice(1))
-        salida.push([...fila.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)].map(([, a, v = ""]) => { const x = limpiar(v.replace(/<f\b[^>]*>[\s\S]*?<\/f>/g, "")); return /t="s"/.test(a) ? textos[+x] ?? "" : x; }).join("\t"));
+    for (const h of archivos) {
+      salida.push("# " + h.nombre);
+      for (const fila of (await correr("/usr/bin/unzip", ["-p", f, h.ruta])).split(/<row\b/).slice(1)) {
+        const valores = [];
+        let anterior = 0;
+        for (const m of fila.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+          const a = m[1], v = m[2] || "", n = columna(atributo(a, "r")) || anterior + 1;
+          // Un dato suelto muy a la derecha no llena la fila de huecos.
+          if (n - anterior <= 64) while (anterior < n - 1) { valores.push(""); anterior++; }
+          const compartido = /t="s"/.test(a), estilo = Number(atributo(a, "s")) || 0, id = estilos[estilo] || 0, formato = formatos[id] || "";
+          let x = limpiar(v.replace(/<f\b[^>]*>[\s\S]*?<\/f>/g, ""));
+          if (!compartido && x && es_fecha(id, formato)) {
+            const numero = Number(x);
+            if (Number.isFinite(numero)) x = fecha(numero, desde1904, es_hora(formato));
+          }
+          valores.push(compartido ? textos[+x] ?? "" : x);
+          anterior = n;
+        }
+        salida.push(valores.join("\t"));
+      }
     }
     return salida.join("\n");
   };

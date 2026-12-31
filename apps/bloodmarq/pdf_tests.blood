@@ -286,14 +286,170 @@ test "la hoja que se le da a Vision es un BMP que macOS lee, con la tinta sobre 
     }
 }
 
-test "una hoja que tumba al lector se pide menor dos veces y después la dibuja PDFKit" {
-    assert otro_lado(0, 2000, true) == 1200 && otro_lado(1, 1200, true) == 720 && otro_lado(2, 720, true) == 0
-    assert otro_lado(0, 2000, false) == 1000 && otro_lado(0, 300, true) == 0
-}
-
 test "una hoja de cuatro metros cabe entera en la ventana" {
     let q = Lector_pdf { id: 7, numero: 1, suma: "ab", fase: .Listo, ajuste: .Ancho }
     q.medidas.push(pliego.Medida { w: 12608.0, h: 16806.0 })
     q.medir(800.0, 600.0)
     assert std.f64.abs(12608.0 * q.escala() - 756.0) < 0.5
+}
+
+priv fn nadie_mas() -> std.sync.Channel<Pide_pdf> { std.sync.Channel.unbounded<Pide_pdf>() }
+
+test "abrir otro documento corta al momento lo que se estuviera haciendo, y lo que llegó mientras no se pierde" {
+    provide { std.sys.SystemProcess } {
+        // `tail` lee y no contesta hasta el final: es un lector atascado con un documento imposible.
+        let pedidos = nadie_mas()
+        defer std.sync.Channel.release(move pedidos)
+        for (que, corta) in [(Pide_pdf.Abre { numero: 2, ruta: "/otro.pdf" }, true), (.Cierra, true), (.Deja, true)] {
+            let a = Abierto_pdf { numero: 1, ruta: "/x.pdf" }
+            let _ = pedidos.try_send(que.clone())
+            let t = std.perf.now_ns()
+            let r = a.atender("/usr/bin/tail", pliego.Pide { que: pliego.DIBUJA, lado: 100 }, [], pedidos)
+            assert r.falla && corta && std.perf.now_ns() - t < SEG && a.llegan.len() == 1 && !a.a_kit.contains(0)
+            soltar_pdf(move a)
+        }
+    }
+}
+
+test "la hoja que tumba al lector va a PDFKit, y no se le vuelve a dar" {
+    provide { std.sys.SystemProcess } {
+        let pedidos = nadie_mas()
+        defer std.sync.Channel.release(move pedidos)
+        let a = Abierto_pdf { numero: 1, ruta: "/x.pdf" }
+        let r = a.atender("/usr/bin/false", pliego.Pide { que: pliego.DIBUJA, hoja: 7, lado: 100 }, [], pedidos)
+        assert r.falla && r.d.hoja == 7 && a.a_kit.contains(7) && !a.a_kit.contains(6)
+        soltar_pdf(move a)
+    }
+}
+
+test "un PDF que atasca a quien lo abre no para el guardado" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-atasco")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.write("$dir/a.pdf", [b for b in std.bytes.of_str("%PDF-1.4\nlo que sea")])?
+        let t = std.perf.now_ns()
+        assert abrir_archivo("$dir/a.pdf", 1, dir, "/usr/bin/tail").roto && std.perf.now_ns() - t < 8 * SEG
+        // Sin el programa que los abre no se sabe si está roto, y no se dice.
+        assert !abrir_archivo("$dir/a.pdf", 1, dir).roto
+    }
+}
+
+test "lo que va detrás de un encargo llega entero y sin pasar por el disco" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } { assert (correr_dicho("/usr/bin/wc", ["-c"], "[]\n", 10, Vec.filled<u8>(300_000, 7)) ?? "").trim() == "300003" }
+}
+
+test "copiar o subrayar de la hoja 1 a la 40 pide antes las letras que faltan, y no pierde ninguna" {
+    let s = Estado { pdf: abierto_de(60) }
+    s.pdf.quieta = 0
+    s.pdf.capitulos = .Some([])
+    s.pdf.planas.insert(0, escrita_en(["hoja 0"]))
+    s.pdf.planas.insert(39, escrita_en(["hoja 39"]))
+    s.pdf.desde = .Some(Cursor_pdf { hoja: 0, letra: 0 })
+    s.pdf.hasta = .Some(Cursor_pdf { hoja: 39, letra: 7 })
+    s.pdf.luego = .Some(.Copia)
+    let ojos: u64 = 0
+    while s.pdf.falta_por_leer() is .Some((h, _)) {
+        let (para, p, _) = lo_siguiente(s, 100 * SEG) ?? { assert false; return }
+        if para == .Ver { s.pdf.fotos.insert(p.hoja.to_u64(), Foto_pdf { id: ui.ImageId { raw: 1 }, w: 10.0, h: 10.0, lado: p.lado.to_u64(), aspecto: s.aspecto_pdf() }); continue }
+        assert p.hoja.to_u64() == h
+        // La 20 está escaneada: se lee con Vision antes de copiar.
+        if para == .Ojo { ojos += 1; assert h == 20; let _ = s.pdf.ojeadas.insert(h); s.pdf.planas.insert(h, escrita_en(["hoja 20"])) }
+        else { assert para == .Leer; s.pdf.planas.insert(h, if h == 20 { pliego.Plana {} } else { escrita_en(["hoja $h"]) }) }
+    }
+    let t = s.pdf.texto_elegido()
+    assert ojos == 1 && t.split("hoja").len() == 41 && t.contains("hoja 20 ") && s.pdf.ancla_elegida().trozos.len() == 40
+    // Y lo que ocupa un subrayado así se puede volver a leer.
+    assert pliego.leer_ancla(s.pdf.ancla_elegida().escribir()) is .Some(_) && s.pdf.ancla_elegida().cabe()
+    s.pdf.soltar_eleccion()
+    assert s.pdf.luego is .None
+}
+
+test "si se gira la hoja mientras Vision la lee, lo leído no vale y se vuelve a leer" {
+    let q = abierto_de(2)
+    q.giro = 1
+    q.ojeando = 2
+    let _ = q.ojeadas.insert(1)
+    let ps: Vec<macos.Leida_en> = [macos.Leida_en { dice: "sangre", x: 0.1, y: 0.1, w: 0.1, h: 0.02, fin: true }]
+    poner_ojeado(mut q, Del_ojo { numero: 1, hoja: 1, giro: 0, palabras: ps.clone(), bien: true })
+    assert q.ojeando == 0 && !q.planas.contains(1) && !q.ojeadas.contains(1)
+    poner_ojeado(mut q, Del_ojo { numero: 1, hoja: 1, giro: 1, palabras: ps, bien: true })
+    assert q.planas.contains(1)
+}
+
+test "un lector torcido no deja la búsqueda sin fin" {
+    assert por_donde_seguir(pliego.Dice { que: pliego.BUSCA, hoja: 0, b: 60 }, 100) == .Some(60)
+    for b in [0u32, 3, 60, 100] { assert por_donde_seguir(pliego.Dice { que: pliego.BUSCA, hoja: 60, b }, 100) is .None }
+}
+
+test "lo que ya no se mira se deja si hace falta otra hoja, y lo que tarda se dice" {
+    let s = Estado { pdf: abierto_de(50) }
+    s.pdf.espera = .Some(Espera_pdf { sello: 1, hoja: 0, ns: SEG, para: .Ver, aspecto: 0, lado: 100, giro: 0 })
+    assert lo_que_tarda(s, SEG + 100_000_000) is .None && lo_que_tarda(s, 2 * SEG) == .Some(.Dibuja) && !ya_no_se_mira(s, 2 * SEG)
+    s.pdf.tarda = lo_que_tarda(s, 2 * SEG)
+    assert s.riegos().any({ r => r.cual == .Documento })
+    s.pdf.ir_a_hoja(30, .None, 1, true)
+    assert ya_no_se_mira(s, 2 * SEG) && !ya_no_se_mira(s, SEG + 1) && lo_que_tarda(s, 2 * SEG) is .None
+    // Si lo que hay delante ya está dibujado, que acabe tranquilo.
+    for k in 0..50u64 { s.pdf.fotos.insert(k, Foto_pdf { id: ui.ImageId { raw: 1 }, w: 10.0, h: 10.0, lado: 1, aspecto: s.aspecto_pdf() }) }
+    assert !ya_no_se_mira(s, 2 * SEG)
+    let abre = Estado { pdf: Lector_pdf { id: 1, fase: .Abre, abre_ns: SEG } }
+    assert lo_que_tarda(abre, SEG + 1) is .None && lo_que_tarda(abre, 3 * SEG) == .Some(.Abre)
+}
+
+test "se busca también en lo que Vision ha leído, aquí y al guardarlo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (b, _) = library.add(library.NewBookmark { url: "https://a.es/1.pdf" }, 1)?
+        library.set_media_text(b, [library.MediaPage { page: 2, text: "nada" }, library.MediaPage { page: 9, text: "La circula-\nción de la sangre" }])?
+        let s = Estado { pdf: abierto_de(20) }
+        s.pdf.id = b
+        s.pdf.buscando = true
+        s.pdf.busca = "sangre"
+        s.pdf.planas.insert(8, pliego.Plana {})
+        s.pdf.planas.insert(4, escrita_en(["más sangre y sangre"]))
+        let _ = s.pdf.ojeadas.insert(4)
+        s.pdf.halladas = [pliego.Hallada { hoja: 12, de: 3, a: 9 }]
+        s.pdf.cual = .Some(0)
+        sumar_leido(mut s)
+        assert [h.hoja for h in s.pdf.halladas] == [4, 4, 8, 12] && s.pdf.halladas[0].de == 4 && s.pdf.cual == .Some(3)
+        // Al llegar a la que solo se sabía que lo decía, se señala dónde.
+        s.pdf.cual = .Some(2)
+        let _ = s.pdf.ojeadas.insert(8)
+        poner_ojeado(mut s.pdf, Del_ojo { numero: 1, hoja: 8, palabras: [macos.Leida_en { dice: "la", x: 0.1, y: 0.1, w: 0.1, h: 0.02 }, macos.Leida_en { dice: "sangre", x: 0.3, y: 0.1, w: 0.1, h: 0.02, fin: true }], bien: true })
+        assert s.pdf.halladas.len() == 4 && s.pdf.halladas[2] == pliego.Hallada { hoja: 8, de: 3, a: 9 } && s.pdf.cual == .Some(2)
+    }
+}
+
+test "la barra de una nota se cierra al alejarse de su subrayado" {
+    let s = Estado { pdf: abierto_de(10) }
+    s.pdf.planas.insert(0, escrita_en(["La sangre corre"]))
+    s.pdf.desde = .Some(Cursor_pdf { hoja: 0, letra: 3 })
+    s.pdf.hasta = .Some(Cursor_pdf { hoja: 0, letra: 9 })
+    s.pdf.marcas = [Marca_pdf { id: 44, ancla: s.pdf.ancla_elegida() }]
+    assert !marca_lejos(s, 44)
+    s.pdf.ir_a_hoja(5, .None, 1, true)
+    assert marca_lejos(s, 44)
+}
+
+test "el título de un PDF es lo más grande de su primera página, y no lo que va de lado por el margen" {
+    let p = pliego.Plana {}
+    let y: f32 = 50.0
+    for (dice, cuerpo) in [("Attention Is All", 17.0f32), ("You Need", 17.0), ("The dominant sequence transduction models are based on", 10.0), ("complex recurrent networks that include an encoder", 10.0)] {
+        let x: f32 = 50.0
+        for c in dice.chars() { p.letras.push(pliego.Letra { u: c, caja: [x, y, x + cuerpo * 0.5, y + cuerpo] }); x += cuerpo * 0.5 }
+        p.letras.push(pliego.Letra { u: 10, caja: [x, y, x, y + cuerpo] })
+        y += cuerpo * 1.3
+    }
+    let sube: f32 = 700.0
+    for c in "arXiv 1706 en el margen".chars() { p.letras.push(pliego.Letra { u: c, caja: [10.0, sube, 40.0, sube + 20.0] }); sube -= 20.0 }
+    assert titular_de(p) == "Attention Is All You Need" && titular_de(pliego.Plana {}).is_empty()
+}
+
+test "el asistente sabe en qué página está cada subrayado de un PDF, y puede cambiarlo" {
+    let h = library.Highlight { id: 3, bookmark: 1, text: "la sangre corre", note: "", color: "", created_ms: 1 }
+    let sitio = library.Anchor { highlight: 3, place: "1|ab|11:6000:8000:1-1-5-5" }
+    assert con_su_pagina([h.clone(), library.Highlight { id: 4, ..h }], [sitio]) == ["[Página 12] la sangre corre", "la sangre corre"]
+    assert sin_su_pagina("[Página 12] la sangre corre") == "la sangre corre" && sin_su_pagina("[Página x] y") == "[Página x] y" && sin_su_pagina("suelta") == "suelta"
 }

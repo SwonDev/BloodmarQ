@@ -12,7 +12,7 @@ priv const PACIENCIA_S: u32 = 300
 priv const APARTE: str = r#"ln -sfh "$1" "$2" || exit 1; shift; exec /usr/sbin/taskpolicy -b "$@""#
 
 @derive(std.Json)
-pub struct Mirado { pub bien: bool = false, pub sin_red: bool = false, pub hojas: Vec<macos.Hoja> = [], pub sigue: u64 = 0, pub total: u64 = 0, pub titulo: str = "" }
+pub struct Mirado { pub bien: bool = false, pub sin_red: bool = false, pub hojas: Vec<macos.Hoja> = [], pub sigue: u64 = 0, pub basta: bool = false, pub total: u64 = 0, pub titulo: str = "" }
 
 /// Dónde espera un PDF de internet ya traído a que se lea entero.
 fn archivo_por_leer(imagenes: str, id: i64) -> str { std.path.join(imagenes, "lector-$id.pdf") }
@@ -34,17 +34,18 @@ priv const MAX_LETRAS_PDF: i64 = 4_000_000
 /// Deja apuntado que hay que leer un enlace. Sale de la lista al conseguirlo, aunque se cierre la app a medias.
 pub fn apuntar_mirada(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO por_mirar(id) VALUES($id) ON CONFLICT(id) DO UPDATE SET intentos = 0, despues = 0, desde = 0".exec()? }
 
-/// Guarda lo leído. Un PDF largo vuelve a la cola para seguir por donde iba, hasta el final o hasta lo que cabe.
+/// Guarda lo leído. Un PDF largo vuelve a la cola para seguir por donde iba, hasta el final o hasta lo que cabe. Vuelve detrás de los demás: `despues` es
+/// cuándo le tocó, y así uno que tarde horas no tapa a ninguno.
 pub fn mirada_hecha(x: SinMirar, m: Mirado, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     let hojas: Vec<library.MediaPage> = [library.MediaPage { page: h.n, text: h.texto.clone() } for h in m.hojas]
     if x.desde == 0 { library.set_media_text(x.id, hojas)? } else { library.add_media_text(x.id, hojas)? }
     if m.total > 0 { let _ = sql"INSERT INTO leidas(id, hojas, total) VALUES(${x.id}, ${(if m.sigue > 0 { m.sigue } else { m.total }).to_i64()}, ${m.total.to_i64()}) ON CONFLICT(id) DO UPDATE SET hojas = excluded.hojas, total = excluded.total".exec()? }
     // Mientras el título de un documento sea su propia dirección, vale más lo que pone en su primera página.
     if !m.titulo.is_empty() { if library.get(x.id)? is .Some(b) { if b.file.is_empty() && (b.title.is_empty() || b.title == b.url) { library.set_title(x.id, recortar(m.titulo, 300), ahora_ms)? } } }
-    let cabe = m.sigue > 0 && sql"SELECT coalesce(sum(length(text)), 0) FROM media_text WHERE bookmark = ${x.id}".scalar<i64>()? < MAX_LETRAS_PDF
+    let cabe = m.sigue > 0 && !m.basta && sql"SELECT coalesce(sum(length(text)), 0) FROM media_text WHERE bookmark = ${x.id}".scalar<i64>()? < MAX_LETRAS_PDF
     // Leído hasta el final, un documento que no dice nada no está guardado entero: se podrá abrir, pero no encontrar.
     if !cabe && se_lee(x.id)? { library.set_shortfall(x.id, if sql"SELECT coalesce(sum(length(trim(text))), 0) FROM media_text WHERE bookmark = ${x.id}".scalar<i64>()? < LETRAS_DE_DOCUMENTO { SIN_LETRA.clone() } else { "" }, true)? }
-    let _ = if cabe { sql"UPDATE por_mirar SET desde = ${m.sigue.to_i64()}, intentos = 0, despues = 0 WHERE id = ${x.id}".exec()? } else { sql"DELETE FROM por_mirar WHERE id = ${x.id}".exec()? }
+    let _ = if cabe { sql"UPDATE por_mirar SET desde = ${m.sigue.to_i64()}, intentos = 0, despues = $ahora_ms WHERE id = ${x.id}".exec()? } else { sql"DELETE FROM por_mirar WHERE id = ${x.id}".exec()? }
 }
 
 /// Cómo va la lectura de lo que pone en un enlace, dicho para su ficha; vacío si no hay nada que contar.
@@ -78,9 +79,9 @@ pub fn mirada_fallida(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error
     if sql"DELETE FROM por_mirar WHERE id = $id AND intentos >= 3".exec()? > 0 && se_lee(id)? { library.set_shortfall(id, NO_SE_LEE_DENTRO, true)? }
 }
 
-/// Los siguientes, primero lo último que se guardó: un PDF solo o varias imágenes. Si `urge` alguno, solo ese.
+/// Los siguientes. Primero lo que aún no se ha empezado, y de ello lo último que se guardó; después, lo que lleva más esperando su tanda: un PDF solo o varias imágenes. Si `urge` alguno, solo ese.
 pub fn por_mirar(ahora_ms: i64, urge: i64 = 0) -> Vec<SinMirar> needs { sql.Db } fails { sql.Error } {
-    let l = sql"SELECT b.id AS id, b.url AS url, (b.kind = 'document' OR coalesce(p.w, 0) = 0 OR b.file <> '') AS pdf, b.file AS file, m.desde AS desde FROM por_mirar m JOIN bookmarks b ON b.id = m.id LEFT JOIN portadas p ON p.id = m.id WHERE (b.source <> $DE_TOR OR b.file <> '') AND b.deleted_ms = 0 AND m.despues <= $ahora_ms ORDER BY m.id = $urge DESC, m.intentos, m.id DESC LIMIT $POR_VEZ".query_as<SinMirar>()?
+    let l = sql"SELECT b.id AS id, b.url AS url, (b.kind = 'document' OR coalesce(p.w, 0) = 0 OR b.file <> '') AS pdf, b.file AS file, m.desde AS desde FROM por_mirar m JOIN bookmarks b ON b.id = m.id LEFT JOIN portadas p ON p.id = m.id WHERE (b.source <> $DE_TOR OR b.file <> '') AND b.deleted_ms = 0 AND m.despues <= $ahora_ms ORDER BY m.id = $urge DESC, m.intentos, m.despues, m.id DESC LIMIT $POR_VEZ".query_as<SinMirar>()?
     if l.is_empty() { return l }
     if l[0].pdf || l[0].id == urge { [l[0].clone()] } else { [x.clone() for x in l if !x.pdf] }
 }
@@ -234,10 +235,10 @@ priv fn mirar(x: Encargo_mirada, lector: str) -> Mirado needs { std.sys.Fs, std.
     let ruta = if de_la_red { x.paso.clone() } else { x.de.clone() }
     if es_pdf(cabeza_de(ruta)) {
         let l = texto_de_documento(lector, ruta, x.desde) ?? { if de_la_red { std.sys.Fs.remove(x.paso) ?? () }; return Mirado {} }
-        if de_la_red && l.sigue == 0 { std.sys.Fs.remove(x.paso) ?? () }
+        if de_la_red && (l.sigue == 0 || l.basta) { std.sys.Fs.remove(x.paso) ?? () }
         // El que lleva puesto el documento, si dice algo; si no, lo más grande de su primera página.
         let suyo = if de_la_red && x.desde == 0 { titulo_que_sirve(l.propio) } else { "" }
-        return Mirado { bien: true, sin_red: false, hojas: l.hojas.clone(), sigue: l.sigue, total: l.total, titulo: if !suyo.is_empty() || !de_la_red { suyo } else { l.titular.clone() } }
+        return Mirado { bien: true, sin_red: false, hojas: l.hojas.clone(), sigue: l.sigue, basta: l.basta, total: l.total, titulo: if !suyo.is_empty() || !de_la_red { suyo } else { l.titular.clone() } }
     }
     let hojas: Option<Vec<macos.Hoja>> =
         // Una dirección que decía ser un documento y no es un PDF.

@@ -48,7 +48,7 @@ That’s the recommended model. Every Mac also gets a 0.3 GB one for search. On 
 
 We measured this on an M5 Max and an M5 Pro running macOS 27. We also tested the app, without the model, on macOS 15 and 26 with 8 GB, in virtual machines. For other chips and memory sizes the choice is a calculation: if it’s slow or won’t start on your Mac, pick another model in Settings and <a href="https://github.com/SwonDev/BloodmarQ/issues">let us know</a>.
 
-Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 422 MB.
+Later, in <b>Settings › Assistant</b>, you can switch to any model you like, including a GGUF file you already have, and choose the engine: Splash or llama.cpp. Your file is used where it is, without copying or moving it. If the one you pick won’t start, the previous one comes back. The app itself takes 423 MB.
 
 </details>
 

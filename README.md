@@ -48,7 +48,7 @@ La tabla es el modelo recomendado. En todos los Mac se descarga además uno de 0
 
 Lo hemos medido en un M5 Max y un M5 Pro con macOS 27. La app, sin el modelo, la hemos probado además en macOS 15 y 26 con 8 GB, en máquinas virtuales. Para los demás chips y memorias la elección es un cálculo: si en tu Mac va lento o no arranca, elige otro modelo en Ajustes y <a href="https://github.com/SwonDev/BloodmarQ/issues">cuéntanoslo</a>.
 
-Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 422 MB.
+Después, en <b>Ajustes › Asistente</b>, puedes poner el modelo que quieras, también un archivo GGUF que ya tengas, y elegir motor: Splash o llama.cpp. Tu archivo se usa donde está, sin copiarlo ni moverlo. Si el que eliges no arranca, vuelve el de antes. La app instalada ocupa 423 MB.
 
 </details>
 

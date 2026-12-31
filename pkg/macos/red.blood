@@ -3,7 +3,7 @@
 namespace macos
 
 /// `direccion` es la IP a la que se conectó de verdad: un nombre puede resolver a otra distinta de la que se comprobó antes.
-/// `rango` es lo que dice el sitio de un trozo: «bytes 0-99/2000».
+/// `rango` es lo que dice el sitio de un trozo: «bytes 0-99/2000». `tipo` va en minúsculas.
 pub struct Respuesta { pub estado: i64, pub tipo: str, pub destino: str, pub direccion: str, pub rango: str, pub cuerpo: Vec<u8> }
 
 @derive(Copy)
@@ -102,7 +102,8 @@ priv fn tarea_nueva(peticion: Obj, delegado: Obj) -> Obj needs { Sys } {
 }
 
 /// Con `solo_web`, de lo que no es una página se trae qué es y no su contenido. `trozo` pide solo esos bytes («0-99»): es para lo que pesa, y no se
-/// trae por una conexión de pago ni con los datos reducidos.
+/// trae por una conexión de pago ni con los datos reducidos. Lo que se corta antes de acabar no es una respuesta, salvo en un trozo: lo que haya llegado de él
+/// vale, y `rango` dice de dónde es.
 pub fn obtener(url: str, max_bytes: u64, plazo_ms: u64, solo_web: bool = false, trozo: str = "") -> Respuesta needs { Sys, std.sys.Clock } fails { ErrorRed } {
     let r = Sys.reserva_abrir()
     defer Reserva.cerrar(move r)
@@ -121,25 +122,31 @@ pub fn obtener(url: str, max_bytes: u64, plazo_ms: u64, solo_web: bool = false, 
     Sys.tarea_empezar(tarea)
     let esperado: u64 = 0
     let fin: Option<Obj> = .None
-    let cortada = !solo_web
+    let (cortada, medida) = (!solo_web, false)
     while fin is .None {
         if esperado > plazo_ms + 1000 { Sys.tarea_cancelar(tarea); fail .SinRespuesta }
         std.sys.Clock.sleep(std.time.millis(10))
         esperado += 10
         fin = Sys.asociado(delegado, clave_fin())
         if !cortada { if Sys.tarea_respuesta(tarea) is .Some(r) {
-            let tipo = cabecera(r, "Content-Type")
-            if Sys.respuesta_estado(r) == 200 && !tipo.contains("html") && !tipo.contains("xml") { cortada = true; Sys.tarea_cancelar(tarea) }
+            if Sys.respuesta_estado(r) == 200 && !es_pagina(cabecera(r, "Content-Type")) { cortada = true; Sys.tarea_cancelar(tarea) }
         } }
+        // Si ya dice que no cabe, no se baja hasta el tope para nada.
+        if !(cortada && solo_web) && !medida { if Sys.tarea_respuesta(tarea) is .Some(r) { medida = true; if Sys.respuesta_estado(r) < 300 && declarado(r) > max_bytes { Sys.tarea_cancelar(tarea); fail .DemasiadoGrande } } }
         if !(cortada && solo_web) && Sys.datos_largo(datos) > max_bytes { Sys.tarea_cancelar(tarea); fail .DemasiadoGrande }
     }
     let respuesta = Sys.tarea_respuesta(tarea) ?? fail .SinRespuesta
     let largo = Sys.datos_largo(datos)
+    let estado = Sys.respuesta_estado(respuesta)
+    let tipo = std.text.lower(cabecera(respuesta, "Content-Type"))
+    // De una redirección, de un «no existe» o de lo que solo se quería saber qué era vale lo que dicen, llegue entero su contenido o no.
+    let entera = (fin is .Some(x) && x == tarea && largo >= declarado(respuesta)) || (solo_web && !es_pagina(tipo)) || (estado == 206 && !trozo.is_empty() && largo > 0)
+    if estado >= 200 && estado < 300 && !entera { fail .SinRespuesta }
     let cuerpo = Vec.filled<u8>(largo, 0)
     if largo > 0 { let _ = Sys.copiar(mut cuerpo.items.slice_mut(0, largo), Sys.datos_bytes(datos), largo) }
     Respuesta {
-        estado: Sys.respuesta_estado(respuesta)
-        tipo: cabecera(respuesta, "Content-Type")
+        estado
+        tipo
         destino: cabecera(respuesta, "Location")
         direccion: conectada_a(delegado)
         rango: cabecera(respuesta, "Content-Range")
@@ -158,3 +165,11 @@ priv fn cabecera(r: Obj, nombre: str) -> str needs { Sys } {
     let n = texto(nombre) ?? return ""
     a_str(Sys.respuesta_cabecera(r, n))
 }
+
+/// Los octetos que dice que manda. Cero si no lo dice o si vienen comprimidos: macOS los da ya abiertos, y no son los mismos.
+priv fn declarado(r: Obj) -> u64 needs { Sys } {
+    let como = std.text.lower(cabecera(r, "Content-Encoding")).trim().clone()
+    if !como.is_empty() && como != "identity" { 0 } else { std.num.parse_u64(cabecera(r, "Content-Length").trim()) ?? 0 }
+}
+
+priv fn es_pagina(tipo: str) -> bool { let t = std.text.lower(tipo); t.contains("html") || t.contains("xml") }

@@ -1,0 +1,75 @@
+/// Lo que se trae de la red, con un sitio de mentira en este Mac: ni una página a medias pasa por entera, ni una buena por cortada.
+namespace macos
+
+/// Pide a un sitio que contesta eso, tal cual, y cuelga.
+priv fn pedir_a(contesta: Vec<u8>, tope: u64 = 10_000, solo_web: bool = false, trozo: str = "", espera_ms: i64 = 60) -> Result<Respuesta, ErrorRed> needs { Sys, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.os.close_quiet(move oyente)
+    let puerto = std.os.port_of(oyente)?
+    scope {
+        let sitio = fork {
+            let _ = try {
+                let quien = std.os.accept(oyente)?
+                defer std.os.close_quiet(move quien)
+                // Se lee lo pedido antes de colgar: con algo sin leer, el corte se lleva también lo que ya se había mandado.
+                let pedido = Vec.filled<u8>(4096, 0)
+                let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+                std.os.send_all(quien, contesta)?
+                // macOS puede tirar lo último que llega si el corte viene pegado.
+                std.sys.Clock.sleep(std.time.millis(espera_ms))
+            }
+        }
+        let r = try obtener("http://127.0.0.1:$puerto/", tope, 5000, solo_web, trozo)
+        std.tasks.Task.join_ok(move sitio)
+        move r
+    }
+}
+priv fn dice(cabeceras: str, cuerpo: str = "") -> Vec<u8> { [b for b in std.bytes.of_str("HTTP/1.1 ${cabeceras.replace("\n", "\r\n")}\r\nConnection: close\r\n\r\n$cuerpo")] }
+
+test "un cuerpo cortado no es una página" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        assert pedir_a(dice("200 OK\nContent-Type: text/html\nContent-Length: 100", "hola"))? is .Err(.SinRespuesta)
+        assert pedir_a(dice("200 OK\nContent-Type: text/html\nContent-Length: 4", "hola"))? is .Ok(r) && r.estado == 200 && r.cuerpo.len() == 4
+        assert pedir_a(dice("200 OK\nContent-Type: text/html\nTransfer-Encoding: chunked", "4\r\nhola\r\n0\r\n\r\n"))? is .Ok(r) && r.cuerpo.len() == 4
+        // Sin decir cuánto, acaba cuando cuelga.
+        assert pedir_a(dice("200 OK\nContent-Type: text/html", "hola"))? is .Ok(r) && r.cuerpo.len() == 4
+    }
+}
+
+test "lo comprimido no se mide con lo que ocupa abierto" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        // «hola» ocupa más comprimido que abierto.
+        let gz: Vec<u8> = [31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 203, 200, 207, 73, 4, 0, 136, 249, 160, 111, 4, 0, 0, 0]
+        let bien = dice("200 OK\nContent-Type: text/html\nContent-Encoding: gzip\nContent-Length: ${gz.len()}")
+        for b in gz { bien.push(b) }
+        assert pedir_a(bien)? is .Ok(r) && std.text.from_utf8_lossy(r.cuerpo) == "hola"
+        // Y cortado, sigue siendo un corte.
+        let mal = dice("200 OK\nContent-Type: text/html\nContent-Encoding: gzip\nContent-Length: 500")
+        for b in gz { mal.push(b) }
+        assert pedir_a(mal)? is .Err(.SinRespuesta)
+    }
+}
+
+test "de una redirección, un «no existe» o lo que no es una página vale lo que dicen" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        assert pedir_a(dice("302 Found\nLocation: https://a.es/\nContent-Length: 100", "ve"))? is .Ok(r) && r.estado == 302 && r.destino == "https://a.es/"
+        assert pedir_a(dice("404 Not Found\nContent-Type: text/html\nContent-Length: 100", "no"))? is .Ok(r) && r.estado == 404
+        assert pedir_a(dice("204 No Content"))? is .Ok(r) && r.estado == 204
+        // Una foto, pedida solo por si era una página: se deja de bajar a propósito.
+        let foto = std.text.join(["x" for _ in 0..2000], "")
+        assert pedir_a(dice("200 OK\nContent-Type: image/png\nContent-Length: 90000", foto), 10_000, true)? is .Ok(r) && r.tipo == "image/png"
+        // El tipo lo escribe cada sitio como quiere.
+        assert pedir_a(dice("200 OK\nContent-Type: TEXT/HTML; Charset=UTF-8\nContent-Length: 4", "hola"), 10_000, true)? is .Ok(r) && r.tipo.contains("html") && r.cuerpo.len() == 4
+    }
+}
+
+test "de un trozo vale lo que haya llegado, y lo que no cabe se dice sin bajarlo" {
+    provide { Sys, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        assert pedir_a(dice("206 Partial Content\nContent-Type: audio/mpeg\nContent-Range: bytes 0-99/2000\nContent-Length: 100", "hola"), 10_000, false, "0-99")? is .Ok(r) && r.cuerpo.len() == 4 && r.rango == "bytes 0-99/2000"
+        // El archivo entero, cortado, no es un trozo.
+        assert pedir_a(dice("200 OK\nContent-Type: audio/mpeg\nContent-Length: 100", "hola"), 10_000, false, "0-99")? is .Err(.SinRespuesta)
+        // Lo dice al contestar, sin esperar a que lleguen.
+        assert pedir_a(dice("200 OK\nContent-Type: text/html\nContent-Length: 600000000", "hola"), 10_000, false, "", 1000)? is .Err(.DemasiadoGrande)
+        assert pedir_a(dice("200 OK\nContent-Type: text/html", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 20)? is .Err(.DemasiadoGrande)
+    }
+}

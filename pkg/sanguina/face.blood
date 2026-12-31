@@ -22,11 +22,14 @@ pub struct Face {
     long: bool = false
     hmtx: u64 = 0
     nhm: u64 = 0
+    hmtx_len: u64 = 0
     /// Where the programs are: `cvt `, `fpgm` and `prep` with their lengths, and `maxp`, which says how much they use.
     code: [u64; 8] = [0; 8]
     hints: Hints = Hints {}
     /// Offsets of the character maps, by (platform, encoding).
     pub uni: u64 = 0
+    /// Whether it has a map of Unicode for Windows.
+    windows: bool = false
     pub sym: u64 = 0
     pub mac: u64 = 0
     pub other: u64 = 0
@@ -90,7 +93,7 @@ pub fn Face.open(move data: Vec<u8>) -> Face {
     let n = data.len()
     if n < 4 { return f }
     let tag = u32at(data, 0)
-    if tag == 0x4f54544f || tag == 0x00010000 || tag == 0x74727565 || tag == 0x74746366 {
+    if tag == 0x4f54544f || tag == 0x00010000 || tag == 0x00020000 || tag == 0x74727565 || tag == 0x74746366 {
         f.data = if n > HUGE_FONT && tag != 0x74746366 { tables_of(data) } else { data }
         let base: u64 = if tag == 0x74746366 { u32at(f.data, 12) } else { 0 }
         f.sfnt(base)
@@ -136,7 +139,10 @@ fn Face.sfnt(mut f: Face, base: u64) {
                 f.glyf_len = std.num.min<u64>(len, f.data.len() - off)
             }
             0x68686561 => { f.nhm = u16at(f.data, off + 34) }
-            0x686d7478 => { f.hmtx = off }
+            0x686d7478 => {
+                f.hmtx = off
+                f.hmtx_len = std.num.min<u64>(len, f.data.len() - off)
+            }
             0x636d6170 => { cmap = off }
             0x706f7374 => {
                 post = off
@@ -150,11 +156,10 @@ fn Face.sfnt(mut f: Face, base: u64) {
         f.cff(cff)
         return
     }
-    // a wrong signature in `head` means that the tables are not where they say
-    if f.loca == 0 || f.glyf == 0 || (head != 0 && u32at(f.data, head + 12) != 0x5f0f3cf5) { return }
-    let em = u16at(f.data, head + 18)
-    if head == 0 || em == 0 { em = 1000 }
-    f.long = head != 0 && i16at(f.data, head + 50) != 0
+    // without a size that makes sense there is no telling how large the letters are, or the tables are not where they say
+    let em = if head == 0 { 0 } else { u16at(f.data, head + 18) }
+    if f.loca == 0 || f.glyf == 0 || em < 16 || em > 16384 { return }
+    f.long = i16at(f.data, head + 50) != 0
     f.m = Mat { a: 1.0 / em.to_f64(), d: 1.0 / em.to_f64() }
     f.kind = FACE_TT
     if f.glyphs == 0 { f.glyphs = 65535 }
@@ -169,6 +174,7 @@ fn Face.maps(mut f: Face, cmap: u64) {
         let q = u16at(f.data, e + 2)
         let at = cmap + u32at(f.data, e + 4)
         if at >= f.data.len() || u16at(f.data, at) == 14 { continue }
+        if p == 3 && (q == 1 || q == 10) { f.windows = true }
         if p == 3 && q == 0 { f.sym = at } else if (p == 3 && q == 1 && f.uni == 0) || (p == 3 && q == 10) || (p == 0 && f.uni == 0) { f.uni = at } else if p == 1 { f.mac = at } else { f.other = at }
     }
 }
@@ -200,6 +206,15 @@ fn Face.post(mut f: Face, at: u64, end: u64) {
         let key = name_key(f.data[q + 1..q + 1 + len])
         if !f.names.contains(key) { f.names.insert(key, g.to_u32()) }
     }
+}
+
+/// Glyph of a code in the map of symbols, which may have them all from a higher place on.
+pub fn Face.symbol(f: Face, c: u32) -> u32 {
+    for high in [0xf000u32, 0, 0xf100, 0xf200] {
+        let g = f.look(f.sym, high + c)
+        if g != 0 { return g }
+    }
+    0
 }
 
 /// Glyph of a character in the map at `at`; 0 if there is none.
@@ -269,7 +284,17 @@ pub fn Face.advance(f: Face, gid: u32) -> f64 {
 }
 
 /// The points of a TrueType glyph, in units of the font. `ends`: the last point of each contour.
-struct Points { x: Vec<f64> = [], y: Vec<f64> = [], flag: Vec<u8> = [], ends: Vec<u64> = [] }
+/// `left`: where the origin is among them.
+struct Points { x: Vec<f64> = [], y: Vec<f64> = [], flag: Vec<u8> = [], ends: Vec<u64> = [], left: f64 = 0.0 }
+
+/// How far to the right of the origin a TrueType glyph begins, in units of the font, if `hmtx` says it.
+fn Face.bearing(f: Face, gid: u64) -> Option<f64> {
+    if f.hmtx == 0 || f.nhm == 0 { return .None }
+    // past the last width there are only bearings
+    let at = if gid < f.nhm { gid * 4 + 2 } else { f.nhm * 4 + (gid - f.nhm) * 2 }
+    // one that a table cut short leaves out is 0, as the other readers take it
+    .Some(if at + 2 > f.hmtx_len { 0.0 } else { i16at(f.data, f.hmtx + at).to_f64() })
+}
 
 /// Where the data of a glyph are in `glyf`, or nothing for a glyph without an outline.
 fn Face.tt_place(f: Face, gid: u64) -> Option<(u64, u64)> {
@@ -291,6 +316,9 @@ fn Face.tt_glyph(f: Face, gid: u64, mut o: Points, depth: u32, mut fuel: u64) {
     let q = f.glyf + a
     let end = f.glyf + std.num.min<u64>(b, f.glyf_len)
     let nc = i16at(d, q)
+    // the box in the header begins where `hmtx` says, whatever the numbers of the points are
+    let left = if f.bearing(gid) is .Some(k) { i16at(d, f.glyf + a + 2).to_f64() - k } else { 0.0 }
+    o.left = left
     q += 10
     if nc < 0 {
         let flags: u64 = 0
@@ -332,8 +360,15 @@ fn Face.tt_glyph(f: Face, gid: u64, mut o: Points, depth: u32, mut fuel: u64) {
                 t.d = i16at(d, q + 6).to_f64() * k
                 q += 8
             }
+            // the offset is in the units of the part, not of the whole
+            if flags & 0x1800 == 0x800 {
+                t.e *= std.f64.hypot(t.a, t.c)
+                t.f *= std.f64.hypot(t.b, t.d)
+            }
             let from = o.x.len()
             f.tt_glyph(g, mut o, depth + 1, mut fuel)
+            // unless the whole takes the metrics of this piece
+            if flags & 0x200 == 0 { o.left = left } else { left = o.left }
             for i in from..o.x.len() {
                 let x = o.x[i]
                 let y = o.y[i]
@@ -403,6 +438,7 @@ fn Face.tt_outline(f: Face, gid: u64, mut p: Path, mut fuel: u64) {
     f.tt_glyph(gid, mut o, 0, mut fuel)
     let from: u64 = 0
     for e in o.ends {
+        for i in from..e + 1 { o.x[i] -= o.left }
         contour(f.m, o.x[from..e + 1], o.y[from..e + 1], o.flag[from..e + 1], e + 1 - from, mut p)
         from = e + 1
     }
@@ -750,6 +786,8 @@ struct Pencil {
     open: bool = false
     done: bool = false
     fuel: u64 = 2000000
+    /// Type 2: what `put` keeps for `get`.
+    kept: [f64; 32] = [0.0; 32]
     // Type 1
     flex: bool = false
     fx: Vec<f64> = []
@@ -842,7 +880,8 @@ fn Face.type2(f: Face, d: [u8], a: u64, b: u64, ls: Index, mut q: Pencil, mut p:
             // the first operator that empties the stack may carry the width below its operands
             let odd = ((c == 1 || c == 3 || c == 18 || c == 23 || c == 19 || c == 20) && n & 1 == 1) || (c == 21 && n > 2) || ((c == 22 || c == 4) && n > 1) || (c == 14 && (n == 1 || n == 5))
             if odd { q.extra = .Some(q.st[0]) }
-            if c != 10 && c != 29 && c != 11 { q.first = false }
+            // sums leave their result for whoever empties the stack
+            if c != 10 && c != 29 && c != 11 && !(c == 12 && u8at(d, i) < 34) { q.first = false }
         }
         match c {
             1 | 3 | 18 | 23 => {
@@ -953,6 +992,8 @@ fn Face.type2(f: Face, d: [u8], a: u64, b: u64, ls: Index, mut q: Pencil, mut p:
             12 => {
                 let e = u8at(d, i)
                 i += 1
+                if q.sum(e) { continue }
+                q.first = false
                 let s = q.st
                 if e == 34 && n >= 7 {
                     q.curve_by(s[0], 0.0, s[1], s[2], s[3], 0.0, mut p)
@@ -968,16 +1009,88 @@ fn Face.type2(f: Face, d: [u8], a: u64, b: u64, ls: Index, mut q: Pencil, mut p:
                     let y = s[1] + s[3] + s[5] + s[7] + s[9]
                     q.curve_by(s[0], s[1], s[2], s[3], s[4], s[5], mut p)
                     if std.f64.abs(x) > std.f64.abs(y) { q.curve_by(s[6], s[7], s[8], s[9], s[10], -y, mut p) } else { q.curve_by(s[6], s[7], s[8], s[9], -x, s[10], mut p) }
-                } else if e == 12 && n >= 2 {
-                    q.st[n - 2] = if s[n - 1] != 0.0 { s[n - 2] / s[n - 1] } else { 0.0 }
-                    q.n = n - 1
-                    continue
                 }
                 q.n = 0
             }
             _ => { q.n = 0 }
         }
     }
+}
+
+priv fn truth_of(v: bool) -> f64 { if v { 1.0 } else { 0.0 } }
+
+/// How many operands each operator after a 12 takes, and how many it leaves, up to `roll`. 9 for those that are not of sums.
+const SUMS: [(u8, u8); 31] = [(9, 0), (9, 0), (9, 0), (2, 1), (2, 1), (1, 1), (9, 0), (9, 0), (9, 0), (1, 1), (2, 1), (2, 1), (2, 1), (9, 0), (1, 1), (2, 1), (9, 0), (9, 0), (1, 0), (9, 0), (2, 0), (1, 1), (4, 1), (0, 1), (2, 1), (9, 0), (1, 1), (1, 2), (2, 2), (1, 1), (2, 0)]
+
+/// The operators of Type 2 that do sums, choose, or move what is in the stack. False if it is none of them. One without its operands
+/// leaves the stack empty.
+priv fn Pencil.sum(mut q: Pencil, e: u64) -> bool {
+    if e > 30 { return false }
+    let (takes, gives) = SUMS[e]
+    if takes == 9 { return false }
+    let n = q.n
+    let base = n.saturating_sub(takes.to_u64())
+    if n < takes.to_u64() || base + gives.to_u64() > 513 {
+        q.n = 0
+        return true
+    }
+    q.n = base + gives.to_u64()
+    let a: f64 = if takes > 0 { q.st[base] } else { 0.0 }
+    let b: f64 = if takes > 1 { q.st[base + 1] } else { 0.0 }
+    let v: f64 = match e {
+        3 => truth_of(a != 0.0 && b != 0.0)
+        4 => truth_of(a != 0.0 || b != 0.0)
+        5 => truth_of(a == 0.0)
+        9 => std.f64.abs(a)
+        10 => a + b
+        11 => a - b
+        12 => if b != 0.0 { a / b } else { 0.0 }
+        14 => -a
+        15 => truth_of(a == b)
+        20 => {
+            if b >= 0.0 && b < 32.0 { q.kept[b.to_u64()] = a }
+            return true
+        }
+        21 => if a >= 0.0 && a < 32.0 { q.kept[a.to_u64()] } else { 0.0 }
+        22 => if q.st[base + 2] <= q.st[base + 3] { a } else { b }
+        // any number over 0 and up to 1: always the same, so that a page is always the same
+        23 => 0.5
+        24 => a * b
+        26 => if a > 0.0 { std.f64.sqrt(a) } else { 0.0 }
+        27 => {
+            q.st[base + 1] = a
+            a
+        }
+        28 => {
+            q.st[base + 1] = a
+            b
+        }
+        // the one on top for a negative number, as the format asks
+        29 => {
+            let k: u64 = if a > 0.0 { std.f64.min(a, 1000.0).to_u64() } else { 0 }
+            if k < base { q.st[base - 1 - k] } else { 0.0 }
+        }
+        30 => {
+            q.roll(base, a, b)
+            return true
+        }
+        _ => { return true }
+    }
+    // nothing goes beyond what a number can be
+    q.st[base] = if std.f64.is_finite(v) { v } else { 0.0 }
+    true
+}
+
+/// Turns the last `count` of the `n` numbers of the stack `by` places, towards the top.
+priv fn Pencil.roll(mut q: Pencil, n: u64, count: f64, by: f64) {
+    if !(count >= 2.0 && count <= n.to_f64()) { return }
+    let k = count.to_u64()
+    // the whole stack is copied, and a hostile program may ask for it again and again
+    q.fuel = q.fuel.saturating_sub(32 + k / 4)
+    let j = std.f64.clamp(by, -1e6, 1e6).to_i64() % k.to_i64()
+    let up = if j < 0 { (j + k.to_i64()).to_u64() } else { j.to_u64() }
+    let was = q.st
+    for i in 0..k { q.st[n - k + (i + up) % k] = was[n - k + i] }
 }
 
 /// Two glyphs of the standard encoding, one on top of the other.
@@ -1051,33 +1164,72 @@ fn Face.type1(mut f: Face, data: [u8]) {
     f.t1_private(priv_)
     f.enc = Vec.filled(256, 0)
     let en = std.bytes.find(clear, 0, clear.len(), b"/Encoding")
-    if en < clear.len() {
-        let after = clear[en..clear.len()]
-        let stdenc = std.bytes.find(after, 0, std.num.min<u64>(60, after.len()), b"StandardEncoding")
-        if stdenc < std.num.min<u64>(60, after.len()) {
-            let w = split_words(CFF_STRINGS)
-            for c in 0..256 { f.enc[c] = f.names.get_cloned(w[STANDARD[c].to_u64()]) ?? 0 }
-        } else {
-            let p: u64 = 0
-            while true {
-                p = std.bytes.find(after, p, after.len(), b"dup")
-                if p >= after.len() { break }
-                p += 3
-                skip_ws(after, mut p)
-                if p >= after.len() || !is_digit(after[p]) { continue }
-                let c = read_number(after, mut p).int()
-                skip_ws(after, mut p)
-                if p < after.len() && after[p] == '/' && c >= 0 && c < 256 {
-                    let e = p + 1
-                    while e < after.len() && is_regular(after[e]) { e += 1 }
-                    f.enc[c.to_u64()] = f.names.get_cloned(name_key(after[p + 1..e])) ?? 0
-                    p = e
-                }
-            }
+    let after = clear[en..clear.len()]
+    let head = std.num.min<u64>(60, after.len())
+    let p: u64 = 9
+    skip_ws(after, mut p)
+    if en == clear.len() || std.bytes.find(after, 0, head, b"StandardEncoding") < head {
+        // also what a font that does not say it has
+        let w = split_words(CFF_STRINGS)
+        for c in 0..256 { f.enc[c] = f.names.get_cloned(w[STANDARD[c].to_u64()]) ?? 0 }
+    } else if p < after.len() && after[p] == '[' {
+        // the names of all the codes, one after another
+        let c: u64 = 0
+        p += 1
+        while c < 256 {
+            skip_ws(after, mut p)
+            if p >= after.len() || after[p] != '/' { break }
+            f.enc[c] = f.named(after, mut p)
+            c += 1
         }
+    } else {
+        while true {
+            p = std.bytes.find(after, p, after.len(), b"dup")
+            if p >= after.len() { break }
+            p += 3
+            skip_ws(after, mut p)
+            if p >= after.len() || !is_digit(after[p]) { continue }
+            // the code may be in another base: 8#101
+            let c: u64 = 0
+            let base: u64 = 10
+            while p < after.len() && is_regular(after[p]) {
+                if after[p] == '#' {
+                    base = c
+                    c = 0
+                } else { c = std.num.min<u64>(c * base + hexval(after[p]).to_u64(), 256) }
+                p += 1
+            }
+            skip_ws(after, mut p)
+            if p < after.len() && after[p] == '/' && c < 256 { f.enc[c] = f.named(after, mut p) }
+        }
+    }
+    // the other encoding that PostScript knows by its name
+    let says = clear[en..std.num.min<u64>(en + 60, clear.len())]
+    if std.bytes.find(says, 0, says.len(), b"ISOLatin1Encoding") < says.len() {
+        let low = split_words(CFF_STRINGS)
+        for c in 32..127 { f.enc[c] = f.names.get_cloned(low[c - 31]) ?? 0 }
+        let high = split_words(ISO_LATIN)
+        for i in 0..high.len() { f.enc[i + 144] = f.names.get_cloned(high[i]) ?? 0 }
     }
     if f.t1chars.len() > 0 { f.kind = FACE_T1 }
     f.glyphs = f.t1chars.len()
+}
+
+/// The glyph of the name written at `p`, which goes past it.
+priv fn Face.named(f: Face, s: [u8], mut p: u64) -> u32 {
+    let from = p + 1
+    p = from
+    while p < s.len() && is_regular(s[p]) { p += 1 }
+    f.names.get_cloned(name_key(s[from..p])) ?? 0
+}
+
+/// The names of `ISOLatin1Encoding` from code 144 on. Those before 127 are the ones of `StandardEncoding`.
+const ISO_LATIN: str = "dotlessi grave acute circumflex tilde macron breve dotaccent dieresis .notdef ring cedilla .notdef hungarumlaut ogonek caron space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis"
+
+test "a Type 1 font may say that its encoding is ISOLatin1Encoding" {
+    let f = Face {}
+    f.type1(std.bytes.of_str("%!FontName /Encoding ISOLatin1Encoding def /lenIV -1 def /CharStrings 5 dict begin /.notdef 1 RD a ND /A 1 RD b ND /eacute 1 RD c ND /ydieresis 1 RD d ND /quoteright 1 RD e ND end"))
+    for t in [(65u64, 1u32), (233, 2), (255, 3), (39, 4), (66, 0), (161, 0)] { assert f.enc[t.0] == t.1 }
 }
 
 /// A number that may have an exponent.
@@ -1324,6 +1476,30 @@ pub fn Face.outline(f: Face, gid: u32) -> (Path, f64) {
     (p, w)
 }
 
+test "a TrueType glyph begins where the table of widths says" {
+    // where the glyphs are, the table (one width of 500; bearings of 30 and 40, and cut before the last two), and the glyphs:
+    // a triangle from 0 on, and three that are that one moved by 50, of which the third takes its metrics
+    let d: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 46, 0, 0, 0, 62, 0, 0, 0, 78, 1, 244, 0, 30, 0, 40]
+    d.push_bytes([0, 1, 0, 0, 0, 0, 0, 100, 0, 100, 0, 2, 0, 0, 1, 1, 1, 0, 0, 0, 100, 0, 100, 0, 0, 0, 100, 0, 0, 0])
+    for flags in [0u8, 2, 0] { d.push_bytes([255, 255, 0, 50, 0, 0, 0, 150, 0, 100, flags, 2, 0, 0, 50, 0]) }
+    let f = Face { m: Mat {}, kind: FACE_TT, glyphs: 4, long: true, loca: 0, hmtx: 20, hmtx_len: 6, nhm: 1, glyf: 26, glyf_len: 78, data: d }
+    for (gid, x) in [(0u32, 30.0f64), (1, 40.0), (2, 80.0), (3, 0.0)] {
+        let least: f64 = 1e9
+        let (p, _) = f.outline(gid)
+        for i in 0..p.pts.len() / 2 { least = std.f64.min(least, p.pts[i * 2]) }
+        assert least == x
+    }
+}
+
+test "the place of a part of a TrueType glyph may be in the units of the part" {
+    // glyph 2 is a square of 400 at half its size and put at 800, which is 400 for the whole
+    let file = "000100000005004000020010636d6170000d0075000000b40000002c676c79662b3b61bb000000e80000002c686561643023fd400000005c000000366c6f6361000c0016000000e0000000086d6178700007000b00000094000000200001000000010000ed99d41b5f0f3cf5000103e800000000e75bdd0400000000e75bdd040000000002580258000000030002000000000000000100000003000400010004000100020000000000000000000000000001000100000001000300010000000c00040020000000040004000100000042ffff00000042ffffffc000010000000000000000000c001600010000000001900190000300003111211101900190fe70ffff0190019002580258080f0001032003202000"
+    let f = Face.open(ascii_hex(file))
+    let (p, _w) = f.outline(2)
+    assert p.verbs.len() > 0
+    for i in 0..p.pts.len() { assert p.pts[i] > 0.399 && p.pts[i] < 0.601 }
+}
+
 test "what comes after the last table of a huge font is let go" {
     // two tables of 20 bytes, at 60 and 100
     let d: Vec<u8> = Vec.filled(400, 0)
@@ -1364,6 +1540,15 @@ test "the glyphs of a Type 1 font are numbered from its .notdef" {
     }
 }
 
+test "the encoding of a Type 1 font may be a list, have its codes in octal, or be missing" {
+    // what the font says, and the glyph of code 65: A is 1 and B is 2
+    for t in [("", 1u32), ("/Encoding StandardEncoding def", 1), ("/Encoding 256 array dup 65 /B put", 2), ("/Encoding 256 array\ndup 8#101 /B put", 2), ("/Encoding 256 array dup 16#41/B put", 2), ("/Encoding 256 array dup 8#777777777777777777777777 /B put", 0), ("/Encoding [${"/A ".repeat(65)}/B] def", 2), ("/Encoding[/A", 0), ("/Encoding", 0)] {
+        let f = Face {}
+        f.type1(std.bytes.of_str("%!FontName ${t.0} /lenIV -1 def /CharStrings 3 dict begin /.notdef 1 RD a ND /A 1 RD b ND /B 1 RD c ND end"))
+        assert f.enc[65] == t.1
+    }
+}
+
 test "the ciphered part of a Type 1 font may begin with a zero or a form feed" {
     for t in [(217u8, 0u8), (213, 12)] {
         let f = Face {}
@@ -1381,6 +1566,62 @@ test "the ciphered part of a Type 1 font may begin with a zero or a form feed" {
         assert s[17] == t.1
         f.type1(s)
         assert f.t1chars.len() == 2 && f.names.get_cloned(name_key(b"A")) == .Some(1u32)
+    }
+}
+
+test "the letters of a CFF font may have their numbers as sums" {
+    // what is before `rlineto` has to leave 30 and 40
+    let cases: [(str, bool)] = [
+        ("20 10 +  50 10 -", true), ("30 1 *  80 2 /", true), ("-30 n  -40 a", true), ("40 30 x", true), ("15 d + 40", true), ("30 40 9 p", true)
+        ("30 7 P  7 G  40", true), ("30 7 P  40 8 P  7 G  8 G", true), ("30 5 1 2 ?  9 40 2 1 ?", true), ("30 40 7 7 = 40 * 1 i", false)
+        ("40 30 2 1 r", true), ("40 30 2 -1 r", true), ("40 30 2 3 r", true), ("900 q  1600 q", true), ("30 40 0 i  p", true), ("30 40 1 i  p", true), ("30 40 -4 i  p", true)
+        ("30 40 5 5 = 1 & p", true), ("30 40 0 0 | p", true), ("29 0 ! +  40", true), ("30 40 R p", true)
+    ]
+    for t in cases {
+        let s: Vec<u8> = []
+        for w in std.text.split(t.0, " ") {
+            if w.len == 0 { continue }
+            let b: [u8] = w
+            let op: u8 = if b.len() > 1 || is_digit(b[0]) { 0 } else { match b[0] { '+' => 10, '-' => 11, '*' => 24, '/' => 12, 'n' => 14, 'a' => 9, 'x' => 28, 'd' => 27, 'p' => 18, 'P' => 20, 'G' => 21, '?' => 22, '=' => 15, 'i' => 29, 'r' => 30, 'q' => 26, '&' => 3, '|' => 4, '!' => 5, _ => 23 } }
+            if op == 0 {
+                let v = std.num.parse_i64(w) ?? 0
+                s.push_bytes([28u8, ((v >> 8) & 255).to_u8(), (v & 255).to_u8()])
+            } else { s.push_bytes([12u8, op]) }
+        }
+        s.push_byte(5)
+        let q = Pencil { m: Mat {}, open: true }
+        let p = Path {}
+        Face {}.type2(s, 0, s.len(), Index {}, mut q, mut p, 0, 0)
+        assert (q.x == 30.0 && q.y == 40.0) == t.1
+    }
+    // a width that is a sum is still a width, and what is asked without operands, or for too many, is nothing
+    let q = Pencil { m: Mat {} }
+    let p = Path {}
+    let s: [u8] = [149, 144, 12, 10, 140, 141, 21, 14]
+    Face {}.type2(s, 0, s.len(), Index {}, mut q, mut p, 0, 0)
+    assert (q.extra ?? 0.0) == 15.0 && q.x == 1.0 && q.y == 2.0
+    for op in 0u8..38 { for n in 0u64..6 { for v in [139u8, 28, 255, 32] {
+        let t: Vec<u8> = []
+        for _i in 0..n { if v == 28 { t.push_bytes([28u8, 128, 0]) } else if v == 255 { t.push_bytes([255u8, 127, 255, 255, 255]) } else { t.push_byte(v) } }
+        for _i in 0..3 { t.push_bytes([12u8, op]) }
+        let q = Pencil { m: Mat {} }
+        let p = Path {}
+        Face {}.type2(t, 0, t.len(), Index {}, mut q, mut p, 0, 0)
+    } } }
+}
+
+test "a TrueType font is used if its head says a size that makes sense, whatever its signature and its version" {
+    // the version of the file, whether `head` is there, the units of an em, and whether the font is used
+    for t in [(1u8, true, 1000u64, true), (2, true, 1000, true), (1, true, 0, false), (1, true, 15, false), (1, true, 16385, false), (1, false, 1000, false)] {
+        let d: Vec<u8> = [0, t.0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]
+        for (tag, at) in [(if t.1 { "head" } else { "xxxx" }, 60u8), ("loca", 120), ("glyf", 124)] {
+            d.push_bytes(tag)
+            d.push_bytes([0, 0, 0, 0, 0, 0, 0, at, 0, 0, 0, 4])
+        }
+        while d.len() < 130 { d.push(0) }
+        d[78] = (t.2 >> 8).to_u8()
+        d[79] = (t.2 & 255).to_u8()
+        assert (Face.open(d).kind == FACE_TT) == t.3
     }
 }
 

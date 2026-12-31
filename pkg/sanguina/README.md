@@ -1,6 +1,6 @@
-The engine of [sanguina](https://github.com/rafadc/sanguina) v0.3.0, commit 43ecf58 of 30 December 2026 (MIT, see LICENSE and THIRD-PARTY-NOTICES.md). These are the files of its `engine/`; its reader, its command and its tools are left out.
+The engine of [sanguina](https://github.com/rafadc/sanguina) v0.3.1, commit 9f6bfaf of 31 December 2026 (MIT, see LICENSE and THIRD-PARTY-NOTICES.md). These are the files of its `engine/`; its reader, its command and its tools are left out.
 
-To take a newer one: the files of its `engine/` as they are in one commit, and then our changes merged in three ways, with those of 43ecf58 as the base.
+To take a newer one: the files of its `engine/` as they are in one commit, and then our changes merged in three ways, with those of 9f6bfaf as the base.
 
 Local changes:
 
@@ -14,4 +14,11 @@ Local changes:
 - `Gen.choose_font` (`interp.blood`): text in a font that the page does not have is drawn in ours for Helvetica, or for the signs of forms, as other readers do it; before, it was left out. `Doc.own_font` (`annot.blood`) is a part of `Gen.styled` that both use now.
 - Two tests (`interp.blood`, `shade.blood`) copy what they take out of a list, as Blood 0.0.28 asks for it.
 
-BloodmarQ takes it from [Hyssop](https://github.com/nathanhoulamy/hyssop) (MIT, © 2026 The Hyssop contributors), commit ee0c4c4 of 31 December 2026, `vendor/sanguina`: all of the above are its changes. Ours are `package.blood`, `apart.blood`, which adds four questions to `Doc`, and `SEEN_THROUGH` in `photo.blood`: a diagram that lets the page through is not a photograph. To take a newer one, copy that folder and put those three back.
+BloodmarQ took them from [Hyssop](https://github.com/nathanhoulamy/hyssop) (MIT, © 2026 The Hyssop contributors), commit ee0c4c4 of 31 December 2026, `vendor/sanguina`, which was at 0.3.0: all of the above are its changes. The files of 0.3.1 were merged here, before Hyssop did. Ours are:
+
+- `package.blood`, and `apart.blood`, which adds four questions to `Doc`.
+- `SEEN_THROUGH` in `photo.blood`: a diagram that lets the page through is not a photograph.
+- `Scene.need_again` in `photo.blood`: since 0.3.1 a page forgets which pixels of its soft masks are needed once it is painted, and the photographs are painted after it. Without this, a page with a photograph and a soft mask stopped the reader.
+- The test of a picture drawn many times in `later.blood` has pictures of many sizes. The one of 0.3.1 fails on a fast Mac, as it does with no changes at all: the same picture 300 times fits in its millisecond.
+
+To take a newer one from Hyssop, once it has 0.3.1 or later, copy that folder and put those back; `need_again` is not needed if theirs does it in another way.

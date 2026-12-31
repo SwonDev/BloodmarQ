@@ -35,6 +35,8 @@ Los modelos no vienen dentro: se descargan de Hugging Face, cada uno con su lice
 
 Las portadas, los iconos y los nombres de otros proyectos que se ven en las capturas del README son de sus autores. Salen porque la app enseña lo que se guarda en ella; BloodmarQ no tiene relación con ellos.
 
+La familia de temas «Undaload» lleva los colores y rehace el agua de puntos de [Undaload](https://github.com/SwonDev/Undaload) (MIT, © 2026 SwonDev), del mismo autor que esta app. Sus sonidos (`apps/bloodmarq/sonidos/undaload`) se hicieron para ella y no llevan grabaciones de terceros.
+
 La música y los efectos del vídeo se crearon para él.
 
 Los sonidos de la app (`apps/bloodmarq/sonidos`) se crearon para ella y después se recortaron, se filtraron y se igualaron de volumen. Los que cuentan varias cosas seguidas, como la rotura de las hebras o el vaso que se llena, están montados con varias de esas tomas. No llevan grabaciones ni bibliotecas de terceros.

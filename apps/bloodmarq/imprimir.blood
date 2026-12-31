@@ -1,0 +1,155 @@
+/// De la revista escrita al archivo: la muestra que se ve antes de guardarla, el PDF y la página. Componer cientos de hojas ocupa WebKit un rato, así que lo hace esta
+/// misma app en otro proceso, sin ventana: la de la persona no se entera, y cancelar es cerrarlo.
+namespace bloodmarq
+
+/// A4, en los puntos de la página y en los del papel.
+priv const HOJA_PX: (f64, f64) = (794.0, 1123.0)
+priv const HOJA_PT: (f64, f64) = (595.28, 841.89)
+/// Las que se enseñan antes de guardarla.
+pub const HOJAS_DE_MUESTRA: u64 = 8
+/// Los enlaces que llevan imagen en la muestra: más no llegan a verse en esas hojas.
+priv const PIEZAS_DE_MUESTRA: u64 = 48
+
+/// Lo que se le pide a su hilo. `tema` es de donde salen los colores.
+pub enum Pide_revista {
+    Muestra { r: Revista, que: Que_exportar, tanda: u64, tema: u64, desfase: i64, l: Idioma }
+    Guardar { r: Revista, que: Que_exportar, ruta: str, tema: u64, desfase: i64, l: Idioma }
+}
+
+@derive(std.Json)
+pub struct Impresa { pub bien: bool = false, pub hojas: u64 = 0, pub fotos: Vec<str> = [] }
+
+// En el proceso aparte
+
+fn guion_de_hojas(tope: u64) -> str { "(async()=>{window.__tope=${if tope == 0 { 1_000_000_000u64 } else { tope }};const e=document.createElement('style');e.textContent=${std.json.encode<str>(ESTILO_HOJAS.clone())};document.head.append(e);\n$REPARTE_HOJAS\n})().then(n=>document.title='BQ '+n,e=>document.title='BQ no '+e)" }
+
+pub fn imprimir_y_decir() needs { std.sys.Fs, std.sys.Stdio, macos.Sys } {
+    macos.caducar(600)
+    let x = lo_encargado()
+    if x.len() != 5 { return }
+    std.sys.Stdio.write_out("${std.json.encode(imprimir_aqui(x[0], x[1], x[2], std.num.parse_u64(x[3]) ?? 0, x[4]))}\n") ?? return
+}
+
+/// `muestra` y `pdf` componen hojas; `web` retrata la página como se verá en una pantalla.
+priv fn imprimir_aqui(modo: str, escrita: str, en: str, tope: u64, titulo: str) -> Impresa needs { std.sys.Fs, macos.Sys } {
+    let out = Impresa {}
+    if modo == "web" {
+        let x = macos.Imprenta.abrir(escrita, 1180.0, 1560.0) ?? return out
+        if !x.esperar(3000) { return out }
+        for k in 0..tope {
+            if x.hacer("scrollTo(0,${k * 1560});document.title='BQ '+(${k * 1560}+100<document.documentElement.scrollHeight?1:0)", 200) != "1" { break }
+            let _ = x.hacer("document.title='';setTimeout(()=>document.title='BQ ya',120)", 200)
+            let jpeg = x.retratar(840) ?? break
+            let ruta = "$en-$k.jpg"
+            std.sys.Fs.write(ruta, jpeg) ?? break
+            out.fotos.push(ruta)
+        }
+        out.bien = !out.fotos.is_empty()
+        return out
+    }
+    let x = macos.Imprenta.abrir(escrita, HOJA_PX.0, HOJA_PX.1) ?? return out
+    if !x.esperar(6000) { return out }
+    out.hojas = std.num.parse_u64(x.hacer(guion_de_hojas(tope), 9000)) ?? return out
+    let pdf = if modo == "muestra" { "$en.pdf" } else { en.clone() }
+    if !x.a_pdf(pdf, HOJA_PT.0, HOJA_PT.1, 15_000) { return out }
+    if modo == "muestra" {
+        let (hojas, _) = macos.hojas_de_pdf(std.sys.Fs.read(pdf) ?? [], tope, 840.0, 1188.0)
+        std.sys.Fs.remove(pdf) ?? ()
+        for k in 0..hojas.len() { let ruta = "$en-$k.jpg"; std.sys.Fs.write(ruta, hojas[k]) ?? break; out.fotos.push(ruta) }
+        out.bien = !out.fotos.is_empty()
+        return out
+    }
+    let menor = "$en.menor"
+    if macos.aligerar_pdf(en, menor, titulo) && (std.sys.Fs.exists(menor) ?? false) { std.sys.Fs.rename(menor, en) ?? () } else { std.sys.Fs.remove(menor) ?? () }
+    out.bien = std.sys.Fs.exists(en) ?? false
+    out
+}
+
+// En la app
+
+/// Lo encarga y espera, mirando a menudo si aún hace falta.
+priv fn mandar_imprimir(carpeta: str, modo: str, escrita: str, en: str, tope: u64, titulo: str, sigue: || -> bool) -> Impresa needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for x in ["-c", APARTE.replace("exec /usr/sbin/taskpolicy -b", "exec"), "sh", std.sys.Process.self_path() ?? "", std.path.join(carpeta, "imprenta"), "imprimir"] { std.sys.arg(mut cmd, x) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let hijo = std.sys.spawn_stdin(cmd) ?? return Impresa {}
+    std.sys.PipeChild.write_all(mut hijo, std.bytes.of_str("${std.json.encode<Vec<str>>([modo.clone(), escrita.clone(), en.clone(), "$tope", titulo.clone()])}\n")) ?? ()
+    std.sys.PipeChild.close_stdin(mut hijo)
+    let sale = std.bytes.Bytes.new()
+    while (std.sys.PipeChild.read_within(mut hijo, mut sale, 100_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }) != 0 {
+        if !sigue() { std.sys.PipeChild.abort(move hijo); return Impresa {} }
+    }
+    let _ = std.sys.PipeChild.close(move hijo) ?? return Impresa {}
+    std.json.decode<Impresa>(sale.into_str_lossy().trim()) ?? Impresa {}
+}
+
+fn carpeta_revista(datos: str) -> str { std.path.join(datos, "revista") }
+/// Lo que se hizo para la muestra no se queda en el disco.
+pub fn limpiar_revista(datos: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(carpeta_revista(datos)) ?? () }
+
+pub fn revistas_siempre(datos: str, imagenes: str, pedidos: std.sync.Channel<Pide_revista>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, macos.Sys } {
+    let dir = carpeta_revista(datos)
+    limpiar_revista(datos)
+    while true {
+        match (pedidos.recv() ?? { limpiar_revista(datos); return }) {
+            // Si ya se ha pedido otra cosa, esta no la va a ver nadie.
+            .Muestra { r, que, tanda, tema, desfase, l } => {
+                if pedidos.len() > 0 { continue }
+                limpiar_revista(datos)
+                std.sys.Fs.make_dir_all(dir) ?? ()
+                let hecha = Reunida {}
+                let x = Impresa {}
+                if (try reunir_revista(r, que, Tema.de(tema), datos, imagenes, PIEZAS_DE_MUESTRA, desfase, ahora(), l) { _, _ => sigue_muestra(pedidos) }) is .Ok(y) { hecha = y.clone() }
+                if hecha.parada || !sigue_muestra(pedidos) { continue }
+                if hecha.enlaces > 0 && (try std.sys.Fs.write("$dir/muestra.html", std.bytes.of_str(hecha.html))) is .Ok(_) {
+                    x = mandar_imprimir(dir, if r.pdf { "muestra" } else { "web" }, "$dir/muestra.html", "$dir/hoja-$tanda", if r.pdf { HOJAS_DE_MUESTRA } else { 4 }, "", || -> bool { sigue_muestra(pedidos) })
+                    std.sys.Fs.remove("$dir/muestra.html") ?? ()
+                }
+                if !sigue_muestra(pedidos) { continue }
+                let _ = canal.try_send(.Haz([.DeRevista(.Lista { tanda, hojas: x.fotos.clone(), enlaces: hecha.enlaces, privados: hecha.privados })]))
+                macos.despertar()
+            }
+            .Guardar { r, que, ruta, tema, desfase, l } => { let _ = canal.try_send(.Haz([guardar_revista(r, que, ruta, tema, desfase, l, datos, imagenes, pedidos, canal)])); macos.despertar() }
+        }
+    }
+}
+
+priv fn sigue_muestra(pedidos: std.sync.Channel<Pide_revista>) -> bool { pedidos.len() == 0 && !pedidos.is_closed() }
+
+priv fn guardar_revista(r: Revista, que: Que_exportar, ruta: str, tema: u64, desfase: i64, l: Idioma, datos: str, imagenes: str, pedidos: std.sync.Channel<Pide_revista>, canal: std.sync.Channel<Resultado>) -> Msg needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, macos.Sys } {
+    pedir_parada(false)
+    let dir = carpeta_revista(datos)
+    let paso = "$ruta.parcial"
+    let no: Msg = .NoExportado("No se ha podido escribir el archivo")
+    let dicho: u64 = 1000
+    let hecha = reunir_revista(r, que, Tema.de(tema), datos, imagenes, MAX_REVISTA, desfase, ahora(), l) { k, n =>
+        let x = k * (if r.pdf { 60u64 } else { 95 }) / std.num.max<u64>(n, 1)
+        if x != dicho { dicho = x; let _ = canal.try_send(.Haz([.AvanceParable("Haciendo la revista · $x %")])); macos.despertar() }
+        !parado() && !pedidos.is_closed()
+    } catch { _ => return no.clone() }
+    if hecha.parada { return .NoExportado("Exportación cancelada: no ha quedado nada a medias") }
+    if hecha.enlaces == 0 { return .NoExportado(if hecha.privados > 0 { "Todo eso se guardó en privado. Para llevarlo, enciende «Incluir lo privado»" } else { "Ahí no hay ningún enlace" }) }
+    let hojas: u64 = 0
+    if r.pdf {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        // Si la app se cierra a mitad, al volver a abrirla se quita lo que quedó.
+        ajustar("exportando", paso) ?? ()
+        defer ajustar("exportando", "") ?? ()
+        let escrita = "$dir/revista.html"
+        std.sys.Fs.write(escrita, std.bytes.of_str(hecha.html)) ?? return no.clone()
+        let _ = canal.try_send(.Haz([.AvanceParable("Componiendo las páginas")]))
+        macos.despertar()
+        let x = mandar_imprimir(dir, "pdf", escrita, paso, 0, if r.titulo.trim().is_empty() { "BloodmarQ" } else { r.titulo.trim().clone() }, || -> bool { !parado() && !pedidos.is_closed() })
+        std.sys.Fs.remove(escrita) ?? ()
+        if !x.bien { std.sys.Fs.remove(paso) ?? (); return if parado() { .NoExportado("Exportación cancelada: no ha quedado nada a medias") } else { no.clone() } }
+        std.sys.Fs.rename(paso, ruta) ?? { std.sys.Fs.remove(paso) ?? (); return no.clone() }
+        hojas = x.hojas
+    } else { escribir_entero(ruta, hecha.html) ?? return no.clone() }
+    macos.como_los_demas(ruta)
+    let quedan = que.enlaces() ?? []
+    let fuera = quedan.len().saturating_sub(hecha.enlaces + (if r.privados { 0 } else { hecha.privados }))
+    let texto = "Revista con ${n_enlaces(hecha.enlaces)}${if hojas > 0 { ", en $hojas páginas" } else { "" }}"
+    if fuera > 0 { texto = "$texto. No caben más de ${cifra(MAX_REVISTA.to_i64())}" } else if hecha.privados > 0 && !r.privados { texto = "$texto. Lo guardado en privado no va" }
+    .Exportado(texto, ruta.clone())
+}

@@ -1,6 +1,7 @@
 /// Lee un PDF para BloodmarQ: lo dibuja, dice sus letras, sus enlaces y su índice, y busca en él.
 ///
 ///   bloodmarq-pdf          con Sanguina, que es quien dibuja
+///   bloodmarq-pdf holgado  igual, con más memoria: para el documento con una hoja que no cupo
 ///   bloodmarq-pdf pdfkit   con el de macOS, para la hoja que Sanguina no sepa
 ///
 /// Por la entrada recibe la ruta —en los argumentos la vería cualquiera con `ps`— y detrás lo que se le va pidiendo, como dice `pkg/pliego/trato.blood`.
@@ -8,25 +9,31 @@
 /// pese demasiado se deja, y si algo lo tumba se cae él solo: la app sigue y lo vuelve a poner en marcha.
 namespace bloodmarq.pdf
 
-/// Lo que puede ocupar.
+/// Lo que puede ocupar. PDFKit, con lo suyo dentro, necesita más para lo mismo.
 priv const TOPE_MEMORIA: u64 = 256 * 1024 * 1024
+priv const TOPE_HOLGADO: u64 = 448 * 1024 * 1024
+priv const TOPE_PDFKIT: u64 = 512 * 1024 * 1024
 /// Lo que se le deja a una hoja; pasado, sale como esté.
 priv const PLAZO_NS: u64 = 8_000_000_000
+/// Y a la portada de un archivo que se está guardando.
+priv const PLAZO_CORTO_NS: u64 = 2_500_000_000
 /// Lo que se gasta en medir hojas al abrir. Las que falten se dan por iguales a la última.
 priv const MEDIR_NS: u64 = 220_000_000
 /// Sin que se pida nada en este rato, suelta lo que ha aprendido del documento.
 priv const DESCANSO_MS: i32 = 10_000
-/// Las veces que se apuntan por hoja y por pregunta.
+/// Las veces que se apuntan por hoja y por pregunta, y los enlaces de una hoja.
 priv const MAX_VECES: u64 = 4000
+priv const MAX_ENLACES: u64 = 5000
 
 /// Con qué acaba si se pasa de memoria, para que la app sepa por qué ha sido.
 pub const POR_MEMORIA: i32 = 86
 
-/// Vigila lo que ocupa mientras trabaja; parado, duerme.
-priv fn vigilar(empieza: std.sync.Channel<u8>, trabaja: std.sync.Atomic<u64>) needs { Sys, std.sys.Clock } {
+/// Vigila lo que ocupa mientras trabaja; parado, duerme. Un documento puede pedir un giga en un cuarto de segundo con solo abrirlo, así que mira a menudo y desde
+/// antes de tocarlo.
+priv fn vigilar(empieza: std.sync.Channel<u8>, trabaja: std.sync.Atomic<u64>, tope: u64) needs { Sys, std.sys.Clock } {
     while true {
         let _ = empieza.recv() ?? return
-        while trabaja.load(.Acquire) == 1 { if ocupa() > TOPE_MEMORIA { Sys.salir(POR_MEMORIA) }; std.sys.Clock.sleep(std.time.millis(8)) }
+        while trabaja.load(.Acquire) == 1 { if ocupa() > tope { Sys.salir(POR_MEMORIA) }; std.sys.Clock.sleep(std.time.millis(2)) }
     }
 }
 
@@ -75,12 +82,12 @@ priv fn medir(mut d: sg.Doc) -> (Vec<pliego.Medida>, u32) {
 }
 
 /// Dibuja y manda tira a tira: entera dos veces en memoria no cabría en el tope.
-priv fn dibujar(mut t: Taller, p: pliego.Pide) needs { Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn dibujar(mut t: Taller, p: pliego.Pide, plazo: u64) needs { Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let de_noche = p.papel != p.tinta
     t.doc.apart = de_noche
     let (w, h) = t.doc.page_size(p.hoja.to_u64())
     let lado = std.num.min<u64>(p.lado.to_u64(), pliego.lado_justo(pliego.Medida { w: w.to_f32(), h: h.to_f32() }, 1.0e6))
-    let x = t.doc.draw_whole(p.hoja.to_u64(), std.num.max<u64>(1, lado), std.perf.now_ns() + PLAZO_NS) ?? { mandar(pliego.Dice { que: p.que, hoja: p.hoja, c: pliego.A_PDFKIT, sello: p.sello }, []); return }
+    let x = t.doc.draw_whole(p.hoja.to_u64(), std.num.max<u64>(1, lado), std.perf.now_ns() + plazo) ?? { mandar(pliego.Dice { que: p.que, hoja: p.hoja, c: pliego.A_PDFKIT, sello: p.sello }, []); return }
     let vacia = for tira in x.px { if tira.any({ q => q != 0xffff_ffff }) { break false } } else { true }
     let cual: Recolour = if de_noche {
         if !(t.noche is .Some((a, b, _)) && a == p.papel && b == p.tinta) { t.noche = .Some((p.papel, p.tinta, Recolour.to(p.papel, p.tinta))) }
@@ -88,9 +95,7 @@ priv fn dibujar(mut t: Taller, p: pliego.Pide) needs { Sys, std.sys.Fs, std.sys.
     } else { if t.dia is .None { t.dia = .Some(Recolour.none()) }; if t.dia is .Some(r) { r.clone() } else { return } }
     cual.page(mut x.px, x.photos)
     x.photos = []
-    let (macizos, miradas): (u64, u64) = (0, 0)
-    for tira in x.px { let i: u64 = 0; while i < tira.len() { miradas += 1; if tira[i] >> 24 == 255 { macizos += 1 }; i += 997 } }
-    let marcas: u32 = (if macizos * 2 > miradas { pliego.CUBIERTA } else { 0 }) | (if vacia && (x.partial || t.doc.is_locked() || lleva_algo(mut t.doc, p.hoja.to_u64())) || t.doc.leaves_out(p.hoja.to_u64()) { pliego.A_PDFKIT } else { 0 })
+    let marcas: u32 = (if es_maciza(x.px) { pliego.CUBIERTA } else { 0 }) | (if vacia && (x.partial || t.doc.is_locked() || lleva_algo(mut t.doc, p.hoja.to_u64())) || t.doc.leaves_out(p.hoja.to_u64()) { pliego.A_PDFKIT } else { 0 })
     let d = pliego.Dice { que: p.que, hoja: p.hoja, a: x.w.to_u32(), b: x.h.to_u32(), c: marcas, sello: p.sello }
     std.sys.Stdio.write_out(d.cabecera(x.w * x.h * 4).view_of()) ?? Sys.salir(0)
     let paso = std.bytes.Bytes.with_capacity(1 << 20)
@@ -99,6 +104,23 @@ priv fn dibujar(mut t: Taller, p: pliego.Pide) needs { Sys, std.sys.Fs, std.sys.
         for q in tira { paso.push_u32_le(q) }
         if paso.len() >= 1 << 19 || i + 1 == x.px.len() { std.sys.Stdio.write_out(paso.view_of()) ?? Sys.salir(0); paso.clear() }
     }
+}
+
+/// Si la tinta cubre más de la mitad de la hoja, como en un libro escaneado.
+priv fn es_maciza(tiras: [Vec<u32>]) -> bool {
+    let (macizos, miradas): (u64, u64) = (0, 0)
+    for tira in tiras { let i: u64 = 0; while i < tira.len() { miradas += 1; if tira[i] >> 24 == 255 { macizos += 1 }; i += 997 } }
+    macizos * 2 > miradas
+}
+
+/// Dónde están las fotos de una hoja: un byte por punto, lo que tapa cada una. Vacío, si no hay.
+priv fn mapa_de_fotos(mut d: sg.Doc, hoja: u64) -> (Vec<u8>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    d.apart = true
+    let x = d.draw_whole(hoja, pliego.LADO_MAPA, std.perf.now_ns() + PLAZO_CORTO_NS) ?? return ([], 0, 0)
+    let out: Vec<u8> = Vec.with_capacity(x.w * x.h)
+    let alguna = false
+    for tira in x.photos { for q in tira { if q >> 24 != 0 { alguna = true }; out.push((q >> 24).to_u8()) } }
+    if alguna && out.len() == x.w * x.h { (out, x.w, x.h) } else { ([], 0, 0) }
 }
 
 /// Una hoja en blanco a propósito no tiene nada escrito. Si lo tiene y no ha salido, que pruebe el otro.
@@ -124,56 +146,53 @@ priv fn buscar(mut d: sg.Doc, p: pliego.Pide, que: str) -> (Vec<pliego.Hallada>,
     (out, if i < n { i.to_u32() } else { 0 })
 }
 
-priv fn atender(b: [u8], letras: [u8], mut entra: std.bytes.Bytes) needs { Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+priv fn atender(b: [u8], letras: [u8], mut entra: std.bytes.Bytes, empieza: std.sync.Channel<u8>, trabaja: std.sync.Atomic<u64>) needs { Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let llave = std.bytes.Bytes.new()
     let t = Taller { doc: abrir(b, letras, []) }
-    let trabaja = std.sync.Atomic.new<u64>(0)
-    let empieza = std.sync.Channel.new<u8>(1)
-    defer std.sync.Channel.release(move empieza)
-    scope {
-        let guarda = fork { vigilar(empieza, trabaja) }
-        defer std.tasks.Task.join_ok(move guarda)
-        defer std.sync.Channel.close(empieza)
-        while true {
-            if entra.is_empty() && !pide_algo(DESCANSO_MS) {
-                t = Taller { doc: abrir(b, letras, llave.view_of().to_vec()) }
-                while !pide_algo(3_600_000) {}
-            }
-            if !hasta_tener(mut entra, pliego.LARGO_PIDE) { break }
-            let p = pliego.leer_pide(entra.view_of()) ?? break
-            let entero = pliego.LARGO_PIDE + p.bytes.to_u64()
-            if !hasta_tener(mut entra, entero) { break }
+    trabaja.store(0, .Release)
+    while true {
+        if entra.is_empty() && !pide_algo(DESCANSO_MS) {
             trabaja.store(1, .Release)
             let _ = empieza.try_send(1)
-            if t.doc.turn != p.giro { t.doc.turn = p.giro }
-            let d = pliego.Dice { que: p.que, hoja: p.hoja, sello: p.sello }
-            match p.que {
-                pliego.ABRE => {
-                    if p.bytes > 0 {
-                        llave.truncate_zeroize(0)
-                        llave.push_bytes(entra.view_of()[pliego.LARGO_PIDE..entero])
-                        t = Taller { doc: abrir(b, letras, llave.view_of().to_vec()) }
-                        t.doc.turn = p.giro
-                        if t.doc.is_locked() { llave.truncate_zeroize(0) }
-                    }
-                    let (ms, como) = medir(mut t.doc)
-                    mandar(pliego.Dice { a: ms.len().to_u32(), b: como, ..d }, pliego.escribir_medidas(ms).view_of())
-                }
-                pliego.DIBUJA => dibujar(mut t, p)
-                pliego.LETRAS => { let o = std.bytes.Bytes.new(); let ls = letras_de(mut t.doc, p.hoja.to_u64()); for l in ls { pliego.escribir_letra(mut o, l.u, l.caja) }; mandar(pliego.Dice { a: ls.len().to_u32(), ..d }, o.view_of()) }
-                pliego.ENLACES => { let n = t.doc.page_count(); mandar(d, pliego.escribir_enlaces([pliego.Enlace { caja: l.box, a: destino(l.to, n) } for l in t.doc.links(p.hoja.to_u64(), std.perf.now_ns() + PLAZO_NS)]).view_of()) }
-                pliego.CAPITULOS => { let n = t.doc.page_count(); mandar(d, pliego.escribir_capitulos([pliego.Capitulo { titulo: c.title.clone(), nivel: c.level, a: destino(c.to, n) } for c in t.doc.chapters(std.perf.now_ns() + PLAZO_NS)]).view_of()) }
-                pliego.BUSCA => { let (hs, sigue) = buscar(mut t.doc, p, std.text.from_utf8_lossy(entra.view_of()[pliego.LARGO_PIDE..entero])); mandar(pliego.Dice { a: hs.len().to_u32(), b: sigue, ..d }, pliego.escribir_halladas(hs).view_of()) }
-                _ => {}
-            }
-            // Puede ser una contraseña.
-            olvidar(mut entra, entero)
+            t = Taller { doc: abrir(b, letras, llave.view_of().to_vec()) }
             trabaja.store(0, .Release)
+            while !pide_algo(3_600_000) {}
         }
-        llave.truncate_zeroize(0)
-        // Quien vigila puede estar dormido: no se le espera.
-        Sys.salir(0)
+        if !hasta_tener(mut entra, pliego.LARGO_PIDE) { break }
+        let p = pliego.leer_pide(entra.view_of()) ?? break
+        let entero = pliego.LARGO_PIDE + p.bytes.to_u64()
+        if !hasta_tener(mut entra, entero) { break }
+        trabaja.store(1, .Release)
+        let _ = empieza.try_send(1)
+        if t.doc.turn != p.giro { t.doc.turn = p.giro }
+        let d = pliego.Dice { que: p.que, hoja: p.hoja, sello: p.sello }
+        match p.que {
+            pliego.ABRE => {
+                if p.bytes > 0 {
+                    llave.truncate_zeroize(0)
+                    llave.push_bytes(entra.view_of()[pliego.LARGO_PIDE..entero])
+                    t = Taller { doc: abrir(b, letras, llave.view_of().to_vec()) }
+                    t.doc.turn = p.giro
+                    if t.doc.is_locked() { llave.truncate_zeroize(0) }
+                }
+                let (ms, como) = medir(mut t.doc)
+                mandar(pliego.Dice { a: ms.len().to_u32(), b: como, ..d }, pliego.escribir_medidas(ms).view_of())
+            }
+            pliego.DIBUJA => dibujar(mut t, p, PLAZO_NS)
+            pliego.PORTADA => dibujar(mut t, p, PLAZO_CORTO_NS)
+            pliego.FOTOS => { let (m, w, h) = mapa_de_fotos(mut t.doc, p.hoja.to_u64()); mandar(pliego.Dice { a: w.to_u32(), b: h.to_u32(), ..d }, m) }
+            pliego.TITULO => mandar(d, std.bytes.of_str(t.doc.own_title()))
+            pliego.LETRAS => { let o = std.bytes.Bytes.new(); let ls = letras_de(mut t.doc, p.hoja.to_u64()); for l in ls { pliego.escribir_letra(mut o, l.u, l.caja) }; mandar(pliego.Dice { a: ls.len().to_u32(), ..d }, o.view_of()) }
+            pliego.ENLACES => { let n = t.doc.page_count(); let ls = t.doc.links(p.hoja.to_u64(), std.perf.now_ns() + PLAZO_NS); mandar(d, pliego.escribir_enlaces([pliego.Enlace { caja: l.box, a: destino(l.to, n) } for l in ls[0..std.num.min<u64>(ls.len(), MAX_ENLACES)]]).view_of()) }
+            pliego.CAPITULOS => { let n = t.doc.page_count(); mandar(d, pliego.escribir_capitulos([pliego.Capitulo { titulo: c.title.clone(), nivel: c.level, a: destino(c.to, n) } for c in t.doc.chapters(std.perf.now_ns() + PLAZO_NS)]).view_of()) }
+            pliego.BUSCA => { let (hs, sigue) = buscar(mut t.doc, p, std.text.from_utf8_lossy(entra.view_of()[pliego.LARGO_PIDE..entero])); mandar(pliego.Dice { a: hs.len().to_u32(), b: sigue, ..d }, pliego.escribir_halladas(hs).view_of()) }
+            _ => {}
+        }
+        // Puede ser una contraseña.
+        olvidar(mut entra, entero)
+        trabaja.store(0, .Release)
     }
+    llave.truncate_zeroize(0)
 }
 
 /// Quita lo ya leído sin dejarlo en la memoria.
@@ -186,11 +205,29 @@ pub fn main() -> u8 {
         let mapa = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(ruta)) ?? return 3
         defer std.ReadMap.close(move mapa) ?? ()
         let b = desde_la_cabecera(mapa.view_of())
-        if (std.sys.Env.arg(0) ?? "") == "pdfkit" { return con_pdfkit(b, mut entra) }
-        let letras = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(sg.INSTALLED)) ?? return 3
-        defer std.ReadMap.close(move letras) ?? ()
-        if !encerrarse(REGLAS) { return 4 }
-        atender(b, letras.view_of(), mut entra)
+        let modo = std.sys.Env.arg(0) ?? ""
+        let kit = modo == "pdfkit"
+        let trabaja = std.sync.Atomic.new<u64>(1)
+        let empieza = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(move empieza)
+        let _ = empieza.try_send(1)
+        scope {
+            // Está mirando antes de que nadie toque el documento.
+            let guarda = fork { vigilar(empieza, trabaja, if kit { TOPE_PDFKIT } else if modo == "holgado" { TOPE_HOLGADO } else { TOPE_MEMORIA }) }
+            defer std.tasks.Task.join_ok(move guarda)
+            defer std.sync.Channel.close(empieza)
+            let sale = if kit { con_pdfkit(b, mut entra, empieza, trabaja) } else { con_sanguina(b, mut entra, empieza, trabaja) }
+            // Quien vigila puede estar dormido: no se le espera.
+            Sys.salir(sale)
+        }
         0
     }
+}
+
+priv fn con_sanguina(b: [u8], mut entra: std.bytes.Bytes, empieza: std.sync.Channel<u8>, trabaja: std.sync.Atomic<u64>) -> i32 needs { Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let letras = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(sg.INSTALLED)) ?? return 3
+    defer std.ReadMap.close(move letras) ?? ()
+    if !encerrarse(REGLAS) { return 4 }
+    atender(b, letras.view_of(), mut entra, empieza, trabaja)
+    0
 }

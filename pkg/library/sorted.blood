@@ -54,7 +54,7 @@ priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool, secrets: bool = tr
             let r = ParsedQuery { exige: con_colecciones(qs.exige)?, excluye: con_colecciones(qs.excluye)?, alternativas: [con_colecciones(g)? for g in qs.alternativas], ..qs.clone() }
             sql"deleted_ms = 0 AND (${filtro(r)})"
         }
-        .Duplicates => sql"id IN (${lista_ids(ids_copias()?)})"
+        .Duplicates => sql"id IN (${sql.frag(COPIAS)})"
         _ => donde(scope)
     }
     let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, alternativas: [con_colecciones(g)? for g in q.alternativas], ..q.clone() }
@@ -90,8 +90,27 @@ pub fn sin_tildes(s: str) -> str {
     let m = minusculas(s)
     if std.bytes.of_str(m).all({ b => b < 128 }) { return m }
     m = compuesta(m)
-    for (de, a) in [("á", "a"), ("à", "a"), ("ä", "a"), ("â", "a"), ("ã", "a"), ("é", "e"), ("è", "e"), ("ë", "e"), ("ê", "e"), ("í", "i"), ("ì", "i"), ("ï", "i"), ("î", "i"), ("ó", "o"), ("ò", "o"), ("ö", "o"), ("ô", "o"), ("õ", "o"), ("ú", "u"), ("ù", "u"), ("ü", "u"), ("û", "u"), ("ç", "c"), ("ñ", "n~")] {
-        if m.contains(de) { m = m.replace(de, a) }
+    // Todas las letras que se quitan son de dos octetos que empiezan por 0xC3: una pasada en vez de recorrer la cadena por cada letra.
+    let b = std.bytes.of_str(m)
+    if b.any({ x => x == 0xC3 }) {
+        let out = std.bytes.Bytes.with_capacity(m.len())
+        let i: u64 = 0
+        while i < b.len() {
+            if b[i] == 0xC3 && i + 1 < b.len() {
+                let a = match b[i + 1] {
+                    0xA1 | 0xA0 | 0xA4 | 0xA2 | 0xA3 => "a",
+                    0xA9 | 0xA8 | 0xAB | 0xAA => "e",
+                    0xAD | 0xAC | 0xAF | 0xAE => "i",
+                    0xB3 | 0xB2 | 0xB6 | 0xB4 | 0xB5 => "o",
+                    0xBA | 0xB9 | 0xBC | 0xBB => "u",
+                    0xA7 => "c", 0xB1 => "n~", _ => ""
+                }
+                if !a.is_empty() { out.push_str(a); i += 2; continue }
+            }
+            out.push_byte(b[i])
+            i += 1
+        }
+        m = out.into_str_lossy()
     }
     como_se_teclea(m)
 }
@@ -184,7 +203,15 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
         if sort == .TitleDesc { claves.reverse() }
         ids = [c.id for c in claves]
     } else if por_largo {
-        let largos = sql"SELECT id, ${sql.frag(PALABRAS)} AS palabras FROM bookmarks WHERE $cual ORDER BY id".query_as<Largo>()?
+        // Contar las palabras cuesta por cada fila que se mira: las que no tienen texto ni lo leído de su imagen no suman y se separan.
+        let con_texto = sql"SELECT id, ${sql.frag(PALABRAS)} AS palabras FROM bookmarks WHERE $cual AND (body <> '' OR file <> '' OR id IN (SELECT bookmark FROM media_text)) ORDER BY id".query_as<Largo>()?
+        let vacios = sql"SELECT id FROM bookmarks WHERE $cual AND NOT (body <> '' OR file <> '' OR id IN (SELECT bookmark FROM media_text)) ORDER BY id".query_as<Id>()?
+        let largos: Vec<Largo> = []
+        let (i, j): (u64, u64) = (0, 0)
+        while i < con_texto.len() || j < vacios.len() {
+            if j >= vacios.len() || (i < con_texto.len() && con_texto[i].id < vacios[j].id) { largos.push(con_texto[i].clone()); i += 1 }
+            else { largos.push(Largo { id: vacios[j].id, palabras: 0 }); j += 1 }
+        }
         if sort == .Longest { largos.sort_by { a, b => b.palabras.cmp(a.palabras) } }
         // Lo que no tiene texto no se sabe cuánto lleva: al final.
         else { largos.sort_by { a, b => (if a.palabras == 0 { 9_000_000_000_000 } else { a.palabras }).cmp(if b.palabras == 0 { 9_000_000_000_000 } else { b.palabras }) } }
@@ -196,32 +223,44 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
         // Lo que cumple y puede no salir en las preguntas con relevancia va al final, primero lo más reciente.
         let alguna = q.or_mode || !q.alternativas.is_empty()
         let sobran = alguna || cortas || !otras.is_empty()
-        let cumplen = if sobran { sql"SELECT id FROM bookmarks WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? }
-        let valen: Set<i64> = Set.new()
-        for r in cumplen { valen.insert(r.id) }
-        // Con una o dos letras casi todo casa y la relevancia no dice nada: primero quien tiene esa palabra tal cual.
-        let tal_cual: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } for t in q.palabras]
-        let textos: Vec<str> = if alguna { tal_cual }
-            else if cortas { [std.text.join(tal_cual, " ")] }
-            else { [std.text.join([atajo(t) for t in q.palabras], " ")] }
-        if q.palabras.len() == 1 { for x in otras { textos.push(x.clone()) } }
-        // Si vale cualquiera de las palabras, delante quien tenga más de ellas, y pesan más las menos corrientes. El índice no sabe ordenar por varias a la vez.
-        let puntos: Map<i64, f64> = Map.new()
-        for texto in textos {
-            if valen.is_empty() { break }
-            let suyos = sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()?
-            for i in 0..suyos.len() {
-                let id = suyos[i].id
-                if !alguna { if valen.remove(id) { ids.push(id) } }
-                else if valen.contains(id) { puntos.insert(id, (puntos.lookup(id) ?? 0.0) + (1.0 + 1.0 / (i.to_f64() + 1.0)) / std.f64.log10(suyos.len().to_f64() + 9.0)) }
+        // Sin filtros, sin erratas ni palabras cortas, lo que se busca es exactamente lo que el índice encuentra de una vez.
+        let solo_el_indice = scope is .All && secrets && !alguna && !cortas && otras.is_empty() && q.exige.is_empty() && q.excluye.is_empty() && q.dudas.is_empty() && !q.palabras.is_empty()
+        if solo_el_indice {
+            // Se lee ya ordenado y solo se quita lo que está en la papelera, sin repetir la búsqueda para saber qué cumple.
+            let texto = std.text.join([atajo(t) for t in q.palabras], " ")
+            let tirados: Set<i64> = Set.new()
+            for r in sql"SELECT id FROM breves WHERE deleted_ms <> 0".query_as<Id>()? { tirados.insert(r.id) }
+            for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()? {
+                if !tirados.contains(r.id) { ids.push(r.id) }
             }
+        } else {
+            let cumplen = if sobran { sql"SELECT id FROM bookmarks WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? }
+            let valen: Set<i64> = Set.new()
+            for r in cumplen { valen.insert(r.id) }
+            // Con una o dos letras casi todo casa y la relevancia no dice nada: primero quien tiene esa palabra tal cual.
+            let tal_cual: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } for t in q.palabras]
+            let textos: Vec<str> = if alguna { tal_cual }
+                else if cortas { [std.text.join(tal_cual, " ")] }
+                else { [std.text.join([atajo(t) for t in q.palabras], " ")] }
+            if q.palabras.len() == 1 { for x in otras { textos.push(x.clone()) } }
+            // Si vale cualquiera de las palabras, delante quien tenga más de ellas, y pesan más las menos corrientes. El índice no sabe ordenar por varias a la vez.
+            let puntos: Map<i64, f64> = Map.new()
+            for texto in textos {
+                if valen.is_empty() { break }
+                let suyos = sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()?
+                for i in 0..suyos.len() {
+                    let id = suyos[i].id
+                    if !alguna { if valen.remove(id) { ids.push(id) } }
+                    else if valen.contains(id) { puntos.insert(id, (puntos.lookup(id) ?? 0.0) + (1.0 + 1.0 / (i.to_f64() + 1.0)) / std.f64.log10(suyos.len().to_f64() + 9.0)) }
+                }
+            }
+            if alguna {
+                let notas: Vec<(i64, f64)> = [(id, p) for (id, p) in puntos.entries()]
+                notas.sort_by { a, b => if a.1 > b.1 || (a.1 == b.1 && a.0 > b.0) { .Less } else { .Greater } }
+                for (id, _) in notas { if valen.remove(id) { ids.push(id) } }
+            }
+            if sobran { for r in cumplen { if valen.remove(r.id) { ids.push(r.id) } } }
         }
-        if alguna {
-            let notas: Vec<(i64, f64)> = [(id, p) for (id, p) in puntos.entries()]
-            notas.sort_by { a, b => if a.1 > b.1 || (a.1 == b.1 && a.0 > b.0) { .Less } else { .Greater } }
-            for (id, _) in notas { if valen.remove(id) { ids.push(id) } }
-        }
-        if sobran { for r in cumplen { if valen.remove(r.id) { ids.push(r.id) } } }
         // Quien escribe un título busca ese enlace: los que llevan todas las palabras en el suyo van delante, sea cual sea la relevancia del resto.
         ids = titles_first(ids, found_by_title(query)?)
     }

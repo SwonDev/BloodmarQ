@@ -13,6 +13,7 @@ Local changes:
 - `trim` (`text.blood`): a letter ends where the next one begins. Some fonts do not say how wide their letters are, and the content takes back what is too much: each letter of such a text was a line of its own.
 - `Gen.choose_font` (`interp.blood`): text in a font that the page does not have is drawn in ours for Helvetica, or for the signs of forms, as other readers do it; before, it was left out. `Doc.own_font` (`annot.blood`) is a part of `Gen.styled` that both use now.
 - Two tests (`interp.blood`, `shade.blood`) copy what they take out of a list, as Blood 0.0.28 asks for it.
+- `impl std.Default` without `pub` or `priv`, as Blood 0.0.29 asks for it.
 
 BloodmarQ took them from [Hyssop](https://github.com/nathanhoulamy/hyssop) (MIT, © 2026 The Hyssop contributors), commit ee0c4c4 of 31 December 2026, `vendor/sanguina`, which was at 0.3.0: all of the above are its changes. The files of 0.3.1 were merged here, before Hyssop did. Ours are:
 

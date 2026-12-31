@@ -4,8 +4,8 @@
 # Uso: empaquetado/oido.sh
 set -eu
 cd "$(dirname "$0")/.."
-V=c2e03f26442ab2e4b9e14c3919a85eede2f86d84
-SUMA=15cce7478d9d84f1b9846f253b5c7d17f30d8dc3bf844fd276e1a53634892dd7
+V=388ffb2eb7d3ba39d9c6b39272f2d6a47b1dc454
+SUMA=22d139145bcb86b819e29e32ba1523e9933263795106f9b1b642f672f9d540ee
 FUENTES="Cargo.toml LICENSE include/tinyasr.h include/tinylid.h src/compat.rs src/context.rs src/fbank.rs src/ffi.rs src/file.rs src/kernels.rs src/lib.rs src/lid/ffi.rs src/lid/gemm.rs src/lid/mod.rs src/model.rs src/no_std_runtime.rs src/onnx.rs src/par.rs src/pool.rs src/session.rs src/text.rs src/tinypar.rs src/vad.rs src/zapformer.rs"
 M=.tools/motor S=.tools/motor/libbloodmarq-oido.dylib; mkdir -p $M
 SELLO="$SUMA $(shasum -a 256 "$0" | cut -c1-64)"

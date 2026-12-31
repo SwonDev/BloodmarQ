@@ -160,6 +160,134 @@ test "al juntar repetidos, el otro Mac se entera también de la fecha" {
     }
 }
 
+/// Todo lo nuevo que hereda un repetido, para comparar antes y después.
+priv fn huella(i: i64) -> str needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let b = get(i)?.get()?
+    let tr = std.text.join(["${l.start_ms}:${l.text}" for l in transcript_of(i)?], " / ")
+    let md = std.text.join(["${p.page}:${p.text}" for p in media_text(i)?], " / ")
+    let ps = std.text.join(["${p.post}:${p.bookmark}:${p.author}:${p.has}:${p.published_ms}" for p in posts_of([i])?], ",")
+    let xv = if sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'x_vistos'".scalar<i64>()? > 0 { sql"SELECT coalesce(group_concat(tuit, ','), '') FROM (SELECT tuit FROM x_vistos WHERE marcador = $i ORDER BY tuit)".scalar_opt<str>()? ?? "" } else { "" }
+    let sf = sql"SELECT coalesce(group_concat(bytes || ':' || chapter || ':' || opened, ','), '') FROM stored_files WHERE bookmark = $i".scalar_opt<str>()? ?? ""
+    let trs = sql"SELECT coalesce(tries || '|' || next_ms, '') FROM enrich_waits WHERE bookmark = $i".scalar_opt<str>()? ?? ""
+    "${b.kind}|${b.archive}|${b.published_ms}|${b.health}|${b.file}|${b.position}|${b.collection}|${places_of(i)?}|${collections_of(i)?}|${tags_of(i)?}|${tr}|${md}|${ps}|${xv}|${sf}|${chapters_of(i)?}|${trs}"
+}
+
+test "al juntar repetidos lo que tiene dato pasa al que se queda y deshacer lo devuelve todo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = repetido("https://a.es/1", "Uno", 10)?
+        let b = repetido("https://a.es/1", "Uno", 20)?
+        choose_keeper(a)?
+        let c = ensure_collection("Cine", 0)?
+        move_to(b, c, 30)?
+        set_kind(b, "video")?
+        set_published(b, 1_000_000, 2_000_000)?
+        set_health(b, "rota")?
+        set_archive(b, "failed")?
+        let sha = "0123456789abcdef".repeat(4)
+        let archivo = "${sha}/clip.mp4"
+        let _ = sql"UPDATE bookmarks SET file = $archivo, position = 7 WHERE id = $b".exec()?
+        let _ = sql"INSERT INTO stored_files(bookmark, bytes, chapter, opened) VALUES($b, 1234, 2, 1)".exec()?
+        let _ = sql"INSERT INTO chapters(bookmark, n, title) VALUES($b, 0, 'Uno'), ($b, 1, 'Dos')".exec()?
+        begin_transcript(b, "https://media.es/clip.mp4", "es")?
+        add_lines(b, [Line { start_ms: 1000, text: "Hola mundo" }, Line { start_ms: 2000, text: "Otra frase" }])?
+        finish_transcript(b)?
+        set_media_text(b, [MediaPage { page: 1, text: "Página uno" }, MediaPage { page: 2, text: "Página dos" }])?
+        let _ = sql"INSERT INTO enrich_waits(bookmark, tries, next_ms) VALUES($b, 3, 999)".exec()?
+        set_posts([Post { post: "123456789", bookmark: b, author: "ana", name: "Ana", face: "", folder: "Recetas", has: "photo", published_ms: 1_000_000, seen: 5, gone: "", placed: 0 }])?
+        let antes_a = huella(a)?
+        let antes_b = huella(b)?
+        let .Some(l) = legacies([b])?.lookup(b) else { assert false; return }
+        assert l.keeper == a && l.kind == "video" && l.archive == "failed" && l.published_ms == 1_000_000 && l.health == "rota" && l.file == archivo && l.transcript && l.media && l.enrich_tries && l.posts && l.places == [(c, 7)]
+        let foto = photo_repeats([b])?
+        assert trash_repeats([b], 40, true)? == [b] && record("Tirar 1 enlace", foto, 0, "", 41)?
+        let .Some(x) = get(a)? else { assert false; return }
+        assert x.kind == "video" && x.archive == "failed" && x.published_ms == 1_000_000 && x.health == "rota" && x.file == archivo && x.collection == c && x.position == 7
+        assert transcript_of(a)?.len() == 2 && transcript_of(a)?[0].text == "Hola mundo" && transcript_media(a)? == "https://media.es/clip.mp4"
+        assert media_text(a)?.len() == 2 && media_text(a)?[1].page == 2 && media_text(a)?[1].text == "Página dos"
+        assert sql"SELECT tries FROM enrich_waits WHERE bookmark = $a".scalar<i64>()? == 3 && sql"SELECT next_ms FROM enrich_waits WHERE bookmark = $a".scalar<i64>()? == 999
+        assert posts_of([a])?.len() == 1 && posts_of([a])?[0].post == "123456789" && posts_of([a])?[0].bookmark == a
+        assert stored_file(a)? is .Some(_) && stored_file(a)?.get()?.bytes == 1234 && chapters_of(a)? == ["Uno", "Dos"]
+        // Lo que se copió sigue en la papelera para restaurar el que se va.
+        assert get(b)?.get()?.kind == "video" && get(b)?.get()?.file == archivo && transcript_of(b)?.len() == 2 && media_text(b)?.len() == 2 && sql"SELECT tries FROM enrich_waits WHERE bookmark = $b".scalar<i64>()? == 3 && stored_file(b)? is .Some(_) && chapters_of(b)? == ["Uno", "Dos"]
+        let despues_a = huella(a)?
+        let despues_b = huella(b)?
+        assert undo(50)? is .Some(u) && u.skipped == 0
+        assert huella(a)? == antes_a && huella(b)? == antes_b
+        assert redo(60)? is .Some(r) && r.skipped == 0
+        assert huella(a)? == despues_a && huella(b)? == despues_b
+        // El de la papelera se puede restaurar solo, con lo que se le copió; lo de X es de un solo enlace.
+        restore(b, 70)?
+        assert get(b)? is .Some(_) && transcript_of(b)?.len() == 2 && media_text(b)?.len() == 2 && get(b)?.get()?.file == archivo && posts_of([b])?.is_empty() && posts_of([a])?.len() == 1
+    }
+}
+
+test "si los dos tienen el dato, al juntar repetidos manda el que se queda" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = repetido("https://a.es/1", "Uno", 10)?
+        let b = repetido("https://a.es/1", "Uno", 20)?
+        choose_keeper(a)?
+        let c = ensure_collection("Cine", 0)?
+        move_to(a, c, 30)?
+        move_to(b, c, 30)?
+        set_kind(a, "video")?
+        set_kind(b, "article")?
+        set_published(a, 100_000, 1_000_000)?
+        set_published(b, 200_000, 1_000_000)?
+        set_health(a, "rota")?
+        set_health(b, "")?
+        set_archive(a, "failed")?
+        let sha_a = "0123456789abcdef".repeat(4)
+        let sha_b = "fedcba9876543210".repeat(4)
+        let archivo_a = "${sha_a}/mia.pdf"
+        let archivo_b = "${sha_b}/ajena.pdf"
+        let _ = sql"UPDATE bookmarks SET file = $archivo_a, position = 3 WHERE id = $a".exec()?
+        let _ = sql"UPDATE bookmarks SET file = $archivo_b, position = 9 WHERE id = $b".exec()?
+        let _ = sql"INSERT INTO stored_files(bookmark, bytes, chapter, opened) VALUES($a, 10, 1, 0), ($b, 20, 4, 1)".exec()?
+        begin_transcript(a, "https://media.es/mia.mp4", "es")?
+        add_lines(a, [Line { start_ms: 1, text: "Suya" }])?
+        finish_transcript(a)?
+        begin_transcript(b, "https://media.es/ajena.mp4", "es")?
+        add_lines(b, [Line { start_ms: 2, text: "Ajena" }])?
+        finish_transcript(b)?
+        set_media_text(a, [MediaPage { page: 1, text: "Suya" }])?
+        set_media_text(b, [MediaPage { page: 1, text: "Ajena" }])?
+        let _ = sql"INSERT INTO enrich_waits(bookmark, tries, next_ms) VALUES($a, 1, 10), ($b, 2, 20)".exec()?
+        set_posts([Post { post: "111", bookmark: a, author: "ana", name: "Ana", face: "", folder: "", has: "", published_ms: 1, seen: 1, gone: "", placed: 0 }, Post { post: "222", bookmark: b, author: "bea", name: "Bea", face: "", folder: "", has: "", published_ms: 2, seen: 2, gone: "", placed: 0 }])?
+        let antes_a = huella(a)?
+        let antes_b = huella(b)?
+        let foto = photo_repeats([b])?
+        assert trash_repeats([b], 40, true)? == [b] && record("Tirar 1 enlace", foto, 0, "", 41)?
+        assert huella(a)? == antes_a && huella(b)? == antes_b
+        let .Some(x) = get(a)? else { assert false; return }
+        assert x.kind == "video" && x.published_ms == 100_000 && x.health == "rota" && x.archive == "failed" && x.file == archivo_a && x.position == 3
+        assert transcript_of(a)?[0].text == "Suya" && media_text(a)?[0].text == "Suya" && sql"SELECT tries FROM enrich_waits WHERE bookmark = $a".scalar<i64>()? == 1 && stored_file(a)?.get()?.bytes == 10
+        assert posts_of([a])?.len() == 1 && posts_of([a])?[0].post == "111" && posts_of([b])?.len() == 1 && posts_of([b])?[0].post == "222"
+        assert undo(50)? is .Some(u) && u.skipped == 0 && huella(a)? == antes_a && huella(b)? == antes_b
+    }
+}
+
+test "al juntar repetidos, lo que vino de X pasa al que se queda si no tenía y deshacer lo devuelve" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS x_vistos(tuit TEXT PRIMARY KEY, marcador INTEGER NOT NULL, lote INTEGER NOT NULL, carpeta TEXT NOT NULL DEFAULT '', cuando INTEGER NOT NULL DEFAULT 0);")?
+        let a = repetido("https://a.es/1", "Uno", 10)?
+        let b = repetido("https://a.es/1", "Uno", 20)?
+        choose_keeper(a)?
+        let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote, carpeta, cuando) VALUES('123456789', $b, 0, '', 0)".exec()?
+        let .Some(l) = legacies([b])?.lookup(b) else { assert false; return }
+        assert l.posts
+        let foto = photo_repeats([b])?
+        assert trash_repeats([b], 40, true)? == [b] && record("Tirar 1 enlace", foto, 0, "", 41)?
+        assert sql"SELECT marcador FROM x_vistos WHERE tuit = '123456789'".scalar<i64>()? == a
+        assert undo(50)? is .Some(u) && u.skipped == 0
+        assert sql"SELECT marcador FROM x_vistos WHERE tuit = '123456789'".scalar<i64>()? == b
+        assert redo(60)? is .Some(r) && r.skipped == 0
+        assert sql"SELECT marcador FROM x_vistos WHERE tuit = '123456789'".scalar<i64>()? == a
+    }
+}
+
 test "deshacer que se ha quitado un aviso devuelve también el que esperaba detrás" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         migrate()?

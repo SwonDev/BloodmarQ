@@ -1,0 +1,275 @@
+/// Dos o tres Mac con versiones distintas: actualizar uno antes, volver atrás, cortar a mitad de una página o mentir sobre lo que se sabe leer.
+namespace library
+
+test "volver unos días a una versión de antes y ponerse otra vez al día no pierde una búsqueda guardada" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let a = nuevo_mac("/macs", "a", HOY)?
+        let b = nuevo_mac("/macs", "b", HOY + 1000)?
+        let (na, nb) = (a.autor.clone(), b.autor.clone())
+        coincidir(mut a, mut b)?
+        // A vuelve a la 0.3.21, que no dice lo que lee. Mientras, en B se guarda una búsqueda: se le salta, y su cursor pasa de largo.
+        let desde = provide { sql.sqlite.Open(en(mut a), .{}) } { sql"SELECT recibido FROM sinc_macs WHERE mac = $nb".scalar<i64>()? }
+        let p1 = provide { sql.sqlite.Open(en(mut b), .{}) } {
+            let _ = sync_meet(na.clone(), na.clone(), 0, nb.clone())?
+            let _ = create_saved_search("De la semana", "created:week")?
+            while sync_seal(200)? {}
+            sync_page(na.clone(), desde, 100_000)?
+        }
+        assert !p1.cells.any({ c => c.u.starts_with("s") }) && p1.until > desde
+        provide { sql.sqlite.Open(en(mut a), .{}) } { assert sync_merge(nb.clone(), desde, p1.cells, p1.until, true, [])?.ok && saved_searches()?.is_empty() }
+        // Y se pone otra vez al día: lo que se le saltó se le cuenta.
+        let p2 = provide { sql.sqlite.Open(en(mut b), .{}) } { let _ = sync_meet(na.clone(), na.clone(), 0, nb.clone(), SYNC_LEE)?; sync_page(na.clone(), p1.until, 100_000)? }
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            assert sync_merge(nb.clone(), p1.until, p2.cells, p2.until, true, [])?.ok
+            assert [x.name.clone() for x in saved_searches()?] == ["De la semana"]
+        }
+        // Con el que ya lo leía no se repite nada.
+        provide { sql.sqlite.Open(en(mut b), .{}) } { let _ = sync_meet(na.clone(), na.clone(), 0, nb.clone(), SYNC_LEE)?; assert sync_page(na.clone(), p2.until, 100_000)?.cells.is_empty() }
+    }
+}
+
+test "tres Mac leyendo distinto se juntan sin perder nada" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let a = nuevo_mac("/macs", "a", HOY)?
+        let b = nuevo_mac("/macs", "b", HOY + 1000)?
+        let c = nuevo_mac("/macs", "c", HOY + 2000)?
+        b.lee = 6
+        c.lee = 6
+        let (na, nb, nc) = (a.autor.clone(), b.autor.clone(), c.autor.clone())
+        // Cada uno guarda lo suyo y una celda de una clase nueva.
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sync_start(na.clone())?
+            let _ = guarda("https://a.es/uno", "De A")?
+            while sync_seal(200)? {}
+            let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+            let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+            let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES(${"b${suma_n(11)[0..24]}"}, 'z|nueva', 'de a', 5, $na, '', $sec, '')".exec()?
+        }
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            sync_start(nb.clone())?
+            let _ = guarda("https://b.es/uno", "De B")?
+            while sync_seal(200)? {}
+            let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+            let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+            let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES(${"b${suma_n(22)[0..24]}"}, 'z|nueva', 'de b', 5, $nb, '', $sec, '')".exec()?
+        }
+        provide { sql.sqlite.Open(en(mut c), .{}) } {
+            sync_start(nc.clone())?
+            let _ = guarda("https://c.es/uno", "De C")?
+            while sync_seal(200)? {}
+            let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+            let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+            let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES(${"b${suma_n(33)[0..24]}"}, 'z|nueva', 'de c', 5, $nc, '', $sec, '')".exec()?
+        }
+        saludarse(mut a, mut b)?
+        saludarse(mut b, mut c)?
+        saludarse(mut a, mut c)?
+        // Juntar de dos en dos hasta que ninguno tenga nada que contar.
+        for vuelta in 0..12u64 {
+            let n = llevar(mut a, mut b, false, 100_000)? + llevar(mut b, mut a, false, 100_000)?
+                + llevar(mut b, mut c, false, 100_000)? + llevar(mut c, mut b, false, 100_000)?
+                + llevar(mut a, mut c, false, 100_000)? + llevar(mut c, mut a, false, 100_000)?
+            if n == 0 { break }
+            assert vuelta < 11
+        }
+        // Todos tienen los enlaces de los tres.
+        assert sin_clase_nueva(retrato(mut a)?) == sin_clase_nueva(retrato(mut b)?)
+        assert sin_clase_nueva(retrato(mut b)?) == sin_clase_nueva(retrato(mut c)?)
+        // Las celdas nuevas: b y c las tienen aparte (las de a y de c, y las de a y de b); a nunca las recibe.
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 2
+            assert sql"SELECT count(DISTINCT valor) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 2
+        }
+        provide { sql.sqlite.Open(en(mut c), .{}) } {
+            assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 2
+            assert sql"SELECT count(DISTINCT valor) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 2
+        }
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            assert sql"SELECT count(*) FROM sinc_apartadas".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "actualizar un Mac a mitad de una página no pierde nada" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let a = nuevo_mac("/macs", "a", HOY)?
+        let b = nuevo_mac("/macs", "b", HOY + 1000)?
+        let (na, nb) = (a.autor.clone(), b.autor.clone())
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            sync_start(nb.clone())?
+            sync_add_mac(na.clone(), "A", "")?
+            let _ = guarda("https://ma.es/uno", "Uno")?
+            while sync_seal(200)? {}
+            for k in 0..50u64 {
+                let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+                let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+                let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES(${"b${suma_n(k)[0..24]}"}, 'z|nueva', ${"nueva $k"}, 5, $nb, '', $sec, '')".exec()?
+            }
+            let _ = sync_meet(na.clone(), "", 0, nb.clone(), 6)?
+        }
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sync_start(na.clone())?
+            sync_add_mac(nb.clone(), "B", "")?
+        }
+        // La primera página entera.
+        let p1 = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_page(na.clone(), 0, 100_000)? }
+        assert !p1.more
+        let r1 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), 0, p1.cells, p1.until, true, [])? }
+        assert r1.ok
+        // B crea 30 más y saca la segunda página.
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            for k in 50..80u64 {
+                let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+                let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+                let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES(${"b${suma_n(k)[0..24]}"}, 'z|nueva', ${"nueva $k"}, 5, $nb, '', $sec, '')".exec()?
+            }
+        }
+        let p2 = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_page(na.clone(), p1.until, 100_000)? }
+        assert !p2.more && p2.cells.len() >= 30
+        // A junta la mitad de la segunda página y se actualiza: el cursor vuelve a cero.
+        let mitad = p2.cells.len() / 2
+        let r2 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), p1.until, p2.cells[0..mitad], p1.until, false, [])? }
+        assert r2.ok
+        provide { sql.sqlite.Open(en(mut a), .{}) } { let _ = sql"UPDATE sinc_macs SET recibido = 0".exec()? }
+        // La otra mitad que quedó en la memoria ya no vale: el cursor no cuadra y hay que volver a pedir.
+        let r3 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), p1.until, p2.cells[mitad..], p2.until, true, [])? }
+        assert !r3.ok
+        let p3 = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_page(na.clone(), 0, 100_000)? }
+        let r4 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), 0, p3.cells, p3.until, true, [])? }
+        assert r4.ok
+        // Todas las celdas nuevas están, sin repetidas.
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 80
+            assert sql"SELECT count(DISTINCT valor) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 80
+            assert count(.All)? == 1
+        }
+    }
+}
+
+test "un Mac que miente en lo que lee se queda en lo de siempre" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let a = nuevo_mac("/macs", "a", HOY)?
+        let b = nuevo_mac("/macs", "b", HOY + 1000)?
+        let (na, nb) = (a.autor.clone(), b.autor.clone())
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sync_start(na.clone())?
+            sync_add_mac(nb.clone(), "B", "")?
+            let _ = guarda("https://ma.es/uno", "Uno")?
+            while sync_seal(200)? {}
+            let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+            let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+            let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES('b0123456789abcdef01234567', 'z|nueva', 'mañana', 5, $na, '', $sec, '')".exec()?
+            // B anuncia cosas imposibles: lo que no puede ser se queda en lo de siempre.
+            let _ = sync_meet(nb.clone(), "", 0, na.clone(), -1)?
+            assert sql"SELECT lee FROM sinc_macs WHERE mac = $nb".scalar<i64>()? == SYNC_VERSION
+            let _ = sync_meet(nb.clone(), "", 0, na.clone(), SYNC_VERSION + SALTO + 1)?
+            assert sql"SELECT lee FROM sinc_macs WHERE mac = $nb".scalar<i64>()? == SYNC_VERSION
+            // El tope se acepta tal cual.
+            let _ = sync_meet(nb.clone(), "", 0, na.clone(), SYNC_VERSION + SALTO)?
+            assert sql"SELECT lee FROM sinc_macs WHERE mac = $nb".scalar<i64>()? == SYNC_VERSION + SALTO
+            // Miente para arriba: se le manda todo lo que hay y lo guarda aparte; nada se estropea.
+            let _ = sync_meet(nb.clone(), "", 0, na.clone(), 1_000_000)?
+            let p = sync_page(nb.clone(), 0, 100_000)?
+            assert p.cells.any({ c => c.c == "z|nueva" }) && p.cells.any({ c => c.c == "url" })
+            provide { sql.sqlite.Open(en(mut b), .{}) } {
+                sync_start(nb.clone())?
+                sync_add_mac(na.clone(), "A", "")?
+            }
+            let r = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_merge(na.clone(), 0, p.cells, p.until, true, [])? }
+            assert r.ok
+            provide { sql.sqlite.Open(en(mut b), .{}) } {
+                assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 1
+                assert count(.All)? == 1
+                // Y el cursor avanza como siempre: mentir no lo detiene.
+                assert sql"SELECT recibido FROM sinc_macs WHERE mac = $na".scalar<i64>()? == p.until
+            }
+        }
+    }
+}
+
+test "borrar en uno lo que el otro tiene aparte no vuelve" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/macs")?
+        let a = nuevo_mac("/macs", "a", HOY)?
+        let b = nuevo_mac("/macs", "b", HOY + 1000)?
+        let (na, nb) = (a.autor.clone(), b.autor.clone())
+        let (uid, uid2): (str, str) = ("", "")
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            sync_start(nb.clone())?
+            sync_add_mac(na.clone(), "A", "")?
+            let id1 = guarda("https://ma.es/uno", "Uno")?
+            let id2 = guarda("https://ma.es/dos", "Dos")?
+            while sync_seal(200)? {}
+            uid = sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id1".scalar<str>()?
+            uid2 = sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id2".scalar<str>()?
+            for k in 0..2i64 {
+                let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+                let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+                let (u, v) = if k == 0 { (uid.clone(), "lo viejo 1") } else { (uid2.clone(), "lo viejo 2") }
+                let _ = sql"INSERT INTO sinc_celdas(uid, campo, valor, hora, autor, base, sec, de) VALUES($u, 'z|nueva', $v, 5, $nb, '', $sec, '')".exec()?
+            }
+            let _ = sync_meet(na.clone(), "", 0, nb.clone(), 6)?
+        }
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            sync_start(na.clone())?
+            sync_add_mac(nb.clone(), "B", "")?
+        }
+        let p1 = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_page(na.clone(), 0, 100_000)? }
+        let r1 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), 0, p1.cells, p1.until, true, [])? }
+        assert r1.ok
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 2
+        }
+        // B cambia el valor de la celda del segundo enlace y borra el primero para siempre.
+        provide { sql.sqlite.Open(en(mut b), .{}) } {
+            let sec = sql"SELECT sec FROM sinc_yo".scalar<i64>()? + 1
+            let _ = sql"UPDATE sinc_yo SET sec = $sec".exec()?
+            let _ = sql"UPDATE sinc_celdas SET valor = 'lo nuevo 2', sec = $sec WHERE uid = $uid2".exec()?
+            let id1 = sql"SELECT id FROM bookmarks WHERE url = 'https://ma.es/uno'".scalar<i64>()?
+            trash_many([id1], son())?
+            erase(id1)?
+            while sync_seal(200)? {}
+        }
+        // En A llega el momento en que una versión entiende la clase: se vuelve a pedir desde donde
+        // vino lo que está aparte. Se simula con una celda de B que A ya entiende.
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            let _ = sql"INSERT INTO sinc_apartadas(mac, uid, campo, valor, hora, autor, base, desde) VALUES($nb, $uid, 'url', 'https://x.es/recuperada', 5, $nb, '', 0)".exec()?
+            migrate()?
+            assert sql"SELECT recibido FROM sinc_macs WHERE mac = $nb".scalar<i64>()? == 0
+        }
+        let p2 = provide { sql.sqlite.Open(en(mut b), .{}) } { sync_page(na.clone(), 0, 100_000)? }
+        let r2 = provide { sql.sqlite.Open(en(mut a), .{}) } { sync_merge(nb.clone(), 0, p2.cells, p2.until, true, [])? }
+        assert r2.ok
+        provide { sql.sqlite.Open(en(mut a), .{}) } {
+            // El enlace borrado se fue, y la celda que estaba aparte no volvió de morta.
+            assert count(.All)? == 1
+            assert donde_esta("https://ma.es/dos")?.title == "Dos"
+            assert sql"SELECT count(*) FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<i64>()? == 1
+            assert sql"SELECT valor FROM sinc_apartadas WHERE campo = 'z|nueva'".scalar<str>()? == "lo nuevo 2"
+        }
+    }
+}
+
+test "veinte mil celdas que no se entienden se apartan sin tardar, y de cada campo solo la última" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        sync_start("aaaaaaaaaaaaaaaa")?
+        sync_add_mac("bbbbbbbbbbbbbbbb", "B", "")?
+        let _ = sync_meet("bbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbb", 0, "aaaaaaaaaaaaaaaa", SYNC_LEE)?
+        let t = std.sys.Clock.wall().ns
+        for k in 0..50i64 {
+            let cs: Vec<Cell> = [Cell { u: "b${suma_n((k * 400 + i).to_u64())[0..24]}", c: "z|nueva", v: "valor $i", h: 5, a: "bbbbbbbbbbbbbbbb", b: "" } for i in 0..400i64]
+            assert sync_merge("bbbbbbbbbbbbbbbb", k * 400, cs, (k + 1) * 400, k == 49, [])?.ok
+        }
+        assert sql"SELECT count(*) FROM sinc_apartadas".scalar<i64>()? == 20_000
+        let u = "b${suma_n(1)[0..24]}"
+        assert sync_merge("bbbbbbbbbbbbbbbb", 20_000, [Cell { u: u.clone(), c: "z|nueva", v: "otro", h: 6, a: "bbbbbbbbbbbbbbbb", b: "" }], 20_001, true, [])?.ok
+        assert sql"SELECT count(*) FROM sinc_apartadas".scalar<i64>()? == 20_000 && sql"SELECT valor FROM sinc_apartadas WHERE uid = $u".scalar<str>()? == "otro"
+        let ms = (std.sys.Clock.wall().ns - t) / 1_000_000
+        std.test.assert_msg(ms < 20_000, "$ms ms")
+    }
+}

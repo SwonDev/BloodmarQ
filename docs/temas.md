@@ -55,6 +55,8 @@ Un texto con las diez funciones de `CONTRATO`, documentadas junto a él en `mate
 - `telon` tapa la ventana entera con `agita` a 1 y `lleno` a 0. Si no, se ve el cambio.
 - `muestra` pinta la tarjeta de Ajustes, 134 × 74, y deja lisa la franja de abajo, donde va el nombre.
 - No uses `#define`: en el muestrario conviven todas las familias.
+- **La pila de la gráfica.** Lo que se llama aparte se la pide, y se nota: en Sakura, 60 MB más de memoria. Si una función de dibujo se usa en muchos sitios, márcala `static inline __attribute__((always_inline))`, y no pases de mano en mano una estructura grande de colores: ponla en una tabla `constant` y pasa la referencia (`LUCES`).
+- El puente recorre todo el borde compartido (`z.canto`, la mitad de lo que mide) y cada vara se parte a su hora: sale de `z.tope`.
 
 **Ranuras.** Hay ocho por ventana: 1 a 4, la sangre; 5 a 7, las familias que se ven o están a punto (una ranura por familia); 8, el muestrario, con las tarjetas de todas, que solo se compila al ir a elegir tema. Al cambiar de familia se compila en otro hilo y el telón no cae hasta que está.
 
@@ -94,5 +96,16 @@ Ninguna familia gasta más que la sangre. Con una biblioteca de prueba (`BLOODMA
 | Sangre, antes de las familias | 7,1 % | 413 MB |
 | Sangre | 6,8 % | 424 MB |
 | Clásica | 0,7 % | 204 MB |
+
+Con ambiente se mide de otra manera: hay que cerrar la hoja de lo nuevo, que es una portada y corre siempre, y parar las barras de avance, que repintan la ventana entera. Segundo a segundo, sin nadie tocando el Mac:
+
+| 31-12-2026 | Hilo principal | Memoria |
+|---|---|---|
+| Sangre | 1 a 2 % | 432 MB |
+| Sakura, en reposo | 0 % | 216 a 226 MB |
+| Sakura, mientras cae una ráfaga | 0 a 2 % | la misma |
+| Clásica | 0 % | 225 MB |
+
+Con la hoja de lo nuevo abierta y una barra en marcha, Sakura gasta lo que la sangre: 4,1 % y 435 a 444 MB, frente a 3,9 % y 415.
 
 Con «Reducir movimiento», todo quieto: `z.t` no avanza.

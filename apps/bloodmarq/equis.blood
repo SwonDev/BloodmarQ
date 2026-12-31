@@ -77,6 +77,8 @@ pub struct Equis {
     pub extrana: bool = false
     /// Último estado HTTP con el que X contestó a una lista; 0 si no ha contestado con error.
     pub estado: i64 = 0
+    /// Ese estado dice que la página de los guardados no está ahí.
+    pub sin_ruta: bool = false
     /// Respuestas seguidas de la lista con una forma que no se reconoce.
     pub sin_forma: u64 = 0
     /// El hilo que se está leyendo, cuándo toca el siguiente y cuántos van.
@@ -152,6 +154,15 @@ pub fn ruta_de_guardados(ruta: str) -> str {
 /// Por dónde se piden hoy los guardados: la ruta nueva si X llevó allí, la de siempre si no.
 priv fn base_de_guardados() -> str needs { sql.Db } { if (ajuste("x_guardados") ?? "") == "nueva" { GUARDADOS_NUEVO.clone() } else { GUARDADOS.clone() } }
 
+/// X movió los guardados de `/i/bookmarks` a `/i/history/bookmarks`. Si por una ruta dice que no existen se prueba la otra, y no más de una vez cada hora: puede ser cosa
+/// de un rato, y entre dos que fallan no hay que ir y venir.
+priv fn probar_la_otra_ruta(t: i64) -> bool needs { sql.Db } {
+    if t - (std.num.parse_i64(ajuste("x_guardados_ms") ?? "") ?? 0) < 3_600_000 { return false }
+    ajustar("x_guardados_ms", "$t") ?? ()
+    ajustar("x_guardados", if (ajuste("x_guardados") ?? "") == "nueva" { "" } else { "nueva" }) ?? ()
+    true
+}
+
 /// Guarda la pista de la página y aprende la ruta de guardados que use X. Si se estaba atascado, se reintenta por la nueva.
 priv fn oir_pista(mut e: Equis, q: str) needs { sql.Db } {
     e.pista = q.clone()
@@ -198,13 +209,13 @@ function cuenta(){ var m = /(?:^|;\s*)twid="?u(?:%3D|=)(\d+)/.exec(document.cook
 function cambia(t){ if (!cambio || typeof t !== 'string') return t; var f = [function(x){ return x; }, encodeURIComponent, function(x){ return JSON.stringify(x).slice(1, -1); }];
   for (var i = 0; i < f.length; i++) { var a = f[i](cambio.de); if (t.indexOf(a) >= 0) return t.split(a).join(f[i](cambio.a)); } return t; }
 function falla(){ fallos++; }
-// Un 5xx o un corte pueden arreglarse en el reintento que hace la propia página: se cuentan y se espera. Un 4xx es una respuesta, y se dice.
+// Con un error se espera al reintento que hace la propia página, que muchas veces lo arregla. De un 4xx se dice además cuál es, para poder contarlo.
 function mira(url, estado, limite, texto, con, cuerpo){
   var m = OPS.exec(url || ''), q = publicacion();
   if (navega && estado === 200 && texto && texto.length < 3000000 && /full_text|note_tweet/.test(texto)) { dichas.push(texto); if (dichas.length > 12) dichas.shift(); }
   if (!m && !q) return;
   if (estado === 429) { di('LIMITE\n' + (limite || '')); return; }
-  if (estado < 200 || estado > 299) { if (m && pideLista(url, cuerpo)) { if (estado >= 400 && estado < 500) di('HTTP\n' + estado + '\n' + cual(url, cuerpo)); else falla(); } else if (m) otros++; return; }
+  if (estado < 200 || estado > 299) { if (m && pideLista(url, cuerpo)) { if (estado >= 400 && estado < 500) di('HTTP\n' + estado + '\n' + cual(url, cuerpo)); falla(); } else if (m) otros++; return; }
   // En la página de una publicación, la respuesta que la trae trae también su hilo. Se la reconoce por su número, no por cómo se llame.
   if (!m) { if (texto && texto.length < 8000000 && texto.indexOf(q) >= 0 && /full_text|note_tweet|Tombstone|Unavailable/.test(texto)) { hilos++; di('HILO\n' + q + '\n' + texto); } return; }
   if (CAMBIA.test(m[1])) { var g = /^create|tweetToFolder/i.test(m[1]) && pieza(cuerpo, 'tweet_id'); if (/^\d+$/.test(g || '')) guarda(g); return; }
@@ -701,7 +712,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
         if oida_es(m.clone()) { s.equis.senal = t; s.equis.oida = true }
         match entender(m) {
             .Sesion(si) => if si { entrar(mut s, true); if s.equis.etapa == .Hilos { w.ejecutar("window.__bmq&&__bmq.seguir(8)") } else if s.equis.tanda.paginas == 0 && s.equis.cola.is_empty() { w.ejecutar("window.__bmq&&__bmq.primera()") } } else { sesion_cerrada(mut s, t, trabajos); acaba = true }
-            .Datos(d) => { s.equis.estado = 0; if !carpetas_dichas(mut s.equis, d.cuerpo, t) && s.equis.etapa != .Hilos { s.equis.vino = true; s.equis.cola.push(d) } }
+            .Datos(d) => { s.equis.estado = 0; s.equis.sin_ruta = false; if !carpetas_dichas(mut s.equis, d.cuerpo, t) && s.equis.etapa != .Hilos { s.equis.vino = true; s.equis.cola.push(d) } }
             .Hilo(id, c) => { s.equis.vino = true; let _ = trabajos.try_send(.HiloX { tuit: id, cuerpo: c }) }
             .Limite(reinicio) => {
                 // X dice que pare: se para. Lo que falta queda apuntado y se sigue otro rato, cuando la persona vuelva o lo pida.
@@ -712,29 +723,20 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
             }
             .Bloqueo => { s.equis.fase = .Bloqueada; s.equis.hasta = t + 21_600_000; acaba = true }
             .Fin(fallos) => if s.equis.etapa == .Hilos { dejar_hilo(mut s, t) } else if !s.equis.guardando && s.equis.cola.is_empty() {
-                if fallos > 0 { if lista_fallida(s.equis.tanda) ?? false { s.equis.manda = .Some(.Basta) } else { sin_red(mut s.equis, t); acaba = true } }
+                if fallos > 0 {
+                    let codigo = s.equis.estado
+                    if lista_fallida(s.equis.tanda) ?? false { s.equis.manda = .Some(.Basta) }
+                    else if s.equis.sin_ruta && s.equis.tanda.paginas == 0 && probar_la_otra_ruta(t) { s.equis.estado = 0; s.equis.fase = .AlDia; s.equis.apura = true; s.equis.hasta = 0; acaba = true }
+                    // Se vuelve a probar solo, cada vez más tarde. Si X ha dicho qué error es, se cuenta.
+                    else { sin_red(mut s.equis, t); s.equis.estado = codigo; acaba = true }
+                }
                 else if s.equis.tanda.paginas == 0 { sin_entender(mut s.equis); acaba = true }
                 else if s.equis.extrana && !s.equis.tanda.sin_mas { lista_agotada(s.equis.tanda) ?? (); sin_entender(mut s.equis); acaba = true }
                 else { lista_agotada(s.equis.tanda) ?? (); s.equis.manda = .Some(.Basta) }
             }
             .Pista(q) => oir_pista(mut s.equis, q)
-            .Http(codigo, lista) => {
-                // X movió los guardados de `/i/bookmarks` a `/i/history/bookmarks`. Si por una ruta dice que no existe se prueba la otra, y no más de una vez cada hora: puede
-                // ser cosa de un rato. Una carpeta borrada también da un 404, y de la ruta no dice nada.
-                if (codigo == 404 || codigo == 422) && (lista.is_empty() || lista == "?") && t - (std.num.parse_i64(ajuste("x_guardados_ms") ?? "") ?? 0) > 3_600_000 {
-                    ajustar("x_guardados_ms", "$t") ?? ()
-                    ajustar("x_guardados", if (ajuste("x_guardados") ?? "") == "nueva" { "" } else { "nueva" }) ?? ()
-                    s.equis.estado = 0
-                    s.equis.fase = .AlDia
-                    s.equis.apura = true
-                    s.equis.hasta = 0
-                } else {
-                    // Se vuelve a probar solo, cada vez más tarde, como sin red. Lo que cambia es lo que se dice.
-                    sin_red(mut s.equis, t)
-                    s.equis.estado = codigo
-                }
-                acaba = true
-            }
+            // No corta nada: puede haber páginas ya recibidas, y la propia de X lo vuelve a probar. Solo se apunta, por si al acabar no había más.
+            .Http(codigo, lista) => { s.equis.estado = codigo; s.equis.sin_ruta = (codigo == 404 || codigo == 422) && (lista.is_empty() || lista == "?") }
             _ => {}
         }
     }
@@ -796,6 +798,7 @@ priv fn empezar_tanda(mut e: Equis, t: i64, lista: bool) {
     e.oida = false
     e.extrana = false
     e.estado = 0
+    e.sin_ruta = false
     e.guardando = false
     if lista { e.pide = false; e.apura = false }
 }
@@ -807,6 +810,7 @@ priv fn x_al_dia(mut e: Equis, t: i64) needs { sql.Db } {
     e.sinred = 0
     e.vacias = 0
     e.estado = 0
+    e.sin_ruta = false
     e.sin_forma = 0
     if e.raros == 0 { e.cambiada = false }
     for (clave, valor) in [("x_ultima", "$t"), ("x_completa", "si"), ("x_hasta", "")] { ajustar(clave, valor) ?? () }

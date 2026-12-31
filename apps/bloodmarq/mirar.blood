@@ -7,7 +7,7 @@ priv const MAX_PDF: u64 = 32_000_000
 priv const POR_VEZ: i64 = 12
 /// Lo que se espera a cada proceso. De normal son segundos, pero con cada versión de la app Vision tarda uno o dos minutos en prepararse.
 priv const PACIENCIA_S: u32 = 300
-/// Con prioridad de fondo, que macOS lleva a los núcleos lentos. Se arranca por un enlace a la app y no por ella misma: PDFKit la da de alta en
+/// Con prioridad de fondo, que macOS lleva a los núcleos lentos. Se arranca por un enlace a la app y no por ella misma: AppKit la da de alta en
 /// el sistema y saldría otro BloodmarQ en el Dock.
 priv const APARTE: str = r#"ln -sfh "$1" "$2" || exit 1; shift; exec /usr/sbin/taskpolicy -b "$@""#
 
@@ -201,7 +201,16 @@ pub fn preparar_vision(imagenes: str) needs { sql.Db, std.sys.Process, std.sys.F
     if r.len() == 1 && r[0].bien { ajustar("vision", esta) ?? () }
 }
 
-pub fn es_pdf(b: [u8]) -> bool { b.len() > 4 && b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F' }
+pub fn es_pdf(b: [u8]) -> bool { let n = std.num.min<u64>(b.len(), 1024); std.bytes.find(b[0..n], 0, n, b"%PDF-") < n }
+
+/// Lo justo de un archivo para saber qué es, sin traerlo entero.
+fn cabeza_de(ruta: str) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(ruta, .Read) ?? return []
+    defer std.sys.Fs.close(move fd) ?? ()
+    let b = std.bytes.Bytes.with_capacity(1024)
+    let _ = std.sys.Fs.read_at(fd, 0, 1024, mut b) ?? return []
+    b.view_of().to_vec()
+}
 
 /// Esta misma app, arrancada solo para leer estos archivos o direcciones. Devuelve, en orden, los que le haya dado tiempo.
 priv fn leer_aparte(enlace: str, cuales: [Encargo_mirada], despacio: bool) -> Vec<Mirado> needs { std.sys.Process, std.sys.Clock } {
@@ -211,18 +220,21 @@ priv fn leer_aparte(enlace: str, cuales: [Encargo_mirada], despacio: bool) -> Ve
 }
 
 /// Lo que hace ese proceso: una línea de JSON por cada uno. Si ya no hay nadie escuchando, lo deja.
-pub fn mirar_y_decir() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, macos.Sys, http.HostLookup } {
+pub fn mirar_y_decir() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, macos.Sys, http.HostLookup } {
     macos.caducar(PACIENCIA_S)
-    for x in lo_encargado() { std.sys.Stdio.write_out("${std.json.encode(mirar(std.json.decode<Encargo_mirada>(x) ?? return))}\n") ?? return }
+    let lector = lector_de_pdf() ?? ""
+    for x in lo_encargado() { std.sys.Stdio.write_out("${std.json.encode(mirar(std.json.decode<Encargo_mirada>(x) ?? return, lector))}\n") ?? return }
 }
 
-priv fn mirar(x: Encargo_mirada) -> Mirado needs { std.sys.Fs, std.sys.Clock, macos.Sys, http.HostLookup } {
+priv fn mirar(x: Encargo_mirada, lector: str) -> Mirado needs { std.sys.Fs, std.sys.Clock, std.sys.Process, macos.Sys, http.HostLookup } {
     let de_la_red = es_enlace(x.de)
     let traido = de_la_red && (std.sys.Fs.exists(x.paso) ?? false)
-    let bytes: Vec<u8> = if traido { std.sys.Fs.read(x.paso) ?? [] } else if de_la_red { let (_, r) = traer(x.de, MAX_PDF, 60_000) catch { f => return Mirado { sin_red: f is .SinConexion } }; r.cuerpo } else { std.sys.Fs.read(x.de) ?? [] }
-    if es_pdf(bytes) {
-        let l = macos.texto_de_pdf(bytes, x.desde) ?? { if de_la_red { std.sys.Fs.remove(x.paso) ?? () }; return Mirado {} }
-        if de_la_red { if l.sigue == 0 { std.sys.Fs.remove(x.paso) ?? () } else if !traido { std.sys.Fs.write(x.paso, bytes) ?? () } }
+    // El de internet se deja en un archivo: quien abre un PDF es otro programa, y necesita de dónde.
+    if de_la_red && !traido { let (_, r) = traer(x.de, MAX_PDF, 60_000) catch { f => return Mirado { sin_red: f is .SinConexion } }; if es_pdf(r.cuerpo) { std.sys.Fs.write(x.paso, r.cuerpo) ?? return Mirado {} } }
+    let ruta = if de_la_red { x.paso.clone() } else { x.de.clone() }
+    if es_pdf(cabeza_de(ruta)) {
+        let l = texto_de_documento(lector, ruta, x.desde) ?? { if de_la_red { std.sys.Fs.remove(x.paso) ?? () }; return Mirado {} }
+        if de_la_red && l.sigue == 0 { std.sys.Fs.remove(x.paso) ?? () }
         // El que lleva puesto el documento, si dice algo; si no, lo más grande de su primera página.
         let suyo = if de_la_red && x.desde == 0 { titulo_que_sirve(l.propio) } else { "" }
         return Mirado { bien: true, sin_red: false, hojas: l.hojas.clone(), sigue: l.sigue, total: l.total, titulo: if !suyo.is_empty() || !de_la_red { suyo } else { l.titular.clone() } }
@@ -230,7 +242,7 @@ priv fn mirar(x: Encargo_mirada) -> Mirado needs { std.sys.Fs, std.sys.Clock, ma
     let hojas: Option<Vec<macos.Hoja>> =
         // Una dirección que decía ser un documento y no es un PDF.
         if de_la_red { .Some([]) }
-        else if macos.texto_de_imagen(bytes) is .Some(t) { .Some(if t.is_empty() { [] } else { [macos.Hoja { n: 0, texto: t.clone() }] }) } else { .None }
+        else if macos.texto_de_imagen(std.sys.Fs.read(x.de) ?? []) is .Some(t) { .Some(if t.is_empty() { [] } else { [macos.Hoja { n: 0, texto: t.clone() }] }) } else { .None }
     Mirado { bien: hojas is .Some(_), hojas: hojas ?? [] }
 }
 

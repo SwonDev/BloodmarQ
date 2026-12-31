@@ -94,6 +94,9 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 <br>
 
 - No copia lo que pide entrar en una cuenta ni las páginas que se dibujan enteras con programas. Copias y archivos llegan hasta 5 GB; se cambia en Ajustes › Datos. La página del ejemplo es inventada; la copia la enseña la app.
+- Los PDF se leen dentro: índice, miniaturas, buscador, modo noche y subrayados con notas. Los abre un programa aparte, encerrado y sin internet, y el archivo no se toca.
+- Con varios enlaces elegidos puedes moverlos, etiquetarlos, compartirlos, exportarlos o hacer una revista en PDF o página web.
+- Hay 79 temas en cinco mundos, cada uno con sus iconos y sus sonidos: sangre, Sakura, Pétalos, Undaload y Clásica, que casi no lleva efectos. Solo se carga el que usas.
 - Usa WebKit, el motor de Safari. No admite extensiones ni llaves de acceso.
 - Copia desde cualquier aplicación, con BloodmarQ o su miniapp de la barra de menús abierta. Espera unos segundos por si quieres cancelarlo, y la portada, el resumen, las etiquetas y la colección se ponen solos. También guarda de una vez las pestañas que tengas abiertas (Firefox no deja).
 - Dicta en cualquier app: mantén ⌃⌥V, habla y suelta. También puedes hablarle al asistente, con el micrófono de su caja. Entiende más de 70 idiomas y nota en cuál hablas; cada paquete ocupa unos 40 MB y se descarga solo: el tuyo, al instalar la app, y los demás, al oírlos. El micrófono solo está abierto mientras hablas, y el audio no se guarda ni sale de tu Mac.

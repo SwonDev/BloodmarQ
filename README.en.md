@@ -94,6 +94,9 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 <br>
 
 - It can’t copy pages behind a login, or pages drawn entirely by scripts. Copies and files stop at 5 GB; change it in Settings › Data. The example page is made up; the app is showing its copy.
+- PDFs open inside: contents, thumbnails, search, night mode, and highlights with notes. A separate, sandboxed program with no internet access opens them, and the file is never touched.
+- With several links selected you can move, tag, share or export them, or make a magazine as a PDF or a web page.
+- There are 79 themes in five worlds, each with its own icons and sounds: blood, Sakura, Petals, Undaload and Classic, which has almost no effects. Only the one you use is loaded.
 - It runs on WebKit, the engine behind Safari. No extensions and no passkeys.
 - Copy from any app, as long as BloodmarQ or its menu bar mini app is open. It waits a few seconds in case you want to cancel, and the cover, summary, tags and collection fill themselves in. It can also save all your open tabs at once (Firefox won’t allow it).
 - Dictate in any app: hold ⌃⌥V, talk and release. You can also talk to the assistant with the microphone in its box. It understands over 70 languages and notices which one you’re speaking; each pack takes about 40 MB and downloads by itself: yours when you install the app, the rest when it hears them. The microphone is only open while you talk, and the audio is never saved or sent anywhere.

@@ -10,6 +10,8 @@ pub enum Pide_pdf {
     Pide { numero: i64, p: pliego.Pide, detras: str }
     /// Que Vision lea esa hoja, que está escaneada.
     Ojea(Pide_ojo)
+    /// Que deje lo que esté haciendo: ya no se mira esa hoja.
+    Deja
     Cierra
 }
 
@@ -19,26 +21,35 @@ pub enum Llega_pdf { Hoja(Del_lector), Ojeada(Del_ojo) }
 pub struct Del_lector { pub numero: i64, pub d: pliego.Dice, pub bytes: Vec<u8> = [], pub falla: bool = false }
 
 /// Leer la hoja que se está mirando, si está escaneada.
-pub struct Pide_ojo { pub numero: i64, pub hoja: u64, pub w: u64, pub h: u64, pub rgba: Vec<u8> }
-pub struct Del_ojo { pub numero: i64, pub hoja: u64, pub palabras: Vec<macos.Leida_en>, pub bien: bool }
+pub struct Pide_ojo { pub numero: i64, pub hoja: u64, pub giro: u32 = 0, pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+/// Con el giro que tenía la hoja al mirarla: si ha cambiado, sus palabras ya no están donde dice.
+pub struct Del_ojo { pub numero: i64, pub hoja: u64, pub giro: u32 = 0, pub palabras: Vec<macos.Leida_en>, pub bien: bool }
 
 /// Con qué acaba el lector si se pasa de memoria: `POR_MEMORIA`, en su `main.blood`.
 priv const SIN_MEMORIA: i64 = 86
 
-priv struct Abierto_pdf { numero: i64 = 0, ruta: str = "", llave: str = "", hijo: Option<std.sys.PipeChild> = .None, otro: Option<std.sys.PipeChild> = .None, caidas: u64 = 0, topes: Map<u32, u32> = Map.new() }
+/// `holgado`, si alguna hoja no cupo en la memoria de siempre. `a_kit`, las que Sanguina no sabe: van directas a PDFKit. `llegan`, lo que se ha pedido mientras se
+/// estaba con otra cosa. Con `hasta_ns`, todo tiene que acabar antes.
+struct Abierto_pdf { numero: i64 = 0, ruta: str = "", llave: str = "", hijo: Option<std.sys.PipeChild> = .None, otro: Option<std.sys.PipeChild> = .None, holgado: bool = false, a_kit: Set<u32> = Set.new(), llegan: Vec<Pide_pdf> = [], hasta_ns: u64 = 0 }
+
+/// En qué queda una pregunta.
+priv enum Contesta { Bien(pliego.Dice, Vec<u8>), Caido, Tarde, Cortado }
+/// Cuánto se tarda como mucho en darse cuenta de que hay que dejarlo.
+priv const OIDO_NS: u64 = 25_000_000
 
 /// El programa que lee, que viaja con la app. Al desarrollar está entre las piezas.
-fn lector_de_pdf() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let yo = std.sys.Process.self_path() ?? ""
+fn lector_de_pdf() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, macos.Sys } {
+    // Quien abre lo guardado es esta misma app arrancada por un enlace: el programa está junto a la de verdad.
+    let yo = { let x = std.sys.Process.self_path() ?? ""; let y = macos.ruta_real(x); if y.is_empty() { x } else { y } }
     let dentro = if (try yo.find(".app/Contents/")) is .Ok(i) { "${yo[0..i]}.app/Contents/Helpers/bloodmarq-pdf" } else { "" }
     for x in [dentro, "${std.sys.Env.var("BLOODMARQ_PIEZAS") ?? ""}/bloodmarq-pdf"] { if std.sys.Fs.exists(x) ?? false { return .Some(x.clone()) } }
     .None
 }
 
 /// Lo arranca y le dice qué documento es. Nace sin nada de lo de aquí: ni variables, ni claves, ni archivos abiertos.
-priv fn levantar(programa: str, ruta: str, con_pdfkit: bool) -> Option<std.sys.PipeChild> needs { std.sys.Process } {
+priv fn levantar(programa: str, ruta: str, modo: str) -> Option<std.sys.PipeChild> needs { std.sys.Process } {
     let cmd = std.sys.command(programa)
-    if con_pdfkit { std.sys.arg(mut cmd, "pdfkit") }
+    if !modo.is_empty() { std.sys.arg(mut cmd, modo) }
     // Con esto devuelve la memoria en cuanto la suelta.
     cmd.env = .Some(["MallocSpaceEfficient=1", "PATH=/usr/bin:/bin"])
     cmd.stdout = .Capture
@@ -53,33 +64,44 @@ priv fn levantar(programa: str, ruta: str, con_pdfkit: bool) -> Option<std.sys.P
 
 priv fn tirar_lector(mut quien: Option<std.sys.PipeChild>) needs { std.sys.Process } { if std.mem.take(mut quien) is .Some(h) { std.sys.PipeChild.abort(move h) } }
 
-/// Lee hasta tener `n`. Falso si se ha cerrado o no llega a tiempo.
-priv fn traer_bytes(mut h: std.sys.PipeChild, mut b: std.bytes.Bytes, n: u64, hasta_ns: u64) -> bool needs { std.sys.Process } {
-    while b.len() < n {
-        let ya = std.perf.now_ns()
-        if ya >= hasta_ns { return false }
-        if (std.sys.PipeChild.read_within(mut h, mut b, hasta_ns - ya) ?? 0) == 0 { return false }
-    }
-    true
+/// Recoge lo que se haya pedido mientras tanto. Cierto si hay que dejar lo que se está haciendo: han cerrado, han abierto otro o ya no se mira.
+priv fn Abierto_pdf.sobra(mut a: Abierto_pdf, pedidos: std.sync.Channel<Pide_pdf>) -> bool {
+    let cerrado = false
+    while true { match pedidos.try_recv() { .Ok(x) => a.llegan.push(x), .Err(e) => { cerrado = e == .Closed; break } } }
+    cerrado || a.llegan.any({ x => x is .Abre { .. } | .Cierra | .Deja })
 }
 
-/// Una pregunta y su respuesta. Nada si se ha caído, no contesta a tiempo o dice algo que no se entiende.
-priv fn preguntar_al_lector(mut h: std.sys.PipeChild, p: pliego.Pide, detras: str, espera_ns: u64 = 12_000_000_000) -> Option<(pliego.Dice, Vec<u8>)> needs { std.sys.Process } {
-    let _ = std.sys.PipeChild.write_all(mut h, p.en_bytes(std.bytes.of_str(detras)).view_of()) ?? return .None
-    let hasta = std.perf.now_ns() + (if p.que == pliego.ABRE { 20_000_000_000 } else { espera_ns })
+/// Lee hasta tener `n`. Mira a cada momento si aún hace falta.
+priv fn Abierto_pdf.traer(mut a: Abierto_pdf, mut h: std.sys.PipeChild, mut b: std.bytes.Bytes, n: u64, hasta_ns: u64, pedidos: std.sync.Channel<Pide_pdf>) -> Option<Contesta> needs { std.sys.Process } {
+    while b.len() < n {
+        let ya = std.perf.now_ns()
+        if ya >= hasta_ns { return .Some(.Tarde) }
+        match try std.sys.PipeChild.read_within(mut h, mut b, std.num.min<u64>(OIDO_NS, hasta_ns - ya)) {
+            .Ok(0) => return .Some(.Caido)
+            .Ok(_) => {}
+            .Err(e) => { if !(e.kind is .TimedOut) { return .Some(.Caido) }; if a.sobra(pedidos) { return .Some(.Cortado) } }
+        }
+    }
+    .None
+}
+
+/// Una pregunta y su respuesta. Lo que no se entiende es como si se hubiera caído.
+priv fn Abierto_pdf.preguntar(mut a: Abierto_pdf, mut h: std.sys.PipeChild, p: pliego.Pide, detras: [u8], espera_ns: u64, pedidos: std.sync.Channel<Pide_pdf>) -> Contesta needs { std.sys.Process } {
+    let _ = std.sys.PipeChild.write_all(mut h, p.en_bytes(detras).view_of()) ?? return .Caido
+    let hasta = { let x = std.perf.now_ns() + espera_ns; if a.hasta_ns > 0 { std.num.min<u64>(x, a.hasta_ns) } else { x } }
     let b = std.bytes.Bytes.with_capacity(pliego.LARGO_DICE)
-    if !traer_bytes(mut h, mut b, pliego.LARGO_DICE, hasta) { return .None }
-    let d = pliego.leer_dice(b.view_of()) ?? return .None
-    if d.que != p.que || d.sello != p.sello || d.hoja != p.hoja { return .None }
+    if move a.traer(mut h, mut b, pliego.LARGO_DICE, hasta, pedidos) is .Some(x) { return move x }
+    let d = pliego.leer_dice(b.view_of()) ?? return .Caido
+    if d.que != p.que || d.sello != p.sello || d.hoja != p.hoja { return .Caido }
     b.consume(pliego.LARGO_DICE)
     b.reserve(d.bytes.to_u64())
-    if !traer_bytes(mut h, mut b, d.bytes.to_u64(), hasta) || b.len() != d.bytes.to_u64() { return .None }
-    .Some((d, std.bytes.Bytes.into_vec(move b)))
+    if move a.traer(mut h, mut b, d.bytes.to_u64(), hasta, pedidos) is .Some(x) { return move x }
+    if b.len() != d.bytes.to_u64() { return .Caido }
+    .Bien(d, std.bytes.Bytes.into_vec(move b))
 }
 
 /// Se cerró él: si fue por la memoria, se sabe.
-priv fn recoger_caido(mut quien: Option<std.sys.PipeChild>) -> bool needs { std.sys.Process } {
-    let h = std.mem.take(mut quien) ?? return false
+priv fn recoger_caido(move h: std.sys.PipeChild) -> bool needs { std.sys.Process } {
     std.sys.PipeChild.close_stdin(mut h)
     // Si solo está colgado, no se le espera.
     let b = std.bytes.Bytes.new()
@@ -96,63 +118,84 @@ priv fn Abierto_pdf.dejar(mut a: Abierto_pdf, numero: i64, ruta: str) needs { st
     a.ruta = ruta.clone()
     std.text.zeroize(mut a.llave)
     a.llave = ""
-    a.caidas = 0
-    a.topes = Map.new()
+    a.holgado = false
+    a.a_kit = Set.new()
 }
 
-/// El lector ya abierto y con su contraseña puesta, levantándolo si hace falta.
-priv fn Abierto_pdf.a_punto(mut a: Abierto_pdf, programa: str, con_pdfkit: bool) -> bool needs { std.sys.Process } {
-    if (if con_pdfkit { a.otro is .Some(_) } else { a.hijo is .Some(_) }) { return true }
-    let h = levantar(programa, a.ruta, con_pdfkit) ?? return false
-    if con_pdfkit || !a.llave.is_empty() { if preguntar_al_lector(mut h, pliego.Pide { que: pliego.ABRE }, a.llave) is .None { std.sys.PipeChild.abort(move h); return false } }
+/// Con el que se pregunta, levantándolo si hace falta y con su contraseña puesta. Quien pregunta lo devuelve si sigue sirviendo.
+priv fn Abierto_pdf.tomar(mut a: Abierto_pdf, programa: str, con_pdfkit: bool, pedidos: std.sync.Channel<Pide_pdf>) -> Option<std.sys.PipeChild> needs { std.sys.Process } {
+    if con_pdfkit { if std.mem.take(mut a.otro) is .Some(h) { return .Some(move h) } } else if std.mem.take(mut a.hijo) is .Some(h) { return .Some(move h) }
+    let h = levantar(programa, a.ruta, if con_pdfkit { "pdfkit" } else if a.holgado { "holgado" } else { "" }) ?? return .None
+    if con_pdfkit || !a.llave.is_empty() {
+        let llave = a.llave.clone()
+        if !(a.preguntar(mut h, pliego.Pide { que: pliego.ABRE }, std.bytes.of_str(llave), ABRIR_NS, pedidos) is .Bien(_, _)) { std.sys.PipeChild.abort(move h); return .None }
+    }
+    .Some(move h)
+}
+
+priv fn Abierto_pdf.guardar(mut a: Abierto_pdf, move h: std.sys.PipeChild, con_pdfkit: bool) needs { std.sys.Process } {
     let antes = if con_pdfkit { std.mem.replace(mut a.otro, .Some(move h)) } else { std.mem.replace(mut a.hijo, .Some(move h)) }
     if move antes is .Some(x) { std.sys.PipeChild.abort(move x) }
-    true
 }
 
-/// A qué tamaño se vuelve a pedir una hoja que ha tumbado al lector. Cero: a ninguno, porque lo que no cabe es lo que lleva dentro y no lo que mide.
-pub fn otro_lado(vez: u64, lado: u32, memoria: bool) -> u32 {
-    let n = if memoria { lado * 3 / 5 } else { lado / 2 }
-    if vez >= 2 || n < 200 { 0 } else { n }
-}
+/// Al otro lado hay un archivo de cualquiera: ni al abrir ni al dibujar se le espera más que esto.
+priv const ABRIR_NS: u64 = 12_000_000_000
+priv const HOJA_NS: u64 = 12_000_000_000
+priv const HOJA_PDFKIT_NS: u64 = 22_000_000_000
 
-/// Pide algo y no se rinde a la primera: una hoja que no cabe se pide más pequeña, y la que Sanguina no sepa la dibuja PDFKit.
-priv fn Abierto_pdf.atender(mut a: Abierto_pdf, programa: str, p: pliego.Pide, detras: str) -> Del_lector needs { std.sys.Process } {
+/// Pide algo y no se rinde a la primera. Lo que no cabe se repite con más sitio y, si tampoco, más pequeño; lo que se cae sin más, otra vez igual; y la hoja que
+/// Sanguina no sepa la dibuja PDFKit. En cuanto deja de hacer falta, lo suelta todo.
+fn Abierto_pdf.atender(mut a: Abierto_pdf, programa: str, p: pliego.Pide, detras: [u8], pedidos: std.sync.Channel<Pide_pdf>) -> Del_lector needs { std.sys.Process } {
+    let nada = Del_lector { numero: a.numero, d: pliego.Dice { que: p.que, hoja: p.hoja, sello: p.sello }, falla: true }
+    let dibujo = p.que == pliego.DIBUJA || p.que == pliego.PORTADA
     let va = p
-    // Una hoja que ya no cupo así de grande no se vuelve a intentar: se caería otra vez.
-    let tope: Option<u32> = if p.que == pliego.DIBUJA { a.topes.lookup(p.hoja) } else { .None }
-    if tope is .Some(t) { va.lado = std.num.min<u32>(va.lado, t) }
     let mejor: Option<(pliego.Dice, Vec<u8>)> = .None
-    for vez in 0..3u64 {
-        // Ya se vio que a esta no hay tamaño que le valga: directa a PDFKit.
-        if tope is .Some(0) { break }
-        if !a.a_punto(programa, false) { break }
-        let h = std.mem.take(mut a.hijo) ?? break
-        let r = preguntar_al_lector(mut h, va, detras)
-        let antes = std.mem.replace(mut a.hijo, .Some(move h))
-        if move antes is .Some(x) { std.sys.PipeChild.abort(move x) }
-        if move r is .Some(x) { mejor = .Some(move x); break }
-        a.caidas += 1
-        let memoria = recoger_caido(mut a.hijo)
-        if p.que != pliego.DIBUJA { if vez > 0 { break } else { continue } }
-        // La misma hoja, igual de grande, volvería a tumbarlo.
-        let otro = otro_lado(vez, va.lado, memoria)
-        a.topes.insert(p.hoja, otro)
-        if otro == 0 { break }
-        va.lado = otro
-    }
-    if p.que == pliego.DIBUJA && (mejor is .None || (mejor is .Some(m) && m.0.c & pliego.A_PDFKIT != 0)) {
-        if a.a_punto(programa, true) {
-            if std.mem.take(mut a.otro) is .Some(h) {
-                let r = preguntar_al_lector(mut h, p, "", 22_000_000_000)
-                if r is .None { std.sys.PipeChild.abort(move h) } else { let antes = std.mem.replace(mut a.otro, .Some(move h)); if move antes is .Some(x) { std.sys.PipeChild.abort(move x) } }
-                // Si él tampoco ha puesto nada, vale lo que hubiera.
-                if move r is .Some(x) { if x.0.a > 0 && (x.0.c & pliego.A_PDFKIT == 0 || mejor is .None) { mejor = .Some(move x) } }
+    let caidas: u64 = 0
+    while !(dibujo && a.a_kit.contains(p.hoja)) {
+        let h = a.tomar(programa, false, pedidos) ?? break
+        match move a.preguntar(mut h, va, detras, if p.que == pliego.ABRE { ABRIR_NS } else { HOJA_NS }, pedidos) {
+            .Bien(d, bytes) => { a.guardar(move h, false); mejor = .Some((d, move bytes)); break }
+            .Cortado => { std.sys.PipeChild.abort(move h); return move nada }
+            // Otra vez sería esperar lo mismo.
+            .Tarde => { std.sys.PipeChild.abort(move h); if dibujo { a.a_kit.insert(p.hoja) }; break }
+            .Caido => {
+                let memoria = recoger_caido(move h)
+                caidas += 1
+                let sigue = if memoria && !a.holgado { a.holgado = true; true } else if memoria && dibujo { va.lado = va.lado * 3 / 5; caidas < 3 && va.lado >= 200 } else { caidas < 2 }
+                if !sigue { if dibujo { a.a_kit.insert(p.hoja) }; break }
             }
         }
     }
-    if move mejor is .Some(m) { let (d, bytes) = move m; if !(p.que == pliego.DIBUJA && d.a == 0) { return Del_lector { numero: a.numero, d, bytes: move bytes } } }
-    Del_lector { numero: a.numero, d: pliego.Dice { que: p.que, hoja: p.hoja, sello: p.sello }, falla: true }
+    if dibujo && (mejor is .None || (mejor is .Some(m) && m.0.c & pliego.A_PDFKIT != 0)) && !(a.hasta_ns > 0 && std.perf.now_ns() >= a.hasta_ns) {
+        // De noche tiene que saber dónde hay fotos, y eso lo sabe Sanguina.
+        let mapa = if p.papel != p.tinta && mejor is .Some(_) { a.fotos_de(p, pedidos) } else { [] }
+        if a.tomar(programa, true, pedidos) is .Some(h) {
+            match move a.preguntar(mut h, pliego.Pide { que: pliego.DIBUJA, ..p }, mapa, HOJA_PDFKIT_NS, pedidos) {
+                .Bien(d, bytes) => { a.guardar(move h, true); if d.a > 0 && (d.c & pliego.A_PDFKIT == 0 || mejor is .None) { mejor = .Some((pliego.Dice { que: p.que, ..d }, move bytes)) } }
+                .Cortado => { std.sys.PipeChild.abort(move h); return move nada }
+                _ => std.sys.PipeChild.abort(move h)
+            }
+        }
+    }
+    if move mejor is .Some(m) { let (d, bytes) = move m; if !(dibujo && d.a == 0) { return Del_lector { numero: a.numero, d, bytes: move bytes } } }
+    move nada
+}
+
+/// El mapa de las fotos de una hoja, como lo entiende el otro.
+priv fn Abierto_pdf.fotos_de(mut a: Abierto_pdf, p: pliego.Pide, pedidos: std.sync.Channel<Pide_pdf>) -> Vec<u8> needs { std.sys.Process } {
+    let h = std.mem.take(mut a.hijo) ?? return []
+    match move a.preguntar(mut h, pliego.Pide { que: pliego.FOTOS, hoja: p.hoja, giro: p.giro, sello: p.sello }, [], HOJA_NS, pedidos) {
+        .Bien(d, bytes) => {
+            a.guardar(move h, false)
+            if bytes.is_empty() || bytes.len() + 8 > pliego.MAX_MAPA { return [] }
+            let o = std.bytes.Bytes.with_capacity(8 + bytes.len())
+            o.push_u32_le(d.a)
+            o.push_u32_le(d.b)
+            o.push_bytes(bytes)
+            std.bytes.Bytes.into_vec(move o)
+        }
+        _ => { std.sys.PipeChild.abort(move h); [] }
+    }
 }
 
 /// Los dos que trabajan para el lector: quien habla con él y quien mira lo escaneado, que tarda y no puede hacer esperar al otro.
@@ -171,19 +214,21 @@ priv fn leer_pdf_siempre(pedidos: std.sync.Channel<Pide_pdf>, ojos: std.sync.Cha
     let programa = lector_de_pdf() ?? ""
     let a = Abierto_pdf {}
     while true {
-        let x = pedidos.recv() ?? break
+        // Primero, lo que llegó mientras se estaba con otra cosa.
+        let x = if a.llegan.is_empty() { pedidos.recv() ?? break } else { let y = a.llegan[0].clone(); a.llegan.drop_front(1); y }
         match x {
             .Cierra => a.dejar(0, "")
+            .Deja => {}
             .Abre { numero, ruta } => {
                 a.dejar(numero, ruta)
-                let _ = dichos.try_send(.Hoja(a.atender(programa, pliego.Pide { que: pliego.ABRE }, "")))
+                let _ = dichos.try_send(.Hoja(a.atender(programa, pliego.Pide { que: pliego.ABRE }, [], pedidos)))
             }
             .Llave { numero, llave } => if numero == a.numero {
-                let r = a.atender(programa, pliego.Pide { que: pliego.ABRE }, llave)
+                let r = a.atender(programa, pliego.Pide { que: pliego.ABRE }, std.bytes.of_str(llave), pedidos)
                 if !r.falla && r.d.b == pliego.ABIERTO { a.llave = llave.clone() }
                 let _ = dichos.try_send(.Hoja(move r))
             }
-            .Pide { numero, p, detras } => if numero == a.numero { let _ = dichos.try_send(.Hoja(a.atender(programa, p, detras))) }
+            .Pide { numero, p, detras } => if numero == a.numero { let _ = dichos.try_send(.Hoja(a.atender(programa, p, std.bytes.of_str(detras), pedidos))) }
             .Ojea(x) => { let _ = ojos.try_send(x.clone()) }
         }
         macos.despertar()
@@ -195,29 +240,24 @@ priv fn leer_pdf_siempre(pedidos: std.sync.Channel<Pide_pdf>, ojos: std.sync.Cha
 
 // Lo escaneado
 
-/// Lee la hoja que se mira con lo mismo que lee las fotos guardadas: Vision, en un proceso que acaba enseguida. La imagen pasa por un archivo de la app, que
-/// solo existe mientras tanto.
-priv fn ojear_siempre(imagenes: str, pedidos: std.sync.Channel<Pide_ojo>, dichos: std.sync.Channel<Llega_pdf>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, macos.Sys } {
-    let paso = std.path.join(imagenes, "lector-hoja.bmp")
+/// Lee la hoja que se mira con lo mismo que lee las fotos guardadas: Vision, en un proceso que acaba enseguida. La imagen le llega por la entrada:
+/// puede ser una página de un documento con contraseña, y no se escribe en ningún sitio.
+priv fn ojear_siempre(imagenes: str, pedidos: std.sync.Channel<Pide_ojo>, dichos: std.sync.Channel<Llega_pdf>) needs { std.sys.Process, std.sys.Clock, macos.Sys } {
     while true {
         let x = pedidos.recv() ?? return
         // Si ha pasado ya a otra, la de antes no hace falta.
         while pedidos.try_recv() is .Ok(y) { x = y }
-        std.sys.Fs.write(paso, en_bmp(x.rgba, x.w, x.h)) ?? continue
-        macos.cerrar_a_otros(paso)
-        let r = try std.json.decode<Vec<macos.Leida_en>>(aparte(std.path.join(imagenes, "lector"), "ojear", [paso.clone()], false))
-        std.sys.Fs.remove(paso) ?? ()
-        let _ = dichos.try_send(match r { .Ok(ps) => .Ojeada(Del_ojo { numero: x.numero, hoja: x.hoja, palabras: ps, bien: true }), .Err(_) => .Ojeada(Del_ojo { numero: x.numero, hoja: x.hoja, palabras: [], bien: false }) })
+        let r = try std.json.decode<Vec<macos.Leida_en>>(aparte(std.path.join(imagenes, "lector"), "ojear", [], false, en_bmp(x.rgba, x.w, x.h)))
+        let _ = dichos.try_send(match r { .Ok(ps) => .Ojeada(Del_ojo { numero: x.numero, hoja: x.hoja, giro: x.giro, palabras: ps, bien: true }), .Err(_) => .Ojeada(Del_ojo { numero: x.numero, hoja: x.hoja, giro: x.giro, palabras: [], bien: false }) })
         macos.despertar()
     }
 }
 
 /// Lo que hace ese proceso.
-pub fn ojear_y_decir() needs { std.sys.Fs, std.sys.Stdio, macos.Sys } {
+pub fn ojear_y_decir() needs { std.sys.Stdio, macos.Sys } {
     macos.caducar(180)
-    let x = lo_encargado()
-    if x.len() != 1 { return }
-    let r = macos.palabras_de_imagen(std.sys.Fs.read(x[0]) ?? return) ?? return
+    let (_, imagen) = lo_encargado_con()
+    let r = macos.palabras_de_imagen(imagen) ?? return
     std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return
 }
 

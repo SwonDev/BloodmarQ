@@ -14,10 +14,12 @@ priv const REPOSO_OJO_NS: u64 = 600_000_000
 priv const LADO_OJO: u64 = 2400
 /// Una pregunta sin respuesta en este tiempo se da por perdida. Quien pregunta se rinde antes.
 priv const OLVIDADA_NS: u64 = 60_000_000_000
+/// Lo que se espera callado. Pasado, se dice en qué se está; y si lo que tarda ya no se mira y hace falta otra cosa, se deja.
+priv const SE_NOTA_NS: u64 = 400_000_000
 
 /// Lo que se ha pedido, para saber qué es lo que llega.
 @derive(Copy, Eq) pub enum Para_pdf { Ver, Mini, Ojo, Leer, Enlaces, Indice, Buscar, Anclar }
-@derive(Copy) pub struct Espera_pdf { pub sello: u32, pub ns: u64, pub para: Para_pdf, pub aspecto: u64, pub lado: u64, pub giro: u32 }
+@derive(Copy) pub struct Espera_pdf { pub sello: u32, pub hoja: u64 = 0, pub ns: u64, pub para: Para_pdf, pub aspecto: u64, pub lado: u64, pub giro: u32 }
 
 fn id_lector_pdf() -> ui.Id { ui.key("raiz").child("cuerpo").child("panel").child("lista").child("contenido").child("lector") }
 fn id_hojas_pdf() -> ui.Id { id_lector_pdf().child("medio").child("hojas") }
@@ -61,9 +63,14 @@ pub fn mover_pdf(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>, pedidos:
     let i = s.pdf.actual()
     if i != s.pdf.quieta { s.pdf.quieta = i; s.pdf.quieta_ns = ns; asomar_en_panel(mut s.pdf, false); cambia = true }
     if llegar_a_donde_iba(mut s, ns) { cambia = true }
-    apuntar_el_puntero(mut s, ventana)
+    if apuntar_el_puntero(mut s, ventana) { cambia = true }
     if s.pdf.espera is .Some(e) && ns.saturating_sub(e.ns) > OLVIDADA_NS { s.pdf.espera = .None }
+    if ya_no_se_mira(s, ns) { let _ = pedidos.try_send(.Deja); s.pdf.espera = .None }
     if s.pdf.espera is .None { pedir_lo_siguiente(mut s, pedidos, ns) }
+    if s.pdf.luego is .Some(_) && s.pdf.ojeando == 0 && s.pdf.falta_por_leer() is .None { if std.mem.take(mut s.pdf.luego) is .Some(l) { s.pdf_manda.push(.DePdf(match l { .Copia => .Copia, .Subraya(c) => .Subraya(c.clone()) })) }; cambia = true }
+    let tarda = lo_que_tarda(s, ns)
+    if tarda != s.pdf.tarda { s.pdf.tarda = tarda; cambia = true }
+    if s.sub_abierto > 0 && !s.pdf.en_marcha() && s.pdf.va_a_marca == 0 && marca_lejos(s, s.sub_abierto) { s.sub_abierto = 0; cambia = true }
     if s.pdf.turno % 32 == 0 { aligerar_pdf(mut s, ventana) }
     s.pdf.turno += 1
     if cambia { r.invalidate(ui.app.MAIN) }
@@ -74,8 +81,42 @@ pub fn mover_pdf(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>, pedidos:
 
 /// Si algo se mueve sin que nadie toque nada: hay que seguir dando vueltas.
 pub fn Estado.pdf_en_marcha(s: Estado) -> bool { s.pdf.id != 0 && (s.pdf.en_marcha() || (s.pdf.llevando && s.pdf.puntero is .Some((_, y)) && tira_del_canto(y.to_f64(), s.pdf.h) != 0.0)) }
+
+/// Si lo que se ha pedido se está haciendo de rogar, ya no está a la vista y mientras tanto hay una hoja delante sin dibujar.
+priv fn ya_no_se_mira(s: Estado, ns: u64) -> bool {
+    let e = s.pdf.espera ?? return false
+    if s.pdf.fase != .Listo || ns.saturating_sub(e.ns) < SE_NOTA_NS { return false }
+    let (a, b) = s.pdf.pila.entre(s.pdf.y, s.pdf.h)
+    if e.para == .Ver && e.hoja >= a && e.hoja < b { return false }
+    let (papel, tinta) = s.papel_pdf()
+    let aspecto = s.aspecto_pdf()
+    for k in a..std.num.min<u64>(b, s.pdf.medidas.len()) { if por_dibujar(s.pdf, k, aspecto, true, papel, tinta) is .Some(_) { return true } }
+    false
+}
+
+/// En qué se está, si ya se nota.
+fn lo_que_tarda(s: Estado, ns: u64) -> Option<Tarda_pdf> {
+    let q = s.pdf
+    if q.fase == .Abre { return if ns.saturating_sub(q.abre_ns) > SE_NOTA_NS { .Some(.Abre) } else { .None } }
+    if q.fase != .Listo { return .None }
+    if q.luego is .Some(_) && ns.saturating_sub(q.luego_ns) > SE_NOTA_NS { if q.elegido() is .Some((a, b)) { if q.falta_por_leer() is .Some((h, _)) { return .Some(.Junta(h - a.hoja, b.hoja - a.hoja + 1)) } } }
+    let i = q.actual()
+    if q.espera is .Some(e) && e.para == .Ver && ns.saturating_sub(e.ns) > SE_NOTA_NS && !(q.fotos.lookup(e.hoja) is .Some(f) && f.aspecto == s.aspecto_pdf()) { let (a, b) = q.pila.entre(q.y, q.h); if e.hoja >= a && e.hoja < b { return .Some(.Dibuja) } }
+    if q.ojeando != 0 && q.ojeando == i + 1 { .Some(.Ojea) } else { .None }
+}
+
+/// Si ese subrayado se ha quedado fuera de lo que se ve: su barra ya no sabe de qué habla.
+priv fn marca_lejos(s: Estado, id: i64) -> bool {
+    let q = s.pdf
+    for m in q.marcas {
+        if m.id != id { continue }
+        return !m.ancla.trozos.any({ t => t.hoja < q.medidas.len() && t.vistas(q.medidas[t.hoja], q.giro).any({ c => let y = q.marco(t.hoja).y.to_f64(); y + c[3].to_f64() * q.escala() > 0.0 && y + c[1].to_f64() * q.escala() < q.h }) })
+    }
+    false
+}
+
 /// Y si dentro de un momento habrá algo que hacer: dibujar nítido lo ampliado o leer la hoja escaneada en la que se está.
-pub fn Estado.pdf_por_hacer(s: Estado, ns: u64) -> bool { s.pdf.id != 0 && s.pdf.fase == .Listo && (ns.saturating_sub(s.pdf.ampliado_ns) < REPOSO_AMPLIAR_NS * 2 || ns.saturating_sub(s.pdf.quieta_ns) < REPOSO_OJO_NS * 2) }
+pub fn Estado.pdf_por_hacer(s: Estado, ns: u64) -> bool { s.pdf.id != 0 && (s.pdf.fase == .Abre || s.pdf.espera is .Some(_) || s.pdf.luego is .Some(_)) || s.pdf.id != 0 && s.pdf.fase == .Listo && (ns.saturating_sub(s.pdf.ampliado_ns) < REPOSO_AMPLIAR_NS * 2 || ns.saturating_sub(s.pdf.quieta_ns) < REPOSO_OJO_NS * 2) }
 
 priv fn medir_pdf(mut s: Estado, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, macos.Sys } {
     let ix = r.find_slot(ui.app.MAIN) ?? return
@@ -99,11 +140,16 @@ priv fn doble_con_dos(mut s: Estado, px: f64, ns: u64) {
     s.pdf.viajar(x, y, if cerca { ajustada } else { ajustada * 1.8 }, ns, quieto)
 }
 
-priv fn apuntar_el_puntero(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
+/// La forma del puntero y, sobre un enlace, adónde lleva. Dice si esto último ha cambiado.
+priv fn apuntar_el_puntero(mut s: Estado, ventana: u64) -> bool needs { ui.WindowHost } {
+    let sobre: Option<pliego.Destino> = if !s.pdf.llevando && s.menu_ctx is .None && s.pdf.puntero is .Some((x, y)) && s.pdf.enlace_en(x, y) is .Some(e) && !(e.a is .Nada) { .Some(e.a.clone()) } else { .None }
+    let otro = sobre != s.pdf.sobre
+    if otro { s.pdf.sobre = sobre }
     let va: ui.PointerCursor = if s.menu_ctx is .Some(_) || s.con_hoja() { .Default } else if s.pdf.puntero is .Some((x, y)) {
         if s.pdf.llevando { .Text } else if s.pdf.enlace_en(x, y) is .Some(e) && !(e.a is .Nada) { .Pointer } else if s.pdf.marca_en(x, y) != 0 { .Pointer } else if s.pdf.bajo(x, y) is .Some((h, a, b)) && s.pdf.planas.get_view(h) is .Some(p) && p.sobre(a, b) { .Text } else { .Default }
     } else { .Default }
     if va != s.pdf.flecha { s.pdf.flecha = va; let _ = ui.WindowHost.set_cursor(ventana, va.raw()) }
+    otro
 }
 
 /// Lleva a donde se iba al abrir, en cuanto se sabe dónde es.
@@ -177,7 +223,7 @@ priv fn recibir_pdf(mut s: Estado, ventana: u64, x: Del_lector, ns: u64) needs {
             if x.falla { return }
             // Una hoja en blanco no tiene nada que leer.
             let algo = for i in 0..x.bytes.len() / 4 { if x.bytes[i * 4 + 3] > 40 { break true } } else { false }
-            if algo { s.pdf.ojeando = hoja + 1; s.pdf_pide.push(.Ojea(Pide_ojo { numero: s.pdf.numero, hoja, w: x.d.a.to_u64(), h: x.d.b.to_u64(), rgba: x.bytes.clone() })) }
+            if algo { s.pdf.ojeando = hoja + 1; s.pdf_pide.push(.Ojea(Pide_ojo { numero: s.pdf.numero, hoja, giro: e.giro, w: x.d.a.to_u64(), h: x.d.b.to_u64(), rgba: x.bytes.clone() })) }
         }
         .Leer => { s.pdf.planas.insert(hoja, pliego.Plana { letras: pliego.leer_letras(x.bytes) }); if s.pdf.anclando is .Some((_, _, hs)) && hs.len() == 1 && hs[0].hoja == hoja { anclar_por_frase(mut s) }; senalar_frase(mut s, hoja, ns) }
         .Enlaces => { s.pdf.enlaces.insert(hoja, pliego.leer_enlaces(x.bytes)) }
@@ -185,14 +231,15 @@ priv fn recibir_pdf(mut s: Estado, ventana: u64, x: Del_lector, ns: u64) needs {
         .Buscar => {
             if x.falla { s.pdf.sigue = .None; return }
             for h in pliego.leer_halladas(x.bytes) { if h.hoja < s.pdf.medidas.len() { s.pdf.halladas.push(h) } }
-            s.pdf.sigue = if x.d.b == 0 || s.pdf.halladas.len() >= 20_000 { .None } else { .Some(x.d.b.to_u64()) }
+            s.pdf.sigue = if s.pdf.halladas.len() >= 20_000 { .None } else { por_donde_seguir(x.d, s.pdf.medidas.len()) }
+            if s.pdf.sigue is .None { sumar_leido(mut s) }
             // Se señala la primera desde donde se está, sin esperar a las demás.
             if s.pdf.cual is .None && !s.pdf.halladas.is_empty() && (s.pdf.sigue is .None || s.pdf.halladas[s.pdf.halladas.len() - 1].hoja >= s.pdf.actual()) { let k = hallada_desde(s.pdf); let quieto = s.quieto; ir_a_hallada(mut s.pdf, k, ns, quieto) }
         }
         .Anclar => if std.mem.take(mut s.pdf.anclando) is .Some((id, t, hs)) {
             let todas = hs.clone()
             for h in pliego.leer_halladas(x.bytes) { todas.push(h) }
-            s.pdf.ancla_sigue = if x.falla || x.d.b == 0 || todas.len() > 1 { .None } else { .Some(x.d.b.to_u64()) }
+            s.pdf.ancla_sigue = if x.falla || todas.len() > 1 { .None } else { por_donde_seguir(x.d, s.pdf.medidas.len()) }
             // Dos sitios donde podría ser, o ninguno: no se adivina.
             if s.pdf.ancla_sigue is .None && todas.len() != 1 { return }
             let primera = if todas.is_empty() { s.pdf.medidas.len() } else { todas[0].hoja }
@@ -200,6 +247,37 @@ priv fn recibir_pdf(mut s: Estado, ventana: u64, x: Del_lector, ns: u64) needs {
             if s.pdf.ancla_sigue is .None && s.pdf.planas.contains(primera) { anclar_por_frase(mut s) }
         }
     }
+}
+
+/// La hoja por la que seguir buscando, según el lector. Lee archivos de cualquiera: si lo ha torcido uno, podría decir siempre la misma y no acabar nunca.
+pub fn por_donde_seguir(d: pliego.Dice, hojas: u64) -> Option<u64> { if d.b > d.hoja && d.b.to_u64() < hojas { .Some(d.b.to_u64()) } else { .None } }
+
+/// Al acabar de buscar en lo escrito se añade lo que Vision ha leído: aquí, con su sitio, y lo que leyó al guardarlo, con su hoja.
+priv fn sumar_leido(mut s: Estado) needs { sql.Db } {
+    let que = tijera.principio(s.pdf.busca.trim(), pliego.MAX_BUSCADO)
+    let con: Set<u64> = Set.new()
+    for h in s.pdf.halladas { let _ = con.insert(h.hoja) }
+    let mas: Vec<pliego.Hallada> = []
+    for (hoja, p) in s.pdf.planas.entries() { if s.pdf.ojeadas.contains(hoja) && !con.contains(hoja) { for (a, b) in pliego.buscar(p.letras, que) { mas.push(pliego.Hallada { hoja, de: a, a: b }) } } }
+    // Un documento escrito ya se ha buscado entero: solo se mira lo guardado si hay hojas sin letra o no ha salido nada.
+    if con.is_empty() || s.pdf.planas.entries().any({ x => x.1.vacia() }) || !s.pdf.ojeadas.is_empty() {
+        for p in library.media_text(s.pdf.id) ?? [] {
+            let hoja = std.num.max<i64>(p.page, 0).to_u64()
+            if hoja == 0 || hoja > s.pdf.medidas.len() || con.contains(hoja - 1) || (s.pdf.ojeadas.contains(hoja - 1) && s.pdf.planas.contains(hoja - 1)) { continue }
+            if pliego.lo_dice(p.text, que) { mas.push(pliego.Hallada { hoja: hoja - 1, de: 0, a: 0 }) }
+        }
+    }
+    mezclar_halladas(mut s.pdf, mas)
+}
+
+/// Añade halladas en su orden. La que se estaba mirando sigue siendo la misma.
+pub fn mezclar_halladas(mut q: Lector_pdf, mas: Vec<pliego.Hallada>) {
+    if mas.is_empty() { return }
+    let miraba: Option<pliego.Hallada> = if q.cual is .Some(k) && k < q.halladas.len() { .Some(q.halladas[k]) } else { .None }
+    for h in mas { q.halladas.push(h) }
+    q.halladas.sort_by { x, y => (x.hoja, x.de).cmp((y.hoja, y.de)) }
+    q.va_a_hallada = .None
+    if miraba is .Some(m) { q.cual = .None; for k in 0..q.halladas.len() { if q.halladas[k] == m { q.cual = .Some(k); break } } }
 }
 
 priv fn abierto_pdf(mut s: Estado, x: Del_lector, ns: u64) {
@@ -255,7 +333,23 @@ priv fn anclar_por_frase(mut s: Estado) needs { sql.Db } {
 pub fn poner_ojeado(mut q: Lector_pdf, x: Del_ojo) {
     q.ojeando = 0
     if x.hoja >= q.medidas.len() || !x.bien { return }
+    // La han girado mientras se leía: ni las palabras están ahí ni la hoja mide eso. Se vuelve a leer como está ahora.
+    if x.giro != q.giro { let _ = q.ojeadas.remove(x.hoja); return }
     q.planas.insert(x.hoja, plana_ojeada(x.palabras, q.medidas[x.hoja]))
+    // Lo que se sabía que decía, sin saber dónde, ya tiene su sitio.
+    if q.halladas.any({ h => h.hoja == x.hoja && h.a == 0 }) {
+        let miraba = q.cual is .Some(k) && k < q.halladas.len() && q.halladas[k].hoja == x.hoja
+        let p = q.planas.get_view(x.hoja) ?? return
+        let mas = [pliego.Hallada { hoja: x.hoja, de: a, a: b } for (a, b) in pliego.buscar(p.letras, q.busca.trim())]
+        if mas.is_empty() { return }
+        let primera = mas[0]
+        if miraba { q.cual = .None }
+        let antes: Option<pliego.Hallada> = if !miraba && q.cual is .Some(k) { .Some(q.halladas[k]) } else { .None }
+        q.halladas.retain({ h => !(h.hoja == x.hoja && h.a == 0) })
+        if antes is .Some(m) { q.cual = .None; for k in 0..q.halladas.len() { if q.halladas[k] == m { q.cual = .Some(k); break } } }
+        mezclar_halladas(mut q, mas)
+        if miraba { for k in 0..q.halladas.len() { if q.halladas[k] == primera { q.cual = .Some(k); q.va_a_hallada = .Some(k); break } } }
+    }
 }
 pub fn plana_ojeada(ps: [macos.Leida_en], m: pliego.Medida) -> pliego.Plana {
     let out = pliego.Plana {}
@@ -277,7 +371,7 @@ priv fn pedir_lo_siguiente(mut s: Estado, pedidos: std.sync.Channel<Pide_pdf>, n
     // Se apunta antes de mandarlo: si llega enseguida, ya se sabe qué es.
     s.pdf.sello += 1
     let q = pliego.Pide { sello: s.pdf.sello, giro: if para is .Anclar { s.pdf.giro } else { p.giro }, ..p }
-    s.pdf.espera = .Some(Espera_pdf { sello: q.sello, ns, para, aspecto: s.aspecto_pdf(), lado: p.lado.to_u64(), giro: s.pdf.giro })
+    s.pdf.espera = .Some(Espera_pdf { sello: q.sello, hoja: q.hoja.to_u64(), ns, para, aspecto: s.aspecto_pdf(), lado: p.lado.to_u64(), giro: s.pdf.giro })
     if para is .Anclar && s.pdf.anclando is .None && !s.pdf.por_anclar.is_empty() { let (id, t) = s.pdf.por_anclar[0].clone(); s.pdf.por_anclar.drop_front(1); s.pdf.anclando = .Some((id, t, [])) }
     if pedidos.try_send(.Pide { numero: s.pdf.numero, p: q, detras }) is .Err(_) { s.pdf.espera = .None }
 }
@@ -297,6 +391,8 @@ priv fn lo_siguiente(s: Estado, ns: u64) -> Option<(Para_pdf, pliego.Pide, str)>
     let vistas: Vec<u64> = [i]
     for k in a..std.num.min<u64>(b, n) { if k != i { vistas.push(k) } }
     for k in vistas { if por_dibujar(q, k, aspecto, estirando, papel, tinta) is .Some(p) { return .Some((.Ver, p, "")) } }
+    // Lo elegido que se va a copiar o a subrayar, entero, aunque se haya pasado de largo.
+    if q.luego is .Some(_) && q.ojeando == 0 { if q.falta_por_leer() is .Some((k, escaneada)) { return .Some(if escaneada { (.Ojo, pliego.Pide { que: pliego.DIBUJA, hoja: k.to_u32(), lado: LADO_OJO.to_u32(), giro: q.giro }, "") } else { (.Leer, pliego.Pide { que: pliego.LETRAS, hoja: k.to_u32(), giro: q.giro }, "") }) } }
     if q.capitulos is .None { return .Some((.Indice, pliego.Pide { que: pliego.CAPITULOS }, "")) }
     for k in vistas {
         if !q.planas.contains(k) { return .Some((.Leer, pliego.Pide { que: pliego.LETRAS, hoja: k.to_u32(), giro: q.giro }, "")) }
@@ -304,7 +400,7 @@ priv fn lo_siguiente(s: Estado, ns: u64) -> Option<(Para_pdf, pliego.Pide, str)>
     }
     if q.anclando is .Some((_, _, hs)) && q.ancla_sigue is .None && hs.len() == 1 && !q.planas.contains(hs[0].hoja) { return .Some((.Leer, pliego.Pide { que: pliego.LETRAS, hoja: hs[0].hoja.to_u32(), giro: q.giro }, "")) }
     // Las de al lado, para que al llegar ya estén; primero hacia donde se va.
-    if !estirando { for k in [b, a.saturating_sub(1), b + 1] { if k < n && !(k >= a && k < b) { if por_dibujar(q, k, aspecto, estirando, papel, tinta) is .Some(p) { return .Some((.Ver, p, "")) } } } }
+    if !estirando { for k in [b, a.saturating_sub(1), b + 1] { if k < n && !(k >= a && k < b) && a_distancia(k, i) <= CERCA { if por_dibujar(q, k, aspecto, estirando, papel, tinta) is .Some(p) { return .Some((.Ver, p, "")) } } } }
     if q.sigue is .Some(k) { return .Some((.Buscar, pliego.Pide { que: pliego.BUSCA, hoja: k.to_u32(), lado: 60, giro: q.giro }, tijera.principio(q.busca.trim(), pliego.MAX_BUSCADO))) }
     if q.panel == .Hojas { for k in minis_a_la_vista(q) { let hecha = if q.minis.lookup(k) is .Some(f) { f.aspecto == aspecto } else { false }; if !hecha { return .Some((.Mini, pliego.Pide { que: pliego.DIBUJA, hoja: k.to_u32(), lado: LADO_MINI.to_u32(), giro: q.giro, papel, tinta }, "")) } } }
     if q.anclando is .Some((_, t, _)) && q.ancla_sigue is .Some(k) { return .Some((.Anclar, pliego.Pide { que: pliego.BUSCA, hoja: k.to_u32(), lado: 60, giro: q.giro }, con_que_buscar(t))) }
@@ -326,13 +422,23 @@ priv fn a_distancia(k: u64, i: u64) -> u64 { if k > i { k - i } else { i - k } }
 
 priv fn minis_a_la_vista(q: Lector_pdf) -> Vec<u64> { let (a, b) = q.pila_minis().entre(q.rodado - 200.0, q.h + 400.0); [k for k in a..std.num.min<u64>(b, q.medidas.len())] }
 
+/// Hasta dónde se dibuja por adelantado, y lo que no se suelta: si no fueran lo mismo, una hoja se dibujaría y se tiraría sin parar.
+priv const CERCA: u64 = 2
+fn fotos_que_sobran(q: Lector_pdf) -> Vec<u64> {
+    let i = q.actual()
+    let (a, b) = q.pila.entre(q.y, q.h)
+    let todas: Vec<(u64, u64, f64)> = [(a_distancia(k, i), k, (f.w * f.h).to_f64()) for (k, f) in q.fotos.entries()]
+    todas.sort_by { x, y => x.0.cmp(y.0) }
+    let suma = 0.0
+    let out: Vec<u64> = []
+    for (d, k, px) in todas { suma += px; if (d > CERCA && suma > FOTOS_PIXELES || d > 12) && !(k >= a && k < b) { out.push(k) } }
+    out
+}
+
 /// Suelta las hojas que quedan lejos cuando entre todas pasan de lo que se conserva, y las letras de las que ya no se tocan.
 priv fn aligerar_pdf(mut s: Estado, ventana: u64) needs { ui.WindowHost } {
     let i = s.pdf.actual()
-    let todas: Vec<(u64, u64, f64)> = [(a_distancia(k, i), k, (f.w * f.h).to_f64()) for (k, f) in s.pdf.fotos.entries()]
-    todas.sort_by { x, y => x.0.cmp(y.0) }
-    let suma = 0.0
-    for (d, k, px) in todas { suma += px; if d > 2 && suma > FOTOS_PIXELES || d > 12 { if s.pdf.fotos.remove(k) is .Some(f) { let _ = ui.WindowHost.release_image(ventana, f.id.raw.to_u64()) } } }
+    for k in fotos_que_sobran(s.pdf) { if s.pdf.fotos.remove(k) is .Some(f) { let _ = ui.WindowHost.release_image(ventana, f.id.raw.to_u64()) } }
     if s.pdf.minis.len() > MINIS_MAX {
         let ven = minis_a_la_vista(s.pdf)
         let sobran: Vec<u64> = [k for (k, _) in s.pdf.minis.entries() if !ven.contains(k)]

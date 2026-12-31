@@ -6,7 +6,7 @@ namespace bloodmarq.pdf
 /// Una foto de doscientos millones de puntos le lleva siete u ocho segundos con el Mac tranquilo.
 priv const PACIENCIA_S: u32 = 20
 
-priv fn con_pdfkit(b: [u8], mut entra: std.bytes.Bytes) -> u8 needs { Sys, std.sys.Stdio, std.tasks.Tasks } {
+priv fn con_pdfkit(b: [u8], mut entra: std.bytes.Bytes, empieza: std.sync.Channel<u8>, trabaja: std.sync.Atomic<u64>) -> i32 needs { Sys, std.sys.Stdio, std.tasks.Tasks } {
     let _ = Sys.alarma(PACIENCIA_S)
     let bolsa = Sys.reserva_abrir()
     defer Sys.reserva_cerrar(bolsa)
@@ -19,11 +19,14 @@ priv fn con_pdfkit(b: [u8], mut entra: std.bytes.Bytes) -> u8 needs { Sys, std.s
     let doc = Sys.pdf_init(Sys.alloc(clase), datos) ?? return 6
     while true {
         let _ = Sys.alarma(0)
+        trabaja.store(0, .Release)
         if !hasta_tener(mut entra, pliego.LARGO_PIDE) { return 0 }
         let p = pliego.leer_pide(entra.view_of()) ?? return 7
         let entero = pliego.LARGO_PIDE + p.bytes.to_u64()
         if !hasta_tener(mut entra, entero) { return 0 }
         let _ = Sys.alarma(PACIENCIA_S)
+        trabaja.store(1, .Release)
+        let _ = empieza.try_send(1)
         if p.que == pliego.ABRE {
             if p.bytes > 0 {
                 let llave = Sys.texto_init(Sys.alloc(Sys.clase(c"NSString") ?? return 5), entra.view_of()[pliego.LARGO_PIDE..entero], p.bytes.to_u64(), 4) ?? return 6
@@ -31,9 +34,8 @@ priv fn con_pdfkit(b: [u8], mut entra: std.bytes.Bytes) -> u8 needs { Sys, std.s
                 Sys.soltar(llave)
             }
             mandar(pliego.Dice { que: p.que, sello: p.sello, a: if Sys.pdf_cerrado(doc) { 0 } else { Sys.pdf_cuantas(doc).to_u32() } }, [])
-        } else if p.que == pliego.DIBUJA { hoja_de_pdfkit(doc, p) } else { return 7 }
+        } else if p.que == pliego.DIBUJA { hoja_de_pdfkit(doc, p, entra.view_of()[pliego.LARGO_PIDE..entero]) } else { return 7 }
         olvidar(mut entra, entero)
-        if ocupa() > TOPE_MEMORIA { return POR_MEMORIA.to_u8() }
     }
     0
 }
@@ -55,8 +57,8 @@ priv fn estreno(clase: Clase) -> Option<u64> needs { Sys } {
     .Some(1)
 }
 
-/// Siempre con sus colores: PDFKit no sabe decir qué es una foto. De noche, la hoja que dibuje él sale en papel blanco.
-priv fn hoja_de_pdfkit(doc: Obj, p: pliego.Pide) needs { Sys, std.sys.Stdio, std.tasks.Tasks } {
+/// Con los colores del tema si se piden. PDFKit no sabe decir qué es una foto: lo dice `mapa`, que hizo Sanguina con la misma hoja.
+priv fn hoja_de_pdfkit(doc: Obj, p: pliego.Pide, mapa: [u8]) needs { Sys, std.sys.Stdio, std.tasks.Tasks } {
     let nada = pliego.Dice { que: p.que, hoja: p.hoja, c: pliego.A_PDFKIT, sello: p.sello }
     let bolsa = Sys.reserva_abrir()
     defer Sys.reserva_cerrar(bolsa)
@@ -79,9 +81,39 @@ priv fn hoja_de_pdfkit(doc: Obj, p: pliego.Pide) needs { Sys, std.sys.Stdio, std
     Sys.lienzo_llenar(c, 0.0, 0.0, w.to_f64(), h.to_f64())
     Sys.lienzo_escala(c, w.to_f64() / pw, h.to_f64() / ph)
     Sys.hoja_dibujar(hoja, 1, c)
-    let b = std.bytes.Bytes.zeroed(w * h * 4)
-    let _ = Sys.traer(mut b.slice_mut(0, w * h * 4), Sys.lienzo_datos(c), w * h * 4)
+    let px: Vec<Vec<u32>> = [Vec.filled(w * h, 0)]
+    let _ = Sys.traer(mut px[0].items.slice_mut(0, w * h), Sys.lienzo_datos(c), w * h * 4)
     let algo = false
-    for i in 0..w * h { let o = i * 4; if b.byte(o) != 255 || b.byte(o + 1) != 255 || b.byte(o + 2) != 255 { algo = true }; b.set(o + 3, 255) }
-    mandar(pliego.Dice { c: if algo { pliego.CUBIERTA } else { pliego.A_PDFKIT | pliego.CUBIERTA }, a: w.to_u32(), b: h.to_u32(), ..nada }, b.view_of())
+    for i in 0..w * h { px[0][i] |= 0xff000000; if px[0][i] != 0xffffffff { algo = true } }
+    let de_noche = p.papel != p.tinta
+    // Sin mapa puede haber una foto que Sanguina no supo abrir: si la hoja parece una, se queda como es.
+    let fotos: Vec<Vec<u32>> = if de_noche && !mapa.is_empty() { [en_grande(mapa, px[0], w, h)] } else { [] }
+    if !(de_noche && mapa.is_empty() && parece_foto(px[0])) { (if de_noche { Recolour.to(p.papel, p.tinta) } else { Recolour.none() }).page(mut px, fotos) }
+    let d = pliego.Dice { c: (if es_maciza(px) { pliego.CUBIERTA } else { 0 }) | (if algo { 0 } else { pliego.A_PDFKIT }), a: w.to_u32(), b: h.to_u32(), ..nada }
+    std.sys.Stdio.write_out(d.cabecera(w * h * 4).view_of()) ?? Sys.salir(0)
+    let paso = std.bytes.Bytes.with_capacity(1 << 20)
+    for i in 0..w * h { paso.push_u32_le(px[0][i]); if paso.len() >= 1 << 19 || i + 1 == w * h { std.sys.Stdio.write_out(paso.view_of()) ?? Sys.salir(0); paso.clear() } }
+}
+
+/// El mapa de fotos al tamaño de la hoja: donde hay una, su propio punto, que así se queda como está.
+priv fn en_grande(mapa: [u8], px: [u32], w: u64, h: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(w * h, 0)
+    if mapa.len() < 8 { return out }
+    let (mw, mh) = (std.bytes.load_u32_le(mapa, 0).to_u64(), std.bytes.load_u32_le(mapa, 4).to_u64())
+    if mw == 0 || mh == 0 || mw > pliego.MAX_LADO || mh > pliego.MAX_LADO || mapa.len() != 8 + mw * mh { return out }
+    for y in 0..h { let fila = 8 + y * mh / h * mw; for x in 0..w { if mapa[fila + x * mw / w] > 127 { out[y * w + x] = px[y * w + x] } } }
+    out
+}
+
+/// Si lo que hay es sobre todo una imagen: una hoja escrita es casi toda papel, y lo que no, letra.
+priv fn parece_foto(px: [u32]) -> bool {
+    let (medios, miradas, i): (u64, u64, u64) = (0, 0, 0)
+    while i < px.len() {
+        let q = px[i]
+        let luz = (q & 255) + ((q >> 8) & 255) + ((q >> 16) & 255)
+        miradas += 1
+        if luz > 90 && luz < 690 { medios += 1 }
+        i += 61
+    }
+    medios * 5 > miradas
 }

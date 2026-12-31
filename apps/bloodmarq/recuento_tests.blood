@@ -1,0 +1,156 @@
+/// Lo que hace el asistente lo cuenta la app: cuántos han cambiado de verdad, y si no ha cambiado ninguno, no es un «hecho».
+namespace bloodmarq
+
+test "mover a la Bandeja lo que ya está en ella no es un «hecho»" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let (en_bandeja, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "En bandeja" }, 1)?
+        let r = usar(llamada("mover_enlaces", "{\"ids\":[$en_bandeja],\"coleccion\":\"Bandeja\"}"), true, trabajos, canal, mandos)
+        assert r.contains("No se ha cambiado nada") && r.contains("Bandeja") && !r.contains("quitar")
+        let vistos: Vec<str> = []
+        while canal.try_recv() is .Ok(x) { if x is .Hecho(t) { vistos.push(t) } }
+        assert vistos.is_empty()
+    }
+}
+
+test "mover un enlace a la que ya es su principal no lo saca de las demás" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let a_id = library.ensure_collection("A", 0)?
+        let b_id = library.ensure_collection("B", 0)?
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "X", collection: a_id }, 1)?
+        library.add_to_collection([x], b_id, 1)?
+        let antes = library.collections_of(x)?
+        assert antes.len() == 2 && antes[0] == a_id && antes[1] == b_id
+        let r = usar(llamada("mover_enlaces", "{\"ids\":[$x],\"coleccion\":\"A\"}"), true, trabajos, canal, mandos)
+        assert r.contains("No se ha cambiado nada") && library.collections_of(x)? == [a_id, b_id]
+        // A la otra sí: deja las que tenía.
+        assert usar(llamada("mover_enlaces", "{\"ids\":[$x],\"coleccion\":\"B\"}"), true, trabajos, canal, mandos).contains("Movidos 1") && library.collections_of(x)? == [b_id]
+    }
+}
+
+test "añadir y quitar sin efecto dan error y no se apunta; la colección que falta se crea" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let coc = library.ensure_collection("Cocina", 0)?
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "X", collection: coc }, 1)?
+        let r = usar(llamada("mover_enlaces", "{\"ids\":[$x],\"coleccion\":\"Cocina\",\"modo\":\"anadir\"}"), true, trabajos, canal, mandos)
+        assert r.contains("error") && r.contains("ya estaban en «Cocina»")
+        let r2 = usar(llamada("quitar_etiquetas", "{\"ids\":[$x],\"etiquetas\":[\"Pan\"]}"), true, trabajos, canal, mandos)
+        assert r2.contains("error") && r2.contains("no estaban")
+        let vistos: Vec<str> = []
+        while canal.try_recv() is .Ok(y) { if y is .Hecho(t) { vistos.push(t) } }
+        assert vistos.is_empty()
+        // La colección que no existe se crea y el enlace entra en ella sin salir de Cocina.
+        let r3 = usar(llamada("mover_enlaces", "{\"ids\":[$x],\"coleccion\":\"Nueva\",\"modo\":\"anadir\"}"), true, trabajos, canal, mandos)
+        assert r3.contains("Añadidos 1") && library.collections_of(x)?.len() == 2 && library.collections()?.len() == 2
+        let despues: Vec<str> = []
+        while canal.try_recv() is .Ok(y) { if y is .Hecho(t) { despues.push(t) } }
+        assert despues.len() == 1 && despues[0] == "Ha puesto 1 enlace también en «Nueva»"
+    }
+}
+
+test "con el tope de 500 ids el recuento es el real, y 501 no pasan" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let dest = library.ensure_collection("Destino", 0)?
+        let ids: Vec<i64> = []
+        for i in 0..500u64 {
+            let col: i64 = if i < 250 { dest } else { 0 }
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i", title: "L$i", collection: col }, 1)?
+            ids.push(id)
+        }
+        let lista = std.text.join(["$i" for i in ids], ",")
+        let (modelo, _) = llamar("mover_enlaces", "{\"ids\":[$lista],\"coleccion\":\"Destino\"}")
+        assert modelo.contains("Movidos 250") && !modelo.contains("Movidos 251")
+        assert library.count(.Collection(dest))? == 500
+        assert library.collections_of(ids[250])? == [dest] && library.collections_of(ids[0])? == [dest]
+        let (extra, _) = library.add(library.NewBookmark { url: "https://a.es/501", title: "501" }, 2)?
+        let (r, _) = llamar("mover_enlaces", "{\"ids\":[$lista,$extra],\"coleccion\":\"Destino\"}")
+        assert r.contains("Demasiados") && r.contains("500")
+    }
+}
+
+test "con tildes, mayúsculas y chino no se cuela un cambio que no lo es" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "X", tags: ["musica"] }, 1)?
+        let r = usar(llamada("etiquetar_enlaces", "{\"ids\":[$x],\"etiquetas\":[\"MÚSICA\"]}"), true, trabajos, canal, mandos)
+        assert r.contains("error")
+        let t = library.tags_of(x)?
+        assert t.len() == 1 && t[0] == "musica"
+        let r2 = usar(llamada("etiquetar_enlaces", "{\"ids\":[$x],\"etiquetas\":[\"国际象棋\"]}"), true, trabajos, canal, mandos)
+        assert r2.contains("Etiquetados 1") && library.tags_of(x)?.contains("国际象棋")
+        let r3 = usar(llamada("quitar_etiquetas", "{\"ids\":[$x],\"etiquetas\":[\"MÚSICA\"]}"), true, trabajos, canal, mandos)
+        assert r3.contains("Quitadas de 1") && !library.tags_of(x)?.contains("musica")
+        let r4 = usar(llamada("etiquetar_enlaces", "{\"ids\":[$x],\"etiquetas\":[\"  \"]}"), true, trabajos, canal, mandos)
+        assert r4.contains("error") && r4.contains("Faltan los enlaces o las etiquetas")
+    }
+}
+
+test "marcar lo marcado o sacar de la papelera lo que no está en ella no cuenta, y sin enlaces no se hace nada" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "X" }, 1)?
+        library.set_favorite(x, true, 1)?
+        let (r, _) = llamar("marcar_enlaces", "{\"ids\":[$x],\"favorito\":true}")
+        assert r.contains("No se ha cambiado nada")
+        let (otro, _) = library.add(library.NewBookmark { url: "https://a.es/2", title: "Y" }, 1)?
+        assert llamar("marcar_enlaces", "{\"ids\":[$x,$otro],\"favorito\":true}").0.contains("Marcados 1")
+        assert llamar("marcar_enlaces", "{\"ids\":[$x],\"favorito\":true,\"leido\":true}").0.contains("Marcados 1") && library.get(x)?.get()?.read
+        library.trash(otro, 2)?
+        let (sale, dicho) = llamar("restaurar_enlaces", "{\"ids\":[$x,$otro]}")
+        assert sale.contains("Restaurados 1") && dicho == .Some("Ha sacado 1 enlace de la papelera") && library.get(otro)?.get()?.deleted_ms == 0
+        assert llamar("restaurar_enlaces", "{\"ids\":[$x]}").0.contains("No se ha cambiado nada")
+        let (e1, _) = llamar("etiquetar_enlaces", "{\"ids\":[],\"etiquetas\":[\"Pan\"]}")
+        assert e1.contains("Faltan los enlaces o las etiquetas.")
+        let (e2, _) = llamar("etiquetar_enlaces", "{\"ids\":[$x],\"etiquetas\":[]}")
+        assert e2.contains("Faltan los enlaces o las etiquetas.")
+        let (e3, _) = llamar("mover_enlaces", "{\"ids\":[],\"coleccion\":\"Cocina\"}")
+        assert e3.contains("Faltan los enlaces o la colección.")
+        let (e4, _) = llamar("quitar_etiquetas", "{\"ids\":[],\"etiquetas\":[\"Pan\"]}")
+        assert e4.contains("No existe esa etiqueta.")
+    }
+}
+
+test "un enlace repetido en la petición se cuenta una vez" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "X" }, 1)?
+        let (r, _) = llamar("etiquetar_enlaces", "{\"ids\":[$x,$x],\"etiquetas\":[\"Pan\"]}")
+        assert r.contains("Etiquetados 1") && library.tags_of(x)?.len() == 1
+        let (r2, _) = llamar("mover_enlaces", "{\"ids\":[$x,$x],\"coleccion\":\"Cocina\"}")
+        assert r2.contains("Movidos 1") && library.collections_of(x)?.len() == 1
+    }
+}

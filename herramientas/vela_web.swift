@@ -43,7 +43,17 @@ let casos: [(String, String, Int)] = [
  ("chat con caja rehecha vacia", "toca($('#chat'),'hola');var n=document.createElement('div');n.id='chat';n.contentEditable='true';$('#chat').replaceWith(n)", 0),
  ("editor vacio con icono svg", "toca($('#e'),'');var s=document.createElementNS('http://www.w3.org/2000/svg','svg');$('#e').appendChild(s);$('#e').dispatchEvent(new Event('input',{bubbles:true}))", 0),
  ("administracion con formulario a medio cargar", "toca($('#adm-nombre'),'hola');var f=$('#admin'),n=document.createElement('form');n.id='admin';n.innerHTML='<input id=adm-nombre><textarea id=adm-nota></textarea>';f.replaceWith(n)", 0),
- ("caja borrada tras enviarse", "toca($('#envio'),'hola');$('#envio').remove()", 0)]
+ ("caja borrada tras enviarse", "toca($('#envio'),'hola');$('#envio').remove()", 0),
+ ("google: textarea name=q en role=search", "toca($('#g'),'pan')", 0),
+ ("bing: textarea name=q suelto", "toca($('#bg'),'pan')", 0),
+ ("buscador contenteditable role=searchbox", "toca($('#cs'),'pan')", 0),
+ ("textarea type busca aria-label Buscar", "toca($('#ta'),'pan')", 0),
+ ("filtro de tabla", "toca($('#fil'),'pan')", 0),
+ ("letra de una pagina (Buscar productos)", "toca($('#bp'),'pan')", 0),
+ ("nombre de usuario medio escrito", "toca($('#usr'),'ana')", 1),
+ ("codigo de un uso", "toca($('#otp'),'123456')", 1),
+ ("sombra: escribe dentro de un componente", "var h=$('#raro'),r=h.attachShadow({mode:'open'});r.innerHTML='<textarea></textarea>';var x=r.querySelector('textarea');x.focus();x.value='hola';x.dispatchEvent(new Event('input',{bubbles:true,composed:true}))", 1),
+ ("dos cajas a la vez rehechas", "toca($('#e'),'hola');toca($('#query-editor'),'adios');['e','query-editor'].forEach(function(q){var n=document.createElement('div');n.contentEditable='true';n.id=q;n.textContent=$('#'+q).textContent;$('#'+q).replaceWith(n)})", 1)]
 let c = WKWebViewConfiguration(), v = { () -> WKWebView in c.userContentController.addUserScript(WKUserScript(source: g, injectionTime: .atDocumentStart, forMainFrameOnly: true)); return WKWebView(frame: .init(x: 0, y: 0, width: 600, height: 500), configuration: c) }()
 var k = 0, mal = 0
 class D: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -51,7 +61,7 @@ class D: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
  func webView(_ w: WKWebView, didFinish n: WKNavigation!) { w.evaluateJavaScript(h + casos[k].1 + ";" + (g.contains("window.__vela") ? "window.__vela.cierra()" : "0")) { _, e in if let e { print(casos[k].0, e) } } } }
 let d = D(); c.userContentController.add(d, name: "manos"); v.navigationDelegate = d
 let html = """
-<div id=e contenteditable style='height:40px'></div><div id=ep contenteditable style='height:40px'>Escribe…</div><textarea></textarea><input id=pre value="previo"><input id=vacio><input type=range><input type=checkbox><input type=search><input name=site-search><input placeholder="Buscar"><input id=buscar-web placeholder="Buscar en la web"><input id=search-box><input role=searchbox><div role=search><input id=en-marco-busqueda></div><select><option>a<option>b</select><div id=raro style='width:200px;height:60px'></div><iframe id=f srcdoc='<textarea></textarea><iframe id=h srcdoc="<textarea></textarea>"></iframe>' style='width:200px;height:100px'></iframe><textarea id=contacto placeholder="Your query"></textarea><div id=query-editor contenteditable style='height:40px'></div><input id=re-search-plan><textarea id=carta placeholder="¿Qué esperas al buscar trabajo…?"></textarea><input id=pregunta placeholder="¿Qué esperas al buscar trabajo…?"><div id=chat contenteditable style='height:40px'></div><form id=admin><input id=adm-nombre><textarea id=adm-nota></textarea></form><textarea id=envio></textarea>
+<div id=e contenteditable style='height:40px'></div><div id=ep contenteditable style='height:40px'>Escribe…</div><textarea></textarea><input id=pre value="previo"><input id=vacio><input type=range><input type=checkbox><input type=search><input name=site-search><input placeholder="Buscar"><input id=buscar-web placeholder="Buscar en la web"><input id=search-box><input role=searchbox><div role=search><input id=en-marco-busqueda></div><select><option>a<option>b</select><div id=raro style='width:200px;height:60px'></div><iframe id=f srcdoc='<textarea></textarea><iframe id=h srcdoc="<textarea></textarea>"></iframe>' style='width:200px;height:100px'></iframe><textarea id=contacto placeholder="Your query"></textarea><div id=query-editor contenteditable style='height:40px'></div><input id=re-search-plan><textarea id=carta placeholder="¿Qué esperas al buscar trabajo…?"></textarea><input id=pregunta placeholder="¿Qué esperas al buscar trabajo…?"><div id=chat contenteditable style='height:40px'></div><form id=admin><input id=adm-nombre><textarea id=adm-nota></textarea></form><textarea id=envio></textarea><form role=search><textarea id=g name=q role=combobox aria-label="Buscar"></textarea></form><textarea id=bg name=q></textarea><div id=cs role=searchbox contenteditable style="height:30px"></div><textarea id=ta aria-label="Buscar"></textarea><input id=fil placeholder="Filtrar"><input id=bp placeholder="Buscar productos"><input id=usr autocomplete=username><input id=otp autocomplete=one-time-code>
 """
 func carga() { v.loadHTMLString(html, baseURL: URL(string: "https://a.example/uno")) }
 carga(); DispatchQueue.main.asyncAfter(deadline: .now() + 25) { print("sin acabar en", casos[k].0); exit(99) }; app.run()

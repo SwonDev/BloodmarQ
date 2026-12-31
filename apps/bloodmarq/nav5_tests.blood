@@ -262,3 +262,279 @@ test "lo que se escribe en la barra se busca tal cual: ni la barra invertida, ni
     completar_barra(mut w, "")
     assert w.sigue.url.is_empty() && w.sugeridas.is_empty()
 } }
+
+test "una descarga privada va a Descargas y no sale en las listas de la app" { provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    sitios_migrar()?
+    std.sys.Env.Test.set("HOME", "/casa")
+    std.sys.Fs.make_dir_all("/casa/Downloads")?
+    let _ = macos.sucesos_de_descargas()
+    let s = Estado { datos: "/datos-bq" }
+    // La privada va a la carpeta Descargas de la persona, como cualquier otra, y no se enseña sola.
+    macos.fingir_descarga("DESTINO\n1\nprivada\nhttps://secreto.es/diario.txt\ndiario.txt")
+    let sale: Vec<Msg> = []
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas.len() == 1 && s.web.descargas[0].privada
+    std.test.assert_msg(s.web.descargas[0].ruta == "/casa/Downloads/diario.txt.part", s.web.descargas[0].ruta)
+    assert s.web.descargas[0].sobre == "/casa/Downloads/diario.txt"
+    assert s.web.cajon == .Nada && s.web.en_descargas().is_empty() && s.web.descargas_a_la_vista().is_empty()
+    // La normal sí se enseña y abre el cajón.
+    macos.fingir_descarga("DESTINO\n2\nnormal\nhttps://ejemplo.es/nota.txt\nnota.txt")
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas.len() == 2 && s.web.cajon == .Descargas
+    let l = s.web.en_descargas()
+    assert l.len() == 1 && l[0].nombre == "nota.txt" && s.web.descargas_a_la_vista().len() == 1
+    // La de Tor tampoco se enseña, y recuerda que va por Tor.
+    macos.fingir_descarga("DESTINO\n3\ntor\nhttps://onion.es/x.txt\nx.txt")
+    mover_descargas(mut s, 0, mut sale)
+    let d = s.web.descargas[s.web.descargas.len() - 1]
+    assert d.privada && d.tor && d.origen == "https://onion.es/x.txt" && s.web.en_descargas().len() == 1 && s.web.descargas_a_la_vista().len() == 1
+} }
+
+test "el nombre de una descarga larga conserva su extensión" {
+    let largo = "${std.text.join(["a" for _ in 0..200u64], "")}.pdf"
+    let n = nombre_de_descarga(largo)
+    std.test.assert_msg(n.len() <= 120 && n.ends_with(".pdf"), n)
+    let chino = "${std.text.join(["汉" for _ in 0..60u64], "")}.pdf"
+    let c = nombre_de_descarga(chino)
+    std.test.assert_msg(c.len() <= 120 && c.ends_with(".pdf"), c)
+    assert nombre_de_descarga("...") == "descarga" && nombre_de_descarga("foto.jpg") == "foto.jpg" && nombre_de_descarga("carpeta/mi foto.png") == "carpeta-mi foto.png"
+}
+
+test "el motivo de una descarga fallida se guarda y se dice" { provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    let _ = macos.sucesos_de_descargas()
+    std.sys.Fs.make_dir_all("/d")?
+    std.sys.Fs.write("/d/x.pdf.part", [1u8])?
+    let s = Estado { datos: "/datos-bq" }
+    s.web.descargas = [Descarga { n: 7, nombre: "x.pdf", ruta: "/d/x.pdf.part", fin: .Va }]
+    macos.fingir_descarga("MALBAJADA\n7\n-1009")
+    let sale: Vec<Msg> = []
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas[0].fin == .Mal && s.web.descargas[0].motivo == "No hay conexión"
+    assert !(std.sys.Fs.exists("/d/x.pdf.part") ?? true)
+    assert motivo_descarga(-1001) == "El sitio tarda demasiado" && motivo_descarga(-1102) == "No hay permiso para guardar el archivo" && motivo_descarga(-1) == "No se ha podido terminar la descarga"
+} }
+
+test "parar una descarga dice por qué no acabó" { provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("/d")?
+    std.sys.Fs.write("/d/y.pdf.part", [1u8])?
+    let s = Estado { datos: "/datos-bq" }
+    s.web.descargas = [Descarga { n: 8, nombre: "y.pdf", ruta: "/d/y.pdf.part", fin: .Va }]
+    let g = Paginas {}
+    let sale: Vec<Msg> = []
+    atender_pide(mut g, mut s, .PararDescarga(8), mut sale)
+    assert s.web.descargas[0].fin == .Mal && s.web.descargas[0].motivo == "Se ha parado la descarga"
+    assert !(std.sys.Fs.exists("/d/y.pdf.part") ?? true)
+} }
+
+test "una descarga recuerda la dirección de donde vino para poder reintentarla" { provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    sitios_migrar()?
+    std.sys.Env.Test.set("HOME", "/casa")
+    std.sys.Fs.make_dir_all("/casa/Downloads")?
+    let _ = macos.sucesos_de_descargas()
+    let s = Estado { datos: "/datos-bq" }
+    macos.fingir_descarga("DESTINO\n1\nnormal\nhttps://ejemplo.es/tesis.pdf?x=1\ntesis.pdf")
+    let sale: Vec<Msg> = []
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas.len() == 1 && s.web.descargas[0].origen == "https://ejemplo.es/tesis.pdf?x=1"
+} }
+
+test "una descarga fallida solo se reintenta donde no se mezcla lo privado" {
+    let normal = Descarga { n: 1, nombre: "a.pdf", ruta: "/d/a.pdf", fin: .Mal, origen: "https://a.es/a.pdf" }
+    let privada = Descarga { n: 2, nombre: "b.pdf", ruta: "/d/b.pdf", fin: .Mal, origen: "https://a.es/b.pdf", privada: true }
+    let tor = Descarga { n: 3, nombre: "c.pdf", ruta: "/d/c.pdf", fin: .Mal, origen: "https://a.es/c.pdf", privada: true, tor: true }
+    let n: Option<Pestana> = .Some(Pestana { id: 1 })
+    let p: Option<Pestana> = .Some(Pestana { id: 2, privada: true })
+    let q: Option<Pestana> = .Some(Pestana { id: 3, privada: true, tor: true })
+    assert puede_reintentar(normal, n) && !puede_reintentar(normal, p) && !puede_reintentar(normal, q)
+    assert puede_reintentar(privada, p) && !puede_reintentar(privada, n) && !puede_reintentar(privada, q)
+    assert puede_reintentar(tor, q) && !puede_reintentar(tor, p) && !puede_reintentar(tor, n)
+    assert !puede_reintentar(Descarga { n: 4, nombre: "d.pdf", ruta: "/d/d.pdf", fin: .Mal }, n)
+    assert !puede_reintentar(Descarga { n: 5, nombre: "e.pdf", ruta: "/d/e.pdf", fin: .Mal, origen: "file:///etc/passwd" }, n)
+    assert !puede_reintentar(Descarga { n: 6, nombre: "f.pdf", ruta: "/d/f.pdf", fin: .Hecha, origen: "https://a.es/f.pdf" }, n)
+    assert !puede_reintentar(normal, .None)
+}
+
+test "con el menú o los ajustes abiertos los atajos del navegador no imprimen" {
+    let s = Estado { datos: "/datos-bq" }
+    s.web.pestanas = [Pestana { id: 1, privada: false, url: "https://a.es/" }, Pestana { id: 2, privada: true, url: "https://b.es/" }]
+    s.web.activa = 1
+    assert de_atajo("p", s).len() == 1
+    // En una pestaña privada también se imprime: es decisión de la persona.
+    s.web.activa = 2
+    assert de_atajo("p", s).len() == 1
+    s.web.activa = 1
+    s.ajustes = true
+    assert de_atajo("p", s).is_empty()
+    s.ajustes = false
+    s.menu = true
+    assert de_atajo("p", s).is_empty()
+    s.menu = false
+    s.ordenes = true
+    assert de_atajo("p", s).is_empty()
+    s.ordenes = false
+    s.menu_ctx = .Some(Menu { de: .Fondo, x: 300.0, y: 300.0 })
+    assert de_atajo("p", s).is_empty()
+}
+
+test "reintentar una descarga cortada a mitad la baja entera" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sql.sqlite.Memory } {
+        sitios_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("bq-reintentar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cmd = std.sys.command("/usr/bin/python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "import socket,sys\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',0))\ns.listen(5)\nprint(s.getsockname()[1],flush=True)\ns.settimeout(10)\ndef atender(c,cuerpo,corta):\n    try:\n        c.recv(8192)\n        cl=999 if corta else len(cuerpo)\n        cab=(b\"HTTP/1.1 200 OK\\r\\nContent-Type: application/octet-stream\\r\\nContent-Disposition: attachment; filename=\\\"corta.txt\\\"\\r\\nContent-Length: \"+str(cl).encode()+b\"\\r\\nConnection: close\\r\\n\\r\\n\")\n        c.sendall(cab+cuerpo)\n    finally:\n        c.close()\ntry:\n    c,a=s.accept(); atender(c,b\"la primera mitad se corta aqui\",True)\n    c,a=s.accept(); atender(c,b\"ahora si llega entero y se acaba\",False)\nexcept Exception as e:\n    pass\n")
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        let hijo = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move hijo)
+        let bufer = std.bytes.Bytes.new()
+        let puerto: u64 = 0
+        for _ in 0..100u64 {
+            let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, 200_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+            if n == 0 { break }
+            let txt = bufer.to_str() ?? ""
+            if txt.contains("\n") { puerto = std.num.parse_u64(txt.trim()) ?? 0; break }
+        }
+        std.test.assert_msg(puerto > 0, "sin puerto")
+        let url = "http://127.0.0.1:$puerto/corta.txt"
+        let _ = macos.sucesos_de_descargas()
+        let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+        defer w.retirar()
+        let s = Estado { datos: dir.clone(), ensayando: true }
+        s.web.pestanas = [Pestana { id: 1, url: url.clone(), privada: false }]
+        s.web.activa = 1
+        s.web.viendo = true
+        let g = Paginas { vivas: [Viva { id: 1, web: .Some(w) }], delante: true }
+        assert w.visitar(url)
+        let sale: Vec<Msg> = []
+        let mal = false
+        for _ in 0..300u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.fin == .Mal }) { mal = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert mal
+        if s.web.descargas.len() != 1 { assert false; return }
+        let d = s.web.descargas[0].clone()
+        std.test.assert_msg(d.motivo == "Se ha cortado la conexión", d.motivo)
+        assert d.origen == url && d.ruta == "$dir/descargas/corta.txt.part" && d.privada == false
+        assert !(std.sys.Fs.exists(d.ruta) ?? true)
+        assert !(std.sys.Fs.exists("$dir/descargas/corta.txt") ?? true)
+        // Reintentar desde la pestaña actual: vuelve a empezar desde la dirección recordada.
+        atender_pide(mut g, mut s, .ReintentarDescarga(d.n), mut sale)
+        assert s.web.descargas.is_empty()
+        let hecha = false
+        for _ in 0..400u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.fin == .Hecha }) { hecha = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert hecha
+        if s.web.descargas.len() != 1 { assert false; return }
+        let h = s.web.descargas[0].clone()
+        assert h.fin == .Hecha && h.origen == url && h.ruta == "$dir/descargas/corta.txt"
+        std.test.assert_msg(std.sys.Fs.read_text(h.ruta)? == "ahora si llega entero y se acaba", h.ruta)
+        assert !(std.sys.Fs.exists("$dir/descargas/corta.txt.part") ?? true)
+    }
+}
+
+test "el cajón de una privada enseña lo suyo, con progreso y mandos, y no se mezcla con lo normal ni con Tor" { provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    sitios_migrar()?
+    std.sys.Env.Test.set("HOME", "/casa")
+    std.sys.Fs.make_dir_all("/casa/Downloads")?
+    let _ = macos.sucesos_de_descargas()
+    let s = Estado { datos: "/datos-bq" }
+    s.web.pestanas = [Pestana { id: 1, privada: true }, Pestana { id: 2 }, Pestana { id: 3, privada: true, tor: true }]
+    s.web.activa = 1
+    let sale: Vec<Msg> = []
+    // En la privada rápida delante, la suya se ve y abre el cajón; no sale en la lista guardada.
+    macos.fingir_descarga("DESTINO\n1\nprivada\nhttps://secreto.es/diario.txt\ndiario.txt")
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.cajon == .Descargas
+    let vista = s.web.descargas_de(s.pestana_delante())
+    assert vista.len() == 1 && vista[0].n == 1 && vista[0].nombre == "diario.txt" && vista[0].fin == .Va && vista[0].privada && !vista[0].tor
+    assert s.web.descargas_a_la_vista().len() == 1 && s.web.en_descargas().is_empty() && s.web.descargas_guardadas().is_empty()
+    // Parar desde su privada acaba con la que baja y borra lo que tenía a medias; se puede reintentar ahí y no desde las otras.
+    std.sys.Fs.write("/casa/Downloads/diario.txt.part", [1u8])?
+    let g = Paginas {}
+    atender_pide(mut g, mut s, .PararDescarga(1), mut sale)
+    assert s.web.descargas[0].fin == .Mal && s.web.descargas[0].motivo == "Se ha parado la descarga"
+    assert !(std.sys.Fs.exists("/casa/Downloads/diario.txt.part") ?? true)
+    assert puede_reintentar(s.web.descargas[0].clone(), s.web.actual())
+    // En la normal no sale la privada, y una normal no sale en la privada ni en Tor.
+    s.web.activa = 2
+    assert !puede_reintentar(s.web.descargas[0].clone(), s.web.actual()) && s.web.descargas_a_la_vista().is_empty()
+    macos.fingir_descarga("DESTINO\n2\nnormal\nhttps://ejemplo.es/nota.txt\nnota.txt")
+    mover_descargas(mut s, 0, mut sale)
+    let l = s.web.descargas_a_la_vista()
+    assert l.len() == 1 && l[0].nombre == "nota.txt" && !l[0].privada
+    let guardadas = s.web.en_descargas()
+    assert guardadas.len() == 1 && guardadas[0].nombre == "nota.txt"
+    s.web.activa = 1
+    let p = s.web.descargas_a_la_vista()
+    assert p.len() == 1 && p[0].nombre == "diario.txt" && p[0].fin == .Mal
+    // La de Tor no entra en la rápida, ni la rápida en Tor.
+    s.web.activa = 3
+    macos.fingir_descarga("DESTINO\n3\ntor\nhttps://onion.es/x.txt\nx.txt")
+    mover_descargas(mut s, 0, mut sale)
+    let t = s.web.descargas_a_la_vista()
+    assert t.len() == 1 && t[0].nombre == "x.txt" && t[0].privada && t[0].tor
+    s.web.activa = 1
+    assert s.web.descargas_a_la_vista().len() == 1 && s.web.descargas_a_la_vista()[0].nombre == "diario.txt"
+    // Terminada en privado: se queda en Descargas, se puede abrir, y sigue sin apuntarse en la lista guardada.
+    std.sys.Fs.write("/casa/Downloads/x.txt.part", [1u8])?
+    s.web.activa = 3
+    macos.fingir_descarga("BAJADA\n3")
+    mover_descargas(mut s, 0, mut sale)
+    let h = s.web.descargas_a_la_vista()
+    assert h.len() == 1 && h[0].fin == .Hecha && h[0].ruta == "/casa/Downloads/x.txt"
+    assert (std.sys.Fs.exists("/casa/Downloads/x.txt") ?? false) && s.web.en_descargas().len() == 1 && s.web.descargas_guardadas().len() == 1
+} }
+
+test "al cerrar la última privada lo que bajaba acaba y se queda en Descargas; por Tor se para sin dejar .part" { provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+    sitios_migrar()?
+    std.sys.Env.Test.set("HOME", "/casa")
+    std.sys.Fs.make_dir_all("/casa/Downloads")?
+    let _ = macos.sucesos_de_descargas()
+    let s = Estado { datos: "/datos-bq" }
+    s.web.pestanas = [Pestana { id: 1, privada: true }, Pestana { id: 2 }, Pestana { id: 3, privada: true, tor: true }, Pestana { id: 4, privada: true }]
+    s.web.activa = 1
+    let sale: Vec<Msg> = []
+    // Una privada rápida bajando y otra terminada; la de Tor y la normal aparte.
+    macos.fingir_descarga("DESTINO\n1\nprivada\nhttps://secreto.es/bajando.txt\nbajando.txt")
+    mover_descargas(mut s, 0, mut sale)
+    std.sys.Fs.write("/casa/Downloads/bajando.txt.part", [1u8])?
+    macos.fingir_descarga("DESTINO\n2\nprivada\nhttps://secreto.es/hecho.txt\nhecho.txt")
+    mover_descargas(mut s, 0, mut sale)
+    std.sys.Fs.write("/casa/Downloads/hecho.txt.part", [1u8])?
+    macos.fingir_descarga("BAJADA\n2")
+    mover_descargas(mut s, 0, mut sale)
+    macos.fingir_descarga("DESTINO\n3\ntor\nhttps://onion.es/tor.txt\ntor.txt")
+    mover_descargas(mut s, 0, mut sale)
+    std.sys.Fs.write("/casa/Downloads/tor.txt.part", [1u8])?
+    macos.fingir_descarga("DESTINO\n4\nnormal\nhttps://ejemplo.es/normal.txt\nnormal.txt")
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas.len() == 4 && s.web.cajon == .Descargas
+    // Cerrar una de las dos privadas rápidas no se lleva nada: aún queda otra abierta.
+    quitar_pestana(mut s, 4)
+    assert s.web.descargas.len() == 4 && s.web.cajon == .Descargas
+    // Cerrada la última rápida: lo terminado se olvida y lo que bajaba sigue, sin enseñarse en ningún sitio.
+    quitar_pestana(mut s, 1)
+    assert s.web.descargas.len() == 3 && !s.web.descargas.any({ d => d.n == 2 })
+    assert (std.sys.Fs.exists("/casa/Downloads/bajando.txt.part") ?? false) && s.web.descargas_a_la_vista().len() == 1
+    macos.fingir_descarga("BAJADA\n1")
+    mover_descargas(mut s, 0, mut sale)
+    assert s.web.descargas.len() == 2 && (std.sys.Fs.exists("/casa/Downloads/bajando.txt") ?? false) && !(std.sys.Fs.exists("/casa/Downloads/bajando.txt.part") ?? true)
+    assert (std.sys.Fs.exists("/casa/Downloads/hecho.txt") ?? false)
+    assert !(std.sys.Fs.exists("/casa/Downloads/hecho.txt.part") ?? true)
+    assert s.web.descargas.any({ d => d.privada && d.tor && d.n == 3 }) && s.web.descargas.any({ d => !d.privada && d.n == 4 })
+    assert s.web.cajon == .Nada && s.web.en_descargas().len() == 1 && s.web.en_descargas()[0].nombre == "normal.txt"
+    // Cerrada la de Tor, se va la suya y se para; lo normal sigue.
+    quitar_pestana(mut s, 3)
+    assert s.web.descargas.len() == 1 && s.web.descargas[0].n == 4
+    assert !(std.sys.Fs.exists("/casa/Downloads/tor.txt.part") ?? true)
+} }

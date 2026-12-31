@@ -2,13 +2,16 @@
 namespace bloodmarq
 
 priv const ALTA: str = "https://nuevo.es"
-priv fn mi_estado(dir: str) -> Estado needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn mi_estado(dir: str) -> Estado needs { std.sys.Env, macos.Sys, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     std.sys.Fs.make_dir_all("$dir/Library/Preferences")?
     let cmd = std.sys.command("/usr/bin/security")
     for p in ["create-keychain", "-p", "x", "$dir/prueba.keychain-db"] { std.sys.arg(mut cmd, p) }
     cmd.env = .Some(["HOME=$dir"])
     let _ = std.sys.Process.run(cmd)?
     let s = Estado { datos: dir.clone(), ensayando: true }
+    // Como al arrancar la app.
+    preparar_claves(mut s)
+    s.claves.vedada = false
     s.claves.ensayo = true
     s.claves.llavero = "$dir/prueba.keychain-db"
     s.claves.dir = "$dir/claves"
@@ -262,7 +265,7 @@ test "si se dice que no, no se quedan abiertas en la memoria; y al exportar van 
 }
 
 /// La ficha de una cuenta buena, con su código, su nota y su sitio, y las contraseñas abiertas.
-priv fn con_ficha(dir: str, mut c: ui.Cmds<Msg>) -> Estado needs { std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys, macos.Cofre, sql.Db } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn con_ficha(dir: str, mut c: ui.Cmds<Msg>) -> Estado needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys, macos.Cofre, sql.Db } fails { std.sys.IoError, std.sys.Nonzero } {
     let s = mi_estado(dir)?
     atender_clave(mut s, .Ver(true), mut c)
     persona_responde(mut s, true, ahora(), mut c)
@@ -576,5 +579,191 @@ test "con la bóveda cerrada, traer contraseñas pide lo de siempre antes de met
         assert s.claves.pidiendo && claves.caja_en(s.claves.dir, s.claves.llavero).abrir()?.boveda.entradas.len() == 2
         persona_responde(mut s, true, ahora(), mut c)
         assert s.claves.hoja is .Traidas && claves.caja_en(s.claves.dir, s.claves.llavero).abrir()?.boveda.entradas.len() == 3
+    }
+}
+
+/// Lo que hay guardado de verdad, leído del disco.
+priv fn en_el_disco(s: Estado) -> claves.Boveda needs { std.sys.Fs, std.sys.Process, macos.Cofre } { let a = claves.caja_en(s.claves.dir, s.claves.llavero).abrir() ?? return claves.Boveda {}; a.boveda.clone() }
+
+test "al caducar el permiso no se pierde la contraseña hecha en una pestaña privada, ni el archivo que se estaba trayendo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        let s = mi_estado(t.path())?
+        let ruta = "${t.path()}/a.csv"
+        std.sys.Fs.write(ruta, std.bytes.of_str("url,username,password,pass\nhttps://a.es,ana,Inventada-1,Otra-2\n"))?
+        s.web.activa = 2
+        atender_clave(mut s, .PonerGenerada, mut c)
+        s.claves.preguntas.push(Guardar_clave { n: 50, pestana: 1, origen: ALTA.clone(), usuario: "ana", clave: "Tecleada-1", ms: ahora() })
+        let hecha = (s.pregunta_clave(false) ?? { assert false; return }).clave.clone()
+        atender_clave(mut s, .TraerDe(ruta.clone()), mut c)
+        assert s.claves.hoja == .Traidas && s.claves.traida.otras == ["https://a.es"] && se_lee_en_pantalla(s, ["Borrar el archivo", "1 traía además otra contraseña u otro código", "Otra-2"]) == [true, true, false]
+        s.claves.hasta = 1
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        assert s.claves.hasta == 0 && s.claves.abierta is .None && !s.claves.viendo && s.claves.preguntas.len() == 2
+        assert s.pregunta_clave(false) is .Some(q) && q.privada && q.clave == hecha
+        atender_clave(mut s, .CopiarHecha((s.pregunta_clave(false) ?? { assert false; return }).n), mut c)
+        assert s.claves.copiada_hasta != 0 && !s.claves.pidiendo
+        // Al volver, sigue ahí con su botón de borrar, y no hay que demostrar nada para verlo.
+        atender_clave(mut s, .Ver(true), mut c)
+        assert s.claves.viendo && !s.claves.pidiendo && s.claves.hoja == .Traidas && se_lee_en_pantalla(s, ["Borrar el archivo"]) == [true]
+        atender_clave(mut s, .BorrarCsv, mut c)
+        assert !std.sys.Fs.exists(ruta)? && s.claves.traida.borrada
+        // Desde ahí se va a todas, como siempre.
+        atender_clave(mut s, .Ver(true), mut c)
+        assert s.claves.hoja == .Nada && s.claves.pidiendo
+        persona_responde(mut s, true, ahora(), mut c)
+        // Uno que llegó por otra puerta y aún no se ha traído, tampoco se olvida.
+        std.sys.Fs.write("${t.path()}/b.csv", std.bytes.of_str("url,password\n"))?
+        atender_clave(mut s, .Soltado("${t.path()}/b.csv"), mut c)
+        s.claves.hasta = 1
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        atender_clave(mut s, .Ver(true), mut c)
+        assert s.claves.hoja == .Traer && s.claves.por_traer.ends_with("b.csv")
+    }
+}
+
+test "al bloquear el Mac no queda ninguna contraseña a la vista en la memoria, y ninguna se pierde" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        // La bóveda no se ha abierto en toda la sesión: nadie ha puesto la huella.
+        let s = mi_estado(t.path())?
+        let _ = macos.se_ha_ido()
+        s.web.activa = 2
+        atender_clave(mut s, .PonerGenerada, mut c)
+        let hecha = (s.pregunta_clave(false) ?? { assert false; return }).clave.clone()
+        s.web.pestanas.push(Pestana { id: 3, url: "https://otro.es" })
+        s.claves.preguntas.push(Guardar_clave { n: 50, pestana: 1, origen: ALTA.clone(), usuario: "ana", clave: "Tecleada-1", ms: ahora() })
+        // Ya se ha entrado y aún no se había preguntado; y un usuario escrito a la espera de su contraseña.
+        s.claves.candidata = .Some(Candidata { pestana: 3, origen: "https://otro.es", usuario: "eva", clave: "Tecleada-3", ms: 0 })
+        s.claves.visto = "ana@x.es"
+        s.claves.busca = "banco"
+        s.claves.frase = "una frase a medias"
+        macos.fingir_que_duerme()
+        // Vuelve horas después.
+        mover_claves(mut g, mut s, ahora() + 7_200_000, mut sale)
+        assert s.claves.candidata is .None && s.claves.pon is .None && s.claves.visto.is_empty() && s.claves.busca.is_empty() && s.claves.frase.is_empty() && s.claves.abierta is .None
+        std.test.assert_msg(s.claves.preguntas.len() == 3 && s.claves.preguntas.all({ q => q.clave.is_empty() && q.pendiente != 0 }), "${s.claves.preguntas.len()}")
+        let b = en_el_disco(s)
+        assert b.entradas.is_empty() && b.pendientes.len() == 3 && s.claves.por_decidir == 3
+        for x in [hecha.clone(), "Tecleada-1", "Tecleada-3"] { std.test.assert_msg(b.pendientes.any({ p => p.clave == x }), "falta una de ${x.len()} letras") }
+        // Volver a bloquear no las repite. Y una que no se sabe si era la buena no se guarda.
+        s.claves.candidata = .Some(Candidata { pestana: 1, origen: ALTA.clone(), usuario: "ana", clave: "quizá mala", ms: ahora() + 7_199_000, mirada: ahora() + 7_300_000 })
+        macos.fingir_que_duerme()
+        mover_claves(mut g, mut s, ahora() + 7_200_000, mut sale)
+        assert en_el_disco(s).pendientes.len() == 3 && s.claves.candidata is .None
+        // La de la privada se copia, ahora con la huella; y se puede guardar.
+        let q = s.pregunta_clave(false) ?? { assert false; return }
+        assert q.pestana == 2 && q.privada
+        atender_clave(mut s, .CopiarHecha(q.n), mut c)
+        assert s.claves.pidiendo
+        persona_responde(mut s, true, ahora(), mut c)
+        assert s.claves.copiada_hasta != 0
+        atender_clave(mut s, .Guardar(q.n), mut c)
+        assert en_el_disco(s).entradas.any({ e => e.clave == hecha && e.sitios == [ALTA.clone()] })
+        // Las que escribió ella: contestar hace lo mismo que si el Mac no se hubiera bloqueado.
+        atender_clave(mut s, .Guardar(50), mut c)
+        assert en_el_disco(s).entradas.any({ e => e.clave == "Tecleada-1" && e.usuario == "ana" })
+        atender_clave(mut s, .AhoraNo(s.claves.preguntas[0].n), mut c)
+        let fin = en_el_disco(s)
+        assert s.claves.preguntas.is_empty() && fin.entradas.len() == 2 && fin.pendientes.is_empty() && fin.papelera.is_empty() && s.claves.por_decidir == 0
+    }
+}
+
+test "si al bloquear el Mac no se puede guardar, la contraseña que solo está ahí se queda" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        let s = mi_estado(t.path())?
+        let _ = macos.se_ha_ido()
+        s.web.activa = 2
+        atender_clave(mut s, .PonerGenerada, mut c)
+        let hecha = (s.pregunta_clave(false) ?? { assert false; return }).clave.clone()
+        // En la misma pestaña se va a otro sitio y se hace otra: la primera tampoco está en ningún lado.
+        oir_claves(mut s, 2, true, "CLAVES\nHAY\n{\"o\":\"https://otro.es\",\"p\":true,\"u\":false,\"c\":false,\"n\":true}", 10)
+        atender_clave(mut s, .PonerGenerada, mut c)
+        assert s.claves.preguntas.len() == 2 && s.pregunta_clave(false) is .Some(q) && q.origen == "https://otro.es" && q.clave != hecha
+        std.sys.Fs.write("${t.path()}/claves", std.bytes.of_str("estorbo"))?
+        macos.fingir_que_duerme()
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        assert s.claves.preguntas.len() == 2 && s.claves.preguntas[0].clave == hecha && s.claves.preguntas[0].pendiente == 0
+        // Al cerrar la app, que ya deja, se guarda.
+        std.sys.Fs.remove("${t.path()}/claves")?
+        despedir_claves(mut s)
+        assert en_el_disco(s).pendientes.any({ p => p.clave == hecha })
+    }
+}
+
+test "tras bloquear el Mac, la que hizo la app se reconoce al enviarla, y un cambio cambia su cuenta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        let s = con_ficha(t.path(), mut c)?
+        let id = s.claves.elegida
+        atender_clave(mut s, .PonerGenerada, mut c)
+        let hecha = s.claves.preguntas[0].clave.clone()
+        s.claves.pon = .None
+        s.web.pestanas.push(Pestana { id: 3, url: "https://banco.es" })
+        s.claves.preguntas.push(Guardar_clave { n: 60, pestana: 3, origen: "https://banco.es", usuario: "ana", clave: "Cambiada-2", cambia: id, ms: ahora() })
+        let _ = macos.se_ha_ido()
+        macos.fingir_que_duerme()
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        assert s.claves.hasta == 0 && s.claves.abierta is .None && s.claves.preguntas.all({ q => q.clave.is_empty() })
+        // La página sigue con ella escrita, y ahora se envía.
+        s.claves.candidata = .Some(Candidata { pestana: 1, origen: ALTA.clone(), usuario: "nuevo", clave: hecha.clone(), cambio: true, ms: ahora(), mirada: ahora() + 700 })
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        assert s.claves.candidata is .None && s.claves.abierta is .None && en_el_disco(s).pendientes.any({ p => p.clave == hecha && p.usuario == "nuevo" })
+        atender_clave(mut s, .Guardar([q.n for q in s.claves.preguntas if q.pestana == 1][0]), mut c)
+        atender_clave(mut s, .Guardar(60), mut c)
+        let b = en_el_disco(s)
+        assert b.pendientes.is_empty() && b.entradas.len() == 2 && s.claves.preguntas.is_empty()
+        assert b.entradas.any({ e => e.id == id && e.clave == "Cambiada-2" && e.anteriores == ["Primera-1"] }) && b.entradas.any({ e => e.clave == hecha && e.usuario == "nuevo" })
+    }
+}
+
+test "una ficha con un código que hoy no se admitiría se edita sin tocarlo, y uno guardado que no se entiende se dice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let c = ui.Cmds.new<Msg>()
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        let s = con_ficha(t.path(), mut c)?
+        let id = s.claves.elegida
+        let raro = "otpauth://totp?secret=JBSWY3DPEHPK3PXP&algorithm=MD5"
+        assert cambiar_claves(mut s, { mut b => b.entradas[0].otp = raro.clone() })
+        atender_clave(mut s, .Editar, mut c)
+        atender_clave(mut s, .Campo(.Nota, "otra nota"), mut c)
+        atender_clave(mut s, .GuardarEdicion, mut c)
+        assert s.claves.mal.is_empty() && s.claves.boveda().entradas[0].nota == "otra nota" && s.claves.boveda().entradas[0].otp == raro
+        // Ponerlo nuevo, no: se dice, y lo escrito sigue ahí.
+        atender_clave(mut s, .Editar, mut c)
+        atender_clave(mut s, .Campo(.Otp, "$raro&digits=8"), mut c)
+        atender_clave(mut s, .GuardarEdicion, mut c)
+        assert s.claves.mal.starts_with("Ese código no se entiende") && s.claves.edita is .Some(_)
+        atender_clave(mut s, .DejarEdicion, mut c)
+        assert cambiar_claves(mut s, { mut b => b.entradas[0].otp = "roto-1!" })
+        s.claves.elegida = id
+        std.test.assert_msg(se_lee_en_pantalla(s, ["Este código no se entiende", "roto-1!"]) == [true, false], "a la vista")
+        atender_clave(mut s, .Ensenar, mut c)
+        assert se_lee_en_pantalla(s, ["roto-1!"]) == [true]
     }
 }

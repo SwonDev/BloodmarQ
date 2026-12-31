@@ -75,6 +75,10 @@ pub struct Equis {
     pub cambiada: bool = false
     /// Ha llegado algo que se pidió como lista y no se reconoce. Si además no hay manera de seguir, es que X ha cambiado.
     pub extrana: bool = false
+    /// Último estado HTTP con el que X contestó a una lista; 0 si no ha contestado con error.
+    pub estado: i64 = 0
+    /// Respuestas seguidas de la lista con una forma que no se reconoce.
+    pub sin_forma: u64 = 0
     /// El hilo que se está leyendo, cuándo toca el siguiente y cuántos van.
     pub hilo: str = ""
     pub hilo_toca: i64 = 0
@@ -92,7 +96,7 @@ pub struct Equis {
 
 /// Lo que ha contestado X: con qué cursor se pidió, qué lista es, qué cuenta ha entrado y lo que dice.
 @derive(Eq)
-pub struct Llegada_x { pub pedido: str = "", pub lista: str = "", pub cuenta: str = "", pub cuerpo: str = "" }
+pub struct Llegada_x { pub estado: i64 = 0, pub pedido: str = "", pub lista: str = "", pub cuenta: str = "", pub cuerpo: str = "" }
 
 /// Si hay que escuchar a la página a menudo.
 pub fn Equis.atareada(e: Equis) -> bool { e.viendo || e.trabaja() || (e.pide && e.fase != .Limitada && e.fase != .Bloqueada) }
@@ -127,6 +131,39 @@ priv const ESPERA_CARPETAS: i64 = 8_000
 /// Sin un solo dato en este tiempo, X ha cambiado o no responde.
 priv const PLAZO_X: i64 = 60_000
 priv const GUARDADOS: str = "https://x.com/i/bookmarks"
+/// X movió los guardados a `/i/history/bookmarks`; se admiten las dos rutas y se sigue la que use.
+priv const GUARDADOS_NUEVO: str = "https://x.com/i/history/bookmarks"
+
+/// La dirección de los guardados a la que lleva una ruta o una dirección de X; vacía si no es de guardados (ni `/i/history` a secas, que puede ser otra cosa).
+pub fn ruta_de_guardados(ruta: str) -> str {
+    let c = ruta.trim().clone()
+    let camino = if c.contains("://") {
+        let i = (c.find("://") ?? 0) + 3
+        let j = c.find_from("/", i) ?? c.len()
+        c[j..c.len()].clone()
+    } else if c.starts_with("/") { c.clone() } else { return "" }
+    let corte = std.num.min<u64>(camino.find("?") ?? camino.len(), camino.find("#") ?? camino.len())
+    let camino = camino[0..corte].clone()
+    if camino == "/i/history/bookmarks" || camino.starts_with("/i/history/bookmarks/") { return GUARDADOS_NUEVO.clone() }
+    if camino == "/i/bookmarks" || camino.starts_with("/i/bookmarks/") { return GUARDADOS.clone() }
+    ""
+}
+
+/// Por dónde se piden hoy los guardados: la ruta nueva si X llevó allí, la de siempre si no.
+priv fn base_de_guardados() -> str needs { sql.Db } { if (ajuste("x_guardados") ?? "") == "nueva" { GUARDADOS_NUEVO.clone() } else { GUARDADOS.clone() } }
+
+/// Guarda la pista de la página y aprende la ruta de guardados que use X. Si se estaba atascado, se reintenta por la nueva.
+priv fn oir_pista(mut e: Equis, q: str) needs { sql.Db } {
+    e.pista = q.clone()
+    let fin = q.find(" ") ?? q.len()
+    let ruta = ruta_de_guardados(q[0..fin].clone())
+    if ruta.is_empty() { return }
+    let nueva = ruta.starts_with(GUARDADOS_NUEVO)
+    let antes = (ajuste("x_guardados") ?? "") == "nueva"
+    if nueva == antes { return }
+    ajustar("x_guardados", if nueva { "nueva" } else { "" }) ?? ()
+    if e.fase == .Muda || e.fase == .SinRed { e.fase = .AlDia; e.estado = 0; e.apura = true; e.hasta = 0 }
+}
 
 /// Observa las respuestas que X ya pide para sí y, en la página de trabajo, baja de una en una por los guardados: hasta que la app no ha guardado una
 /// página no se pide la siguiente. Para seguir donde se quedó, cambia el cursor de la petición que X iba a hacer. Si no llega ninguna, lee lo que se ve y
@@ -153,27 +190,31 @@ function variables(u, cuerpo){ try { var v = new URL(u, location.href).searchPar
 // Si lo que se pidió era una lista: entonces que falle importa. Lo demás puede fallar sin que la lista se entere.
 function pideLista(u, cuerpo){ var v = variables(u, cuerpo); return !v || 'count' in v || 'cursor' in v || 'includePromotedContent' in v || cual(u, cuerpo) !== ''; }
 // Qué lista: vacío, los guardados, o el número de la carpeta; «?» si se está en una y no lo dice.
-function cual(u, cuerpo){ var v = variables(u, cuerpo) || {}; for (var k in v) if (/collection|folder/i.test(k) && /^\d+$/.test(v[k])) return String(v[k]); return /\/(bookmarks|history)\/\d+/.test(location.pathname) ? '?' : ''; }
+function cual(u, cuerpo){ var v = variables(u, cuerpo) || {}; for (var k in v) if (/collection|folder/i.test(k) && /^\d+$/.test(v[k])) return String(v[k]); return /\/i\/(?:history\/)?bookmarks\/\d+/.test(location.pathname) ? '?' : ''; }
+// Solo la página de guardados (la de antes o la de ahora) cuenta como lista que se lee de la pantalla.
+function enGuardados(){ return /^\/i\/(?:history\/)?bookmarks(?:\/|$)/.test(location.pathname); }
 // Con qué cuenta se ha entrado, para no confundir la lista de una con la de otra.
 function cuenta(){ var m = /(?:^|;\s*)twid="?u(?:%3D|=)(\d+)/.exec(document.cookie || ''); return m ? m[1] : ''; }
 function cambia(t){ if (!cambio || typeof t !== 'string') return t; var f = [function(x){ return x; }, encodeURIComponent, function(x){ return JSON.stringify(x).slice(1, -1); }];
   for (var i = 0; i < f.length; i++) { var a = f[i](cambio.de); if (t.indexOf(a) >= 0) return t.split(a).join(f[i](cambio.a)); } return t; }
 function falla(){ fallos++; }
+// Un 5xx o un corte pueden arreglarse en el reintento que hace la propia página: se cuentan y se espera. Un 4xx es una respuesta, y se dice.
 function mira(url, estado, limite, texto, con, cuerpo){
   var m = OPS.exec(url || ''), q = publicacion();
   if (navega && estado === 200 && texto && texto.length < 3000000 && /full_text|note_tweet/.test(texto)) { dichas.push(texto); if (dichas.length > 12) dichas.shift(); }
   if (!m && !q) return;
   if (estado === 429) { di('LIMITE\n' + (limite || '')); return; }
-  if (estado < 200 || estado > 299) { if (m && pideLista(url, cuerpo)) falla(); else if (m) otros++; return; }
+  if (estado < 200 || estado > 299) { if (m && pideLista(url, cuerpo)) { if (estado >= 400 && estado < 500) di('HTTP\n' + estado + '\n' + cual(url, cuerpo)); else falla(); } else if (m) otros++; return; }
   // En la página de una publicación, la respuesta que la trae trae también su hilo. Se la reconoce por su número, no por cómo se llame.
   if (!m) { if (texto && texto.length < 8000000 && texto.indexOf(q) >= 0 && /full_text|note_tweet|Tombstone|Unavailable/.test(texto)) { hilos++; di('HILO\n' + q + '\n' + texto); } return; }
   if (CAMBIA.test(m[1])) { var g = /^create|tweetToFolder/i.test(m[1]) && pieza(cuerpo, 'tweet_id'); if (/^\d+$/.test(g || '')) guarda(g); return; }
   var suya = pideLista(url, cuerpo);
-  if (!texto || texto.length > 8000000) { if (suya) falla(); else otros++; return; }
+  if (!texto || texto.length > 8000000) { if (suya) datos(con, cual(url, cuerpo), estado, ''); else otros++; return; }
   var es = lista(texto); if (es) { visto++; if (cambio && con === cambio.a) cambio = null; } else if (!suya && texto.indexOf('"bookmark_collections_slice"') < 0) return;
-  datos(con, cual(url, cuerpo), texto);
+  datos(con, cual(url, cuerpo), estado, texto);
 }
-function datos(con, de, texto){ di('DATOS\n' + con.replace(/\n/g, '') + '\n' + de + '\n' + cuenta() + '\n' + texto); }
+// Con el estado HTTP con el que ha contestado X: 0 es lo leído de la pantalla.
+function datos(con, de, estado, texto){ di('DATOS\n' + estado + '\n' + con.replace(/\n/g, '') + '\n' + de + '\n' + cuenta() + '\n' + texto); }
 // Una petición que salió con el salto pedido y no lo llevaba: la app tiene que saber que no se ha saltado.
 function marca(u, cuerpo, cambiada, pendiente){ var c = cursor(u, cuerpo); return pendiente && !cambiada ? '!' + c : cambiada && c === '?' ? pendiente.a : c; }
 // X puede traer la primera página ya puesta en el HTML y pedir solo las siguientes. Para no empezar por la segunda, cuando pide esa se pide también la del
@@ -216,7 +257,7 @@ function sesion(){
   var p = location.pathname, e = '';
   if (/^\/account\/access/.test(p)) e = 'BLOQUEO';
   else if (/^\/(i\/flow\/|i\/jf\/|login|logout)/.test(p) || document.querySelector('[data-testid="loginButton"],[data-testid="signupButton"],input[autocomplete~="username"]')) e = 'SESION\n0';
-  else if (document.querySelector('a[href="/notifications"],a[href="/i/bookmarks"],a[href="/compose/post"],[data-testid="SideNav_AccountSwitcher_Button"]')) e = 'SESION\n1';
+  else if (document.querySelector('a[href="/notifications"],a[href="/i/bookmarks"],a[href^="/i/bookmarks/"],a[href="/i/history/bookmarks"],a[href^="/i/history/bookmarks/"],a[href="/compose/post"],[data-testid="SideNav_AccountSwitcher_Button"]')) e = 'SESION\n1';
   if (e && e !== antes) { antes = e; di(e); }
   // Qué hay en la página cuando no se entiende: solo nombres de piezas, nunca lo que dicen.
   if ((!e || visto === 0) && ++vueltas % 8 === 0) { var n = {}, l = document.querySelectorAll('[data-testid]'); for (var i = 0; i < l.length && i < 400; i++) n[l[i].getAttribute('data-testid').slice(0, 40).replace(/[0-9]{4,}/g, '#')] = 1;
@@ -243,7 +284,7 @@ function baja(y){ var t = Date.now(); window.scrollTo(0, y); setTimeout(function
 window.__bmq = {
   parar: function(){ clearTimeout(reloj); reloj = 0; },
   // La primera llega sin tocar nada. Si no, es que venía en el HTML: se baja para que pida. Y si tampoco, se lee lo que se vea.
-  primera: function(){ var n = 0; if (reloj || visto) return; pendiente = 0; (function paso(){ reloj = 0; if (visto) return; var d = ++n > 9 ? delDom() : []; if (d.length) { datos('dom', cual('', '{}'), JSON.stringify(d)); return; } if (fallos || n > 12) { di('FIN\n' + (fallos + otros)); return; } if (n > 1) baja(n % 3 ? document.documentElement.scrollHeight : scrollY - innerHeight); reloj = setTimeout(paso, RITMO); })(); },
+  primera: function(){ var n = 0; if (reloj || visto) return; pendiente = 0; (function paso(){ reloj = 0; if (visto) return; var d = ++n > 9 ? delDom() : []; if (d.length) { if (enGuardados()) { datos('dom', cual('', '{}'), 0, JSON.stringify(d)); } else { di('FIN\n' + fallos); } return; } if (fallos || n > 12) { di('FIN\n' + (fallos + otros)); return; } if (n > 1) baja(n % 3 ? document.documentElement.scrollHeight : scrollY - innerHeight); reloj = setTimeout(paso, RITMO); })(); },
   // Baja hasta que llegue una página más, y para. Con `de` y `a`, esa página se pide desde otro sitio. Si ya se está esperando una, no se pide otra.
   una: function(de, a){
     if (!a && reloj && visto === pendiente) return;
@@ -255,7 +296,7 @@ window.__bmq = {
       if (visto !== antes) return;
       // Si algo ha fallado no se insiste: lo que falta queda apuntado para otro rato.
       if (fallos > f) { di('FIN\n' + (fallos - f)); return; }
-      if (!visto) { var d = delDom(), j = JSON.stringify(d); if (d.length && j !== leido) { datos('dom', cual('', '{}'), j); return; } }
+      if (!visto) { var d = delDom(), j = JSON.stringify(d); if (d.length && j !== leido && enGuardados()) { datos('dom', cual('', '{}'), 0, j); return; } }
       var h = document.documentElement.scrollHeight;
       if (h === alto) quieto++; else quieto = 0;
       alto = h;
@@ -426,9 +467,9 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
             // También las que ya estaban de cuando no se guardaban enteras.
             recibir_detalle(t, v.marcador, 0)?
             if !tras.is_empty() { vecino = puesto_de_x(t.id)? ?? vecino }
-            // Los guardados llegan antes que las carpetas: aquí se coloca lo que la persona no haya movido ya.
-            // La que está en dos se queda en la suya; la que se acaba de meter en otra, va con ella.
-            if !carpeta.is_empty() && v.carpeta != carpeta && (v.carpeta.is_empty() || sql"SELECT count(*) FROM x_firmes f JOIN x_carpetas c ON f.lista = 'n/' || c.id WHERE c.nombre = $carpeta AND f.tuit = ${t.id}".scalar<i64>()? == 0) {
+            // Los guardados llegan antes que las carpetas: aquí se coloca lo que no esté en ninguna.
+            // La que está en dos se queda en la suya; si la sacan de ella, lo confirma su salida y pasa a la otra.
+            if !carpeta.is_empty() && v.carpeta.is_empty() {
                 let de_antes = if v.carpeta.is_empty() { 0 } else { sql"SELECT coleccion FROM x_carpetas WHERE nombre = ${v.carpeta} LIMIT 1".scalar_opt<i64>()? ?? 0 }
                 if library.get(v.marcador)? is .Some(b) { if b.source == "x" && (b.collection == 0 || b.collection == de_antes) && b.deleted_ms == 0 { library.move_to(b.id, destino, lote)? } }
                 let _ = sql"UPDATE x_vistos SET carpeta = $carpeta WHERE tuit = ${t.id}".exec()?
@@ -488,17 +529,44 @@ pub fn guardar_lista(ts: [x.Tuit], carpeta: str, lote: i64, tras: str) -> Vec<i6
 
 pub fn clase_de_tuit(t: x.Tuit) -> str { if t.video { "video" } else if !t.articulo.is_empty() { "article" } else if !t.imagen.is_empty() { "image" } else { "link" } }
 
-/// De un tuit ya se sabe todo: visitar x.com sin sesión solo traería una página vacía.
-pub fn es_tuit(url: str) -> bool { url.starts_with("https://x.com/") && url.contains("/status/") }
+/// De un tuit ya se sabe todo: visitar x.com sin sesión solo traería una página vacía. Vale con http, con twitter.com y con el móvil.
+pub fn es_tuit(url: str) -> bool {
+    if !url.contains("/status/") { return false }
+    if url.starts_with("https://x.com/") { return true }
+    let c = library.canonical_url(url.trim()) ?? return false
+    (c.starts_with("https://x.com/") || c.starts_with("http://x.com/")) && c.contains("/status/")
+}
 
 /// Lo que ha dicho el guion.
-enum Aviso_x { Sesion(bool), Datos(Llegada_x), Hilo(str, str), Limite(i64), Guardado(str, str), Bloqueo, Fin(i64), Pista(str), Nada }
+enum Aviso_x { Sesion(bool), Datos(Llegada_x), Hilo(str, str), Limite(i64), Guardado(str, str), Bloqueo, Fin(i64), Pista(str), Http(i64, str), Nada }
+
+/// Si lo que ha dicho la página cuenta como respuesta oída: una pista de diagnóstico, no.
+priv fn oida_es(m: str) -> bool {
+    if m == "PISTA" || m.starts_with("PISTA\n") { return false }
+    !(entender(m) is .Nada)
+}
 
 fn entender(m: str) -> Aviso_x {
     if m.starts_with("HILO\n") { let k = m.find_from("\n", 5) ?? return .Nada; return if x.solo_cifras(m[5..k]) { .Hilo(m[5..k].clone(), m[k + 1..m.len()].clone()) } else { .Nada } }
-    // Con qué cursor se pidió, qué lista, qué cuenta ha entrado y, detrás, lo que ha contestado X.
+    // X ha contestado a la lista con un estado que no es bueno: se dice cuál.
+    if m.starts_with("HTTP\n") {
+        let k = m.find_from("\n", 5) ?? m.len()
+        let n = m[5..k].clone()
+        return if !n.is_empty() && x.solo_cifras(n) { .Http(std.num.parse_i64(n) ?? 0, if k < m.len() { m[k + 1..m.len()].clone() } else { "" }) } else { .Nada }
+    }
+    // Con qué cursor se pidió, qué lista, qué cuenta ha entrado, con qué estado contestó X y, detrás, lo que ha contestado.
     if m.starts_with("DATOS\n") {
         let a = m.find_from("\n", 6) ?? return .Nada
+        // El estado va delante si viene: los datos de antes no lo traían y valen igual.
+        let primera = m[6..a].clone()
+        if !primera.is_empty() && x.solo_cifras(primera) {
+            let b = m.find_from("\n", a + 1) ?? return .Nada
+            let c = m.find_from("\n", b + 1) ?? return .Nada
+            let d = m.find_from("\n", c + 1) ?? return .Nada
+            let (lista, cuenta) = (m[b + 1..c].clone(), m[c + 1..d].clone())
+            if !(lista.is_empty() || lista == "?" || x.solo_cifras(lista)) || !(cuenta.is_empty() || x.solo_cifras(cuenta)) { return .Nada }
+            return .Datos(Llegada_x { estado: std.num.parse_i64(primera) ?? 0, pedido: m[a + 1..b].clone(), lista, cuenta, cuerpo: m[d + 1..m.len()].clone() })
+        }
         let b = m.find_from("\n", a + 1) ?? return .Nada
         let c = m.find_from("\n", b + 1) ?? return .Nada
         let (lista, cuenta) = (m[a + 1..b].clone(), m[b + 1..c].clone())
@@ -566,7 +634,7 @@ pub fn mover_equis(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<Tra
                 // Entra con lo que X ya ha enseñado, sin pedirle nada más. Si no se ha visto entera, se va a por ella.
                 .Guardado(id, c) => { let _ = trabajos.try_send(.GuardadaX { tuit: id, cuerpo: c }) }
                 .Bloqueo => s.equis.fase = .Bloqueada
-                .Pista(q) => s.equis.pista = q
+                .Pista(q) => oir_pista(mut s.equis, q)
                 // Lo que se ve al pasear por los propios guardados también vale.
                 .Datos(d) => { let _ = trabajos.try_send(.Equis { cuerpo: d.cuerpo, pedido: "", lista: d.lista, tanda: .None, cuelga: s.equis.ultima != 0 }) }
                 .Hilo(id, c) => { let _ = trabajos.try_send(.HiloX { tuit: id, cuerpo: c }) }
@@ -623,18 +691,17 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
             w.callar(true)
             empezar_tanda(mut s.equis, t, toca_lista)
             w.aparte(900.0, 700.0)
-            if toca_lista { navegar(g, w, GUARDADOS) }
+            if toca_lista { navegar(g, w, base_de_guardados()) }
         }
     }
     let .Some(w) = g.obrero else { return }
     let acaba = w.muerta()
     if acaba && s.equis.trabaja() { sin_red(mut s.equis, t) }
     for m in w.recoger() {
-        s.equis.senal = t
-        s.equis.oida = true
+        if oida_es(m.clone()) { s.equis.senal = t; s.equis.oida = true }
         match entender(m) {
             .Sesion(si) => if si { entrar(mut s, true); if s.equis.etapa == .Hilos { w.ejecutar("window.__bmq&&__bmq.seguir(8)") } else if s.equis.tanda.paginas == 0 && s.equis.cola.is_empty() { w.ejecutar("window.__bmq&&__bmq.primera()") } } else { sesion_cerrada(mut s, t, trabajos); acaba = true }
-            .Datos(d) => if !carpetas_dichas(mut s.equis, d.cuerpo, t) && s.equis.etapa != .Hilos { s.equis.vino = true; s.equis.cola.push(d) }
+            .Datos(d) => { s.equis.estado = 0; if !carpetas_dichas(mut s.equis, d.cuerpo, t) && s.equis.etapa != .Hilos { s.equis.vino = true; s.equis.cola.push(d) } }
             .Hilo(id, c) => { s.equis.vino = true; let _ = trabajos.try_send(.HiloX { tuit: id, cuerpo: c }) }
             .Limite(reinicio) => {
                 // X dice que pare: se para. Lo que falta queda apuntado y se sigue otro rato, cuando la persona vuelva o lo pida.
@@ -650,7 +717,24 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
                 else if s.equis.extrana && !s.equis.tanda.sin_mas { lista_agotada(s.equis.tanda) ?? (); sin_entender(mut s.equis); acaba = true }
                 else { lista_agotada(s.equis.tanda) ?? (); s.equis.manda = .Some(.Basta) }
             }
-            .Pista(q) => s.equis.pista = q
+            .Pista(q) => oir_pista(mut s.equis, q)
+            .Http(codigo, lista) => {
+                // X movió los guardados de `/i/bookmarks` a `/i/history/bookmarks`. Si por una ruta dice que no existe se prueba la otra, y no más de una vez cada hora: puede
+                // ser cosa de un rato. Una carpeta borrada también da un 404, y de la ruta no dice nada.
+                if (codigo == 404 || codigo == 422) && (lista.is_empty() || lista == "?") && t - (std.num.parse_i64(ajuste("x_guardados_ms") ?? "") ?? 0) > 3_600_000 {
+                    ajustar("x_guardados_ms", "$t") ?? ()
+                    ajustar("x_guardados", if (ajuste("x_guardados") ?? "") == "nueva" { "" } else { "nueva" }) ?? ()
+                    s.equis.estado = 0
+                    s.equis.fase = .AlDia
+                    s.equis.apura = true
+                    s.equis.hasta = 0
+                } else {
+                    // Se vuelve a probar solo, cada vez más tarde, como sin red. Lo que cambia es lo que se dice.
+                    sin_red(mut s.equis, t)
+                    s.equis.estado = codigo
+                }
+                acaba = true
+            }
             _ => {}
         }
     }
@@ -661,8 +745,8 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
                 .Baja | .Espera => if s.equis.cola.is_empty() { w.ejecutar("window.__bmq&&__bmq.una()") }
                 .Salta(de, a) => w.ejecutar("window.__bmq&&__bmq.una(${std.json.encode(de)},${std.json.encode(a)})")
                 .Basta => lista_acabada(g, w, mut s, t)
-                .NoSeEntiende => { s.equis.cambiada = true; sin_entender(mut s.equis); acaba = true }
-                .Falla => { sin_red(mut s.equis, t); acaba = true }
+                .NoSeEntiende => { sin_entender(mut s.equis); acaba = true }
+                .Falla => { let de = s.equis.tanda.estado; sin_red(mut s.equis, t); s.equis.estado = de; acaba = true }
                 .Vacia => { sin_lista(mut s.equis, t); acaba = true }
                 .Tope(hasta) => { parar_por_prudencia(mut s.equis, hasta); acaba = true }
             }
@@ -672,7 +756,7 @@ priv fn mover_obrero(mut g: Paginas, mut s: Estado, trabajos: std.sync.Channel<T
             let d = s.equis.cola[0].clone()
             s.equis.cola.drop_front(1)
             s.equis.paginas += 1
-            s.equis.guardando = trabajos.try_send(.Equis { cuerpo: d.cuerpo, pedido: d.pedido, lista: d.lista, tanda: .Some(Tanda { cuenta: d.cuenta.clone(), ..s.equis.tanda.clone() }), cuelga: !s.equis.primera }) is .Ok(_)
+            s.equis.guardando = trabajos.try_send(.Equis { cuerpo: d.cuerpo, pedido: d.pedido, lista: d.lista, tanda: .Some(Tanda { cuenta: d.cuenta.clone(), estado: d.estado, ..s.equis.tanda.clone() }), cuelga: !s.equis.primera }) is .Ok(_)
         }
         if s.equis.guardando { s.equis.senal = t }
         if !acaba && s.equis.trabaja() && t - s.equis.senal > PLAZO_X && s.equis.manda is .None { let repasaba = lista_fallida(s.equis.tanda) ?? false; if repasaba { s.equis.manda = .Some(.Basta); s.equis.senal = t; return }; if s.equis.oida { sin_entender(mut s.equis) } else { sin_red(mut s.equis, t) }; acaba = true }
@@ -711,6 +795,7 @@ priv fn empezar_tanda(mut e: Equis, t: i64, lista: bool) {
     e.vino = false
     e.oida = false
     e.extrana = false
+    e.estado = 0
     e.guardando = false
     if lista { e.pide = false; e.apura = false }
 }
@@ -721,6 +806,8 @@ priv fn x_al_dia(mut e: Equis, t: i64) needs { sql.Db } {
     e.ultima = t
     e.sinred = 0
     e.vacias = 0
+    e.estado = 0
+    e.sin_forma = 0
     if e.raros == 0 { e.cambiada = false }
     for (clave, valor) in [("x_ultima", "$t"), ("x_completa", "si"), ("x_hasta", "")] { ajustar(clave, valor) ?? () }
 }
@@ -752,7 +839,7 @@ priv fn lista_acabada(g: Paginas, w: macos.Web, mut s: Estado, t: i64) needs { s
         s.equis.etapa = .Carpetas
         s.equis.tanda = Tanda { pedida: s.equis.pedida, ..Tanda.nueva(c.id, t, c.nombre) }
         s.equis.cola = []
-        navegar(g, w, "$GUARDADOS/${c.id}")
+        navegar(g, w, "${base_de_guardados()}/${c.id}")
         return
     }
     if con_carpetas && s.equis.oidas { s.equis.carpetas_ms = t; ajustar("x_carpetas", "$t") ?? () }
@@ -771,6 +858,11 @@ pub fn Estado.pagina_guardada(mut s: Estado, a: Avance, leidos: i64, raros: i64,
     e.tanda = a.tanda.clone()
     e.manda = .Some(a.manda.clone())
     e.extrana = a.extrana || (e.extrana && a.manda is .Espera)
+    e.estado = 0
+    // Una respuesta rara puede ser un mal rato; dos seguidas de la misma lista, que X ha cambiado.
+    let rara = a.extrana || a.manda is .NoSeEntiende
+    if rara { e.sin_forma += 1 } else if a.manda is .Baja | .Salta(_, _) | .Basta | .Espera | .Vacia | .Tope(_) { e.sin_forma = 0 }
+    if rara && e.sin_forma >= 2 { e.cambiada = true }
     for c in carpetas { if !e.carpetas.any({ y => y.id == c.id }) { e.carpetas.push(c.clone()) } }
     if !a.nuevos.is_empty() {
         // Lo que entró hace un rato aún se está diciendo: se suma, y delante va lo último.
@@ -814,7 +906,7 @@ priv fn dejar_hilo(mut s: Estado, t: i64) needs { sql.Db } {
 }
 
 /// X no ha dado nada que se entienda. Puede ser un mal rato o que haya cambiado: se vuelve a probar en la siguiente ocasión.
-priv fn sin_entender(mut e: Equis) { e.fase = .Muda; if e.extrana { e.cambiada = true } }
+priv fn sin_entender(mut e: Equis) { e.fase = .Muda; if e.sin_forma >= 2 { e.cambiada = true } }
 
 /// X dice que no hay nada guardado, y no es verdad: se vuelve a mirar a los cinco minutos y a la media hora, y después cuando toque.
 priv fn sin_lista(mut e: Equis, t: i64) {
@@ -834,6 +926,7 @@ priv fn parar_por_prudencia(mut e: Equis, hasta: i64) needs { sql.Db } {
 
 /// No se ha llegado a X, o ha contestado con un error. Se prueba tres veces más y después se espera a que la persona vuelva.
 priv fn sin_red(mut e: Equis, t: i64) {
+    e.estado = 0
     e.fase = .SinRed
     e.apura = e.sinred < 3
     e.hasta = t + 60_000 * [1i64, 5, 20, 20][std.num.min<u64>(e.sinred, 3)]
@@ -885,8 +978,8 @@ pub fn Equis.dicho(e: Equis, ahora_ms: i64, desfase: i64 = 0) -> str {
         .AlDia => if !e.decidido { "Elige cómo quieres traer tus guardados" } else if e.ultima == 0 { if e.solos { "Miraré tus guardados enseguida" } else { "Entra lo que guardes navegando aquí" } } else if e.etapa == .Carpetas && e.trabaja() { "Mirando tus carpetas de X" } else if e.cuentas.a_medias { if e.solos { if e.vuelve_a() > ahora_ms { "Me quedé a medias. Vuelvo a probar ${decir_fecha(e.vuelve_a() + desfase * 1000, ahora_ms + desfase * 1000)}, o cuando me lo pidas" } else { "Me quedé a medias. Sigo solo en un rato, o cuando me lo pidas" } } else { "Me quedé a medias. Sigo cuando me lo pidas" } } else if e.total == 0 && e.paginas > 0 && e.tanda.vista.is_empty() { "X dice que no tienes nada guardado" } else if !e.cuentas.queda().is_empty() { "Mirado ${hace(ahora_ms, e.ultima)}, queda algo por confirmar" } else { "Al día, ${hace(ahora_ms, e.ultima)}" }
         .Limitada => if e.prudente { if ahora_ms < e.hasta { "He pedido demasiadas páginas a X y paro por prudencia. Podré seguir en ${std.num.max<i64>(1, (e.hasta - ahora_ms + 3_599_999) / 3_600_000)} h" } else { "Paré por prudencia. Sigo cuando vuelvas o me lo pidas" } } else if ahora_ms < e.hasta { "X ha pedido parar y he parado. Podré seguir en ${std.num.max<i64>(1, (e.hasta - ahora_ms + 59_999) / 60_000)} min" } else { "X pidió parar y paré. Sigo cuando vuelvas o me lo pidas" }
         .Bloqueada => "X quiere comprobar que eres tú. Resuélvelo aquí y continúo"
-        .Muda => if e.cambiada { "X ha cambiado y aún no lo entiendo" } else { "X no responde como siempre" }
-        .SinRed => "No llego a X ahora"
+        .Muda => if e.estado != 0 { "X ha contestado con un error ${e.estado}" } else if e.cambiada { "X ha cambiado y aún no lo entiendo" } else { "X no responde como siempre" }
+        .SinRed => if e.estado >= 200 && e.estado < 300 { "X no responde como siempre" } else if e.estado != 0 { "X ha contestado con un error ${e.estado}" } else { "No llego a X ahora" }
     }
 }
 

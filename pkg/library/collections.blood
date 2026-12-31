@@ -8,17 +8,31 @@ pub fn collections() -> Vec<Collection> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, name, parent, position, icon, view, sort, hide, expanded, coalesce(n.cuantos, 0) + (SELECT count(*) FROM bookmark_collections o JOIN breves b ON b.id = o.bookmark WHERE o.collection = collections.id AND b.deleted_ms = 0) AS count FROM collections LEFT JOIN (SELECT collection AS suya, count(*) AS cuantos FROM breves WHERE deleted_ms = 0 GROUP BY collection) n ON n.suya = collections.id ORDER BY position, id".query_as<Collection>()?
 }
 
-/// La hija de `parent` que se llama así, sin que cuenten mayúsculas ni tildes; si no la hay, la crea. Dentro de una que ya no existe no se vería: va fuera.
-pub fn ensure_collection(name: str, parent: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    let clean = nombre_limpio(name)
+/// La hija de `parent` que se llama así, sin que cuenten mayúsculas ni tildes, y dónde iría si no la hay. Dentro de una que ya no existe no se vería: va fuera.
+priv fn la_que_se_llama(clean: str, parent: i64) -> (Option<i64>, i64) needs { sql.Db } fails { sql.Error } {
     let todas = collections()?
-    if parent != 0 && !todas.any({ c => c.id == parent }) { return ensure_collection(name, 0)? }
+    let madre = if parent != 0 && !todas.any({ c => c.id == parent }) { 0 } else { parent }
     // Se compara aquí porque el lower() de SQLite no conoce las letras con tilde. Primero, la que está escrita igual.
     let (justo, buscado) = (minusculas(clean), sin_tildes(clean))
-    for c in todas { if c.parent == parent && minusculas(c.name) == justo { return c.id } }
-    for c in todas { if c.parent == parent && sin_tildes(c.name) == buscado { return c.id } }
-    let pos = sql"SELECT count(*) FROM collections WHERE parent = $parent".scalar<i64>()?
-    sql"INSERT INTO collections(name, parent, position) VALUES($clean, $parent, $pos) RETURNING id".returning_one<IdRow>()?.id
+    for c in todas { if c.parent == madre && minusculas(c.name) == justo { return (.Some(c.id), madre) } }
+    for c in todas { if c.parent == madre && sin_tildes(c.name) == buscado { return (.Some(c.id), madre) } }
+    (.None, madre)
+}
+
+/// La que se llama así o, si no la hay, una nueva. Si ya está basta con leer, aunque otro programa esté escribiendo; para crearla se vuelve a mirar con la
+/// biblioteca cogida: la app y la barra pueden pedir la misma a la vez.
+pub fn ensure_collection(name: str, parent: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clean = nombre_limpio(name)
+    if la_que_se_llama(clean, parent)?.0 is .Some(id) { return id }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let (hay, madre) = la_que_se_llama(clean, parent)?
+            if hay is .Some(id) { id } else {
+                let pos = sql"SELECT count(*) FROM collections WHERE parent = $madre".scalar<i64>()?
+                sql"INSERT INTO collections(name, parent, position) VALUES($clean, $madre, $pos) RETURNING id".returning_one<IdRow>()?.id
+            }
+        }
+    })?
 }
 
 /// Dos hermanas con el mismo nombre no se distinguen: falla con `Constraint`.
@@ -111,24 +125,28 @@ priv fn la_que_hay(mut tx: sql.Tx, id: i64) -> i64 needs { sql.Db } fails { sql.
 
 /// Mover una colección: no hace nada si formaría un ciclo o si donde va ya no existe, y falla con `Constraint` si donde va ya hay otra con su nombre.
 pub fn move_collection(id: i64, parent: i64, before: i64) needs { sql.Db } fails { sql.Error } {
-    let todas = collections()?
-    if parent == id || es_descendiente(id, parent)? || (parent != 0 && !todas.any({ c => c.id == parent })) { return }
-    for c in todas { if c.id == id && c.parent != parent { sin_tocaya(id, c.name, parent)? } }
-    let hermanos: Vec<IdRow> = sql"SELECT id FROM collections WHERE parent = $parent AND id <> $id ORDER BY position, id".query_as<IdRow>()?
-    let orden: Vec<i64> = []
-    for r in hermanos { orden.push(r.id) }
-    let pos: u64 = 0
-    if before != 0 {
-        for i in 0..orden.len() { if orden[i] == before { pos = i; break } }
-    } else { pos = orden.len() }
-    let fin: Vec<i64> = []
-    for i in 0..pos { fin.push(orden[i]) }
-    fin.push(id)
-    for i in pos..orden.len() { fin.push(orden[i]) }
-    let p: i64 = 0
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"UPDATE collections SET parent = $parent WHERE id = $id")?
-        for x in fin { let _ = tx.exec(sql"UPDATE collections SET position = $p WHERE id = $x")?; p += 1 }
+        provide { sql.InTx(tx.id()) } {
+            let todas = collections()?
+            let donde_no_esta = parent != 0 && !todas.any({ c => c.id == parent })
+            if !(parent == id || es_descendiente(id, parent)? || donde_no_esta) {
+                for c in todas { if c.id == id && c.parent != parent { sin_tocaya(id, c.name, parent)? } }
+                let hermanos: Vec<IdRow> = sql"SELECT id FROM collections WHERE parent = $parent AND id <> $id ORDER BY position, id".query_as<IdRow>()?
+                let orden: Vec<i64> = []
+                for r in hermanos { orden.push(r.id) }
+                let pos: u64 = 0
+                if before != 0 {
+                    for i in 0..orden.len() { if orden[i] == before { pos = i; break } }
+                } else { pos = orden.len() }
+                let fin: Vec<i64> = []
+                for i in 0..pos { fin.push(orden[i]) }
+                fin.push(id)
+                for i in pos..orden.len() { fin.push(orden[i]) }
+                let _ = tx.exec(sql"UPDATE collections SET parent = $parent WHERE id = $id")?
+                let p: i64 = 0
+                for x in fin { let _ = tx.exec(sql"UPDATE collections SET position = $p WHERE id = $x")?; p += 1 }
+            }
+        }
     })?
 }
 

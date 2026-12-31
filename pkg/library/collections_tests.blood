@@ -82,6 +82,85 @@ test "look, expanded y trash_collection con hijas" {
     }
 }
 
+/// Un segundo proceso de verdad: sqlite3 mantiene una transacción abierta mientras duerme.
+priv fn lanzar_sqlite(db: str, guion: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    std.sys.arg(mut cmd, db.clone())
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let h = std.sys.spawn_stdin(cmd)?
+    if (try std.sys.PipeChild.write_all(mut h, std.bytes.of_str(guion))) is .Err(e) { std.sys.PipeChild.abort(move h); fail e }
+    std.sys.PipeChild.close_stdin(mut h)
+    h
+}
+
+priv fn esperar_marca(ruta: str) needs { std.sys.Fs, std.sys.Clock } {
+    let n: u64 = 0
+    while !(std.sys.Fs.exists(ruta) ?? false) && n < 500 { std.sys.Clock.sleep(std.time.millis(10)); n += 1 }
+    assert std.sys.Fs.exists(ruta) ?? false
+}
+
+test "ensure_collection no duplica si otro proceso la crea a la vez" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dos-cocina")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let db = "$d/cola.sqlite"
+        provide { sql.sqlite.Open(db, .{}) } {
+            migrate()?
+            let marca = "$d/lista"
+            let guion = "BEGIN IMMEDIATE;\nINSERT INTO collections(name, parent, position) VALUES('Cocina', 0, 0);\n.shell touch $marca\n.shell sleep 0.8\nCOMMIT;\n"
+            let hijo = lanzar_sqlite(db.clone(), guion)?
+            defer std.sys.PipeChild.abort(move hijo)
+            esperar_marca(marca)
+            let id = ensure_collection("Cocina", 0)?
+            assert id > 0 && collections()?.len() == 1 && collections()?[0].name == "Cocina"
+        }
+    }
+}
+
+test "una colección que ya está se encuentra aunque otro programa tenga cogida la biblioteca, y dentro de otra transacción" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cocina-cogida")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let db = "$d/cola.sqlite"
+        provide { sql.sqlite.Open(db, .{ busy_ms: 300 }) } {
+            migrate()?
+            let id = sql.tx_write(|mut tx: sql.Tx| -> i64 { provide { sql.InTx(tx.id()) } { ensure_collection("Cocina", 0)? } })?
+            let marca = "$d/lista"
+            let hijo = lanzar_sqlite(db.clone(), "BEGIN IMMEDIATE;\nUPDATE collections SET position = 0;\n.shell touch $marca\n.shell sleep 1.5\nCOMMIT;\n")?
+            defer std.sys.PipeChild.abort(move hijo)
+            esperar_marca(marca)
+            assert ensure_collection("cocína", 0)? == id
+            // Crear sí tiene que esperar, y si no llega a poder lo dice en vez de quedarse esperando.
+            assert (try ensure_collection("Viajes", 0)) is .Err(_)
+        }
+    }
+}
+
+test "move_collection no mete una colección dentro de otra que otro proceso borra a la vez" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dos-mover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let db = "$d/cola.sqlite"
+        provide { sql.sqlite.Open(db, .{}) } {
+            migrate()?
+            let padre = ensure_collection("Cocina", 0)?
+            let hija = ensure_collection("Viajes", 0)?
+            let marca = "$d/lista"
+            let guion = "BEGIN IMMEDIATE;\nDELETE FROM collections WHERE id = $padre;\n.shell touch $marca\n.shell sleep 0.8\nCOMMIT;\n"
+            let hijo = lanzar_sqlite(db.clone(), guion)?
+            defer std.sys.PipeChild.abort(move hijo)
+            esperar_marca(marca)
+            move_collection(hija, padre, 0)?
+            let cs = collections()?
+            assert cs.len() == 1 && cs[0].id == hija && cs[0].parent == 0
+        }
+    }
+}
+
 test "dos hermanas no pueden llamarse igual, ni al renombrar ni al mover" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         migrate()?

@@ -58,47 +58,60 @@ pub fn apartar_nuevos(ts: [x.Tuit], ahora_ms: i64 = 0) -> (Vec<x.Tuit>, Vec<x.Tu
 }
 pub fn descartado(tuit: str) -> bool needs { sql.Db } fails { sql.Error } { library.is_discarded(std.num.parse_i64(tuit) ?? 0)? }
 
-/// Cuelga lo nuevo de X, todo en una sola gota. Lo que siga llegando se le suma y le devuelve su tiempo. Dice cuántas publicaciones no colgaban ya.
-pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: i64, vuelve: bool = false) -> i64 needs { sql.Db } fails { sql.Error } {
-    if ts.is_empty() { return 0 }
+/// Lo que cuelga de X con lo recién llegado puesto, sin escribir nada.
+priv struct Mezcla_x { cuelga: Option<i64> = .None, juntos: Vec<De_gota> = [], nuevas: Vec<str> = [], cambia: bool = false }
+
+priv fn mezcla_de_x(ts: [x.Tuit], carpeta: str, vuelve: bool) -> Mezcla_x needs { sql.Db } fails { sql.Error } {
     let estan: Set<str> = Set.new()
-    let juntos: Vec<De_gota> = []
-    let cuelga: Option<i64> = .None
+    let m = Mezcla_x {}
     // También cuentan las de la que se está guardando ahora mismo.
     for g in sql"SELECT id, cuerpo, lote FROM gotas WHERE que = 'x' ORDER BY cae".query_as<Con_cuerpo>()? {
         let suyos = dentro(g.cuerpo)
         for d in suyos { estan.insert(d.tuit.id.clone()) }
-        if cuelga is .None && sql"SELECT 1 FROM gotas WHERE id = ${g.id} AND cae = 0".scalar_opt<i64>()? is .Some(_) { cuelga = .Some(g.id); juntos = suyos }
+        if m.cuelga is .None && sql"SELECT 1 FROM gotas WHERE id = ${g.id} AND cae = 0".scalar_opt<i64>()? is .Some(_) { m.cuelga = .Some(g.id); m.juntos = suyos }
     }
-    let nuevos: i64 = 0
-    let cambia = false
     for t in ts {
         if estan.contains(t.id) {
             // Los guardados llegan antes que las carpetas.
-            for k in 0..juntos.len() { if juntos[k].tuit.id == t.id {
-                if !carpeta.is_empty() && juntos[k].carpeta != carpeta { juntos[k].carpeta = carpeta.clone(); cambia = true }
+            for k in 0..m.juntos.len() { if m.juntos[k].tuit.id == t.id {
+                if !carpeta.is_empty() && m.juntos[k].carpeta != carpeta { m.juntos[k].carpeta = carpeta.clone(); m.cambia = true }
                 // Y puede haber colgado con lo que se leyó de la pantalla.
-                let m = x.mejor(juntos[k].tuit, t)
-                if m != juntos[k].tuit { juntos[k].tuit = m; cambia = true }
+                let mejor = x.mejor(m.juntos[k].tuit, t)
+                if mejor != m.juntos[k].tuit { m.juntos[k].tuit = mejor; m.cambia = true }
             } }
             continue
         }
         estan.insert(t.id.clone())
-        // Colgando ya no falta: no hay que ir a buscarla.
-        let _ = sql"DELETE FROM x_ausentes WHERE tuit = ${t.id}".exec()?
-        juntos.push(De_gota { tuit: t.clone(), carpeta: carpeta.clone(), vuelve })
-        nuevos += 1
+        m.juntos.push(De_gota { tuit: t.clone(), carpeta: carpeta.clone(), vuelve })
+        m.nuevas.push(t.id.clone())
+        m.cambia = true
     }
-    if nuevos == 0 && !cambia { return 0 }
-    // Con algo nuevo, las carpetas de X pueden haber cambiado.
-    if nuevos > 0 && carpeta.is_empty() { ajustar("x_carpetas", "0")? }
-    let json = std.json.encode<Vec<De_gota>>(juntos)
-    let n = juntos.len().to_i64()
-    let titulo = if n == 1 { titulo_tuit(juntos[0].tuit) } else { "" }
-    if cuelga is .Some(id) {
-        let _ = if nuevos == 0 { sql"UPDATE gotas SET cuerpo = $json WHERE id = $id AND cae = 0".exec()? } else { sql"UPDATE gotas SET cuerpo = $json, cuantos = $n, titulo = $titulo, total = $dura, queda = $dura, desde = CASE desde WHEN 0 THEN 0 ELSE $ahora_ms END WHERE id = $id AND cae = 0".exec()? }
-    } else { let _ = sql"INSERT INTO gotas(clave, que, titulo, cuantos, total, queda, nacida, lote, cuerpo) VALUES('x', 'x', $titulo, $n, $dura, $dura, $ahora_ms, $lote, $json)".exec()? }
-    nuevos
+    m
+}
+
+/// Cuelga lo nuevo de X, todo en una sola gota. Lo que siga llegando se le suma y le devuelve su tiempo. Dice cuántas publicaciones no colgaban ya.
+pub fn colgar_tuits(ts: [x.Tuit], carpeta: str, lote: i64, dura: i64, ahora_ms: i64, vuelve: bool = false) -> i64 needs { sql.Db } fails { sql.Error } {
+    // Casi siempre no hay nada nuevo, y para eso no se coge la biblioteca. Si lo hay se vuelve a mirar ya cogida: la barra también cuelga.
+    if ts.is_empty() || !mezcla_de_x(ts, carpeta, vuelve)?.cambia { return 0 }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let m = mezcla_de_x(ts, carpeta, vuelve)?
+            let nuevos = m.nuevas.len().to_i64()
+            if m.cambia {
+                // Colgando ya no falta: no hay que ir a buscarla.
+                for t in m.nuevas { let _ = sql"DELETE FROM x_ausentes WHERE tuit = $t".exec()? }
+                // Con algo nuevo, las carpetas de X pueden haber cambiado.
+                if nuevos > 0 && carpeta.is_empty() { ajustar("x_carpetas", "0")? }
+                let json = std.json.encode<Vec<De_gota>>(m.juntos)
+                let n = m.juntos.len().to_i64()
+                let titulo = if n == 1 { titulo_tuit(m.juntos[0].tuit) } else { "" }
+                if m.cuelga is .Some(id) {
+                    let _ = if nuevos == 0 { sql"UPDATE gotas SET cuerpo = $json WHERE id = $id AND cae = 0".exec()? } else { sql"UPDATE gotas SET cuerpo = $json, cuantos = $n, titulo = $titulo, total = $dura, queda = $dura, desde = CASE desde WHEN 0 THEN 0 ELSE $ahora_ms END WHERE id = $id AND cae = 0".exec()? }
+                } else { let _ = sql"INSERT INTO gotas(clave, que, titulo, cuantos, total, queda, nacida, lote, cuerpo) VALUES('x', 'x', $titulo, $n, $dura, $dura, $ahora_ms, $lote, $json)".exec()? }
+            }
+            nuevos
+        }
+    })?
 }
 
 /// Ha llegado más de una que cuelga: caerá con ello. Dice si colgaba.

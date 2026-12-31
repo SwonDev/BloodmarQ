@@ -133,3 +133,76 @@ test "una publicación solo está entera cuando se tiene todo; si no, se dice qu
         assert captura_de(library.get(a)?.get()?)?.motivo == SOLO_EL_PRIMERO
     }
 }
+
+test "lo editado mientras se visita no lo pisa la visita" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("visita-a-mitad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let imagenes = "$d/imagenes"
+        std.sys.Fs.make_dir_all(imagenes)?
+        std.sys.Fs.write("$imagenes/s-a.example.png", std.bytes.of_str("x"))?
+        let url = "https://a.example/v.mp4"
+        let (id, _) = library.add(library.NewBookmark { url: url.clone(), title: "Antes" }, 1)?
+        // Mientras la visita apunta que el vídeo se habla, la persona edita su enlace.
+        sql.exec_script("CREATE TRIGGER edita_a_mitad AFTER INSERT ON hablas BEGIN UPDATE bookmarks SET title = 'Mío', own_title = 2, description = 'Mía', cover = 'portada-mia.jpg', updated_ms = 99 WHERE id = NEW.id; END;")?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let p = Pagina { url: url.clone(), tipo: "video/mp4", titulo: "Nuevo", descripcion: "De la página", texto: "texto" }
+        guardar_visita(imagenes, id, url, p, true, canal)
+        let b = library.get(id)? ?? { assert false; return }
+        assert b.title == "Mío" && b.description == "Mía" && b.cover == "portada-mia.jpg" && b.own_title == 2
+    }
+}
+
+/// Visita un vídeo guardado con ese título mientras pasa `mientras`, y dice cómo queda.
+priv fn tras_visitar(titulo: str, propio: i64, descripcion: str, mientras: str) -> (str, i64, str, str) needs { Maquina, macos.Sys, http.HostLookup, sql.Db } fails { sql.Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("visita-pisa")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let imagenes = macos.ruta_real(std.r#test.TempDir.path(tmp))
+    std.sys.Fs.write("$imagenes/s-a.example.png", std.bytes.of_str("x"))?
+    let (id, _) = library.add(library.NewBookmark { url: "https://a.example/v.mp4", title: titulo.clone(), description: descripcion.clone() }, 1)?
+    let _ = sql"UPDATE bookmarks SET own_title = $propio, title = $titulo WHERE id = $id".exec()?
+    // La visita apunta que el vídeo se habla después de leer el enlace y antes de guardarlo.
+    if !mientras.is_empty() { sql.exec_script("CREATE TRIGGER mientras AFTER INSERT ON hablas BEGIN UPDATE bookmarks SET $mientras WHERE id = NEW.id; END;")? }
+    let canal = std.sync.Channel.unbounded<Resultado>()
+    defer std.sync.Channel.release(move canal)
+    guardar_visita(imagenes, id, "https://a.example/v.mp4", Pagina { url: "https://a.example/v.mp4", tipo: "video/mp4", titulo: "Receta de pan", descripcion: "De la página", texto: "texto" }, true, canal)
+    let b = library.get(id)? ?? fail sql.Error.NotFound
+    (b.title.clone(), b.own_title, b.description.clone(), library.body_of(id)?)
+}
+
+test "la visita corrige el título de un portero, y lo que se escribe o se vacía entretanto se queda" {
+    provide { Maquina, macos.Sys, http.LiteralLookup } {
+        let portero = PORTEROS[0].clone()
+        // Lo que cambia la propia visita no es una edición de la persona.
+        for propio in [0i64, 1] { provide { sql.sqlite.Memory } {
+            library.migrate()?
+            memoria_migrar()?
+            let (t, de_quien, d, _) = tras_visitar(portero, propio, "", "")?
+            assert t == "Receta de pan" && de_quien == 0 && d == "De la página"
+        } }
+        // Con un portero por título, la persona escribe el suyo a la mitad.
+        provide { sql.sqlite.Memory } {
+            library.migrate()?
+            memoria_migrar()?
+            let (t, de_quien, _, cuerpo) = tras_visitar(portero, 1, "", "title = 'El de mi madre', own_title = 2")?
+            assert t == "El de mi madre" && de_quien == 2 && cuerpo.contains("texto")
+        }
+        // Vaciar también es escribir.
+        provide { sql.sqlite.Memory } {
+            library.migrate()?
+            memoria_migrar()?
+            assert tras_visitar("Antes", 2, "Vieja", "description = ''")?.2 == ""
+        }
+        // Si entretanto le cambia la dirección, lo leído es de otra página y no se guarda nada de ella.
+        provide { sql.sqlite.Memory } {
+            library.migrate()?
+            memoria_migrar()?
+            let (t, _, d, cuerpo) = tras_visitar("Antes", 0, "", "url = 'https://b.example/otra'")?
+            assert t == "Antes" && d == "" && cuerpo == ""
+        }
+    }
+}

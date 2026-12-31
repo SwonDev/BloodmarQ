@@ -1,0 +1,245 @@
+namespace bloodmarq
+
+
+/// Los discos de mentira: carpetas que para la prueba son cada una un volumen.
+priv fn disco(puesto: str, sena: str) -> macos.Disco { macos.Disco { puesto: puesto.clone(), sena: sena.clone() } }
+priv fn del_sistema() -> macos.Disco { disco("/", "") }
+
+/// Une todas las piezas de una receta a un archivo.
+priv fn presta(dir: str, r: Receta, de: str) needs { std.sys.Fs } { for p in r.partes() { unir("$dir/${r.id}/${p.nombre}", Hallada { ruta: de.clone(), bytes: 1 }, p.suma) } }
+
+priv fn bajada_en_curso(canal: std.sync.Channel<Resultado>) -> (bool, bool, Vec<str>) {
+    let (baja, ofrece): (bool, bool) = (false, false)
+    let notas: Vec<str> = []
+    while canal.try_recv() is .Ok(r) { match r { .Bajada(b) => if b.como is .Elige { ofrece = true } else if !(b.como is .Mira) { baja = true }, .Nota(t) => notas.push(t.clone()), _ => {} } }
+    (baja, ofrece, notas)
+}
+
+test "se sabe adónde lleva una ruta aunque falte el final, y una carpeta vacía o un tocayo no son el disco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("adonde")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        std.sys.Fs.make_dir_all("$d/ai")?
+        std.sys.Fs.symlink("/Volumes/No existe BQ/modelos", "$d/ai/models")?
+        std.sys.Fs.symlink("../ai/models/./x", "$d/ai/otro")?
+        std.sys.Fs.symlink("$d/ai/vuelta", "$d/ai/vuelta")?
+        assert seguida("$d/ai/otro/y.gguf") == "/Volumes/No existe BQ/modelos/x/y.gguf" && seguida("$d/nada/../ai") == "$d/ai" && seguida("$d/ai/vuelta") == "$d/ai/vuelta"
+        // Por un atajo de la carpeta personal también se ve que falta el volumen.
+        assert falta_el_disco("$d/ai/models/z", [del_sistema()]) && !falta_el_disco("$d/ai/models/z", [del_sistema(), disco("/Volumes/No existe BQ", "")])
+        assert falta_el_disco("$d/ai/models/z", macos.discos()) && !falta_el_disco("$d/ai", macos.discos())
+        // Otro cuyo nombre empieza igual no es ese.
+        assert falta_el_disco("$d/ai/models/z", [disco("/Volumes/No existe BQ 1", "")])
+        // Apuntado con su seña: ni la carpeta que queda al soltarse mal ni otro que se llame igual valen.
+        escribe("$d/disco uno /x.gguf", "x")?
+        unir("$d/mia/x.gguf", Hallada { ruta: "$d/disco uno /x.gguf", bytes: 1 }, "s")
+        apuntar_disco("$d/mia/x.gguf", [del_sistema(), disco("$d/disco uno ", "AAA")])
+        assert disco_apuntado("$d/mia/x.gguf") is .Some((s, p)) && s == "AAA" && p == "$d/disco uno " && entero("$d/mia/x.gguf", "s")
+        std.sys.Fs.remove("$d/disco uno /x.gguf")?
+        assert std.sys.Fs.exists("$d/disco uno ")? && falta_el_disco("$d/mia/x.gguf", [del_sistema()]) && falta_el_disco("$d/mia/x.gguf", [disco("$d/disco uno ", "BBB")])
+        assert !falta_el_disco("$d/mia/x.gguf", [disco("$d/disco uno ", "AAA")]) && !falta_el_disco("$d/mia/x.gguf", [disco("$d/disco uno ", "")])
+    }
+}
+
+test "sin su disco el modelo se espera entero, con cualquiera de sus piezas, elegido o puesto por la app" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("sin-disco")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let mia = "$d/mia"
+        let (uno, dos) = (disco("$d/disco uno", "AAA"), disco("$d/disco dos", "BBB"))
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let malas: Vec<str> = []
+        // Una de la app con las piezas en el disco uno, y la vista en el dos.
+        let r = RECETAS[2].clone()
+        let ojos = "$mia/${r.id}/${r.partes()[r.partes().len() - 1].nombre}"
+        escribe("$d/disco uno/x.gguf", "x")?
+        escribe("$d/disco dos/ojos.gguf", "x")?
+        presta(mia, r, "$d/disco uno/x.gguf")
+        unir(ojos, Hallada { ruta: "$d/disco dos/ojos.gguf", bytes: 1 }, r.partes()[r.partes().len() - 1].suma)
+        repasar_enlaces(mia, [del_sistema(), uno.clone(), dos.clone()])
+        assert receta_lista(mia, r)
+        // Falta solo el de la vista, y en su sitio queda una carpeta vacía.
+        std.sys.Fs.rename("$d/disco dos", "$d/fuera")?
+        std.sys.Fs.make_dir_all("$d/disco dos")?
+        let hay_discos = [del_sistema(), uno.clone()]
+        for elegida in [r.id.clone(), ""] {
+            ajustar("motor_entero", if elegida.is_empty() { r.id.clone() } else { "" })?
+            // Sin elegir nada, el plan ya habría pasado a otra.
+            let toca = if elegida.is_empty() { RECETAS[0].clone() } else { r.clone() }
+            let e = Echado {}
+            assert que_falta(mia, toca, elegida, true, [], [], hay_discos, mut e, 1000) is .Disco { receta, firme } && receta.id == r.id && !firme
+            // Ni con el Mac dormido entre dos miradas se da por firme a la segunda.
+            assert que_falta(mia, toca, elegida, true, [], [], hay_discos, mut e, DIA) is .Disco { firme, .. } && !firme
+            assert que_falta(mia, toca, elegida, true, [], [], hay_discos, mut e, DIA + 20_000) is .Disco { firme, .. } && firme
+        }
+        // Buscar lo que ya hay no suelta los enlaces: al volver el disco está todo, sin bajar nada.
+        let _ = aprovechar(mia, r, [Hallada { ruta: "$d/disco dos/ojos.gguf", bytes: medida(r.partes()[r.partes().len() - 1].suma) }], mut malas, hay_discos, canal, Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb })
+        assert malas.is_empty() && prestada(ojos) && a_traer(mia, r) == 0
+        std.sys.Fs.remove_tree("$d/disco dos")?
+        // Vuelve con otro nombre, que macOS le pone si el suyo está cogido.
+        std.sys.Fs.rename("$d/fuera", "$d/disco dos 1")?
+        repasar_enlaces(mia, [del_sistema(), uno.clone(), disco("$d/disco dos 1", "BBB")])
+        assert receta_lista(mia, r) && std.sys.Fs.read_link(ojos)? == "$d/disco dos 1/ojos.gguf"
+        let e = Echado { de: r.id.clone(), desde: 1, veces: 9 }
+        assert que_falta(mia, r, r.id, true, [], [], [del_sistema(), uno], mut e, 5) is .Nada && e.veces == 0
+        // Si la persona pide que se baje de todas formas, se suelta solo lo que falta.
+        std.sys.Fs.rename("$d/disco dos 1", "$d/fuera")?
+        soltar_ausentes(mia, r, [del_sistema(), disco("$d/disco uno", "AAA")])
+        assert !prestada(ojos) && prestada("$mia/${r.id}/${r.partes()[0].nombre}") && !espera_disco(mia, r, [del_sistema(), disco("$d/disco uno", "AAA")])
+    }
+}
+
+test "el Qwen4 que ya tenía el Mac se espera sin haber elegido nada; si está en otro sitio se usa ese, y lo que ya bajaba sigue" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("auto-disco")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let mia = "$d/mia"
+        escribe("$d/disco/pesos.gguf", "x")?
+        escribe("$d/ojos.gguf", "x")?
+        let suya = unir_qwen4(mia, ["$d/disco/pesos.gguf"], "$d/ojos.gguf").get()?.id
+        repasar_enlaces(mia, [del_sistema(), disco("$d/disco", "AAA")])
+        std.sys.Fs.rename("$d/disco", "$d/fuera")?
+        let e = Echado {}
+        assert que_falta(mia, RECETAS[0], "", true, [], [], [del_sistema()], mut e, 1) is .Disco { receta, .. } && receta.id == suya
+        // Donde ese no sirve, no se espera por él; y quien ha pedido otra a propósito la tiene.
+        assert que_falta(mia, RECETAS[0], "", false, [], [], [del_sistema()], mut e, 1) is .Nada
+        assert que_falta(mia, RECETAS[0], RECETAS[0].id, true, [], [], [del_sistema()], mut e, 1) is .Nada
+        // La pequeña está en el disco que falta y también, igual, en otra carpeta: se usa la de aquí.
+        let r = RECETAS[5].clone()
+        escribe("$d/fuera/x.gguf", "x")?
+        presta(mia, r, "$d/fuera/x.gguf")
+        repasar_enlaces(mia, [del_sistema(), disco("$d/fuera", "CCC")])
+        std.sys.Fs.rename("$d/fuera", "$d/lejos")?
+        assert que_falta(mia, r, r.id, true, [], [], [del_sistema()], mut e, 1) is .Disco { .. }
+        assert que_falta(mia, r, r.id, true, [Hallada { ruta: "$d/a", bytes: medida(p.suma) } for p in r.partes()], [], [del_sistema()], mut e, 1) is .Nada
+        // La carpeta de los modelos, entera, en un volumen que no está.
+        assert que_falta("/Volumes/No existe BQ/bloodmarq", r, "", true, [], [], macos.discos(), mut e, 1) is .Disco { .. }
+    }
+}
+
+test "un archivo suyo se olvida solo si se ha borrado de verdad, y cambiado por otra versión sigue siendo el elegido" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("borrado")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let (mia, suyo, puestos) = ("$d/mia", "$d/disco/Mistral-7B-Q4_K_M.gguf", [del_sistema(), disco("$d/disco", "AAA")])
+        finge_gguf(suyo, "llama", 291, 4_400_000_000)?
+        assert poner_suyo(mia, suyo, [], mac(24)).0 == TUYO
+        cambiar_modelo(TUYO, .Auto)
+        dar_por_bueno()
+        repasar_enlaces(mia, puestos)
+        let e = Echado {}
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 1) is .Nada
+        // Otra versión en el mismo sitio.
+        finge_gguf(suyo, "llama", 300, 4_500_000_000)?
+        assert !receta_lista(mia, receta_tuya())
+        repasar_enlaces(mia, puestos)
+        assert receta_lista(mia, receta_tuya()) && ajuste("modelo")? == TUYO
+        // Falta, pero su disco está: hay que verlo varias veces, y separadas. Si entretanto falta el disco, se empieza de nuevo a esperar.
+        std.sys.Fs.rename(suyo, "$d/disco/apartado")?
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 1000) is .Duda
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 21_000) is .Duda && que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 41_000) is .Duda
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], [del_sistema()], mut e, 50_000) is .Disco { .. }
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 160_000) is .Duda
+        std.sys.Fs.rename("$d/disco/apartado", suyo)?
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 170_000) is .Nada && e.veces == 0
+        std.sys.Fs.remove(suyo)?
+        for t in [180_000i64, 200_000, 220_000] { assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, t) is .Duda }
+        assert que_falta(mia, receta_tuya(), TUYO, true, [], [], puestos, mut e, 240_000) is .Borrado
+        // Era el único: se pregunta como al principio.
+        assert olvidar_borrado(mia, receta_tuya()) == "El archivo que elegiste ya no está" && ajuste("modelo")? == "" && por_elegir(mia)
+    }
+}
+
+/// Un rato de quien prepara los modelos, con el reloj adelantado y sin poder arrancar ningún programa: tampoco el que baja.
+priv fn un_rato(datos: str, canal: std.sync.Channel<Resultado>) needs { http.Client, sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } { ajustar("motor_propio", "si") ?? (); preparar_siempre(datos, canal, ahora() + 400_000) }
+
+test "en marcha, con el disco fuera no se baja nada ni se olvida lo elegido, se dice una vez, y pedirlo sí lo baja" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("en-marcha")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, macos.Sys, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+            let datos = macos.ruta_real(std.r#test.TempDir.path(tmp))
+            let dir = "$datos/modelos"
+            std.sys.Env.TestControl.set("HOME", "$datos/casa")
+            library.migrate()?
+            memoria_migrar()?
+            ajustar("eleccion", "si")?
+            ajustar("bajada_dicha", "si")?
+            let canal = std.sync.Channel.unbounded<Resultado>()
+            defer std.sync.Channel.release(move canal)
+            let r = RECETAS[2].clone()
+            // Los enlaces llevan a un volumen que este Mac no tiene puesto: aquí los discos los dice macOS de verdad.
+            for p in r.partes() {
+                let ruta = "$dir/${r.id}/${p.nombre}"
+                std.sys.Fs.make_dir_all(std.path.parent(ruta)?)?
+                std.sys.Fs.symlink("/Volumes/No existe BQ/${p.nombre}", ruta)?
+                std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str("${p.suma} 1 1"))?
+            }
+            for elegida in [r.id.clone(), ""] {
+                ajustar("modelo", elegida)?
+                ajustar("motor_entero", r.id)?
+                ajustar("aviso_disco", "")?
+                un_rato(datos, canal)
+                let (baja, ofrece, notas) = bajada_en_curso(canal)
+                assert !baja && ofrece && notas.len() == 1 && notas[0].contains("disco que no está conectado")
+                assert ajuste("modelo")? == elegida && ajuste("eleccion")? == "si" && a_traer(dir, r) == 0
+                // Al abrir otro día sin el disco no se repite.
+                un_rato(datos, canal)
+                assert bajada_en_curso(canal).2.is_empty()
+            }
+            // Vuelve el disco entre una sesión y otra: la próxima falta se vuelve a decir.
+            ajustar("modelo", RECETAS[5].id)?
+            escribe("$datos/otro/x.gguf", "x")?
+            presta(dir, RECETAS[5], "$datos/otro/x.gguf")
+            un_rato(datos, canal)
+            assert ajuste("aviso_disco")? == "" && !bajada_en_curso(canal).0
+            ajustar("modelo", "")?
+            ajustar("motor_entero", r.id)?
+            // Con uno pequeño en el Mac se usa ese, sin ofrecer nada.
+            un_rato(datos, canal)
+            let (baja, ofrece, notas) = bajada_en_curso(canal)
+            assert !baja && !ofrece && notas.len() == 1 && notas[0].contains("Uso lo que haya")
+            // Y si la persona pulsa para bajarla, se baja: la prueba de que esto se habría visto.
+            ajustar("modelo", r.id)?
+            ajustar("sin_el_disco", r.id)?
+            un_rato(datos, canal)
+            assert bajada_en_curso(canal).0 && ajuste("sin_el_disco")? == "" && a_traer(dir, r) == r.bytes()
+        }
+    }
+}
+
+test "lo elegido en otro programa que hoy no está abierto no se olvida, y se dice una vez" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("mirar-ausente")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        provide { std.sys.Env.Test, std.sys.Process.Test, macos.Sys, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+            std.sys.Env.TestControl.set("HOME", "$d/casa")
+            std.sys.Env.TestControl.set("BLOODMARQ_MOTOR", "propio")
+            library.migrate()?
+            memoria_migrar()?
+            escribe("$d/otro/x.gguf", "x")?
+            presta("$d/datos/modelos", RECETAS[5], "$d/otro/x.gguf")
+            ajustar("modelo", "modelo-de-otro-programa")?
+            let canal = std.sync.Channel.unbounded<Resultado>()
+            defer std.sync.Channel.release(move canal)
+            for vez in 0..2u64 {
+                let ms = mirar_modelos("$d/datos", canal)
+                assert ms.len() == 1 && ms[0].id == RECETAS[5].id && ajuste("modelo")? == "modelo-de-otro-programa"
+                assert bajada_en_curso(canal).2.len() == (if vez == 0 { 1 } else { 0 })
+            }
+            // Y no cuenta como haber elegido qué bajar.
+            assert ajuste("eleccion")? != "si"
+        }
+    }
+}

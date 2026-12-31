@@ -198,7 +198,8 @@ priv enum Traida { Entera, SinSitio, Cortada }
 
 /// Trae lo que falte de una receta. Si no ha podido, se volverá a intentar y seguirá por donde iba.
 priv fn traer_receta(dir: str, r: Receta, b: Bajada, canal: std.sync.Channel<Resultado>) -> Traida needs { std.sys.Env, sql.Db, macos.Sys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    if sin_bajar() { return .Cortada }
+    // Por un disco que falta no se baja nada: puede haberse quitado mientras se preparaba esto.
+    if sin_bajar() || falta_el_disco(dir, macos.discos()) || espera_disco(dir, r, macos.discos()) { return .Cortada }
     std.sys.Fs.make_dir_all("$dir/${r.id}") ?? return .Cortada
     let total = a_traer(dir, r)
     // Tiene que quedar sitio de sobra para que el Mac no se resienta.
@@ -213,7 +214,7 @@ priv fn traer_receta(dir: str, r: Receta, b: Bajada, canal: std.sync.Channel<Res
         std.sys.Fs.make_dir_all(std.path.parent(ruta) ?? dir) ?? ()
         // Lo que bajó otra versión de la app sin apuntar esta suma se comprueba en vez de volver a traerlo.
         if !entero(ruta, a.suma) && (std.sys.Fs.exists(ruta) ?? false) && macos.suma(ruta) == a.suma { std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str(a.suma)) ?? () }
-        if !entero(ruta, a.suma) { if lo_elegido() != con || !bajar(a.url, a.suma, ruta, canal, b, antes, total, con) { return .Cortada } }
+        if !entero(ruta, a.suma) { if lo_elegido() != con || pieza_espera(ruta, macos.discos()) || !bajar(a.url, a.suma, ruta, canal, b, antes, total, con) { return .Cortada } }
         if !prestada(ruta) { antes += medida(a.suma) }
     }
     .Entera
@@ -251,7 +252,8 @@ priv fn sin_bajar() -> bool needs { std.sys.Env } { en_ensayo() && (std.sys.Env.
 priv const REBUSCA_MS: i64 = 600_000
 
 /// Trae lo que falte: primero una pequeña, para poder conversar en minutos, y después la buena. Además pone las piezas que tocan a esta versión de la app.
-pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { http.Client, sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// `hasta` es para probarlo.
+pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>, hasta: i64 = std.i64.MAX) needs { http.Client, sql.Db, macos.Sys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let dir = carpeta_modelos(datos)
     let espera: u64 = 20
     let avisado = false
@@ -268,8 +270,12 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
     let (elegida, elegido) = ("", "")
     let buscado_entero: i64 = 0
     let este: Option<Equipo> = .None
+    // Lo que no aparece, y los discos que había mientras se esperaba al suyo.
+    let echado = Echado {}
+    let esperando: Option<Vec<macos.Disco>> = .None
+    let ofrecido = ""
     std.sys.Clock.sleep(std.time.seconds(6))
-    while true {
+    while ahora() < hasta {
         // omp ya no viene con la app: se trae si la persona lo elige y no lo tiene.
         if quiere_omp() && ruta_omp() is .None && pieza(datos, "omp") is .None {
             if !avisado { avisado = true; let _ = canal.try_send(.Nota("Estoy descargando omp. Mientras, sigo con el motor de BloodmarQ")) }
@@ -279,35 +285,69 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
             // Hay un Splash con él en marcha: se dice, y no se baja nada.
             if toca != "otro" { toca = "otro"; if qwen4_en_marcha() is .Some(m) { let _ = canal.try_send(.Toca(Toca { nombre: m.nombre.clone(), gb: 0.0, equipo: este_equipo(datos), porque: .EnMarcha })) } }
         }
-        if !hace_falta() { if ensena { ensena = false; dicho = ""; for r in RECETAS { let _ = canal.try_send(.FinBajada(r.id.clone())) } }; std.sys.Clock.sleep(std.time.seconds(15)); continue }
+        if !hace_falta() { if ensena { ensena = false; ofrecido = ""; dicho = ""; for r in RECETAS { let _ = canal.try_send(.FinBajada(r.id.clone())) } }; std.sys.Clock.sleep(std.time.seconds(15)); continue }
         // Con todo puesto basta con ver que sigue ahí, que la persona no ha elegido otro y que no toca mirar si hay un Splash nuevo.
         if puesta is .Some(r) && al_dia && lo_elegido() == elegido && receta_lista(dir, r) && ahora() < numero("splash_mirado") + DIA_MS { let _ = esperar_a(60); continue }
         puesta = .None
-        elegida = ajuste("modelo") ?? ""
+        elegida = if receta(ajuste("modelo") ?? "") is .Some(r) { r.id.clone() } else { "" }
         elegido = lo_elegido()
-        std.sys.Fs.make_dir_all(dir) ?? ()
+        let discos = macos.discos()
+        if !falta_el_disco(dir, discos) {
+            std.sys.Fs.make_dir_all(dir) ?? ()
+            repasar_enlaces(dir, discos)
+            // Ha pedido que se baje esa aunque la tenga en el disco que falta.
+            if receta(ajuste("sin_el_disco") ?? "") is .Some(r) { ajustar("sin_el_disco", "") ?? (); if !r.es_del_mac() { soltar_ausentes(dir, r, discos) } }
+        }
         // Lo único que cambia de un Mac es el sitio.
         if este is .None { este = .Some(este_equipo(dir)) }
         let e = Equipo { libre: sitio_libre(dir), manda: Con_motor.de(ajuste("motor_modelo") ?? ""), ..este ?? este_equipo(dir) }
+        // Lo que se vio en un disco que ya no está no cuenta.
+        hay = [h.clone() for h in hay if std.sys.Fs.exists(h.ruta) ?? false]
         let p = plan_actual(dir, e, hay, malas)
-        if !receta_lista(dir, p.receta) && ahora() - buscado > REBUSCA_MS {
+        let mismos = if esperando is .Some(x) { x == discos } else { false }
+        if !receta_lista(dir, p.receta) && ahora() - buscado > REBUSCA_MS && !mismos {
             buscado = ahora()
             let medidas: Vec<u64> = []
             for r in RECETAS { for x in r.partes() { for s in valen(x.suma) { if !medidas.contains(medida(s)) { medidas.push(medida(s)) } } } }
             hay = parecidas(sitios_de_modelos(datos), medidas)
             p = plan_actual(dir, e, hay, malas)
         }
-        // Lo que eligió la persona ya no está donde estaba: se vuelve a elegir solo.
-        if p.receta.es_del_mac() && !sigue_lo_del_mac(dir, p.receta) {
-            quitar_modelo(dir, p.receta)
-            ajustar("modelo", "") ?? ()
-            // Si era el único, se pregunta como al principio: no se le baja otro sin que lo diga.
-            if !tiene_suyo(dir) { ajustar("eleccion", "") ?? (); let _ = canal.try_send(.Nota("El archivo que elegiste ya no está")) } else { let _ = canal.try_send(.Nota("El archivo que elegiste ya no está. Vuelvo a elegir yo")) }
-            let _ = canal.try_send(.Haz([.MirarModelos]))
-            continue
+        let del_mac = e.con_splash() || e.manda == .Llama
+        match que_falta(dir, p.receta, elegida, del_mac, hay, malas, discos, mut echado, ahora()) {
+            .Nada => {}
+            .Disco { receta: r, firme } => {
+                esperando = .Some(discos.clone())
+                if ensena && ofrecido.is_empty() { ensena = false; dicho = ""; for x in RECETAS { let _ = canal.try_send(.FinBajada(x.id.clone())) } }
+                let hay_otro = todas().any({ x => receta_lista(dir, x) })
+                if firme {
+                    avisar_disco(r, hay_otro, canal)
+                    let recomendada = plan_con(dir, e, hay, malas, "", "")
+                    let suyo = Toca { nombre: nombre_de_receta(r), gb: 0.0, equipo: Equipo { libre: 0, queda: e.grafica, ..e }, porque: .SinDisco, suya: recomendada.receta.id.clone() }
+                    if toca != "$suyo" { toca = "$suyo"; let _ = canal.try_send(.Toca(suyo)); let _ = canal.try_send(.Haz([.MirarModelos])) }
+                    // Sin nada con que contestar se puede elegir otro, pero no se baja ninguno sin que lo diga.
+                    if !hay_otro && ofrecido.is_empty() && !falta_el_disco(dir, discos) {
+                        let chica = RECETAS[RECETAS.len() - 1].clone()
+                        ofrecido = recomendada.receta.id.clone()
+                        ensena = true
+                        let _ = canal.try_send(.Bajada(ofrecer_modelos(recomendada.receta, le_falta(dir, recomendada.receta, hay, malas), chica, le_falta(dir, chica, hay, malas), recomendada.porque)))
+                    }
+                }
+                if hay_otro && !sin_bajar() && pieza(datos, "llama/llama-server") is .None { let _ = poner_al_dia(datos, e.con_splash()) }
+                esperar_disco(discos, if firme { 600 } else { 20 })
+                continue
+            }
+            .Duda => { let _ = esperar_a(20); continue }
+            .Borrado => {
+                let _ = canal.try_send(.Nota(olvidar_borrado(dir, p.receta)))
+                let _ = canal.try_send(.Haz([.MirarModelos]))
+                continue
+            }
         }
+        // Su disco ha vuelto, o ha elegido otro.
+        if esperando is .Some(_) || !(ajuste("aviso_disco") ?? "").is_empty() { esperando = .None; ajustar("aviso_disco", "") ?? (); let _ = canal.try_send(.Haz([.MirarModelos])) }
+        if !ofrecido.is_empty() { let _ = canal.try_send(.FinBajada(ofrecido)); ofrecido = "" }
         // Un Qwen4 entero que ya tenga el Mac vale igual que el nuestro, sea cual sea su compresión: no se baja otro.
-        if elegida.is_empty() && (e.con_splash() || e.manda == .Llama) && !receta_lista(dir, p.receta) {
+        if elegida.is_empty() && del_mac && !receta_lista(dir, p.receta) {
             let suya: Option<Receta> = .None
             for r in recetas_del_mac() { if suya is .None && sigue_lo_del_mac(dir, r) { suya = .Some(r.clone()) } }
             if suya is .None && ahora() - buscado_entero > REBUSCA_MS {
@@ -322,9 +362,9 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
         for i in 0..RECETAS.len() {
             let r = RECETAS[RECETAS.len() - 1 - i].clone()
             if todas().any({ x => receta_lista(dir, x) }) || p.porque == .EnMac { break }
-            if r.id != meta.id && le_falta(dir, r, hay, malas) == 0 { ensena = aprovechar(dir, r, hay, mut malas, canal, Bajada { de: meta.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) || ensena }
+            if r.id != meta.id && le_falta(dir, r, hay, malas) == 0 { ensena = aprovechar(dir, r, hay, mut malas, discos, canal, Bajada { de: meta.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) || ensena }
         }
-        if !receta_lista(dir, meta) { ensena = aprovechar(dir, meta, hay, mut malas, canal, Bajada { de: meta.id.clone(), nombre: meta.nombre.clone(), gb: meta.gb }) || ensena }
+        if !receta_lista(dir, meta) { ensena = aprovechar(dir, meta, hay, mut malas, discos, canal, Bajada { de: meta.id.clone(), nombre: meta.nombre.clone(), gb: meta.gb }) || ensena }
         let sola = if p.porque == .Elegida { plan_con(dir, e, hay, malas, meta.id, "") } else { p.clone() }
         let suyo = Toca { nombre: meta.nombre.clone(), gb: meta.bytes().to_f64() / 1.0e9, ya: (meta.bytes() - a_traer(dir, meta)).to_f64() / 1.0e9, equipo: Equipo { libre: 0, queda: e.grafica, ..e }, porque: p.porque, suya: sola.receta.id.clone(), sin_sitio: sola.porque is .Disco(_) }
         if toca != "$suyo" { toca = "$suyo"; let _ = canal.try_send(.Toca(suyo)) }
@@ -332,7 +372,7 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
         let alguna = todas().any({ r => receta_lista(dir, r) })
         let entero = if receta_lista(dir, meta) { meta.id.clone() } else { "" }
         if (ajuste("motor_entero") ?? "") != entero && !en_prueba() { ajustar("motor_entero", entero) ?? (); if !entero.is_empty() { limpiar_a_medias(dir, meta) } }
-        let falta: Option<Receta> = if !alguna && le_falta(dir, meta, [], []) > le_falta(dir, chica, [], []) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
+        let falta: Option<Receta> = if !alguna && le_falta(dir, meta, [], []) > le_falta(dir, chica, [], []) && !espera_disco(dir, chica, discos) { .Some(chica.clone()) } else if !receta_lista(dir, meta) { .Some(meta.clone()) } else { .None }
         if ensena && (falta is .None || sin_bajar()) { ensena = false; let _ = canal.try_send(.FinBajada(meta.id.clone())) }
         // Quien no tiene ninguno dice con cuál empezar. Hasta entonces no se baja nada, y lo demás de la app va igual.
         if falta is .Some(_) && le_falta(dir, meta, [], []) > 0 && por_elegir(dir) {
@@ -346,7 +386,7 @@ pub fn preparar_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { 
         // Sin motor no hay asistente, por muchos modelos que haya: es lo primero.
         if pieza(datos, "llama/llama-server") is .None { let _ = poner_al_dia(datos, e.con_splash()) }
         if falta is .Some(r) {
-            if r.id != meta.id { let _ = aprovechar(dir, r, hay, mut malas, canal, Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) }
+            if r.id != meta.id { let _ = aprovechar(dir, r, hay, mut malas, discos, canal, Bajada { de: r.id.clone(), nombre: r.nombre.clone(), gb: r.gb }) }
             let falta_suya = le_falta(dir, r, [], [])
             let suya = std.num.max<u64>(1, a_traer(dir, r))
             let luego = if r.id == meta.id { 0.0 } else { le_falta(dir, meta, [], []).to_f64() / 1.0e9 }
@@ -406,6 +446,8 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         if e.ocupado() && ahora() - cerrado < 6_000 { std.sys.Clock.sleep(std.time.millis(500)); continue }
         // Mientras no haya ninguno bajado no hay nada que levantar: en cuanto lo haya se apunta, y eso toca el timbre.
         let buscada = receta_buscada(dir, e)
+        // Quedarse sin su disco no es culpa del modelo: al volver empieza de cero.
+        if !receta_lista(dir, buscada) { caidas = 0 }
         let .Some((r, a)) = la_mejor_lista(dir, e, buscada, caidas, suyas) else {
             if e.ocupado() && receta_lista(dir, buscada) && avisa_de != "espera" { avisa_de = "espera"; let _ = canal.try_send(.Motor { texto: "Otro programa está usando la memoria. Te contesto en cuanto haya sitio", parte: 0.0 }) }
             esperar_timbre(oido, 10)
@@ -489,11 +531,12 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         std.sys.PipeChild.abort(move hijo)
         cerrado = ahora()
         // Los ojos que había al lado de un archivo suyo pueden ser de otro modelo: antes de darlo por perdido se prueba sin ellos.
-        if r.id == TUYO && en_prueba() && !sano && caidas > 0 && prestada("$dir/$TUYO/ojos.gguf") { desunir("$dir/$TUYO/ojos.gguf"); caidas = 0; continue }
+        let esta = receta_lista(dir, r)
+        if r.id == TUYO && en_prueba() && esta && !sano && caidas > 0 && prestada("$dir/$TUYO/ojos.gguf") { desunir("$dir/$TUYO/ojos.gguf"); caidas = 0; continue }
         // Lo recién elegido no ha podido, ni lo va a volver a intentar porque ya tocaría otro: vuelve lo de antes, y se dice.
         if caidas == 1 && en_prueba() { std.sys.Clock.sleep(std.time.seconds(2)) }
         let queda_otra = la_mejor_lista(dir, Equipo { manda: e.manda, ..este_equipo(dir) }, receta_buscada(dir, e), caidas) is .Some((x, _)) && x.id == r.id
-        if (caidas > 1 || (caidas == 1 && !queda_otra)) && !sano && en_prueba() && r.id == receta_buscada(dir, e).id && lo_elegido() == elegido {
+        if (caidas > 1 || (caidas == 1 && !queda_otra)) && !sano && esta && en_prueba() && r.id == receta_buscada(dir, e).id && lo_elegido() == elegido {
             let nombre = nombre_de_receta(r)
             volver_al_de_antes(dir, sitios_de_modelos(datos), e)
             caidas = 0
@@ -501,7 +544,7 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
             let _ = canal.try_send(.Haz([.MirarModelos]))
         }
         // Si el Qwen4 que ya tenía el Mac no arranca, se deja en paz y se sigue con el nuestro.
-        if r.es_del_mac() && r.id != TUYO && !sano && caidas > 1 { ajustar("del_mac_malo", std.sys.Fs.read_link("$dir/${r.id}/${r.partes()[0].nombre}") ?? "") ?? (); for p in r.partes() { desunir("$dir/${r.id}/${p.nombre}") }; caidas = 0 }
+        if r.es_del_mac() && r.id != TUYO && esta && !sano && caidas > 1 { ajustar("del_mac_malo", std.sys.Fs.read_link("$dir/${r.id}/${r.partes()[0].nombre}") ?? "") ?? (); for p in r.partes() { desunir("$dir/${r.id}/${p.nombre}") }; caidas = 0 }
         // Un Splash recién puesto que no arranca se quita, y con el de antes se empieza de cero.
         if a.splash && !sano && caidas > 0 && volver_splash(datos) { caidas = 0 }
         let _ = canal.try_send(.Motor { texto: "", parte: 0.0 })
@@ -653,7 +696,11 @@ pub fn despertar_sentido(datos: str, canal: std.sync.Channel<Resultado>) -> Opti
         // La pausa es de todo lo que se descarga, y se sigue enseñando: es donde se quita.
         let b = Bajada { de: RECETA_SENTIDO.id.clone(), nombre: RECETA_SENTIDO.nombre.clone(), gb: RECETA_SENTIDO.gb, quedan: le_falta(dir, RECETA_SENTIDO, [], []).to_f64() / 1.0e9 }
         let malas: Vec<str> = []
-        let _ = aprovechar(dir, RECETA_SENTIDO, parecidas(sitios_de_modelos(datos), [RECETA_SENTIDO.bytes()]), mut malas, canal, b)
+        let discos = macos.discos()
+        if falta_el_disco(dir, discos) { return .None }
+        let _ = aprovechar(dir, RECETA_SENTIDO, parecidas(sitios_de_modelos(datos), [RECETA_SENTIDO.bytes()]), mut malas, discos, canal, b)
+        // Está en un disco que no está puesto: se espera, no se baja otro.
+        if espera_disco(dir, RECETA_SENTIDO, discos) { let _ = canal.try_send(.FinBajada(b.de.clone())); return .None }
         let hecho = receta_lista(dir, RECETA_SENTIDO) || (!en_pausa() && traer_receta(dir, RECETA_SENTIDO, b, canal) == .Entera)
         let _ = canal.try_send(if en_pausa() { .Bajada(Bajada { como: .Pausa, parte: 1.0 - b.quedan / b.gb, ..b.clone() }) } else { .FinBajada(b.de.clone()) })
         if !hecho { return .None }

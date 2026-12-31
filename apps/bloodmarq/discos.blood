@@ -1,0 +1,173 @@
+/// Los modelos que viven en un disco que se quita y se pone. Un archivo que no aparece puede haberse borrado o estar en un disco que hoy no está puesto, y no
+/// es lo mismo: lo segundo se espera, y ni se olvida lo que eligió la persona ni se baja otro por ello. Qué discos hay lo dice macOS (`macos.discos`).
+namespace bloodmarq
+
+/// El rato que tiene que faltar algo antes de decirlo o de darlo por borrado: un disco puede tardar en despertar.
+priv const SE_CONECTA_MS: i64 = 60_000
+/// Y las veces que se tiene que haber mirado: con el Mac dormido pasan horas entre una y la siguiente.
+priv const SE_CONECTA_VECES: u64 = 3
+
+priv fn tramos_ruta(ruta: str) -> Vec<str> { [p.clone() for p in ruta.split("/") if !p.is_empty() && p != "."] }
+
+/// Adónde lleva una ruta con todos sus enlaces seguidos, exista o no lo que hay al final.
+fn seguida(ruta: str) -> str needs { std.sys.Fs } {
+    let (quedan, hecho): (Vec<str>, Vec<str>) = (tramos_ruta(ruta), [])
+    let (i, saltos): (u64, u64) = (0, 0)
+    while i < quedan.len() {
+        let p = quedan[i].clone()
+        i += 1
+        if p == ".." { if !hecho.is_empty() { let _ = hecho.pop() ?? "" }; continue }
+        hecho.push(p)
+        let va = std.sys.Fs.read_link("/${std.text.join(hecho, "/")}") ?? continue
+        saltos += 1
+        // Un enlace que da vueltas no lleva a ninguna parte.
+        if saltos > 32 { return ruta.clone() }
+        if va.starts_with("/") { hecho = [] } else { let _ = hecho.pop() ?? "" }
+        let luego = tramos_ruta(va)
+        for x in quedan[i..quedan.len()] { luego.push(x.clone()) }
+        quedan = luego
+        i = 0
+    }
+    "/${std.text.join(hecho, "/")}"
+}
+
+/// De una pieza de otro, en qué disco se vio la última vez: su seña («-» si no la tiene) y dónde estaba puesto.
+priv fn disco_apuntado(ruta: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let c = (std.sys.Fs.read_text("$ruta.sha256") ?? "").trim().split(" ")
+    if c.len() < 5 { return .None }
+    let puesto = std.text.join([x.clone() for x in c[4..c.len()]], " ")
+    if puesto.len() < 2 { .None } else { .Some((c[3].clone(), puesto[0..puesto.len() - 1].clone())) }
+}
+
+/// Apunta junto a la suma en qué disco está, si es uno que se puede quitar. Acaba en barra para que un espacio al final del nombre no se pierda.
+priv fn apuntar_disco(ruta: str, discos: [macos.Disco]) needs { std.sys.Fs } {
+    let va = seguida(ruta)
+    let suyo: Option<macos.Disco> = .None
+    let largo: u64 = 1
+    for d in discos { if d.puesto.len() > largo && !d.puesto.starts_with("/System/") && va.starts_with("${d.puesto}/") { largo = d.puesto.len(); suyo = .Some(d.clone()) } }
+    let d = suyo ?? return
+    let sena = if d.sena.is_empty() { "-" } else { d.sena.clone() }
+    if disco_apuntado(ruta) is .Some((s, p)) && p == d.puesto && (s == sena || sena == "-") { return }
+    let c = (std.sys.Fs.read_text("$ruta.sha256") ?? "").trim().split(" ")
+    if c.len() >= 3 { std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str("${c[0]} ${c[1]} ${c[2]} $sena ${d.puesto}/")) ?? () }
+}
+
+/// Si el disco al que lleva una ruta no está puesto. Una carpeta vacía con su nombre no es él, ni otro disco que se llame igual.
+pub fn falta_el_disco(ruta: str, discos: [macos.Disco]) -> bool needs { std.sys.Fs } {
+    if disco_apuntado(ruta) is .Some((sena, puesto)) { return !discos.any({ d => d.puesto == puesto && (sena == "-" || d.sena.is_empty() || d.sena == sena) }) }
+    let c = tramos_ruta(seguida(ruta))
+    c.len() > 1 && c[0] == "Volumes" && !discos.any({ d => d.puesto == "/Volumes/${c[1]}" })
+}
+
+/// Si una pieza que no está puede volver: falta su disco, o está pero macOS no deja mirar en él.
+priv fn pieza_espera(ruta: str, discos: [macos.Disco]) -> bool needs { std.sys.Fs } {
+    if falta_el_disco(ruta, discos) { return true }
+    if !prestada(ruta) { return false }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ruta)) { .Ok(_) => false, .Err(e) => !(e.kind is .NotFound | .NotDir) }
+}
+
+/// Si a una receta le falta algo, lo que sea, porque su disco no está. De un archivo suyo cuentan los pesos: sin la vista también va.
+pub fn espera_disco(dir: str, r: Receta, discos: [macos.Disco]) -> bool needs { std.sys.Fs } {
+    !receta_lista(dir, r) && r.partes().any({ p => (r.id != TUYO || p.nombre == "pesos.gguf") && !entero("$dir/${r.id}/${p.nombre}", p.suma) && pieza_espera("$dir/${r.id}/${p.nombre}", discos) })
+}
+
+/// Pone al día los enlaces a lo de otros: apunta en qué disco está cada cosa, encuentra el disco que ha vuelto con otro nombre y, si la persona ha cambiado su
+/// archivo por otra versión, sigue con esa.
+pub fn repasar_enlaces(dir: str, discos: [macos.Disco]) needs { std.sys.Fs } {
+    let rs = todas()
+    rs.push(RECETA_SENTIDO.clone())
+    for r in rs { for p in r.partes() {
+        let ruta = "$dir/${r.id}/${p.nombre}"
+        if !prestada(ruta) { continue }
+        if entero(ruta, p.suma) { apuntar_disco(ruta, discos) } else if falta_el_disco(ruta, discos) { reencontrar(ruta, discos) } else if p.suma == DEL_MAC { renovar_apunte(ruta, p.nombre.starts_with("ojos")); apuntar_disco(ruta, discos) }
+    } }
+}
+
+/// macOS le da otro nombre a un disco si en `/Volumes` hay ya algo que se llama como él.
+priv fn reencontrar(ruta: str, discos: [macos.Disco]) needs { std.sys.Fs } {
+    let (sena, puesto) = disco_apuntado(ruta) ?? return
+    let va = std.sys.Fs.read_link(ruta) ?? return
+    if sena == "-" || !va.starts_with("$puesto/") { return }
+    let c = (std.sys.Fs.read_text("$ruta.sha256") ?? "").trim().split(" ")
+    for d in discos {
+        if d.sena != sena { continue }
+        let ahora_en = "${d.puesto}${va[puesto.len()..va.len()]}"
+        let e = std.sys.Fs.stat(ahora_en) ?? continue
+        if "${e.len}" != c[1] || "${e.modified.ns}" != c[2] { continue }
+        unir(ruta, Hallada { ruta: ahora_en, bytes: e.len }, c[0])
+        apuntar_disco(ruta, discos)
+        return
+    }
+}
+
+/// El archivo sigue donde estaba, pero es otro: vale si sigue siendo un modelo, o una vista.
+priv fn renovar_apunte(ruta: str, vista: bool) needs { std.sys.Fs } {
+    let (familia, tensores) = cabecera_del_gguf(ruta) ?? return
+    if tensores == 0 || (familia == "clip") != vista { return }
+    let e = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ruta)) ?? return
+    std.sys.Fs.write_atomic("$ruta.sha256", std.bytes.of_str("$DEL_MAC ${e.len} ${e.modified.ns}")) ?? ()
+}
+
+/// Quita los enlaces a lo que está en un disco que falta. Solo cuando la persona pide que se baje de todas formas.
+fn soltar_ausentes(dir: str, r: Receta, discos: [macos.Disco]) needs { std.sys.Fs } {
+    for p in r.partes() { let ruta = "$dir/${r.id}/${p.nombre}"; if !entero(ruta, p.suma) && pieza_espera(ruta, discos) { desunir(ruta) } }
+}
+
+/// Lo que falta, y desde cuándo. Faltar el disco y faltar el archivo se cuentan aparte: un disco recién puesto no hereda la espera.
+pub struct Echado { pub de: str = "", pub desde: i64 = 0, pub veces: u64 = 0 }
+
+/// Apunta otra lectura en la que falta, y dice si ya es firme.
+priv fn sigue_faltando(mut e: Echado, id: str, ahora_ms: i64) -> bool {
+    if e.de != id { e = Echado { de: id.clone(), desde: ahora_ms } }
+    e.veces += 1
+    e.veces >= SE_CONECTA_VECES && ahora_ms - e.desde >= SE_CONECTA_MS
+}
+
+/// Qué pasa con el modelo que toca. `Disco`: vive en uno que no está. `Duda`: no aparece y su disco sí, pero aún no se sabe si es por un momento.
+pub enum Falta_de { Nada, Disco { receta: Receta, firme: bool }, Duda, Borrado }
+
+/// Se mira antes de aprovechar o bajar nada. `del_mac`, si en este Mac sirve un Qwen4 que no haya bajado la app.
+pub fn que_falta(dir: str, toca: Receta, elegida: str, del_mac: bool, hay: [Hallada], malas: [str], discos: [macos.Disco], mut e: Echado, ahora_ms: i64) -> Falta_de needs { sql.Db, std.sys.Fs } {
+    // La propia carpeta de los modelos puede estar en uno.
+    if falta_el_disco(dir, discos) { return .Disco { receta: toca.clone(), firme: sigue_faltando(mut e, "disco ${toca.id}", ahora_ms) } }
+    if receta_lista(dir, toca) || (elegida.is_empty() && del_mac && recetas_del_mac().any({ r => sigue_lo_del_mac(dir, r) })) { e = Echado {}; return .Nada }
+    let suyas: Vec<Receta> = [toca.clone()]
+    // Sin nada elegido, la que venía usando: al faltar ella el plan pasa a otra, y sería bajarla solo porque falta un disco.
+    if elegida.is_empty() {
+        if del_mac { for r in recetas_del_mac() { suyas.push(r.clone()) } }
+        for k in ["motor_entero", "motor_meta"] { if receta(ajuste(k) ?? "") is .Some(r) { suyas.push(r) } }
+    }
+    for r in suyas {
+        // Si lo que falta está también en otro sitio del Mac, se usa de ahí.
+        if espera_disco(dir, r, discos) && (r.es_del_mac() || le_falta(dir, r, hay, malas) > 0) { return .Disco { receta: r.clone(), firme: sigue_faltando(mut e, "disco ${r.id}", ahora_ms) } }
+    }
+    if toca.es_del_mac() && !sigue_lo_del_mac(dir, toca) { return if sigue_faltando(mut e, toca.id, ahora_ms) { .Borrado } else { .Duda } }
+    e = Echado {}
+    .Nada
+}
+
+/// Olvida un archivo suyo que se ha borrado de verdad. Si era el único se pregunta como al principio: no se le baja otro sin que lo diga.
+fn olvidar_borrado(dir: str, r: Receta) -> str needs { sql.Db, std.sys.Fs } {
+    quitar_modelo(dir, r)
+    ajustar("modelo", "") ?? ()
+    if tiene_suyo(dir) { return "El archivo que elegiste ya no está. Vuelvo a elegir yo" }
+    ajustar("eleccion", "") ?? ()
+    "El archivo que elegiste ya no está"
+}
+
+/// Dice que falta el disco de ese modelo: una sola vez, hasta que vuelva.
+fn avisar_disco(r: Receta, hay_otro: bool, canal: std.sync.Channel<Resultado>) needs { sql.Db } {
+    if (ajuste("aviso_disco") ?? "") == r.id { return }
+    ajustar("aviso_disco", r.id) ?? ()
+    let _ = canal.try_send(.Nota(if hay_otro { "El disco del modelo no está. Uso lo que haya mientras vuelve" } else { "El modelo está en un disco que no está conectado. Vuelve solo al conectarlo" }))
+}
+
+/// Espera `s` segundos, o menos si se pone o se quita un disco o si la persona cambia de idea.
+fn esperar_disco(con: [macos.Disco], s: u64) needs { sql.Db, macos.Sys, std.sys.Clock } {
+    let eran: Vec<str> = [d.puesto.clone() for d in con]
+    for _ in 0..(s + 9) / 10 {
+        if esperar_a(10) || !hace_falta() || !(ajuste("sin_el_disco") ?? "").is_empty() { return }
+        let son: Vec<str> = [d.puesto.clone() for d in macos.puestos()]
+        if son != eran { return }
+    }
+}

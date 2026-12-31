@@ -4,6 +4,24 @@ priv fn t_(id: str) -> x.Tuit { x.Tuit { id: id.clone(), usuario: "ana", nombre:
 priv const A: str = "1850000000000000001"
 priv const B: str = "1850000000000000002"
 
+/// Un segundo proceso de verdad: sqlite3 mantiene una transacción abierta mientras duerme.
+priv fn lanzar_sqlite(db: str, guion: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    std.sys.arg(mut cmd, db.clone())
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let h = std.sys.spawn_stdin(cmd)?
+    if (try std.sys.PipeChild.write_all(mut h, std.bytes.of_str(guion))) is .Err(e) { std.sys.PipeChild.abort(move h); fail e }
+    std.sys.PipeChild.close_stdin(mut h)
+    h
+}
+
+priv fn esperar_marca(ruta: str) needs { std.sys.Fs, std.sys.Clock } {
+    let n: u64 = 0
+    while !(std.sys.Fs.exists(ruta) ?? false) && n < 500 { std.sys.Clock.sleep(std.time.millis(10)); n += 1 }
+    assert std.sys.Fs.exists(ruta) ?? false
+}
+
 test "una gota no guarda nada hasta que cumple, y pasar por encima la para" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         library.migrate()?
@@ -82,6 +100,33 @@ test "lo nuevo de X cuelga junto, se elige, y lo descartado no vuelve hasta que 
         assert guardar_tuits([t_(B)], "", 4000)? == 0
         assert descartes()?.len() == 1 && descartes()?[0].texto == "Algo que decir en $B"
         assert recuperar_descarte(B, 5000)? && library.ids()?.len() == 2 && descartes()?.is_empty()
+    }
+}
+
+test "colgar_tuits no pisa lo que otro proceso cuelga a la vez" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dos-gota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp)
+        let db = "$d/cola.sqlite"
+        provide { sql.sqlite.Open(db, .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            assert colgar_tuits([t_(A)], "", 0, 1000, 0)? == 1
+            // El otro proceso suma B a la gota que ya cuelga, sin confirmar todavía.
+            let cuerpo = std.json.encode<Vec<De_gota>>([De_gota { tuit: t_(A), carpeta: "", vuelve: false }, De_gota { tuit: t_(B), carpeta: "", vuelve: false }])
+            let seg = cuerpo.replace("'", "''")
+            let marca = "$d/lista"
+            let guion = "BEGIN IMMEDIATE;\nUPDATE gotas SET cuerpo = '$seg' WHERE clave = 'x';\n.shell touch $marca\n.shell sleep 0.8\nCOMMIT;\n"
+            let hijo = lanzar_sqlite(db.clone(), guion)?
+            defer std.sys.PipeChild.abort(move hijo)
+            esperar_marca(marca)
+            let c = t_("1850000000000000003")
+            assert colgar_tuits([c.clone()], "", 0, 1000, 0)? == 1
+            let puesto = sql"SELECT cuerpo FROM gotas WHERE clave = 'x'".scalar<str>()?
+            let ids: Vec<str> = [d.tuit.id.clone() for d in std.json.decode<Vec<De_gota>>(puesto) ?? []]
+            assert ids.len() == 3 && ids.contains(A.clone()) && ids.contains(B.clone()) && ids.contains(c.id.clone())
+        }
     }
 }
 

@@ -285,13 +285,85 @@ priv fn traer_sesion(datos: str, sesion: str) needs { std.sys.Fs } {
     }
 }
 
-/// Quita del disco lo que el arnés guardó de las conversaciones borradas. Se llama cuando no tiene abierta ninguna de ellas.
-pub fn borrar_sesiones(datos: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    huerfanas_de_antes(datos)
-    let fuera = sql"SELECT sesion AS texto FROM sesiones WHERE conversacion NOT IN (SELECT id FROM conversaciones)".query_as<Texto_suelto>() ?? []
-    if fuera.is_empty() { return }
-    quitar_sesiones(datos, { s => fuera.any({ x => x.texto == s }) })
-    for x in fuera { let _ = sql"DELETE FROM sesiones WHERE sesion = ${x.texto}".exec() ?? 0 }
+@derive(sql.Row)
+priv struct Sesion_huerfana { pub sesion: str, pub conversacion: i64 }
+@derive(sql.Row)
+priv struct Historia_charla { pub id: i64, pub changes: str }
+
+/// Una foto de borrado mantiene la sesión apartada; si ya no existe, ya no hay nada que recuperar.
+priv fn charla_en_historial(id: i64) -> bool needs { sql.Db } {
+    if (sql"SELECT count(*) FROM sqlite_schema WHERE name = 'history'".scalar<i64>() ?? 0) == 0 { return false }
+    let marca = "\"c\":\"v|$id|fila\"";
+    (sql"SELECT count(*) FROM history WHERE instr(changes, $marca) > 0".scalar<i64>() ?? 0) > 0
+}
+
+priv fn sesion_viva(sesion: str) -> bool needs { sql.Db } {
+    (sql"SELECT count(*) FROM conversaciones c JOIN sesiones s ON s.conversacion = c.id WHERE s.sesion = $sesion".scalar<i64>() ?? 0) > 0 ||
+        (sql"SELECT count(*) FROM conversaciones WHERE sesion = $sesion".scalar<i64>() ?? 0) > 0
+}
+
+priv fn sesion_tiene_historial(sesion: str) -> bool needs { sql.Db } {
+    for x in sql"SELECT sesion, conversacion FROM sesiones WHERE sesion = $sesion".query_as<Sesion_huerfana>() ?? [] {
+        if charla_en_historial(x.conversacion) { return true }
+    }
+    false
+}
+
+priv fn ruta_apartada(datos: str, dir: str, nombre: str) -> str { std.path.join(datos, "asistente/apartadas/$dir/$nombre") }
+
+priv fn mover_entrada(origen: str, destino: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(destino) ?? false) || !(std.sys.Fs.exists(origen) ?? false) { return }
+    let parent = std.path.parent(destino) ?? return
+    std.sys.Fs.make_dir_all(parent) ?? return
+    std.sys.Fs.rename(origen, destino) ?? ()
+}
+
+priv fn borrar_entrada(ruta: str, es_dir: bool) needs { std.sys.Fs } {
+    if es_dir { std.sys.Fs.remove_tree(ruta) ?? () } else { std.sys.Fs.remove(ruta) ?? () }
+}
+
+priv fn apartar_entrada(datos: str, dir: str, nombre: str) needs { std.sys.Fs } {
+    mover_entrada(std.path.join(datos, "$dir/$nombre"), ruta_apartada(datos, dir, nombre))
+}
+
+priv fn recuperar_entrada(datos: str, dir: str, nombre: str) needs { std.sys.Fs } {
+    mover_entrada(ruta_apartada(datos, dir, nombre), std.path.join(datos, "$dir/$nombre"))
+}
+
+priv fn apartar_sesion(datos: str, sesion: str) needs { std.sys.Fs } {
+    for dir in ["asistente/sesiones", "asistente/pi/sesiones"] {
+        let d = std.path.join(datos, dir)
+        for e in std.sys.Fs.list(d) ?? [] {
+            let s = sesion_del_archivo(e.name) ?? continue
+            if s == sesion { apartar_entrada(datos, dir, e.name.clone()) }
+        }
+    }
+}
+
+/// Borra una sesión entera, también sus lados y la carpeta de omp.
+priv fn quitar_sesion(datos: str, sesion: str) needs { std.sys.Fs } {
+    for dir in ["asistente/sesiones", "asistente/pi/sesiones", "asistente/apartadas/asistente/sesiones", "asistente/apartadas/asistente/pi/sesiones"] {
+        let d = std.path.join(datos, dir)
+        for e in std.sys.Fs.list(d) ?? [] {
+            let s = sesion_del_archivo(e.name) ?? continue
+            if s == sesion { borrar_entrada(std.path.join(d, e.name.clone()), e.kind is .Dir) }
+        }
+    }
+}
+
+/// Devuelve los archivos de una charla viva y limpia los que ya no tienen foto.
+priv fn recuperar_sesiones(datos: str, borrar_sin_vida: bool) needs { sql.Db, std.sys.Fs } {
+    for dir in ["asistente/sesiones", "asistente/pi/sesiones"] {
+        let d = std.path.join(datos, "asistente/apartadas/$dir")
+        for e in std.sys.Fs.list(d) ?? [] {
+            let s = sesion_del_archivo(e.name) ?? continue
+            if sesion_viva(s.clone()) { recuperar_entrada(datos, dir, e.name.clone()) }
+            else if borrar_sin_vida || !sesion_tiene_historial(s.clone()) {
+                borrar_entrada(std.path.join(d, e.name.clone()), e.kind is .Dir)
+                let _ = sql"DELETE FROM sesiones WHERE sesion = $s".exec() ?? 0
+            }
+        }
+    }
 }
 
 /// Las versiones anteriores borraban la conversación y dejaban su sesión en el disco. Se hace una vez: vive la de cada conversación que haya, también en lo
@@ -306,7 +378,15 @@ priv fn huerfanas_de_antes(datos: str) needs { sql.Db, std.sys.Fs, std.sys.Clock
         let alli: Option<Vec<Texto_suelto>> = try { provide { sql.sqlite.Open(c.path, .{}) } { if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'conversaciones'".scalar<i64>()? == 0 { Vec.new<Texto_suelto>() } else { sql"SELECT sesion AS texto FROM conversaciones".query_as<Texto_suelto>()? } } }
         for x in (alli ?? return) { viven.push(x.texto.clone()) }
     }
-    quitar_sesiones(datos, { s => !viven.contains(s) })
+    for dir in ["asistente/sesiones", "asistente/pi/sesiones"] {
+        let d = std.path.join(datos, dir)
+        for e in std.sys.Fs.list(d) ?? [] {
+            let s = sesion_del_archivo(e.name) ?? continue
+            if s.len() < 30 || viven.contains(s.clone()) { continue }
+            if sesion_tiene_historial(s.clone()) { apartar_entrada(datos, dir, e.name.clone()) }
+            else { borrar_entrada(std.path.join(d, e.name.clone()), e.kind is .Dir) }
+        }
+    }
     ajustar("sesiones_repasadas", "si") ?? ()
 }
 
@@ -324,6 +404,35 @@ priv fn quitar_sesiones(datos: str, sobra: str -> bool) needs { std.sys.Fs } {
             if e.kind is .Dir { std.sys.Fs.remove_tree(ruta) ?? () } else { std.sys.Fs.remove(ruta) ?? () }
         }
     }
+}
+
+/// Quita del disco lo que el arnés guardó de las conversaciones borradas. Se llama cuando no tiene abierta ninguna de ellas.
+pub fn borrar_sesiones(datos: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    recuperar_sesiones(datos, false)
+    huerfanas_de_antes(datos)
+    let fuera = sql"SELECT sesion, conversacion FROM sesiones WHERE conversacion NOT IN (SELECT id FROM conversaciones)".query_as<Sesion_huerfana>() ?? []
+    for x in fuera {
+        if sesion_tiene_historial(x.sesion.clone()) { apartar_sesion(datos, x.sesion.clone()) }
+        else {
+            quitar_sesion(datos, x.sesion.clone())
+            let _ = sql"DELETE FROM sesiones WHERE sesion = ${x.sesion}".exec() ?? 0
+        }
+    }
+}
+
+/// «Vaciar» no deja una copia apartada ni una foto que la haga irreversible de nuevo.
+priv fn vaciar_sesiones(datos: str) needs { sql.Db, std.sys.Fs } {
+    for h in sql"SELECT id, changes FROM history WHERE title = 'Borrar la conversación'".query_as<Historia_charla>() ?? [] {
+        let marca = "\"c\":\"v|";
+        let i = h.changes.find(marca) ?? continue;
+        let resto = h.changes[i + marca.len()..];
+        let j = resto.find("|") ?? continue;
+        let id = std.num.parse_i64(resto[0..j]) ?? 0;
+        if (sql"SELECT count(*) FROM conversaciones WHERE id = $id".scalar<i64>() ?? 0) == 0 { let _ = sql"DELETE FROM history WHERE id = ${h.id}".exec() ?? 0; }
+    }
+    quitar_sesiones(datos, { s => !sesion_viva(s) })
+    recuperar_sesiones(datos, true)
+    let _ = sql"DELETE FROM sesiones WHERE conversacion NOT IN (SELECT id FROM conversaciones)".exec() ?? 0
 }
 
 /// La suma de lo que el modelo lee antes de contestar: sus instrucciones y sus herramientas.

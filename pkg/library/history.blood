@@ -6,8 +6,8 @@ namespace library
 /// «b|12|in», sus colecciones con su puesto en cada una, primero la principal; «o|12|antes», qué enlace va detrás del 12 en el orden manual, y
 /// «o|12|antes|7», lo mismo en la colección 7 si está de más en ella; «o|0|numeros», qué números llevaban los puestos, en su orden, y cuáles no tenían; «p|3|abierta», si la colección 3 está desplegada; «t|99|12», si se tiró suelta la publicación 99 del enlace 12; «f|/ruta», un archivo del
 /// disco, con dónde está su copia: quien deshace los cruza, porque aquí solo se toca la base de datos; «k|5|fila», una copia de una página, y lo demás que
-/// cambia al juntar repetidos está en `DE_REPETIDO`; los textos largos, que casi nunca cambian, en `DE_TEXTO`.
-pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false, repetidos: bool = false, textos: bool = false, nuevos: Vec<i64> = [], sin_rastro: bool = false }
+/// cambia al juntar repetidos está en `DE_REPETIDO`; los textos largos, que casi nunca cambian, en `DE_TEXTO`; «v|2|fila», la charla 2 entera, con sus turnos.
+pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pliegues: bool = false, repetidos: bool = false, textos: bool = false, nuevos: Vec<i64> = [], sin_rastro: bool = false, charla: i64 = 0 }
 
 /// Lo que se ha deshecho o rehecho, para contarlo y enseñarlo. `done` son los datos que han vuelto a su sitio: con cero no se ha deshecho nada. `posts`, las
 /// publicaciones de X que han vuelto o se han vuelto a tirar sueltas.
@@ -22,6 +22,13 @@ priv struct Cambio { c: str, a: str, d: str }
 
 @derive(std.Json, sql.Row)
 priv struct FilaColeccion { pub id: i64, pub name: str, pub parent: i64, pub position: i64, pub icon: str, pub view: str, pub sort: str, pub hide: str, pub expanded: i64 = 1 }
+@derive(std.Json, sql.Row)
+priv struct FilaCharla { pub id: i64, pub titulo: str, pub sesion: str, pub usada_ms: i64 }
+@derive(std.Json, sql.Row)
+priv struct FilaTurnoHist { pub voz: str, pub texto: str, pub creado_ms: i64 }
+/// Los turnos van en su orden y sin número: al borrarlos, el suyo lo coge el siguiente que se escriba en cualquier charla.
+@derive(std.Json)
+priv struct CharlaEntera { fila: FilaCharla, turnos: Vec<FilaTurnoHist> }
 
 @derive(std.Json, sql.Row)
 priv struct FilaSubrayado { pub id: i64, pub bookmark: i64, pub text: str, pub note: str, pub color: str, pub created_ms: i64 }
@@ -47,6 +54,15 @@ pub fn prepare_history() needs { sql.Db } fails { sql.Error } {
 
 pub fn photo(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
     sql.tx(|mut tx: sql.Tx| -> Photo { foto_en(mut tx, ids)? })?
+}
+
+/// La fila de una charla y todos sus turnos, sin mezclarlos con los enlaces de la biblioteca.
+pub fn photo_charla(id: i64) -> Photo needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Photo {
+        let f = Photo { cells: Map.new(), ids: [], charla: id };
+        foto_charla_en(mut tx, id, mut f)?;
+        f
+    })?
 }
 
 /// Como `photo`, y además en qué puesto del orden manual está cada uno. Recorre la biblioteca entera: solo para lo que cambia el orden.
@@ -135,11 +151,24 @@ priv fn foto_en(mut tx: sql.Tx, ids: [i64]) -> Photo needs { sql.Db } fails { sq
     Photo { cells: m, ids: [i for i in ids] }
 }
 
+priv fn tabla_existe(mut tx: sql.Tx, nombre: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Id>(sql"SELECT 1 AS id FROM sqlite_schema WHERE name = $nombre")? is .Some(_)
+}
+
+/// Vuelve a leer solo la charla que la foto señala; las demás tablas no se tocan.
+priv fn foto_charla_en(mut tx: sql.Tx, id: i64, mut f: Photo) needs { sql.Db } fails { sql.Error } {
+    if !tabla_existe(mut tx, "conversaciones")? || !tabla_existe(mut tx, "turnos")? { return }
+    let c = tx.query_opt<FilaCharla>(sql"SELECT id, titulo, sesion, usada_ms FROM conversaciones WHERE id = $id")? ?? return
+    let turnos = tx.query_as<FilaTurnoHist>(sql"SELECT voz, texto, creado_ms FROM turnos WHERE conversacion = $id ORDER BY id")?
+    f.cells.insert("v|$id|fila", std.json.encode(CharlaEntera { fila: c, turnos }))
+}
+
 /// Apunta lo que ha cambiado desde `before`. `batch` une varias acciones que se deshacen juntas, y si es negativo es una sola hecha por
 /// partes; `merge_key`, lo escrito seguido en un mismo campo. Devuelve falso si no había cambiado nada.
 pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let ahora_ = foto_en(mut tx, before.ids)?
+        if before.charla != 0 { foto_charla_en(mut tx, before.charla, mut ahora_)? }
         if before.orden { foto_orden(mut tx, mut ahora_)? }
         if before.pliegues { foto_pliegues(mut tx, mut ahora_)? }
         if before.repetidos { foto_repetidos(mut tx, mut ahora_)? }
@@ -330,6 +359,7 @@ pub fn undo_step(p: Pending, back: bool, now_ms: i64, mut r: Undone) needs { sql
 
 /// De qué enlace habla un cambio; 0 si es de una colección.
 priv fn enlace_de(x: Cambio) -> i64 {
+    if x.c.starts_with("v|") { return 0 }
     if x.c.starts_with("b|") || x.c.starts_with("o|") { return numero(x.c) }
     if x.c.starts_with("t|") { return std.num.parse_i64(x.c.split("|")[2]) ?? 0 }
     if x.c.starts_with("h|") { return (std.json.decode<FilaAnclada>(if x.a.is_empty() { x.d } else { x.a }) ?? return 0).bookmark }
@@ -392,6 +422,7 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
     // Solo se rehace el índice de aquello cuyo texto cambia.
     let textos: Set<i64> = Set.new()
     let hay = foto_en(mut tx, ids)?
+    for x in cambios { if x.c.starts_with("v|") { foto_charla_en(mut tx, numero(x.c), mut hay)? } }
     if cambios.any({ x => x.c.starts_with("o|") }) { foto_orden(mut tx, mut hay)?; volver_orden(mut tx, cambios, hay, atras, mut r)? }
     if cambios.any({ x => x.c.starts_with("p|") }) { foto_pliegues(mut tx, mut hay)? }
     if cambios.any({ x => es_de_repetido(x.c) }) { foto_repetidos(mut tx, mut hay)? }
@@ -415,6 +446,20 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
         let tiene = hay.cells.lookup(x.c)
         // Así se apuntaba cuando un enlace solo podía estar en una colección.
         if x.c.ends_with("|collection") { if hay.cells.lookup("b|$id|in") is .Some(l) { tiene = .Some(l[0..l.find(":") ?? 0].clone()) } }
+        if x.c.starts_with("v|") {
+            // Si se ha seguido hablando en ella, no se pisa.
+            if (tiene ?? "") != debe { r.skipped += 1; continue }
+            if pone.is_empty() {
+                let _ = tx.exec(sql"DELETE FROM turnos WHERE conversacion = $id")?
+                let _ = tx.exec(sql"DELETE FROM conversaciones WHERE id = $id")?
+            } else {
+                let c = std.json.decode<CharlaEntera>(pone) ?? { r.skipped += 1; continue }
+                let _ = tx.exec(sql"INSERT INTO conversaciones(id, titulo, sesion, usada_ms) VALUES($id, ${c.fila.titulo}, ${c.fila.sesion}, ${c.fila.usada_ms})")?
+                for t in c.turnos { let _ = tx.exec(sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion) VALUES(${t.voz}, ${t.texto}, ${t.creado_ms}, $id)")? }
+            }
+            r.done += 1
+            continue
+        }
         if x.c.starts_with("b|") {
             let .Some(t) = tiene else { r.skipped += 1; continue }
             // La hora a la que se tiró no importa: importa si está o no en la papelera.

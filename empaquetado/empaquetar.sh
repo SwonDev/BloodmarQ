@@ -63,6 +63,9 @@ for k in CFBundleShortVersionString CFBundleVersion; do plutil -replace $k -stri
 codesign --sign - --force --entitlements apps/bloodmarq-compartir/caja.plist "$E"
 # Las licencias de lo que viaja dentro.
 cp LICENSE NOTICE.md "$A/Contents/Resources/"
+# Las que cita NOTICE.md y las de quien va dentro tienen que estar todas: sin una, no se empaqueta.
+for l in $(grep -o 'licencias/[A-Za-z-]*\.[a-z]*' NOTICE.md | sort -u); do [ -s "$l" ] || { echo "Falta $l" >&2; exit 1; }; done
+cmp -s .tools/blood/default/THIRD-PARTY-NOTICES.md licencias/Blood-terceros.md || { echo "licencias/Blood-terceros.md no es el del Blood que se usa" >&2; exit 1; }
 cp -R licencias "$A/Contents/Resources/licencias"
 cp -R .tools/motor/pi-blood.licencias "$A/Contents/Resources/pi-blood"
 cp .tools/motor/oido.LICENSE "$A/Contents/Resources/licencias/TinyASR.txt"

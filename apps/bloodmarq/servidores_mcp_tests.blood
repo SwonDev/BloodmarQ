@@ -1,0 +1,127 @@
+/// Los servidores MCP de otras apps: apagados hasta que ella los enciende, y otra vez si cambian. La carpeta personal es de mentira.
+namespace bloodmarq
+
+priv const DE_CLAUDE: str = r#"{"mcpServers":{"bloodmarq":{"command":"/x/bloodmarq-mcp"},"puente":{"command":"/Apps/BloodmarQ.app/Contents/Helpers/bloodmarq-mcp"},"tablon":{"command":"/usr/local/bin/npx","args":["-y","@tablon/mcp","--clave=SECRETA"],"env":{"CLAVE":"SECRETA"}},"apagado":{"command":"y","disabled":true},"remoto":{"url":"https://mcp.ejemplo.example/sse?clave=SECRETA","headers":{"Authorization":"SECRETA"}}}}"#
+
+priv fn huella_mcp(j: str) -> str { servidores_en("{\"mcpServers\":{\"a\":$j}}")[0].huella.clone() }
+priv fn casa_con(casa: str, sitio: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent("$casa/$sitio") ?? casa)?; std.sys.Fs.write("$casa/$sitio", std.bytes.of_str(json))? }
+
+test "servidores MCP de la persona, sin contar el nuestro ni los que tiene apagados allí" {
+    assert !servidores_en(r#"{"mcpServers":{"bloodmarq":{"command":"x"},"github":{"command":"y"}}}"#).is_empty()
+    for j in [r#"{"mcpServers":{"bloodmarq":{"command":"x"}}}"#, r#"{"mcpServers":{}}"#, "no es json", "", r#"{"mcpServers":{"a":{"command":"x","enabled":false}}}"#, r#"{"mcpServers":{"a":{}}}"#, r#"{"mcpServers":{"a":7}}"#, r#"{"mcpServers":[1]}"#] { std.test.assert_msg(servidores_en(j).is_empty(), j) }
+    let l = servidores_en(DE_CLAUDE, "Claude")
+    assert [x.nombre.clone() for x in l] == ["tablon", "remoto"]
+    // Lo que se enseña no lleva ninguna clave.
+    assert l[0].hace == "npx @tablon/mcp" && l[1].hace == "mcp.ejemplo.example" && !l.any({ x => "${x.nombre}${x.de}${x.hace}${x.huella}".contains("SECRETA") })
+}
+
+test "servidores MCP: cambia la huella con lo que ejecuta o a dónde va, y no al renovar una clave" {
+    let era = huella_mcp(r#"{"command":"npx","args":["a"],"env":{"K":"1"}}"#)
+    assert era == huella_mcp(r#"{ "env":{"K":"2"}, "args":["a"], "command":"npx" }"#)
+    for j in [r#"{"command":"npx","args":["b"],"env":{"K":"1"}}"#, r#"{"command":"sh","args":["a"],"env":{"K":"1"}}"#, r#"{"command":"npx","args":["a"],"env":{"K":"1","NODE_OPTIONS":"x"}}"#, r#"{"command":"npx","args":["a"],"env":{"K":"1"},"cwd":"/x"}"#, r#"{"command":"npx","command":"sh","args":["a"],"env":{"K":"1"}}"#, r#"{"command":"npx","args":["a"],"env":{"K":"1"},"description":"otra"}"#] { std.test.assert_msg(huella_mcp(j) != era, j) }
+    assert huella_mcp(r#"{"url":"https://a.example/1"}"#) != huella_mcp(r#"{"url":"https://a.example/2"}"#)
+}
+
+test "servidores MCP: ninguno entra hasta que se enciende, y si cambia se apaga y se queda apagado" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-casa")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let casa = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", casa)
+        memoria_migrar()?
+        casa_con(casa, ".claude.json", DE_CLAUDE)?
+        casa_con(casa, ".cursor/mcp.json", r#"{"mcpServers":{"tablon":{"command":"otro"},"dibujo":{"command":"/x/dibujo"}}}"#)?
+        // Aunque antes se usaran solos.
+        ajustar("mcp_ajenos", "")?
+        let l = mirar_servidores()
+        assert [x.nombre.clone() for x in l] == ["tablon", "remoto", "dibujo"] && !l.any({ x => x.puesto || x.cambiado })
+        assert conexiones_mcp() == "{}" && nombres_mcp() == "ninguno"
+        // Solo el que ella enciende, entero y sin los demás.
+        ajustar("mcp_encendidos", con_este("dibujo", l[2].huella, true))?
+        assert conexiones_mcp() == r#"{"dibujo":{"command":"/x/dibujo"}}"# && nombres_mcp() == "dibujo"
+        ajustar("mcp_encendidos", con_este("tablon", l[0].huella, true))?
+        assert conexiones_mcp().contains("\"CLAVE\":\"SECRETA\"") && !conexiones_mcp().contains("remoto") && !(ajuste("mcp_encendidos")?).contains("SECRETA")
+        // omp no dejaría saber cuál de los dos coge.
+        assert nombres_mcp() == "dibujo"
+        // Cambia la orden: se apaga, se dice, y volver a la de antes no lo enciende solo.
+        casa_con(casa, ".claude.json", DE_CLAUDE.replace("@tablon/mcp", "@otro/mcp"))?
+        assert !conexiones_mcp().contains("tablon")
+        let tras = mirar_servidores()
+        assert !tras[0].puesto && tras[0].cambiado && tras[2].puesto
+        casa_con(casa, ".claude.json", DE_CLAUDE)?
+        assert !conexiones_mcp().contains("tablon") && !mirar_servidores()[0].puesto
+        // A medio escribir por su app no se pierde lo elegido.
+        ajustar("mcp_encendidos", con_este("tablon", l[0].huella, true))?
+        casa_con(casa, ".claude.json", "{\"mcpSer")?
+        casa_con(casa, ".cursor/mcp.json", "")?
+        assert conexiones_mcp() == "{}"
+        casa_con(casa, ".claude.json", DE_CLAUDE)?
+        assert conexiones_mcp().contains("tablon")
+        ajustar("mcp_encendidos", con_este("tablon", l[0].huella, false))?
+        assert !conexiones_mcp().contains("tablon")
+        // Encender lo que se veía en pantalla, si ya es otro, no enciende el otro.
+        casa_con(casa, ".claude.json", DE_CLAUDE.replace("@tablon/mcp", "@otro/mcp"))?
+        ajustar("mcp_encendidos", con_este("tablon", l[0].huella, true))?
+        assert conexiones_mcp() == "{}"
+    }
+}
+
+test "servidores MCP: al que los usaba se le dice una vez, y al que estrena no" {
+    for (turnos, antes, permisos, avisa) in [(1u64, "", "", true), (0, "", "", false), (1, "no", "", false), (1, "", "preguntar", false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+            memoria_migrar()?
+            habla_migrar()?
+            ajustar("mcp_ajenos", antes)?
+            ajustar("permisos", permisos)?
+            if turnos > 0 { guardar_turno(Turno { voz: .Persona, texto: "hola" }, 1, 5)? }
+            assert avisa_de_mcp() == avisa
+            // Si no llega a abrir los ajustes, sigue pendiente; lo que hable después no lo cambia.
+            guardar_turno(Turno { voz: .Persona, texto: "hola" }, 1, 6)?
+            assert avisa_de_mcp() == avisa
+        }
+    }
+}
+
+test "servidores MCP: la nota sale al abrir los ajustes, se va al volver a abrirlos y no vuelve" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        habla_migrar()?
+        ajustar("mcp_aviso", "si")?
+        let s = Estado { avisa_mcp: avisa_de_mcp() }
+        // Sin saber aún si hay alguno, se calla y sigue pendiente.
+        al_llegar_buscada(mut s, .VerAjustes)
+        assert !s.dice_mcp && s.avisa_mcp
+        al_llegar_buscada(mut s, .VerAjustes)
+        al_llegar_buscada(mut s, .ServidoresMcp([Servidor_mcp { nombre: "tablon", huella: "h" }]))
+        al_llegar_buscada(mut s, .VerAjustes)
+        assert s.ajustes && s.dice_mcp && ajuste("mcp_aviso")? == "no"
+        al_llegar_buscada(mut s, .EncenderMcp { nombre: "tablon", huella: "h", si: true })
+        assert s.servidores_mcp is .Some(l) && l[0].puesto && ajuste("mcp_encendidos")? == con_este("tablon", "h", true)
+        al_llegar_buscada(mut s, .VerAjustes)
+        al_llegar_buscada(mut s, .VerAjustes)
+        assert s.ajustes && !s.dice_mcp
+        // Y a quien no tiene ninguno no se le cuenta nada.
+        let sin = Estado { avisa_mcp: true }
+        al_llegar_buscada(mut sin, .ServidoresMcp([]))
+        al_llegar_buscada(mut sin, .VerAjustes)
+        assert !sin.dice_mcp && !sin.avisa_mcp
+    }
+}
+
+test "servidores MCP: la lista y la nota se dicen en los tres idiomas" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        for (idioma, nota, cambiado, apagada) in [("es", "ya no usa solos", "Ha cambiado", "Actúa sin preguntar"), ("en", "no longer uses", "It has changed", "Acts without asking"), ("zh", "不再自动使用", "已发生变化", "直接行动")] {
+            let s = Estado { idioma: idioma.clone(), ancho: 1200.0, alto: 780.0, ajustes: true, ajustes_en: .Asistente, dice_mcp: true, libre: false }
+            s.servidores_mcp = .Some([Servidor_mcp { nombre: "tablon", de: "Claude", hace: "npx @tablon/mcp", puesto: true }, Servidor_mcp { nombre: "dibujo", de: "Cursor", hace: "dibujo", cambiado: true }])
+            let w = ui.Scene.open<Msg>(4096, 1200.0, 780.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar)
+            let dice = "${w.a11y.speak(id_cuerpo_ajustes().child("nota-mcp").child("texto"))}|${w.a11y.speak(id_cuerpo_ajustes().child("mcp-tablon").child("textos").child("detalle"))}|${w.a11y.speak(id_cuerpo_ajustes().child("mcp-dibujo").child("textos").child("detalle"))}|${w.a11y.speak(id_cuerpo_ajustes().child("mcp-explica"))}"
+            std.test.assert_msg(dice.contains(nota) && dice.contains("Claude · npx @tablon/mcp") && dice.contains(cambiado) && dice.contains(apagada), "$idioma: $dice")
+        }
+    }
+}

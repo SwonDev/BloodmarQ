@@ -85,7 +85,7 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 | Hugging Face | To download the models |
 | EasyList, Fanboy and uBlock Origin | The ad and tracker lists, only if you use the browser |
 | Tor Project | The first time you open a private tab over Tor |
-| Your MCP servers | If the assistant uses them. Turn them off in Settings › Assistant |
+| Your MCP servers | Only the ones you turn on in Settings › Assistant, when the assistant uses them |
 
 </details>
 

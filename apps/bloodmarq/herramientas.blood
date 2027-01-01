@@ -1701,24 +1701,52 @@ priv fn suma_en_caja(ruta: str) -> Option<str> needs { macos.Sys, sql.Db, std.sy
 
 priv fn guardar_suyo(a: Argumentos, canal: std.sync.Channel<Resultado>, deja: bool = false) -> str needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (r, suma) = suyo_legible(a.archivo ?? "") ?? return no_existe_eso("Ese archivo no existe o no se puede leer.")
+    if destino_callado(a.coleccion ?? "", deja) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) } { return no_permitido_eso(COLECCION_CALLADA) }
+    let nota = recortar((a.nota ?? "").trim(), MAX_SUMA)
+    let etiquetas = library.normalize_tags(a.etiquetas.clone() ?? [])
+    let previo = library.file_with(suma) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) }
+    if previo is .Some(b) {
+        if (enlace_visible(b.id, deja) ?? .None) is .None { return no_permitido_eso(ARCHIVO_EN_PRIVADO) }
+        // El que ya está a la vista no hace falta copiarlo otra vez: se le pone lo que falte.
+        if b.deleted_ms == 0 { return completar_suyo(b, a.coleccion ?? "", nota, etiquetas, canal, deja) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) } }
+    }
     let destino = destino_de(a.coleccion ?? "", deja) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) }
-    let nota = recortar((a.nota ?? "").trim(), 8000)
-    if (library.file_with(suma) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) }) is .Some(b) && b.deleted_ms == 0 && nota.is_empty() { return sin_cambios("No se ha cambiado nada: ya estaba guardado, con id ${b.id}.") }
-    let eran = sql"SELECT coalesce(max(id), 0) FROM bookmarks".scalar<i64>() catch { e => return fallida_por_sql(e, NO_HA_PODIDO) }
-    let _ = canal.try_send(.Haz([.GuardarRutasEn([r.clone()], destino, suma.clone())]))
+    let foto = if previo is .Some(b) { try library.photo([b.id]) } else { try library.photo([]) }
+    // La nota y las etiquetas van con él: si copiarlo tarda más de lo que aquí se espera, se ponen igual al acabar.
+    let _ = canal.try_send(.Haz([.GuardarRutasEn([r.clone()], destino, suma.clone(), Con_el_archivo { nota: nota.clone(), etiquetas: etiquetas.clone() })]))
     // Copiarlo lo hace el taller: se espera a que aparezca para poder decir cuál es.
     for _ in 0..40u64 {
         std.sys.Clock.sleep(std.time.millis(250))
-        let id = sql"SELECT coalesce(max(id), 0) FROM bookmarks WHERE file <> ''".scalar<i64>() ?? 0
-        if id > eran {
-            if !(a.etiquetas.clone() ?? []).is_empty() { library.tag_many([id], a.etiquetas.clone() ?? [], [], ahora()) ?? () }
-            let nota_mal = !nota.is_empty() && (try anadir_nota(id, nota.clone(), ahora())) is .Err(_)
-            let _ = canal.try_send(.Hecho(if nota_mal { "No se ha podido guardar la nota" } else { "Ha guardado «${std.path.file_name(r) ?? r}»" }))
-            if nota_mal { return fallida("El archivo se ha guardado, pero no se ha podido apuntar la nota. Díselo a la persona.") }
-            return std.json.encode(Bien { hecho: "Guardado con id $id${if nota.is_empty() { "" } else { ", con la nota puesta" }}" })
-        }
+        let .Some(b) = library.file_with(suma) ?? .None else { continue }
+        if b.deleted_ms != 0 { continue }
+        if !etiquetas.is_empty() { library.tag_many([b.id], etiquetas, [], ahora()) ?? () }
+        let nota_mal = !nota.is_empty() && (try anadir_nota(b.id, nota, ahora())) is .Err(_)
+        if previo is .Some(_) && foto is .Ok(f) { let _ = library.record("Guardar un archivo", f, encargo_actual(), "", ahora()) ?? false }
+        let _ = canal.try_send(.Hecho(if nota_mal { "No se ha podido guardar la nota" } else { "Ha guardado «${std.path.file_name(r) ?? r}»" }))
+        if nota_mal { return fallida("El archivo se ha guardado, pero no se ha podido apuntar la nota. Díselo a la persona.") }
+        return std.json.encode(Bien { hecho: "Guardado con id ${b.id}${if nota.is_empty() { "" } else { ", con la nota puesta" }}" })
     }
     no_ha_aparecido(suma, nota)
+}
+priv const ARCHIVO_EN_PRIVADO: str = "No se ha guardado ni cambiado nada: ese archivo ya está guardado en privado. Díselo así, sin más datos. Si la persona quiere cambiar el que tiene en privado, que lo pida con esas palabras, y entonces se repite con `privado`."
+
+/// A un archivo que ya estaba guardado le pone la nota, las etiquetas y la colección que le falten, como al soltarlo otra vez encima.
+priv fn completar_suyo(b: library.Bookmark, coleccion: str, nota: str, etiquetas: [str], canal: std.sync.Channel<Resultado>, deja: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let tiene = library.tags_of(b.id)?
+    let faltan: Vec<str> = [e.clone() for e in etiquetas if !tiene.any({ t => library.same_tag(t, e) })]
+    let esta = coleccion_visible(coleccion, deja)? is .Some(c) && library.collections_of(b.id)?.contains(c)
+    let colocar = !es_bandeja(coleccion) && !esta
+    let suma = !nota.is_empty() && !lleva_nota(b.note, nota)
+    if faltan.is_empty() && !colocar && !suma { return sin_cambios("No se ha cambiado nada: ya estaba guardado, con id ${b.id}.") }
+    let foto = library.photo([b.id])?
+    if colocar { library.add_to_collection([b.id], destino_de(coleccion, deja)?, ahora())? }
+    if !faltan.is_empty() { library.tag_many([b.id], faltan, [], ahora())? }
+    let nota_mal = suma && (try anadir_nota(b.id, nota, ahora())) is .Err(_)
+    let _ = library.record(if suma && !nota_mal { "Escribir la nota" } else { "Guardar un archivo" }, foto, encargo_actual(), "", ahora()) ?? false
+    let _ = canal.try_send(.Biblioteca)
+    if nota_mal { return fallida("Ya estaba guardado, con id ${b.id}, pero no se ha podido apuntar la nota. Díselo a la persona.") }
+    let _ = canal.try_send(.Hecho("Ya estaba guardado «${recortar(titulo_de(b), 60)}»"))
+    std.json.encode(Bien { hecho: "Ya estaba guardado, con id ${b.id}${dicha_su_coleccion(b.id, deja)?}${if suma { ", con la nota puesta" } else { "" }}${if faltan.is_empty() { "" } else { ", con las etiquetas puestas" }}" })
 }
 /// O ya estaba, y se sabe por su suma, o no se ha podido guardar: darlo por hecho sería mentir. Con nota, la apunta debajo de la que hubiera.
 priv fn no_ha_aparecido(suma: str, nota: str = "") -> str needs { sql.Db, std.sys.Clock } {
@@ -1731,7 +1759,7 @@ priv fn no_ha_aparecido(suma: str, nota: str = "") -> str needs { sql.Db, std.sy
         }
         return if puesta.is_empty() { sin_cambios("No se ha cambiado nada: ya estaba guardado, con id ${b.id}.") } else { std.json.encode(Bien { hecho: "Ya estaba guardado, con id ${b.id}, con la nota puesta" }) }
     }
-    fallo_pasajero("Todavía no está guardado, y puede que no se haya podido: la app le dice a la persona por qué. No digas que lo has guardado.")
+    fallo_pasajero("Todavía no está guardado, y puede que no se haya podido: la app le dice a la persona por qué. No digas que lo has guardado.${if puesta.is_empty() { "" } else { " Si acaba de guardarse, llevará su nota: no lo repitas" }}")
 }
 
 /// Cambia la portada y lo deja apuntado con lo demás del encargo.

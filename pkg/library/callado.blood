@@ -1,7 +1,7 @@
 /// Lo privado no se le cuenta a otro Mac: ni que está, ni que cambia, ni que se va. Cuando se borra ya no queda dónde mirar si lo era, así que se apunta al
 /// guardarlo, haya otros Mac o no, en `sinc_callado`:
 ///   «x…», una publicación guardada en privado; «c12», una colección en la que ha entrado algo privado y nada público después; «o…», la seña de una regla que
-///   no se contaba y se ha olvidado
+///   no se contaba y se ha olvidado; «d12», una colección que se callaba cuando se borró: puede nombrarla todavía una búsqueda guardada
 /// Se quita en cuanto lo mismo se guarda en público. La tabla es de este Mac: ni viaja ni vuelve con una copia. Todo lo que sale pasa además por `es_mudo`.
 namespace library
 
@@ -18,7 +18,7 @@ priv fn al_guardar() -> Vec<(str, str)> {
         ("b_cambio", "AFTER UPDATE OF source, collection, url ON bookmarks WHEN OLD.source <> NEW.source OR OLD.collection <> NEW.collection OR OLD.url <> NEW.url BEGIN $suyas INSERT INTO sinc_callado(uid) SELECT 'c' || collection FROM bookmark_collections WHERE bookmark = NEW.id AND NEW.source = 'tor' AND 'c' || collection NOT IN (SELECT uid FROM sinc_callado); DELETE FROM sinc_callado WHERE NEW.source <> 'tor' AND uid IN (SELECT 'c' || collection FROM bookmark_collections WHERE bookmark = NEW.id); END")
         ("n_alta", "AFTER INSERT ON bookmark_collections BEGIN ${marca("'c' || NEW.collection", "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.bookmark AND source = 'tor')", "EXISTS (SELECT 1 FROM bookmarks WHERE id = NEW.bookmark)")} END")
         // Lo que tenía dentro sube a la de encima; y su número puede ser mañana de otra.
-        ("c_baja", "AFTER DELETE ON collections WHEN EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.id) BEGIN INSERT INTO sinc_callado(uid) SELECT 'c' || OLD.parent WHERE EXISTS (SELECT 1 FROM collections WHERE id = OLD.parent) AND NOT EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.parent); DELETE FROM sinc_callado WHERE uid = 'c' || OLD.id; END")
+        ("c_baja", "AFTER DELETE ON collections WHEN EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.id) BEGIN INSERT INTO sinc_callado(uid) SELECT 'c' || OLD.parent WHERE EXISTS (SELECT 1 FROM collections WHERE id = OLD.parent) AND NOT EXISTS (SELECT 1 FROM sinc_callado WHERE uid = 'c' || OLD.parent); ${marca("'d' || OLD.id", "1 = 1")} DELETE FROM sinc_callado WHERE uid = 'c' || OLD.id; END")
     ]
 }
 priv fn al_ver_en_x() -> Vec<(str, str)> {
@@ -42,9 +42,30 @@ priv fn poner_marcas(mut tx: sql.Tx, cuales: Vec<(str, str)>, habia: str) needs 
 priv fn prepare_hushed() needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS sinc_callado(uid TEXT PRIMARY KEY) WITHOUT ROWID")?
+        // Con los disparadores de otra versión no se apuntaba cuál se callaba al borrarla.
+        if !(tx.query_opt<Nombre>(sql"SELECT sql AS name FROM sqlite_schema WHERE type = 'trigger' AND name = 'callado_c_baja'")? is .Some(x) && x.name.contains("'d'")) { recordar_idas(mut tx)? }
         poner_marcas(mut tx, al_guardar(), "SELECT 'c' || collection FROM bookmarks WHERE source = 'tor' AND collection <> 0 UNION SELECT 'c' || n.collection FROM bookmark_collections n JOIN bookmarks b ON b.id = n.bookmark WHERE b.source = 'tor' UNION SELECT ${uid_en_sql("substr(NEW.url, instr(NEW.url, '/status/') + 8)")} FROM bookmarks NEW WHERE NEW.source = 'tor' AND $ES_PUBLICACION AND NOT EXISTS (SELECT 1 FROM bookmarks p WHERE p.clave = NEW.clave AND p.source <> 'tor')")?
     })?
 }
+/// Se va a borrar: si se calla, aunque sea por las de dentro o la de encima, hay que poder saberlo después.
+priv fn recordar_callada(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } { if solo_privada(mut tx, id)? { callar(mut tx, "d$id", true)? } }
+/// De las que se borraron antes no se sabe. Si en esta biblioteca hay o hubo algo privado, las que nombre una búsqueda guardada se dan por calladas; si no,
+/// ninguna pudo callarse.
+priv fn recordar_idas(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !hay_o_hubo_privado(mut tx)? { return }
+    let sueltas = false
+    for b in tx.query_as<Buscada_callada>(sql"SELECT query, refs FROM saved_searches WHERE refs <> ''")? {
+        for r in std.json.decode<Vec<SavedRef>>(b.refs) ?? [] { if r.id <= 0 { sueltas = true } else if tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = ${r.id}")? is .None { callar(mut tx, "d${r.id}", true)? } }
+    }
+    if !sueltas { return }
+    // Nombra una sin número: con saber que falta alguna basta.
+    let n: i64 = 1
+    for c in tx.query_as<Id>(sql"SELECT id FROM collections ORDER BY id")? { if c.id == n { n += 1 } }
+    if n <= (tx.query_opt<Id>(sql"SELECT seq AS id FROM sqlite_sequence WHERE name = 'collections'")?.map({ move x => x.id }) ?? 0) { callar(mut tx, "d$n", true)? }
+}
+/// Si se guarda algo en privado, o se guardó: de lo que se callaba queda su marca.
+priv fn hay_o_hubo_privado(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Uid>(sql"SELECT uid FROM sinc_callado LIMIT 1")? is .Some(_) || tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE source = 'tor' LIMIT 1")? is .Some(_) }
+
 /// La app acaba de crear las tablas de lo de X.
 pub fn hush_private_posts() needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -105,9 +126,22 @@ priv fn es_mudo(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails { sql.E
 @derive(sql.Row)
 priv struct Col_regla { pub id: i64, pub name: str }
 
+/// Qué se hace con una regla que nombra una colección que ya no está: callarla siempre, solo si aquella se callaba, o dejarla.
+@derive(Copy, Eq)
+priv enum Idas { Todas, Calladas, Ninguna }
+
+/// Si se callaba una colección que ya no está. De la que se nombra sin número no se sabe cuál era: basta con que se callara alguna de las borradas.
+priv fn ida_callada(mut tx: sql.Tx, id: i64, idas: Idas) -> bool needs { sql.Db } fails { sql.Error } {
+    match idas {
+        .Todas => true
+        .Ninguna => false
+        .Calladas => if id > 0 { callado(mut tx, "d$id")? } else { tx.query_opt<Uid>(sql"SELECT uid FROM sinc_callado WHERE uid >= 'd' AND uid < 'e' LIMIT 1")? is .Some(_) }
+    }
+}
+
 /// Si una regla guardada nombra una colección que se calla. Las colecciones ya atadas a su número en `refs` van por ese número, aunque se hayan
-/// renombrado; si no hay ninguno, se buscan por su nombre. Si la colección ya no está, no se sabe si se callaba, y con `incluir_inexistentes` la regla tampoco sale.
-priv fn regla_muda_con_refs(mut tx: sql.Tx, regla: str, refs: [SavedRef], incluir_inexistentes: bool) -> bool needs { sql.Db } fails { sql.Error } {
+/// renombrado; si no hay ninguno, se buscan por su nombre.
+priv fn regla_muda_con_refs(mut tx: sql.Tx, regla: str, refs: [SavedRef], idas: Idas) -> bool needs { sql.Db } fails { sql.Error } {
     let q = parse_query(regla)
     let cols = tx.query_as<Col_regla>(sql"SELECT id, name FROM collections")?
     let condiciones: Vec<(str, str)> = []
@@ -121,18 +155,18 @@ priv fn regla_muda_con_refs(mut tx: sql.Tx, regla: str, refs: [SavedRef], inclui
         let atadas: Vec<i64> = [r.id for r in refs if r.col == c && sin_tildes(r.val) == n && r.id > 0]
         let justas: Vec<i64> = [x.id for x in cols if sin_tildes(x.name) == n]
         let ids: Vec<i64> = if !atadas.is_empty() { atadas } else if !justas.is_empty() { justas } else { [x.id for x in cols if sin_tildes(x.name).contains(n)] }
-        if ids.is_empty() { if incluir_inexistentes { return true }; continue }
+        if ids.is_empty() { if ida_callada(mut tx, 0, idas)? { return true }; continue }
         for i in ids {
-            if tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = $i")? is .None { if incluir_inexistentes { return true }; continue }
+            if tx.query_opt<Id>(sql"SELECT id FROM collections WHERE id = $i")? is .None { if ida_callada(mut tx, i, idas)? { return true }; continue }
             if solo_privada(mut tx, i)? { return true }
         }
     }
     false
 }
 
-priv fn regla_muda_en_tx(mut tx: sql.Tx, regla: str, incluir_inexistentes: bool) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn regla_muda_en_tx(mut tx: sql.Tx, regla: str, idas: Idas) -> bool needs { sql.Db } fails { sql.Error } {
     let nada: Vec<SavedRef> = []
-    regla_muda_con_refs(mut tx, regla, nada, incluir_inexistentes)?
+    regla_muda_con_refs(mut tx, regla, nada, idas)?
 }
 
 /// Si un recuerdo habla de una colección que solo tiene cosas privadas: no se le enseña a ningún modelo que no sea la persona. Una que ya no está no cuenta.
@@ -146,15 +180,16 @@ pub fn recuerdo_toca_privada(id: i64) -> bool needs { sql.Db } fails { sql.Error
 
 /// Si una regla cita una colección privada de esta biblioteca; para el equipaje, que no la lleve.
 pub fn regla_toca_privada(regla: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.tx(|mut tx: sql.Tx| -> bool { regla_muda_en_tx(mut tx, regla, false)? })?
+    sql.tx(|mut tx: sql.Tx| -> bool { regla_muda_en_tx(mut tx, regla, .Ninguna)? })?
 }
 
-/// Lo mismo, mirando las colecciones que la búsqueda guardada tiene atadas por su número además de las que nombra su regla.
+/// Lo mismo, mirando las colecciones que la búsqueda guardada tiene atadas por su número además de las que nombra su regla, y también las que se callaban cuando
+/// se borraron.
 pub fn saved_search_toca_privada(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx(|mut tx: sql.Tx| -> bool {
         let .Some(f) = tx.query_opt<Buscada_callada>(sql"SELECT query, refs FROM saved_searches WHERE id = $id")? else { return false }
         let refs: Vec<SavedRef> = if f.refs.is_empty() { [] } else { std.json.decode<Vec<SavedRef>>(f.refs) ?? [] }
-        regla_muda_con_refs(mut tx, f.query, refs, false)?
+        regla_muda_con_refs(mut tx, f.query, refs, .Calladas)?
     })?
 }
 
@@ -166,13 +201,13 @@ priv fn es_mudo_buscada(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails
     if id != 0 {
         if tx.query_opt<Buscada_callada>(sql"SELECT query, refs FROM saved_searches WHERE id = $id")? is .Some(f) {
             let refs: Vec<SavedRef> = if f.refs.is_empty() { [] } else { std.json.decode<Vec<SavedRef>>(f.refs) ?? [] }
-            return regla_muda_con_refs(mut tx, f.query, refs, true)?
+            return regla_muda_con_refs(mut tx, f.query, refs, .Todas)?
         }
     }
     let m = celdas_de(mut tx, uid)?
     let regla = if m.lookup("regla") is .Some(c) { c.valor.clone() } else { "" }
     if regla.is_empty() { return false }
-    regla_muda_en_tx(mut tx, regla, true)?
+    regla_muda_en_tx(mut tx, regla, .Todas)?
 }
 
 /// Lo que se calla deja de estar por contar: con `sec` a 0 no sale en ningún trozo.

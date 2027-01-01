@@ -1,0 +1,336 @@
+namespace bloodmarq
+
+// Prueba al azar que mezcla juntar repetidos, sincronizar, deshacer, vaciar la papelera, importar y volver a una copia.
+
+@derive(Copy)
+priv struct Suerte_az { n: u64 }
+
+priv fn Suerte_az.toma(mut r: Suerte_az, tope: u64) -> u64 {
+    r.n = r.n ^ (r.n << 13)
+    r.n = r.n ^ (r.n >> 7)
+    r.n = r.n ^ (r.n << 17)
+    (r.n >> 11) % tope
+}
+
+@derive(sql.Row)
+priv struct Fila_id_az { id: i64 }
+@derive(sql.Row)
+priv struct Fila_url_id_az { id: i64, url: str }
+@derive(sql.Row)
+priv struct Fila_nota_az { note: str }
+@derive(sql.Row)
+priv struct Fila_buscada_az { name: str, query: str }
+
+priv struct Paso_az { titulo: str, antes: str, despues: str }
+priv struct Copia_az { de: backup.Copy, retrato: str }
+priv struct Mac_az { ruta: str, autor: str, hora: i64, lee: i64 = library.SYNC_LEE }
+priv struct Saludo_az { epoca: str, sabe: i64, lee: i64 }
+
+/// Todo lo que ve la persona, ordenado para poder comparar dos Mac sin sus números locales. Con `solo_vivos`, sin la papelera ni lo suyo.
+priv fn retrato_app(solo_vivos: bool = false) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let filtro = if solo_vivos { "WHERE deleted_ms = 0" } else { "" }
+    for x in sql.frag("SELECT url || '|' || title || '|' || note || '|' || favorite || '|' || read || '|' || CASE WHEN deleted_ms = 0 THEN 'vivo' ELSE 'papelera' END AS texto FROM bookmarks $filtro ORDER BY 1").query_as<Texto_suelto>()? { out.push("b ${x.texto}") }
+    for x in sql"SELECT c.name || '|' || coalesce((SELECT p.name FROM collections p WHERE p.id = c.parent), '') AS texto FROM collections c ORDER BY 1".query_as<Texto_suelto>()? { out.push("c ${x.texto}") }
+    for x in sql"SELECT t.name AS texto FROM tags t ORDER BY 1".query_as<Texto_suelto>()? { out.push("e ${x.texto}") }
+    let unidos = if solo_vivos { "AND b.deleted_ms = 0" } else { "" }
+    for x in sql.frag("SELECT b.url || '|' || t.name AS texto FROM bookmark_tags bt JOIN bookmarks b ON b.id = bt.bookmark_id JOIN tags t ON t.id = bt.tag_id WHERE 1 = 1 $unidos ORDER BY 1").query_as<Texto_suelto>()? { out.push("et ${x.texto}") }
+    for x in sql.frag("SELECT b.url || '|' || c.name AS texto FROM bookmark_collections bc JOIN bookmarks b ON b.id = bc.bookmark JOIN collections c ON c.id = bc.collection WHERE 1 = 1 $unidos ORDER BY 1").query_as<Texto_suelto>()? { out.push("bc ${x.texto}") }
+    for x in sql"SELECT name || '|' || query AS texto FROM saved_searches ORDER BY 1".query_as<Texto_suelto>()? { out.push("s ${x.texto}") }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Lo que nunca puede pasar: nada apunta a lo que no hay y ninguna búsqueda guardada está dos veces.
+priv fn estructura_mal() -> str needs { sql.Db } fails { sql.Error } {
+    for (que, q) in [
+        ("enlaces en una colección que no existe", "SELECT count(*) FROM bookmarks WHERE collection <> 0 AND collection NOT IN (SELECT id FROM collections)"),
+        ("sitios de más en una colección que no existe", "SELECT count(*) FROM bookmark_collections WHERE collection NOT IN (SELECT id FROM collections)"),
+        ("sitios de un enlace que no existe", "SELECT count(*) FROM bookmark_collections WHERE bookmark NOT IN (SELECT id FROM bookmarks)"),
+        ("colecciones dentro de una que no existe", "SELECT count(*) FROM collections WHERE parent <> 0 AND parent NOT IN (SELECT id FROM collections)"),
+        ("etiquetas repetidas", "SELECT count(*) - count(DISTINCT clave) FROM tags"),
+        ("subrayados de nadie", "SELECT count(*) FROM highlights WHERE bookmark NOT IN (SELECT id FROM bookmarks)")
+    ] { if sql.frag(q).scalar<i64>()? != 0 { return que.clone() } }
+    let buscadas: Set<str> = Set.new()
+    for f in sql"SELECT name, query FROM saved_searches".query_as<Fila_buscada_az>()? {
+        let k = "${library.sin_tildes(library.nombre_limpio(f.name))}|${f.query}"
+        if buscadas.contains(k.clone()) { return "búsqueda guardada repetida: ${f.name} = ${f.query}" }
+        buscadas.insert(k)
+    }
+    let nombres: Set<str> = Set.new()
+    for s in library.saved_searches()? {
+        let k = library.sin_tildes(s.name.clone())
+        if nombres.contains(k.clone()) { return "nombre de búsqueda guardado repetido: ${s.name}" }
+        nombres.insert(k)
+    }
+    ""
+}
+
+priv fn ruta_az(mut m: Mac_az) -> str { m.hora += 1; m.ruta.clone() }
+
+priv fn saludo_az(mut m: Mac_az, otro: str) -> Saludo_az needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys } fails { sql.Error } {
+    let yo = m.autor.clone()
+    let lee = m.lee
+    provide { sql.sqlite.Open(ruta_az(mut m), .{}) } {
+        library.sync_start(yo)?
+        if !library.sync_macs()?.any({ x => x.mac == otro }) { library.sync_add_mac(otro.clone(), otro.clone(), "")? }
+        let me = library.sync_me()?
+        let sabe: i64 = 0
+        for x in library.sync_macs()? { if x.mac == otro { sabe = x.recibido } }
+        Saludo_az { epoca: me.autor.clone(), sabe, lee }
+    }
+}
+
+priv fn llevar_az(mut a: Mac_az, mut b: Mac_az) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys, std.test.Asserts } fails { sql.Error } {
+    let cambios: u64 = 0
+    let (de, para) = (a.autor.clone(), b.autor.clone())
+    provide { sql.sqlite.Open(ruta_az(mut a), .{}) } { while library.sync_seal(200)? {} }
+    let pedido: Vec<str> = []
+    while true {
+        let desde: i64 = 0
+        provide { sql.sqlite.Open(ruta_az(mut b), .{}) } { for x in library.sync_macs()? { if x.mac == de { desde = x.recibido } } }
+        let p = provide { sql.sqlite.Open(ruta_az(mut a), .{}) } { library.sync_page(para.clone(), desde, 200_000)? }
+        let contestado: Vec<str> = if p.more { [] } else { pedido.clone() }
+        let r = provide { sql.sqlite.Open(ruta_az(mut b), .{}) } { library.sync_merge(de.clone(), desde, p.cells, p.until, !p.more, contestado)? }
+        std.test.assert_msg(r.ok, "al juntar un trozo de $de en $para, la biblioteca dijo que no")
+        cambios += r.changed
+        if p.more { continue }
+        pedido = provide { sql.sqlite.Open(ruta_az(mut b), .{}) } { library.sync_wanted()? }
+        if pedido.is_empty() { break }
+        cambios += 1
+        provide { sql.sqlite.Open(ruta_az(mut a), .{}) } { library.sync_repeat(pedido.clone())? }
+    }
+    cambios
+}
+
+priv fn saludarse_az(mut a: Mac_az, mut b: Mac_az) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys } fails { sql.Error } {
+    let (na, nb) = (a.autor.clone(), b.autor.clone())
+    let _ = saludo_az(mut a, nb.clone())?
+    for _ in 0..2u64 {
+        let sb = saludo_az(mut b, na.clone())?
+        let otro_a = "a00${a.hora}"
+        provide { sql.sqlite.Open(ruta_az(mut a), .{}) } { let _ = library.sync_meet(nb.clone(), sb.epoca.clone(), sb.sabe, otro_a, sb.lee)? }
+        let sa = saludo_az(mut a, nb.clone())?
+        let otro_b = "b00${b.hora}"
+        provide { sql.sqlite.Open(ruta_az(mut b), .{}) } { let _ = library.sync_meet(na.clone(), sa.epoca.clone(), sa.sabe, otro_b, sa.lee)? }
+    }
+}
+
+priv fn coincidir_az(mut a: Mac_az, mut b: Mac_az) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys, std.test.Asserts } fails { sql.Error } {
+    saludarse_az(mut a, mut b)?
+    for vuelta in 0..12u64 {
+        let n = llevar_az(mut a, mut b)? + llevar_az(mut b, mut a)?
+        if n == 0 { return }
+        std.test.assert_msg(vuelta < 11, "dos Mac no acabaron de coincidir en doce vueltas")
+    }
+}
+
+priv fn foto_de(ruta: str, solo_vivos: bool = false) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys } fails { sql.Error } {
+    provide { sql.sqlite.Open(ruta, .{}) } { retrato_app(solo_vivos)? }
+}
+
+priv fn anadir_copia_az(titulo: str, url: str, k: u64, ahora: i64) -> Option<Paso_az> needs { sql.Db } fails { sql.Error } {
+    let previo = retrato_app(true)?
+    let f = library.photo([])?
+    let id = library.add_copy(library.NewBookmark { url: url.clone(), title: "Título $k" }, ahora)?
+    library.set_note(id, "nota $k", ahora + 1)?
+    let despues = retrato_app(true)?
+    if library.record_many(titulo.clone(), f, [id], 0, ahora)? { .Some(Paso_az { titulo: titulo.clone(), antes: previo, despues }) } else { .None }
+}
+
+priv fn juntar_az(mut r: Suerte_az, ahora: i64) -> Option<Paso_az> needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let urls_rep: Vec<str> = [x.texto.clone() for x in sql"SELECT url AS texto FROM bookmarks WHERE deleted_ms = 0 GROUP BY url HAVING count(*) > 1 ORDER BY url".query_as<Texto_suelto>()?]
+    if urls_rep.is_empty() { return .None }
+    let url = urls_rep[r.toma(urls_rep.len())].clone()
+    let ids: Vec<i64> = [x.id for x in sql"SELECT id FROM bookmarks WHERE deleted_ms = 0 AND url = $url ORDER BY id".query_as<Fila_id_az>()?]
+    if ids.len() < 2 { return .None }
+    let keeper = ids[r.toma(ids.len())]
+    let otros: Vec<i64> = [i for i in ids if i != keeper]
+    let notas_antes: Vec<str> = [n.note.trim().clone() for n in sql"SELECT note FROM bookmarks WHERE deleted_ms = 0 AND url = $url".query_as<Fila_nota_az>()? if !n.note.trim().is_empty()]
+    let previo = retrato_app(true)?
+    let f = library.photo_repeats(otros)?
+    library.choose_keeper(keeper)?
+    let tirados = library.trash_repeats(otros, ahora, true)?
+    std.test.assert_msg(tirados.len() == otros.len(), "de $url se tiraron ${tirados.len()} de ${otros.len()} repetidos")
+    let quedan = sql"SELECT count(*) FROM bookmarks WHERE deleted_ms = 0 AND url = $url".scalar<i64>()?
+    std.test.assert_msg(quedan == 1, "tras juntar $url quedan $quedan enlaces")
+    let nota_final = sql"SELECT note FROM bookmarks WHERE deleted_ms = 0 AND url = $url LIMIT 1".scalar_opt<str>()? ?? ""
+    for nt in notas_antes { std.test.assert_msg(nota_final.contains(nt.clone()), "al juntar $url se perdió la nota «$nt»; queda «$nota_final»") }
+    let despues = retrato_app(true)?
+    if library.record("Juntar repetidos", f, 0, "", ahora)? { .Some(Paso_az { titulo: "Juntar repetidos", antes: previo, despues }) } else { .None }
+}
+
+priv fn deshacer_az(paso: Paso_az, ahora: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let r = library.undo(ahora)?
+    std.test.assert_msg(r is .Some(_), "no había nada que deshacer para «${paso.titulo}»")
+    let tras = retrato_app(true)?
+    std.test.assert_msg(tras == paso.antes, "deshacer «${paso.titulo}» no dejó lo de antes:\nantes:\n${paso.antes}\nahora:\n$tras")
+    let r2 = library.redo(ahora + 1)?
+    std.test.assert_msg(r2 is .Some(_), "no se pudo rehacer «${paso.titulo}»")
+    let re = retrato_app(true)?
+    std.test.assert_msg(re == paso.despues, "rehacer «${paso.titulo}» no dejó lo de después:\nantes:\n${paso.despues}\nahora:\n$re")
+}
+
+test "zz aleatoria: juntar repetidos, sincronizar, deshacer, vaciar, importar y volver a una copia sin perder ni repetir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("aleatoria-ds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp).clone()
+        let dir_a = std.path.join(raiz, "a")
+        let dir_b = std.path.join(raiz, "b")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let ruta_a = std.path.join(dir_a, "biblioteca.sqlite")
+        let ruta_b = std.path.join(dir_b, "biblioteca.sqlite")
+        for ruta in [ruta_a.clone(), ruta_b.clone()] {
+            provide { sql.sqlite.Open(ruta, .{}) } { library.migrate()?; memoria_migrar()? }
+        }
+        let mac_a = Mac_az { ruta: ruta_a.clone(), autor: "aaaaaaaaaaaaaaaa", hora: 1_798_500_000_000 }
+        let mac_b = Mac_az { ruta: ruta_b.clone(), autor: "bbbbbbbbbbbbbbbb", hora: 1_798_500_100_000 }
+        provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { library.sync_start(mac_a.autor.clone())?; library.sync_add_mac(mac_b.autor.clone(), mac_b.autor.clone(), "")? }
+        provide { sql.sqlite.Open(ruta_b.clone(), .{}) } { library.sync_start(mac_b.autor.clone())?; library.sync_add_mac(mac_a.autor.clone(), mac_a.autor.clone(), "")? }
+        coincidir_az(mut mac_a, mut mac_b)?
+        let r = Suerte_az { n: 0x9E37_79B9_7F4A_7C15 }
+        let ahora: i64 = 1_798_500_200_000
+        let pila: Vec<Paso_az> = []
+        let copias: Vec<Copia_az> = []
+        let urls: [str; 4] = ["https://pan.es/1", "https://pan.es/2", "https://vino.es/1", "https://vino.es/2"]
+        let juntadas: u64 = 0
+        let sincs: u64 = 0
+        let deshechos: u64 = 0
+        let vaciados: u64 = 0
+        let importadas: u64 = 0
+        let vueltas: u64 = 0
+        for k in 0..26u64 {
+            ahora += 60_000
+            let cual = if k == 0 || k == 1 { 0u64 } else if k == 2 { 2u64 } else { r.toma(12) }
+            match cual {
+                0 => {
+                    let url = if k <= 1 { urls[0].clone() } else { urls[r.toma(4)].clone() }
+                    let paso = provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { anadir_copia_az("Añadir copia", url, k, ahora)? }
+                    if paso is .Some(p) { pila.push(p) }
+                }
+                1 => {
+                    // Otra copia más de la misma dirección que una viva cualquiera, si la hay.
+                    let vivos: Vec<str> = provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { [x.texto.clone() for x in sql"SELECT url AS texto FROM bookmarks WHERE deleted_ms = 0 ORDER BY id LIMIT 1".query_as<Texto_suelto>()?] }
+                    let url = if vivos.is_empty() { urls[r.toma(4)].clone() } else { vivos[0].clone() }
+                    let paso = provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { anadir_copia_az("Añadir copia", url, k, ahora)? }
+                    if paso is .Some(p) { pila.push(p) }
+                }
+                2 | 11 => {
+                    let paso = provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { juntar_az(mut r, ahora)? }
+                    if paso is .Some(p) { pila.push(p); juntadas += 1 } else {
+                        let url = urls[r.toma(4)].clone()
+                        let otro = provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { anadir_copia_az("Añadir copia", url, k, ahora)? }
+                        if otro is .Some(p) { pila.push(p) }
+                    }
+                }
+                3 => {
+                    provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                        let ids: Vec<i64> = [x.id for x in sql"SELECT id FROM bookmarks WHERE deleted_ms = 0 ORDER BY id".query_as<Fila_id_az>()?]
+                        if !ids.is_empty() {
+                            let id = ids[r.toma(ids.len())]
+                            let previo = retrato_app(true)?
+                            let f = library.photo([id])?
+                            library.trash_many([id], ahora)?
+                            let despues = retrato_app(true)?
+                            if library.record("Tirar enlace", f, 0, "", ahora)? { pila.push(Paso_az { titulo: "Tirar enlace", antes: previo, despues }) }
+                        }
+                    }
+                }
+                4 => {
+                    provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                        let ids: Vec<i64> = [x.id for x in sql"SELECT id FROM bookmarks WHERE deleted_ms <> 0 ORDER BY id".query_as<Fila_id_az>()?]
+                        if !ids.is_empty() {
+                            let id = ids[r.toma(ids.len())]
+                            let previo = retrato_app(true)?
+                            let f = library.photo([id])?
+                            library.restore_many([id], ahora)?
+                            let despues = retrato_app(true)?
+                            if library.record("Sacar de la papelera", f, 0, "", ahora)? { pila.push(Paso_az { titulo: "Sacar de la papelera", antes: previo, despues }) }
+                        }
+                    }
+                }
+                5 => {
+                    provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                        let previo = retrato_app(true)?
+                        let f = library.photo([])?
+                        let entro = library.import_saved_search("Buscada $k", "#et$k")?
+                        std.test.assert_msg(entro, "no entró la búsqueda guardada $k")
+                        let despues = retrato_app(true)?
+                        if library.record("Importar búsqueda", f, 0, "", ahora)? { pila.push(Paso_az { titulo: "Importar búsqueda", antes: previo, despues }); importadas += 1 }
+                    }
+                }
+                6 => {
+                    let antes_a = foto_de(ruta_a.clone(), false)?
+                    coincidir_az(mut mac_a, mut mac_b)?
+                    let despues_a = foto_de(ruta_a.clone(), false)?
+                    let despues_b = foto_de(ruta_b.clone(), false)?
+                    std.test.assert_msg(antes_a == despues_a, "sincronizar cambió lo de A:\nantes:\n$antes_a\ndespués:\n$despues_a")
+                    std.test.assert_msg(despues_a == despues_b, "tras sincronizar A y B no son iguales:\nA:\n$despues_a\nB:\n$despues_b")
+                    for (nombre, ruta) in [("A", ruta_a.clone()), ("B", ruta_b.clone())] {
+                        provide { sql.sqlite.Open(ruta, .{}) } { let mal = estructura_mal()?; std.test.assert_msg(mal.is_empty(), "$nombre tras sincronizar: $mal") }
+                    }
+                    sincs += 1
+                }
+                7 => {
+                    if !pila.is_empty() {
+                        let paso = pila[pila.len() - 1].clone()
+                        provide { sql.sqlite.Open(ruta_a.clone(), .{}) } { deshacer_az(paso, ahora)? }
+                        deshechos += 1
+                    }
+                }
+                8 => {
+                    provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                        let antes = retrato_app(true)?
+                        let _ = library.empty_trash()?
+                        let quedan = sql"SELECT count(*) FROM bookmarks WHERE deleted_ms <> 0".scalar<i64>()?
+                        std.test.assert_msg(quedan == 0, "tras vaciar la papelera quedan $quedan enlaces tirados")
+                        let despues = retrato_app(true)?
+                        std.test.assert_msg(antes == despues, "vaciar la papelera cambió lo vivo")
+                        pila = []
+                    }
+                    vaciados += 1
+                }
+                9 => {
+                    if copias.len() < 4 {
+                        let retrato = foto_de(ruta_a.clone(), false)?
+                        if retrato.contains("|vivo") {
+                            ahora += 86_400_000
+                            let copia = backup.make(dir_a.clone(), ahora)?
+                            copias.push(Copia_az { de: copia, retrato })
+                        }
+                    }
+                }
+                10 => {
+                    if !copias.is_empty() {
+                        let idx = r.toma(copias.len())
+                        let copia = copias[idx].de.clone()
+                        let esperado = copias[idx].retrato.clone()
+                        provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                            let bien = volver_a_copia(dir_a.clone(), dir_a.clone(), copia, ahora)
+                            std.test.assert_msg(bien, "no se pudo volver a la copia elegida")
+                            library.sync_resume()?
+                            let tiene = retrato_app(false)?
+                            std.test.assert_msg(tiene == esperado, "tras volver a la copia no está como aquel día:\nesperado:\n$esperado\nahora:\n$tiene")
+                        }
+                        pila = []
+                        vueltas += 1
+                    }
+                }
+                _ => {}
+            }
+            // Después de cada paso, lo que siempre tiene que cumplirse en A.
+            provide { sql.sqlite.Open(ruta_a.clone(), .{}) } {
+                let mal = estructura_mal()?
+                std.test.assert_msg(mal.is_empty(), "paso $k (acción $cual): $mal")
+            }
+        }
+        std.test.assert_msg(juntadas > 0 && sincs > 0 && deshechos > 0 && vaciados > 0 && importadas > 0 && vueltas > 0, "faltó cubrir: juntar $juntadas, sincronizar $sincs, deshacer $deshechos, vaciar $vaciados, importar $importadas, volver $vueltas")
+        // Al final, una vuelta más de sincronía deja los dos Mac iguales.
+        coincidir_az(mut mac_a, mut mac_b)?
+        let final_a = foto_de(ruta_a.clone(), false)?
+        let final_b = foto_de(ruta_b.clone(), false)?
+        std.test.assert_msg(final_a == final_b, "al final A y B no son iguales:\nA:\n$final_a\nB:\n$final_b")
+    }
+}

@@ -106,24 +106,34 @@ pub fn copiar_pagina(url: str, destino: str) -> Copiada needs { macos.Sys, std.s
     guardar_congelada(donde, fuente, leido, destino)
 }
 
-/// Lo mismo con una página que ya ha dibujado el navegador: solo falta meterle dentro sus imágenes.
-pub fn copiar_dibujada(donde: str, fuente: str, texto: str, destino: str) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+/// Lo mismo con una página que ya ha dibujado el navegador: solo falta meterle dentro sus imágenes. `parcial` si la página no había acabado de cargar.
+pub fn copiar_dibujada(donde: str, fuente: str, texto: str, destino: str, parcial: bool = false) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
     if fuente.len() > MAX_BYTES * 2 { return Copiada { falta: "La página es demasiado grande" } }
-    guardar_congelada(donde, fuente, texto, destino)
+    guardar_congelada(donde, fuente, texto, destino, parcial)
 }
 
-priv fn guardar_congelada(donde: str, fuente: str, leido: str, destino: str) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+/// Escribe `datos` y la vuelve a leer: no se da por guardada hasta comprobar que está entera en el disco.
+priv fn escrita_y_legible(ruta: str, datos: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let leida = match (try { std.sys.Fs.write(ruta, datos)?; al_disco(ruta)?; std.sys.Fs.read(ruta)? }) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    !leida.is_empty() && leida == datos
+}
+
+priv fn guardar_congelada(donde: str, fuente: str, leido: str, destino: str, parcial: bool = false) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
     let m = Maleta { hasta_ms: ahora() + PLAZO_COPIA_MS }
     let entera = provide { DeInternet } { congelar(donde, fuente, "${dia_de_ms(ahora())}", mut m) }
     let datos: Vec<u8> = [b for b in std.bytes.of_str(entera)]
     let n = datos.len().to_i64()
-    if (try { std.sys.Fs.write("$destino.html", datos)?; al_disco("$destino.html")? }) is .Err(_) { std.sys.Fs.remove("$destino.html") ?? (); return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
-    Copiada { tipo: "html", bytes: n, partida: m.faltan > 0, texto: recortar(leido, MAX_TEXTO_COPIA) }
+    if !escrita_y_legible("$destino.html", datos) { std.sys.Fs.remove("$destino.html") ?? (); return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
+    Copiada { tipo: "html", bytes: n, partida: m.faltan > 0 || parcial, texto: recortar(leido, MAX_TEXTO_COPIA) }
 }
 
 priv fn dejar_suelto(cuerpo: Vec<u8>, destino: str, ext: str) -> Copiada needs { std.sys.Fs } {
-    if (try { std.sys.Fs.write("$destino.$ext", cuerpo)?; al_disco("$destino.$ext")? }) is .Err(_) { std.sys.Fs.remove("$destino.$ext") ?? (); return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
-    Copiada { tipo: ext.clone(), bytes: cuerpo.len().to_i64() }
+    let n = cuerpo.len().to_i64()
+    if !escrita_y_legible("$destino.$ext", cuerpo) { std.sys.Fs.remove("$destino.$ext") ?? (); return Copiada { falta: "No se ha podido escribir la copia", volver: true } }
+    Copiada { tipo: ext.clone(), bytes: n }
 }
 
 /// Un campo de contraseña y poco más es la puerta de un sitio.
@@ -134,7 +144,7 @@ priv fn dia_de_ms(ms: i64) -> str { std.time.format_date(std.time.civil_from_day
 pub fn copiar_y_decir() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, macos.Sys, http.HostLookup } {
     macos.caducar(PACIENCIA_COPIA_S)
     let x = lo_encargado()
-    if x.len() == 4 { std.sys.Stdio.write_out("${std.json.encode(copiar_dibujada(x[0], std.sys.Fs.read_text(x[2]) ?? "", std.sys.Fs.read_text(x[3]) ?? "", x[1]))}\n") ?? return; return }
+    if x.len() == 4 || x.len() == 5 { let parcial = x.len() == 5 && x[4] == "1"; std.sys.Stdio.write_out("${std.json.encode(copiar_dibujada(x[0], std.sys.Fs.read_text(x[2]) ?? "", std.sys.Fs.read_text(x[3]) ?? "", x[1], parcial))}\n") ?? return; return }
     if x.len() != 2 { return }
     let (url, destino) = (x[0].clone(), x[1].clone())
     std.sys.Stdio.write_out("${std.json.encode(copiar_pagina(url, destino))}\n") ?? return
@@ -175,10 +185,24 @@ pub fn turno_de_copia(id: i64) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn copia_hecha(id: i64, archivo: str, r: Copiada, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let copias = library.copies_of(id)?
+    let tenia_entera = !copias.is_empty() && !copias[0].partial
+    let ya_parcial = !copias.is_empty() && copias[0].partial
+    // Una copia que llegó a medias no cambia a una que estaba entera.
+    if r.partida && tenia_entera {
+        let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?
+        library.set_archive(id, "")?
+        return
+    }
     // Si dice lo mismo que ya se guardó al visitarla, no se guarda dos veces.
     let ya = sql"SELECT body FROM bookmarks WHERE id = $id".scalar_opt<str>()? ?? ""
     library.add_copy_of(id, ahora_ms, archivo, r.bytes, r.partida, if ya == r.texto { "" } else { r.texto.clone() })?
-    let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?
+    // La que llegó a medias se guarda como tal y se vuelve a intentar una vez más tarde; si ya se había reintentado, no se insiste.
+    if r.partida && !ya_parcial {
+        let _ = sql"INSERT INTO por_copiar(id, intentos, despues, motivo, calma) VALUES($id, 1, ${ahora_ms + 3_600_000}, '', 0) ON CONFLICT(id) DO UPDATE SET intentos = 1, despues = excluded.despues, motivo = '', calma = 0".exec()?
+    } else {
+        let _ = sql"DELETE FROM por_copiar WHERE id = $id".exec()?
+    }
     library.set_archive(id, "")?
 }
 
@@ -306,14 +330,15 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
 
 /// Abre la página como la abriría una persona, espera a que se dibuje y se queda con ella: su copia y, si no se había podido leer, su texto. Nada si tampoco así.
 priv fn dibujar_y_copiar(datos: str, v: PorCopiar, destino: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) -> Option<Copiada> needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, macos.Sys, http.HostLookup } {
-    let .Pagina { url, titulo, texto, html } = retratar(v.url, poses, reveladas, true) else { return .None }
+    let .Pagina { url, titulo, texto, html, parcial } = retratar(v.url, poses, reveladas, true) else { return .None }
     if es_de_entrar(url) && !es_de_entrar(v.url) { return .None }
     if !sigue_siendo(v.id, v.url) { return .None }
-    completar_dibujada(v.id, v.url, titulo, texto, ahora()) ?? ()
+    // Solo una página que acabó de cargar completa lo que se sabía de ella; la que llegó a medias se guarda como tal.
+    if !parcial { completar_dibujada(v.id, v.url, titulo, texto, ahora()) ?? () }
     let (a, b) = ("$destino.paso", "$destino.letra")
     defer { std.sys.Fs.remove(a) ?? (); std.sys.Fs.remove(b) ?? () }
     if (try { std.sys.write_text(a, html)?; std.sys.write_text(b, texto)? }) is .Err(_) { return .None }
-    let r = std.json.decode<Copiada>(aparte(std.path.join(datos, "imagenes/copista"), "copiar", [url.clone(), destino.clone(), a.clone(), b.clone()], true)) ?? return .None
+    let r = std.json.decode<Copiada>(aparte(std.path.join(datos, "imagenes/copista"), "copiar", [url.clone(), destino.clone(), a.clone(), b.clone(), if parcial { "1" } else { "0" }], true)) ?? return .None
     if r.falta.is_empty() { .Some(move r) } else { .None }
 }
 

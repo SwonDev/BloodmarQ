@@ -1,5 +1,7 @@
 <p align="center"><img src="arte/portada-en.webp" width="100%" alt="BloodmarQ. The app’s library with links from Blood, Codex, Zed, opencode, Hex, Ghostty, Raycast and Claude Code"></p>
 
+<p align="center">A link library, browser and X reader in one app. A local assistant searches, saves and organizes with you, and your notes link to what you save.</p>
+
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-en.webp" width="290" alt="Download for Mac"></a><br><sub>Free and open source · Apple silicon · macOS 15 or later</sub><br><sub><a href="README.md">Español</a> · <b>English</b> · <a href="README.zh.md">中文</a></sub></p>
 
 <p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-en.webp"><img src="arte/video-en.webp" width="100%" alt="Watch the video, 40 seconds"></picture></a></p>

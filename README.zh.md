@@ -1,5 +1,7 @@
 <p align="center"><img src="arte/portada-zh.webp" width="100%" alt="BloodmarQ。应用的收藏库，里面有 Blood、Codex、Zed、opencode、Hex、Ghostty、Raycast 和 Claude Code 的链接"></p>
 
+<p align="center">链接收藏库、浏览器和 X 阅读器合而为一。本地助手陪你搜索、保存和整理，笔记还能链接到你收藏的内容。</p>
+
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="290" alt="下载 Mac 版"></a><br><sub>免费开源 · Apple 芯片 · macOS 15 或更高版本</sub><br><sub><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></sub></p>
 
 <p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-zh.webp"><img src="arte/video-zh.webp" width="100%" alt="观看视频（40 秒）"></picture></a></p>

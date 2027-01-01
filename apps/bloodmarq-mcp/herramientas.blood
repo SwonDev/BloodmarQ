@@ -41,11 +41,6 @@ priv struct ReadArgs { id: i64, @std.Json(default: true) offset: Option<u64> }
 /// avisa de que hay algo: preguntando palabra a palabra sabría qué es.
 priv fn a_la_vista(id: i64) -> Option<library.Bookmark> needs { sql.Db } fails { sql.Error } { if library.get(id)? is .Some(b) && b.source != "tor" { .Some(b.clone()) } else { .None } }
 
-/// Si una etiqueta, o una colección dicha como «c12», solo la lleva algo guardado en privado: su nombre también lo contaría.
-priv fn solo_de_privados(cual: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT coalesce(min(b.source = 'tor'), 0) FROM (SELECT bt.bookmark_id AS id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.name = $cual UNION ALL SELECT id FROM bookmarks WHERE 'c' || collection = $cual UNION ALL SELECT bookmark AS id FROM bookmark_collections WHERE 'c' || collection = $cual) x JOIN bookmarks b ON b.id = x.id".scalar<i64>()? == 1
-}
-
 /// Como se llama en la ventana: lo que no tiene título lleva el nombre que dice su dirección.
 priv fn titulo_visto(b: library.Bookmark) -> str { if b.title.is_empty() { library.name_without_title(b.url, b.site, b.source, b.note) } else { b.title.clone() } }
 
@@ -375,10 +370,20 @@ priv fn url_valida(valor: str) -> Result<str, str> {
     }
 }
 
-priv fn existe_coleccion(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    for c in library.collections()? { if c.id == id { return true } }
-    false
+/// Las colecciones que hay para otro agente. La que solo guarda cosas en privado no existe: ni se nombra, ni se guarda en ella, ni se distingue de un número
+/// inventado. El sitio de cada una se cuenta entre las que se ven, que un hueco también diría que hay otra.
+priv fn colecciones_a_la_vista() -> Vec<library.Collection> needs { sql.Db } fails { sql.Error } {
+    let sitios: Map<i64, i64> = Map.new()
+    let out: Vec<library.Collection> = []
+    for c in library.spoken_collections()? {
+        let n = sitios.lookup(c.parent) ?? 0
+        sitios.insert(c.parent, n + 1)
+        out.push(library.Collection { position: n, ..c.clone() })
+    }
+    out
 }
+
+priv fn existe_coleccion(id: i64) -> bool needs { sql.Db } fails { sql.Error } { coleccion_en(id, colecciones_a_la_vista()?) }
 
 priv fn existe_etiqueta(nombre: str) -> bool needs { sql.Db } fails { sql.Error } {
     // La que solo lleva lo privado no está: decir que existe ya lo contaría.
@@ -404,10 +409,11 @@ priv fn comprobar_colecciones(ids: [i64]) -> Vec<library.Collection> needs { sql
     if ids.is_empty() { fail ErrorValidacion.ListaVacia }
     if ids.len() > MAX_IDS { fail ErrorValidacion.ListaDemasiadoLarga }
     let out: Vec<library.Collection> = []
+    let todas = colecciones_a_la_vista()?
     for id in ids {
         if id <= 0 { fail ErrorValidacion.IdentificadorInvalido }
-        if !existe_coleccion(id)? { fail ErrorValidacion.ColeccionInexistente }
-        for c in library.collections()? { if c.id == id { out.push(c.clone()); break } }
+        if !coleccion_en(id, todas) { fail ErrorValidacion.ColeccionInexistente }
+        for c in todas { if c.id == id { out.push(c.clone()); break } }
     }
     out
 }
@@ -461,7 +467,7 @@ priv fn nombre_coleccion(id: i64, todas: [library.Collection]) -> str {
 }
 
 priv fn bookmark_json(b: library.Bookmark, todas: [library.Collection]) -> BookmarkJson needs { sql.Db } fails { sql.Error } {
-    let suyas = library.collections_of(b.id)?
+    let suyas: Vec<i64> = [c for c in library.collections_of(b.id)? if coleccion_en(c, todas)]
     BookmarkJson {
         id: b.id
         url: b.url.clone()
@@ -656,7 +662,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let total = library.count_matching(ambito, consulta, false, false)?
             let filas = library.list_sorted(ambito, consulta, orden, false, limite, desplazamiento, false)?
             if ambito is .Trash { filas = library.trash_rows(filas)? }
-            let colecciones = library.collections()?
+            let colecciones = colecciones_a_la_vista()?
             let items: Vec<BookmarkJson> = []
             for b in filas { items.push(bookmark_json(b, colecciones)?) }
             exito(std.json.encode(SearchResultJson { total: total.to_u64(), bookmarks: items }))
@@ -665,7 +671,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let a = match decodificar<IdArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if a.id <= 0 { return fallo("id debe ser positivo.") }
             let b = match a_la_vista(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
-            let colecciones = library.collections()?
+            let colecciones = colecciones_a_la_vista()?
             let subrayados: Vec<HighlightJson> = []
             for h in library.highlights_of(a.id)? { subrayados.push(highlight_json(h)) }
             exito(std.json.encode(GetResultJson { bookmark: bookmark_json(b, colecciones)?, highlights: subrayados }))
@@ -805,7 +811,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         }
         "list_collections" => {
             let _ = match decodificar<EmptyArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let items: Vec<CollectionJson> = [coleccion_json(c) for c in library.spoken_collections()? if !solo_de_privados("c${c.id}")?]
+            let items: Vec<CollectionJson> = [coleccion_json(c) for c in colecciones_a_la_vista()?]
             exito(std.json.encode(CollectionsResultJson { collections: items }))
         }
         "create_collection" => {
@@ -814,7 +820,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let padre = a.parent_id ?? 0
             if padre < 0 || (padre != 0 && !existe_coleccion(padre)?) { return fallo("No existe la colección padre.") }
             let id = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.ensure_collection(nombre_limpio, padre) }
+                provide { sql.InTx(tx.id()) } { try library.ensure_collection(nombre_limpio, padre, false) }
             })?
             exito(accion("Colección creada o reutilizada.", .Some(id), .None))
         }
@@ -823,13 +829,13 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             if a.id <= 0 || !existe_coleccion(a.id)? { return fallo("No existe la colección indicada.") }
             let nombre_limpio = match nombre_valido(a.name, "name") { .Ok(v) => v, .Err(m) => return fallo(m) }
             let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.rename_collection(a.id, nombre_limpio) }
+                provide { sql.InTx(tx.id()) } { try library.rename_collection(a.id, nombre_limpio, false) }
             })?
             exito(accion("Colección renombrada.", .Some(a.id), .None))
         }
         "move_collection" => {
             let a = match decodificar<MoveCollectionArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let todas = library.collections()?
+            let todas = colecciones_a_la_vista()?
             if a.id <= 0 || !coleccion_en(a.id, todas) { return fallo("No existe la colección indicada.") }
             let padre = a.parent_id ?? 0
             let antes = a.before_id ?? 0
@@ -842,7 +848,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
                 if !hermano { return fallo("before_id no pertenece a los hermanos de la colección padre.") }
             }
             let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.move_collection(a.id, padre, antes) }
+                provide { sql.InTx(tx.id()) } { try library.move_collection(a.id, padre, antes, false) }
             })?
             exito(accion("Colección movida.", .Some(a.id), .None))
         }
@@ -868,7 +874,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
         }
         "list_tags" => {
             let _ = match decodificar<EmptyArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
-            let items: Vec<TagJson> = [tag_json(t) for t in library.all_tags(false)? if !solo_de_privados(t.name)?]
+            let items: Vec<TagJson> = [tag_json(t) for t in library.all_tags(false)?]
             exito(std.json.encode(TagsResultJson { tags: items }))
         }
         "rename_tag" => {

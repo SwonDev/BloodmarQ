@@ -379,3 +379,72 @@ test "un archivo que tarda en copiarse acaba con su nota y sus etiquetas, y uno 
         std.test.assert_msg(tipo_del_resultado(no) == TIPO_NO_PERMITIDO && !no.contains("$oculto") && nota_cu(oculto).is_empty(), no)
     }
 }
+
+/// Una carpeta con esos modelos bajados, de mentira.
+priv fn bajados_cu(dir: str, rs: [Receta]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, NotFound } {
+    escribe("$dir/otro/x.gguf", "x")?
+    for r in rs { for p in r.partes() { unir("$dir/${r.id}/${p.nombre}", Hallada { ruta: "$dir/otro/x.gguf", bytes: 1 }, p.suma) } }
+}
+
+test "el elegido a mano con Splash se sigue intentando cuando sobra memoria, y el recién elegido que no puede deja sitio al de antes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("splash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let (grande, chica) = (RECETAS[1].clone(), RECETAS[5].clone())
+        bajados_cu(d, [grande.clone(), chica.clone()])?
+        ajustar("modelo", grande.id)?
+        let (libre, llena) = (Equipo { manda: .Splash, ..mac(64) }, Equipo { manda: .Splash, queda: 3_000_000_000, ..mac(64) })
+        for n in 0..9u64 {
+            std.test.assert_msg(la_mejor_lista(d, libre, grande, n) is .Some((x, a)) && x.id == grande.id && a.splash, "tras $n caídas")
+            assert la_mejor_lista(d, llena, grande, n) is .None
+        }
+        // Donde llama.cpp no cabe, sin fijar el motor tampoco queda otra que Splash.
+        assert la_mejor_lista(d, Equipo { manda: .Auto, ..mac(16) }, RECETAS[1], 2) is .Some((x, a)) && x.id == grande.id && a.splash
+        // El que se está probando: a la segunda, o si arranca y no contesta, vuelve el de antes. Si solo falta sitio, se le espera.
+        ajustar("en_prueba", "${chica.id}||si")?
+        assert !da_por_perdido(d, libre, grande, grande, 1, false) && da_por_perdido(d, libre, grande, grande, 2, false)
+        assert !da_por_perdido(d, llena, grande, grande, 2, false) && !da_por_perdido(d, libre, grande, grande, 2, true)
+        dar_por_bueno()
+        assert !da_por_perdido(d, libre, grande, grande, 2, false)
+    }
+}
+
+test "en marcha, un motor que se cae se dice que se ha caído, se vuelve a intentar con el mismo modelo y cada vez menos, y «Reintentar» empieza de cero" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("se-cae")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, macos.Sys, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+            let datos = macos.ruta_real(std.r#test.TempDir.path(tmp))
+            std.sys.Env.TestControl.set("HOME", "$datos/casa")
+            library.migrate()?
+            memoria_migrar()?
+            bajados_cu(carpeta_modelos(datos), [RECETAS[1].clone(), RECETAS[5].clone()])?
+            // Un Splash que se cierra nada más abrirse.
+            std.sys.Fs.make_dir_all("$datos/motor/splash/python/bin")?
+            std.sys.Fs.symlink("/usr/bin/false", "$datos/motor/splash/python/bin/python3")?
+            for (k, v) in [("motor_propio", "si"), ("modelo", RECETAS[1].id.clone()), ("motor_modelo", "splash"), ("motor_ya", "si"), ("fondo_prueba", "${ahora() + 600_000}")] { ajustar(k, v)? }
+            let canal = std.sync.Channel.unbounded<Resultado>()
+            defer std.sync.Channel.release(move canal)
+            let oido = std.sync.Channel.unbounded<bool>()
+            defer std.sync.Channel.release(move oido)
+            servir_siempre(datos, canal, oido, ahora() + 200_000, .Some(mac(64)))
+            let (veces, caido, otros): (u64, u64, Vec<str>) = (0, 0, [])
+            while canal.try_recv() is .Ok(x) { if x is .Motor { texto, parte } {
+                if texto == "Despertando ${RECETAS[1].nombre} por primera vez" { veces += 1 } else if texto == "${RECETAS[1].nombre} se ha caído. Vuelvo a intentarlo en un rato" && parte < 0.0 { caido += 1 } else if !texto.is_empty() { otros.push(texto.clone()) }
+            } }
+            // En 200 segundos, con pausas de 4, 7, 10… hasta 30.
+            std.test.assert_msg(veces > 5 && veces < 16 && caido == veces - 1 && otros.is_empty() && ajuste("modelo")? == RECETAS[1].id, "$veces veces, $caido dichas; ${std.text.join(otros, " · ")}")
+            assert ajuste("motor_ya")?.is_empty()
+            // La pausa se corta al pulsar «Reintentar» o al elegir otro, y entonces se empieza de cero.
+            let (elegido, antes) = (lo_elegido(), ahora())
+            assert !descansar_de_caida(3, elegido) && ahora() - antes == 10_000 && pausa_tras(9) == 28 && pausa_tras(40) == 300
+            ajustar("motor_ya", "si")?
+            assert descansar_de_caida(40, elegido) && ahora() - antes == 11_000 && ajuste("motor_ya")?.is_empty()
+            ajustar("modelo", RECETAS[5].id)?
+            assert descansar_de_caida(40, elegido)
+        }
+    }
+}

@@ -1,8 +1,6 @@
 namespace bloodmarq.mcp
 
 priv const MAX_IDS: u64 = 200
-/// Si hay algo guardado en privado que no se enseña, se dice cuánto y nada más.
-priv fn aviso_privados(n: u64) -> str { if n == 1 { "hay 1 más guardado en privado" } else { "hay $n más guardados en privado" } }
 priv const MAX_TEXTO: u64 = 10_000
 priv const MAX_CONSULTA: u64 = 4_096
 priv const MAX_DIRECCION: u64 = 2_048
@@ -39,7 +37,8 @@ priv struct IdArgs { id: i64 }
 @std.Json(deny_unknown_fields)
 priv struct ReadArgs { id: i64, @std.Json(default: true) offset: Option<u64> }
 
-/// Un enlace, si lo puede ver otro agente. Lo que se guardó en privado no existe para él: no sabe en qué manos acaba lo que le cuente.
+/// Un enlace, si lo puede ver otro agente. Lo que se guardó en privado no existe para él: no sabe en qué manos acaba lo que le cuente. Ni siquiera se le
+/// avisa de que hay algo: preguntando palabra a palabra sabría qué es.
 priv fn a_la_vista(id: i64) -> Option<library.Bookmark> needs { sql.Db } fails { sql.Error } { if library.get(id)? is .Some(b) && b.source != "tor" { .Some(b.clone()) } else { .None } }
 
 /// Si una etiqueta, o una colección dicha como «c12», solo la lleva algo guardado en privado: su nombre también lo contaría.
@@ -233,7 +232,6 @@ priv struct HighlightJson {
 @derive(std.Json)
 priv struct SearchResultJson {
     pub total: u64
-    @std.Json(omit_empty: true) pub aviso: str = ""
     pub bookmarks: Vec<BookmarkJson>
 }
 
@@ -273,7 +271,6 @@ priv struct HighlightsResultJson {
 @derive(std.Json)
 priv struct SummaryJson {
     pub total: u64
-    @std.Json(omit_empty: true) pub aviso: str = ""
     pub kinds: Vec<TagJson>
     pub tags: Vec<TagJson>
     pub months: Vec<TagJson>
@@ -384,7 +381,8 @@ priv fn existe_coleccion(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn existe_etiqueta(nombre: str) -> bool needs { sql.Db } fails { sql.Error } {
-    for t in library.all_tags()? { if library.same_tag(t.name, nombre) { return true } }
+    // La que solo lleva lo privado no está: decir que existe ya lo contaría.
+    for t in library.all_tags(false)? { if library.same_tag(t.name, nombre) { return true } }
     false
 }
 
@@ -502,7 +500,8 @@ priv fn coleccion_json(c: library.Collection) -> CollectionJson {
 priv fn tag_json(t: library.TagCount) -> TagJson { TagJson { name: t.name.clone(), count: t.count } }
 
 priv fn crear_en_tx(b: library.NewBookmark, nota: Option<str>, ahora: i64) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
-    let (id, nuevo) = library.add(b, ahora)?
+    // Si esa dirección solo está en privado, se guarda aparte: ni se toca lo privado ni se dice que estaba.
+    let (id, nuevo) = library.add(b, ahora, false)?
     // La que ya tuviera la ha escrito la persona.
     if nota is .Some(n) { if nuevo || (library.get(id)? is .Some(x) && x.note.is_empty()) { library.set_note(id, n, ahora)? } }
     (id, nuevo)
@@ -522,7 +521,7 @@ priv fn actualizar_en_tx(
     nota: Option<str>,
     ahora: i64,
 ) -> () needs { sql.Db } fails { sql.Error } {
-    library.edit(id, cambios.url, cambios.titulo, cambios.descripcion, cambios.portada, ahora) catch { library.UrlError.Repeated => fail sql.Error.UniqueViolation, sql.Error.Busy => fail sql.Error.Busy, _ => fail sql.Error.Internal }
+    library.edit(id, cambios.url, cambios.titulo, cambios.descripcion, cambios.portada, ahora, false, false) catch { library.UrlError.Repeated => fail sql.Error.UniqueViolation, sql.Error.Busy => fail sql.Error.Busy, _ => fail sql.Error.Internal }
     library.set_details(id, cambios.titulo, cambios.descripcion, cambios.portada, cambios.cuerpo, ahora)?
     if nota is .Some(n) { library.set_note(id, n, ahora)? }
 }
@@ -568,7 +567,7 @@ priv fn alcance_del_cambio(nombre: str, a: Nombrado) -> Option<(str, Vec<i64>)> 
         for e in library.normalize_tags(a.names.clone() ?? [(a.old_name ?? a.name ?? "").clone()]) { for i in library.ids_with_tag(e)? { de_etiquetas.push(i) } }
     }
     .Some(match nombre {
-        "create_bookmark" => { let u = (a.url ?? "").clone(); ("Guardar ${library.site_of(u)}", if library.id_of(u)? is .Some(i) { [i] } else { [] }) }
+        "create_bookmark" => { let u = (a.url ?? "").clone(); ("Guardar ${library.site_of(u)}", if library.id_of(u, false)? is .Some(i) { [i] } else { [] }) }
         "update_bookmark" => ("Cambiar un enlace", [id])
         "move_bookmarks" => ("Mover $n", ids)
         "add_to_collection" => ("Añadir $n a otra colección", ids)
@@ -660,8 +659,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let colecciones = library.collections()?
             let items: Vec<BookmarkJson> = []
             for b in filas { items.push(bookmark_json(b, colecciones)?) }
-            let ocultos = std.num.max<i64>(0, library.count_matching(ambito, consulta, false, true)? - total)
-            exito(std.json.encode(SearchResultJson { total: total.to_u64(), aviso: if ocultos > 0 { aviso_privados(ocultos.to_u64()) } else { "" }, bookmarks: items }))
+            exito(std.json.encode(SearchResultJson { total: total.to_u64(), bookmarks: items }))
         }
         "get_bookmark" => {
             let a = match decodificar<IdArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
@@ -945,11 +943,9 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             match validar_texto(consulta, MAX_CONSULTA, "query") { .Ok(_) => (), .Err(m) => return fallo(m) }
             let ambito = alcance(a.scope.clone() ?? "all", a.collection_id, a.tag)?
             let total = library.count_matching(ambito, consulta, false, false)?
-            let ocultos = std.num.max<i64>(0, library.count_matching(ambito, consulta, false, true)? - total)
             let f = library.facets(ambito, consulta, false)?
             exito(std.json.encode(SummaryJson {
                 total: total.to_u64()
-                aviso: if ocultos > 0 { aviso_privados(ocultos.to_u64()) } else { "" }
                 kinds: [tag_json(t) for t in f.kinds]
                 tags: [tag_json(t) for t in f.tags]
                 months: [tag_json(t) for t in f.months]

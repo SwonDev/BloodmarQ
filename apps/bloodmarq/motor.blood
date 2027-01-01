@@ -176,7 +176,7 @@ priv fn calentar(con: Arnes, datos: str) -> bool needs { macos.Sys, sql.Db, std.
             let o = std.json.Cursor.new(std.bytes.of_str(l))
             match dato(o, ["type"]) {
                 "response" => if dato(o, ["command"]) == "get_state" { enviar(mut hijo, "{\"type\":\"prompt\",\"message\":\".\"}") }
-                "extension_ui_request" => if pedida_nativa(o) is .Some(q) { contestar(mut hijo, true, q.id, if q.name == "_mcp" && usa_mcp() { conexiones_mcp() } else if q.name == "_orden" { "" } else { "{}" }, false) }
+                "extension_ui_request" => if pedida_nativa(o) is .Some(q) { contestar(mut hijo, true, q.id, if q.name == "_mcp" && usa_mcp() { if usa_mcp() { conexiones_mcp() } else { "{}" } } else if q.name == "_orden" { "" } else { "{}" }, false) }
                 "message_update" => return true
                 "agent_settled" => return false
                 _ => {}
@@ -254,6 +254,8 @@ struct Charla {
     /// Lo que la persona ya ha permitido, o no, en este encargo; vale para lo mismo hasta que pida otra cosa.
     decidido: Vec<(str, bool)> = []
     texto: str = ""
+    /// Lo que ha escrito y aún no se enseña: un enlace a medias no se sabe a dónde lleva.
+    retenido: str = ""
     lista: bool = false
     /// Lo primero que hay que decir, en cuanto esté lista.
     primero: str = ""
@@ -460,7 +462,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, e
     let c = Charla { cfg: .Some(agent.Config { base_url: con.base.clone(), model: con.modelo.clone() }), antes_dijo: lo_ultimo_dicho(), nativo: con.nativo, primero: pedido.clone(), pedido: pedido.clone(), dichos: [texto.clone()], ha_leido: !sesion.is_empty(), ocupado: true, datos: datos.clone(), en_x: viene_de_x(pedido), aparte, visto: pedido.clone() }
     limpiar_antes(datos)
     // Al retomar una conversación el modelo recuerda lo que leyó: la app también, para saber qué no ha dicho la persona.
-    if aparte {} else if sesion.is_empty() { ajustar("leido", "") ?? () } else { c.pagina = ajuste("leido") ?? ""; c.hubo_ajeno = !c.pagina.is_empty() }
+    if aparte {} else if sesion.is_empty() { ajustar("leido", "") ?? () } else { c.pagina = lo_leido_antes(datos, sesion); c.hubo_ajeno = !c.pagina.is_empty() }
     let bufer = std.bytes.Bytes.new()
     let desde = ahora()
     let ultima = desde
@@ -673,21 +675,24 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 let _ = canal.try_send(.Fallo("El asistente no ha podido con esa petición: ${recortar(dato(o, ["error"]), 160)}"))
             }
         }
-        "agent_start" => c.ocupado = true
+        "agent_start" => { c.ocupado = true; c.retenido = "" }
         "message_update" => match dato(o, ["assistantMessageEvent", "type"]) {
             "text_delta" => {
                 let t = dato(o, ["assistantMessageEvent", "delta"])
                 c.texto.push(t)
                 c.respondio = true
-                let _ = canal.try_send(.Trozo(t))
+                c.retenido.push(t)
+                let ya = c.lo_que_se_ensena()
+                if !ya.is_empty() { let _ = canal.try_send(.Trozo(ya)) }
             }
             "thinking_start" => { let _ = canal.try_send(.Razona) }
             _ => {}
         }
         "message_end" => if dato(o, ["message", "role"]) == "assistant" {
             c.acaba_de_hablar = !c.texto.trim().is_empty()
-            if !c.texto.trim().is_empty() { c.ultimo = sin_enlaces_compuestos(con_direcciones(c.texto.trim()), c.en_este(), c.dichos, c.leido()); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
+            if !c.texto.trim().is_empty() { c.ultimo = c.sin_compuestos(con_direcciones(c.texto.trim())); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
             c.texto = ""
+            c.retenido = ""
             // El arnés reintenta por su cuenta: solo cuenta el fallo con el que termina.
             c.cortada = dato(o, ["message", "stopReason"]) == "length"
             // Parar no es un fallo: ni se enseña ni se prueba con otro modelo.
@@ -700,7 +705,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             despachar(mut c, mut hijo, trabajos, canal, mandos)
         }
         "extension_ui_request" => {
-            if pedida_nativa(o) is .Some(q) && q.name == "_mcp" { contestar(mut hijo, true, q.id, if usa_mcp() { conexiones_mcp() } else { "{}" }, false) }
+            if pedida_nativa(o) is .Some(q) && q.name == "_mcp" { contestar(mut hijo, true, q.id, conexiones_mcp(), false) }
             else if pedida_nativa(o) is .Some(q) && q.name == "_basta" {
                 // Insiste en lo que no va a poder hacer.
                 contestar(mut hijo, true, q.id, "", false)
@@ -740,7 +745,7 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 if !puesto.is_empty() { c.instalado.push(puesto.clone()); let _ = canal.try_send(.Hecho("Ha instalado $puesto")) }
             }
             // Lo que ha leído por su cuenta cuenta igual que una página.
-            if cual == "bash" || cual == "read" || cual == "leer_documento" || cual.starts_with("mcp__") { c.lee_ajeno() }
+            if lee_por_su_cuenta(cual) { c.lee_ajeno() }
             if cual != "write" && cual != "edit" &&  (o.get_field("result") ?? .None) is .Some(x) { c.leer(std.text.from_utf8_slice(x.raw() ?? std.bytes.of_str("")) ?? "") }
         }
         "tool_execution_start" => {
@@ -902,7 +907,7 @@ priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync
             }
             continue
         }
-        if (por_donde_sale(q, en_este, c.dichos, c.leido()).no.is_empty() && !necesita_permiso(q, c.dichos, c.ha_leido)) || ((q.name == "navegar" || q.name == "guardar_enlace") && enlace_leido(q, c.pagina)) { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
+        if (por_donde_sale(q, en_este, c.dichos, con_su_biblioteca(c.leido(), direcciones_dentro(q.arguments_json)), c.ajeno).no.is_empty() && !necesita_permiso(q, c.dichos, c.ha_leido)) || ((q.name == "navegar" || q.name == "guardar_enlace") && enlace_leido(q, c.pagina)) { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
         let mismo = asunto(q)
         let ya: Option<bool> = .None
         for (que, si) in c.decidido { if que == mismo { ya = .Some(si) } }
@@ -997,6 +1002,10 @@ priv const POR_SI_ACASO: str = "No lo ha hecho, por si venía de un texto que ha
 
 /// Las que traen textos enteros de otros, y no solo una lista con sus títulos.
 fn lee_textos(herramienta: str) -> bool { ["leer_enlace", "navegar", "ver_pagina", "pulsar", "escribir_en_pagina", "buscar_repositorios"].any({ n => n == herramienta }) }
+/// Lo mismo, con lo que se halla dentro de las demás pestañas.
+fn trae_textos(q: agent.ToolCall) -> bool { lee_textos(q.name) || (q.name == "pestanas" && argumento(q, "accion") == "buscar") }
+/// Las del arnés que también los traen. Cómo se describe a sí misma una herramienta de un servidor MCP lo ha escrito otro.
+fn lee_por_su_cuenta(herramienta: str) -> bool { ["bash", "read", "grep", "leer_documento", "tool_search"].any({ n => n == herramienta }) || herramienta.starts_with("mcp__") }
 
 /// Lo último que le ha dicho el asistente antes de lo que ha escrito ahora: a eso contesta un «ciérralas».
 priv fn lo_ultimo_dicho() -> str needs { sql.Db } { let charla = std.num.parse_i64(ajuste("charla") ?? "") ?? 1; sql"SELECT coalesce((SELECT texto FROM turnos WHERE voz = 'asistente' AND conversacion = $charla ORDER BY id DESC LIMIT 1), '')".scalar<str>() ?? "" }
@@ -1005,12 +1014,12 @@ priv fn lo_ultimo_dicho() -> str needs { sql.Db } { let charla = std.num.parse_i
 pub fn cuantos_toca(q: agent.ToolCall) -> u64 needs { sql.Db } { ids_pedidos(q.name, std.json.decode<Argumentos>(q.arguments_json) ?? return 0).len() }
 
 /// Por qué no se ejecuta lo que el arnés va a hacer por su cuenta, o nada.
-priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> Sale {
+priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> Sale needs { sql.Db } {
     let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
     let en_este = c.en_este()
-    let leido = c.leido()
+    let leido = con_su_biblioteca(c.leido(), direcciones_dentro(q.arguments_json))
     let que = dato(o, ["que"])
-    if que == "read" { return Sale { no: lectura_que_saca(dato(o, ["con", "path"]), en_este, c.dichos, leido) } }
+    if que == "read" { return Sale { no: lectura_que_saca(dato(o, ["con", "path"]), en_este, c.dichos, leido, c.ajeno) } }
     if que == "write" || que == "edit" {
         // omp puede cambiar varios archivos de una vez, y los nombra dentro de su texto.
         let ruta = dato(o, ["con", "path"])
@@ -1018,10 +1027,10 @@ priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> Sale {
     }
     if que == "bash" {
         let orden = dato(o, ["con", "command"])
-        let sale = orden_que_saca(orden, en_este, c.dichos, leido)
+        let sale = orden_que_saca(orden, en_este, c.dichos, leido, c.ajeno)
         return if sale.no.is_empty() { orden_que_ejecuta(que, orden, en_este, c.dichos, leido) } else { sale }
     }
-    servidor_que_saca(que, std.text.from_utf8_slice(((o.get_field("con") ?? .None) ?? return Sale {}).raw() ?? return Sale {}) ?? "", en_este, c.dichos, leido)
+    servidor_que_saca(que, std.text.from_utf8_slice(((o.get_field("con") ?? .None) ?? return Sale {}).raw() ?? return Sale {}) ?? "", en_este, c.dichos, leido, c.ajeno)
 }
 
 /// Lo mismo, dicho para quien decide si es lo que ha pedido la persona.
@@ -1037,7 +1046,7 @@ pub fn dicho_del_arnes(q: agent.ToolCall) -> str {
 /// Ejecuta una herramienta ya autorizada y le devuelve al arnés lo que tiene que leer el modelo, con `nota` detrás.
 priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, nota: str = "") needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     if lee_de_fuera(q.name) { c.ha_leido = true }
-    if lee_textos(q.name) || (q.name == "pestanas" && argumento(q, "accion") == "buscar") { c.lee_ajeno() }
+    if trae_textos(q) { c.lee_ajeno() }
     // En X está la cuenta de la persona: sin que la haya nombrado, ahí se lee y se siguen enlaces, pero no se escribe ni se pulsan botones.
     let ajena = actua_solo() && en_su_cuenta(q) && !c.en_x && !nombra_x(c.dichos)
     let r = usar(q, permitido && !ajena, trabajos, canal, mandos, c.permite_privado())
@@ -1077,7 +1086,37 @@ priv fn Charla.leido(c: Charla) -> str { "${c.visto}${c.pagina}" }
 
 fn Charla.leer(mut c: Charla, texto: str) {
     c.pagina.push(texto)
-    if c.pagina.len() > 240_000 { let i = c.pagina.floor_char_boundary(c.pagina.len() - 120_000); c.pagina = c.pagina[i..c.pagina.len()].clone() }
+    if c.pagina.len() <= 240_000 { return }
+    // De lo más viejo se quedan sus direcciones: un enlace que se leyó al principio sigue siendo de lo leído.
+    let i = c.pagina.floor_char_boundary(c.pagina.len() - 120_000)
+    let vistas: Set<str> = Set.new()
+    let quedan = ""
+    for u in direcciones_en(c.pagina[0..i]) { if quedan.len() + u.len() < 80_000 && vistas.insert(u.clone()) { quedan.push("\"$u\"\n") } }
+    c.pagina = "$quedan${c.pagina[i..c.pagina.len()]}"
+}
+
+/// Una respuesta sin los enlaces que nadie ha dado enteros.
+priv fn Charla.sin_compuestos(c: Charla, t: str) -> str needs { sql.Db } { sin_enlaces_compuestos(t, c.en_este(), c.dichos, con_su_biblioteca(c.leido(), direcciones_en(t)), c.ajeno) }
+
+/// Lo escrito que ya se puede enseñar. Un enlace espera a estar entero: mientras se escribe también se puede pulsar, y si se para ahí, se queda así.
+priv fn Charla.lo_que_se_ensena(mut c: Charla) -> str needs { sql.Db } {
+    let out = ""
+    while (try c.retenido.find("[")) is .Ok(a) {
+        let t = c.retenido.clone()
+        let fin: u64 = 0
+        let renglon = t.find_from("\n", a) ?? t.len()
+        if (try t.find_from("](", a)) is .Ok(m) && m < renglon {
+            let (f, hondo) = (m + 2, 0u64)
+            while f < renglon && !(t.byte(f) == ')' && hondo == 0) { if t.byte(f) == '(' { hondo += 1 } else if t.byte(f) == ')' { hondo -= 1 }; f += 1 }
+            if f < renglon { fin = f + 1 } else if renglon < t.len() { fin = renglon + 1 }
+        } else if renglon < t.len() { fin = renglon + 1 }
+        else if (try t.find_from("]", a)) is .Ok(b) && b + 1 < t.len() && t.byte(b + 1) != '(' { fin = b + 1 }
+        if fin == 0 { out.push(t[0..a]); c.retenido = t[a..t.len()].clone(); return out }
+        out.push(c.sin_compuestos(t[0..fin].clone()))
+        c.retenido = t[fin..t.len()].clone()
+    }
+    out.push(std.mem.take(mut c.retenido))
+    out
 }
 
 /// Si la dirección es, tal cual, la de un enlace de la página que se acaba de leer. Con algo añadido ya no lo es.

@@ -32,6 +32,14 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="290" alt="Descargar para Mac"></a></p>
 
+## ¿Vienes de Raindrop.io?
+
+BloodmarQ es una alternativa a Raindrop.io gratuita, de código abierto y local para Mac con Apple silicon.
+
+Tu biblioteca vive en tu Mac, sin cuenta. Buscar dentro de lo que guardaste, por palabras o por significado, conservar copias de las páginas, los recordatorios y el asistente vienen incluidos, y no hay plan de pago. Para cambiarte, exporta tus marcadores de Raindrop.io e importa el archivo.
+
+Raindrop.io te conviene más si necesitas tus marcadores en el móvil, en Windows o en la web, o si compartes colecciones: su plan gratuito hace todo eso sin límite de marcadores ni de dispositivos. Su [plan Pro](https://help.raindrop.io/limitations) añade la búsqueda en todo el texto, el archivo de páginas, los recordatorios y el asistente con IA. BloodmarQ necesita macOS 15 o posterior, solo sincroniza entre tus Mac por tu red y usa internet para traer páginas, portadas y modelos. [Comparación completa, en inglés](https://swondev.github.io/BloodmarQ/compare-raindrop.html).
+
 <details>
 <summary><b>Qué modelo de IA se instala en tu Mac</b></summary>
 <br>

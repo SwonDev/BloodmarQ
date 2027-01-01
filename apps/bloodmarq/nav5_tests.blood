@@ -599,3 +599,240 @@ test "al cerrar la última privada lo que bajaba acaba y se queda en Descargas; 
     assert s.web.descargas.len() == 1 && s.web.descargas[0].n == 4
     assert !(std.sys.Fs.exists("/casa/Downloads/tor.txt.part") ?? true)
 } }
+
+test "dos descargas que fallan a la vez no se cambian el motivo ni el nombre" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sql.sqlite.Memory } {
+        sitios_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("zz-dos-fallos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cmd = std.sys.command("/usr/bin/python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, r#"import socket,sys,threading,time
+def escuchar():
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',0)); s.listen(5); return s
+s1=escuchar(); s2=escuchar()
+print(s1.getsockname()[1], s2.getsockname()[1], flush=True)
+cnt={}
+def atender(c, mor):
+    try:
+        req=c.recv(8192).decode('utf8','replace')
+        lin=req.split('\n')[0] if req else ''
+        ps=lin.split(' ')
+        path=ps[1] if len(ps)>1 else ''
+        cnt[path]=cnt.get(path,0)+1
+        k=cnt[path]
+        arch=path.split('/')[-1]
+        cab=('HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="'+arch+'"\r\nContent-Length: 999\r\nConnection: close\r\n\r\n').encode()
+        if path=='/a.txt' and k>=2:
+            c.sendall(cab+b'veinte')
+            time.sleep(2)
+        else:
+            c.sendall(cab+b'mitad')
+            if mor is not None: mor.close()
+        c.close()
+    except Exception:
+        pass
+def servir(s, mor):
+    try:
+        while True:
+            c,_=s.accept()
+            threading.Thread(target=atender, args=(c,mor), daemon=True).start()
+    except Exception:
+        pass
+threading.Thread(target=servir, args=(s1,None), daemon=True).start()
+threading.Thread(target=servir, args=(s2,s2), daemon=True).start()
+time.sleep(30)
+"#)
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        let hijo = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move hijo)
+        let bufer = std.bytes.Bytes.new()
+        let linea = ""
+        for _ in 0..100u64 {
+            let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, 200_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+            if n == 0 { break }
+            let txt = bufer.to_str() ?? ""
+            if txt.contains("\n") { linea = txt.split("\n")[0].clone(); break }
+        }
+        let pzs = linea.split(" ")
+        assert pzs.len() == 2
+        let p1 = std.num.parse_u64(pzs[0].clone()) ?? 0
+        let p2 = std.num.parse_u64(pzs[1].clone()) ?? 0
+        assert p1 > 0 && p2 > 0
+        let ua = "http://127.0.0.1:$p1/a.txt"
+        let uc = "http://127.0.0.1:$p2/c.txt"
+        let _ = macos.sucesos_de_descargas()
+        let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+        let s = Estado { datos: dir.clone(), ensayando: true }
+        s.web.pestanas = [Pestana { id: 1, url: "", privada: false }]
+        s.web.activa = 1
+        s.web.viendo = true
+        let g = Paginas { vivas: [Viva { id: 1, web: .Some(w) }], delante: true }
+        let sale: Vec<Msg> = []
+        // Fase 1: las dos se cortan a mitad; cada fila queda con su nombre.
+        assert w.visitar(ua)
+        let mal1 = false
+        for _ in 0..300u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.fin == .Mal }) { mal1 = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert mal1
+        assert w.visitar(uc)
+        let mal2 = false
+        for _ in 0..300u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.len() == 2 && !s.web.descargas.any({ d => d.fin != .Mal }) { mal2 = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert mal2
+        let na = 0i64
+        let nc = 0i64
+        for i in 0..s.web.descargas.len() {
+            if s.web.descargas[i].nombre == "a.txt" { na = s.web.descargas[i].n }
+            if s.web.descargas[i].nombre == "c.txt" { nc = s.web.descargas[i].n }
+        }
+        assert na != 0 && nc != 0
+        // Fase 2: se reintentan las dos. La de c.txt falla al momento (el sitio ya no está);
+        // la de a.txt tarda dos segundos en cortarse. Ninguna debe llevar el motivo de la otra.
+        atender_pide(mut g, mut s, .ReintentarDescarga(na), mut sale)
+        atender_pide(mut g, mut s, .ReintentarDescarga(nc), mut sale)
+        assert s.web.descargas.is_empty() && s.web.reintentos.len() == 2
+        let vuelve = false
+        for _ in 0..300u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.len() == 2 && !s.web.descargas.any({ d => d.fin != .Mal }) { vuelve = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let fa = ""
+        let fc = ""
+        for i in 0..s.web.descargas.len() {
+            if s.web.descargas[i].nombre == "a.txt" { fa = s.web.descargas[i].motivo.clone() }
+            if s.web.descargas[i].nombre == "c.txt" { fc = s.web.descargas[i].motivo.clone() }
+        }
+        let origines = std.text.join([x.origen.clone() for x in s.web.descargas], ",")
+        w.retirar()
+        std.test.assert_msg(vuelve && fa == "Se ha cortado la conexión" && fc == "No se puede conectar con el sitio", "vuelve=$vuelve a.txt=$fa c.txt=$fc origines=$origines")
+    }
+}
+test "un reintento que espera no pierde su fila cuando otra descarga consigue destino mientras tanto" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sql.sqlite.Memory } {
+        sitios_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("zz-reintento-lento")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cmd = std.sys.command("/usr/bin/python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, r#"import socket,sys,threading,time
+def escuchar():
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',0)); s.listen(5); return s
+s1=escuchar()
+print(s1.getsockname()[1], flush=True)
+cnt={}
+def atender(c):
+    try:
+        req=c.recv(8192).decode('utf8','replace')
+        lin=req.split('\n')[0] if req else ''
+        ps=lin.split(' ')
+        path=ps[1] if len(ps)>1 else ''
+        cnt[path]=cnt.get(path,0)+1
+        k=cnt[path]
+        if path=='/pagina.html':
+            cuerpo=('<html><body><a href="/c.txt">c</a></body></html>').encode()
+            c.sendall(('HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: '+str(len(cuerpo))+'\r\nConnection: close\r\n\r\n').encode()+cuerpo)
+        elif path=='/c.txt':
+            cab=('HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="c.txt"\r\nContent-Length: 999\r\nConnection: close\r\n\r\n').encode()
+            c.sendall(cab+b'mitad')
+        elif path=='/lenta.txt':
+            if k>=2:
+                time.sleep(2)
+            else:
+                cab=('HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="lenta.txt"\r\nContent-Length: 999\r\nConnection: close\r\n\r\n').encode()
+                c.sendall(cab+b'mitad')
+        c.close()
+    except Exception:
+        pass
+def servir(s):
+    try:
+        while True:
+            c,_=s.accept()
+            threading.Thread(target=atender, args=(c,), daemon=True).start()
+    except Exception:
+        pass
+threading.Thread(target=servir, args=(s1,), daemon=True).start()
+time.sleep(30)
+"#)
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        let hijo = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move hijo)
+        let bufer = std.bytes.Bytes.new()
+        let linea = ""
+        for _ in 0..100u64 {
+            let n = std.sys.PipeChild.read_within(mut hijo, mut bufer, 200_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+            if n == 0 { break }
+            let txt = bufer.to_str() ?? ""
+            if txt.contains("\n") { linea = txt.split("\n")[0].clone(); break }
+        }
+        let p1 = std.num.parse_u64(linea.trim()) ?? 0
+        assert p1 > 0
+        let _ = macos.sucesos_de_descargas()
+        let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+        let s = Estado { datos: dir.clone(), ensayando: true }
+        s.web.pestanas = [Pestana { id: 1, url: "", privada: false }]
+        s.web.activa = 1
+        s.web.viendo = true
+        let g = Paginas { vivas: [Viva { id: 1, web: .Some(w) }], delante: true }
+        let sale: Vec<Msg> = []
+        // 1. La descarga lenta se corta a mitad: queda su fila con motivo.
+        assert w.visitar("http://127.0.0.1:$p1/lenta.txt")
+        let mal1 = false
+        for _ in 0..300u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.fin == .Mal }) { mal1 = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert mal1
+        // 2. Una página con un enlace que se descarga.
+        assert w.visitar("http://127.0.0.1:$p1/pagina.html")
+        let llega = false
+        for _ in 0..100u64 { let _ = oir_pagina(w, mut s.web.pestanas[0].clone(), mut s, 1, mut [], mut sale); if s.web.diario.any({ x => x.starts_with("LLEGA") }) { llega = true; break }; macos.rodar(0.05) }
+        assert llega
+        // 3. Se reintenta la lenta: su segunda petición tarda dos segundos en fallar.
+        let nl = 0i64
+        for i in 0..s.web.descargas.len() { if s.web.descargas[i].nombre == "lenta.txt" { nl = s.web.descargas[i].n } }
+        assert nl != 0
+        atender_pide(mut g, mut s, .ReintentarDescarga(nl), mut sale)
+        assert s.web.descargas.is_empty() && s.web.reintentos.len() == 1
+        let traza: Vec<str> = []
+        // 4. Mientras el reintento espera, la página descarga otra cosa, que consigue destino antes.
+        let _ = w.ejecutar("document.links[0].click()")
+        let otra = false
+        for _ in 0..200u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.nombre == "c.txt" && d.fin == .Mal }) { otra = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert otra
+        traza.push("tras-c: reintentos=${s.web.reintentos.len()} filas=${std.text.join([x.nombre.clone() for x in s.web.descargas], ",")}")
+        // 5. Cuando la lenta falle, su fila debe volver con su motivo.
+        let vuelve = false
+        for _ in 0..200u64 {
+            mover_descargas(mut s, 0, mut sale)
+            if s.web.descargas.any({ d => d.nombre == "lenta.txt" && d.fin == .Mal }) { vuelve = true; break }
+            macos.rodar(0.05)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        traza.push("tras-l: vuelve=$vuelve reintentos=${s.web.reintentos.len()} filas=${std.text.join([x.nombre.clone() for x in s.web.descargas], ",")}")
+        for i in 0..s.web.descargas.len() { traza.push("fila: n=${s.web.descargas[i].n} ${s.web.descargas[i].nombre} ${s.web.descargas[i].motivo}") }
+        w.retirar()
+        std.test.assert_msg(vuelve, std.text.join(traza, " || "))
+    }
+}

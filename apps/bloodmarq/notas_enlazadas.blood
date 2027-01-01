@@ -58,76 +58,135 @@ pub fn poner_enlace_nota(linea: str, desde: u64, hasta: u64, b: library.Bookmark
     "$antes[${nombre_de_enlace(b)}]($va)$queda"
 }
 
+/// Un enlace de la línea que se escribe: de dónde a dónde va su «[[Nombre]]» en el campo, y a dónde lleva.
+@derive(Eq)
+pub struct Puesto_en_linea { pub desde: u64, pub hasta: u64, pub nombre: str, pub va: str }
+
 /// Cómo se escribe una línea guardada: cada enlace a otro guardado se ve «[[Nombre]]», y aparte queda a dónde lleva. Su código no le dice nada a nadie.
-pub fn linea_para_escribir(linea: str) -> (str, Vec<(str, str)>) {
-    let pares: Vec<(str, str)> = []
-    // Si ya lleva dobles corchetes escritos a mano, se deja tal cual: no se sabría cuál es cuál.
-    if linea.contains("[[") || !linea.contains("](bmq:") { return (linea.clone(), pares) }
+pub fn linea_para_escribir(linea: str) -> (str, Vec<Puesto_en_linea>) {
+    let puestos: Vec<Puesto_en_linea> = []
     let out = ""
     let resto = linea.clone()
     while (try resto.find("](bmq:")) is .Ok(m) {
         let fin = resto.find_from(")", m + 6) ?? break
         let abre = resto[0..m].rfind("[") ?? { out = "$out${resto[0..fin + 1]}"; resto = resto[fin + 1..resto.len()].clone(); continue }
         let nombre = resto[abre + 1..m].clone()
-        if nombre.is_empty() || nombre.contains("]") { out = "$out${resto[0..fin + 1]}" } else {
+        // Uno con algo raro delante o dentro se deja como está: «![foto](…)», «[[a](…)», «[a\\]b](…)».
+        let raro = nombre.is_empty() || nombre.contains("]") || nombre.contains("\\") || (abre > 0 && (resto.byte(abre - 1) == '[' || resto.byte(abre - 1) == '!' || resto.byte(abre - 1) == '\\'))
+        if raro { out = "$out${resto[0..fin + 1]}" } else {
+            let desde = out.len() + abre
             out = "$out${resto[0..abre]}[[$nombre]]"
-            pares.push((nombre, resto[m + 2..fin].clone()))
+            puestos.push(Puesto_en_linea { desde, hasta: out.len(), nombre, va: resto[m + 2..fin].clone() })
         }
         resto = resto[fin + 1..resto.len()].clone()
     }
-    ("$out$resto", pares)
+    ("$out$resto", puestos)
 }
 
-/// Lo que se guarda de lo escrito: cada «[[Nombre]]» que se puso vuelve a ser su enlace. Si a uno solo se le ha cambiado el nombre, sigue llevando a donde iba.
-pub fn linea_para_guardar(escrito: str, pares: [(str, str)]) -> str {
-    if pares.is_empty() || !escrito.contains("[[") { return escrito.clone() }
-    let trozos: Vec<(str, str)> = []
-    let resto = escrito.clone()
-    while (try resto.find("[[")) is .Ok(a) {
-        let c = resto.find_from("]]", a + 2) ?? break
-        // «[[a [[Nombre]]»: cuenta el que se abre más cerca del cierre.
-        let abre = resto[0..c].rfind("[[") ?? a
-        trozos.push((resto[0..abre].clone(), resto[abre + 2..c].clone()))
-        resto = resto[c + 2..resto.len()].clone()
-    }
-    let usados: Vec<bool> = [false for _ in pares]
-    let van: Vec<str> = []
-    for (_, nombre) in trozos {
-        let va = ""
-        for i in 0..pares.len() { if !usados[i] && pares[i].0 == nombre { usados[i] = true; va = pares[i].1.clone(); break } }
-        van.push(va)
-    }
-    let sueltos = [k for k in 0..van.len() if van[k].is_empty() && !trozos[k].1.trim().is_empty() && !trozos[k].1.contains("[")]
-    let libres = [i for i in 0..usados.len() if !usados[i]]
-    if sueltos.len() == 1 && libres.len() == 1 { van[sueltos[0]] = pares[libres[0]].1.clone() }
+/// Lo que se guarda de lo escrito: cada «[[Nombre]]» que es un enlace, con a dónde lleva.
+pub fn linea_para_guardar(escrito: str, puestos: [Puesto_en_linea]) -> str {
     let out = ""
-    for k in 0..trozos.len() { let (antes, nombre) = trozos[k].clone(); out = if van[k].is_empty() { "$out$antes[[$nombre]]" } else { "$out$antes[$nombre](${van[k]})" } }
-    "$out$resto"
+    let va: u64 = 0
+    for p in puestos {
+        if p.desde < va || p.hasta > escrito.len() || p.hasta < p.desde + 4 { continue }
+        let nombre = escrito[p.desde + 2..p.hasta - 2].clone()
+        out = "$out${escrito[va..p.desde]}[$nombre](${p.va})"
+        va = p.hasta
+    }
+    "$out${escrito[va..escrito.len()]}"
+}
+
+/// Los «[[…]]» de un texto, de dónde a dónde. Cuenta el que se abre más cerca del cierre.
+priv fn corchetes_de(t: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let va: u64 = 0
+    while va < t.len() {
+        let c = t.find_from("]]", va) ?? break
+        if (try t[va..c].rfind("[[")) is .Ok(a) { if c > va + a + 2 && !t[va + a + 2..c].contains("[") { out.push((va + a, c + 2)) } }
+        va = c + 2
+    }
+    out
+}
+
+/// Tras un cambio en el campo, dónde ha quedado cada enlace. Se mira qué trozo se ha tocado: lo de antes y lo de después siguen siendo los mismos, y al que se le
+/// ha cambiado el nombre por dentro sigue llevando a donde iba. Los que se quitan pasan a `sueltos`; al pegar uno en otro sitio, o en otra línea, vuelve.
+pub fn seguir_enlaces(antes: str, ahora: str, cursor: u64, puestos: [Puesto_en_linea], mut sueltos: Vec<(str, str)>) -> Vec<Puesto_en_linea> {
+    if antes == ahora { return [p.clone() for p in puestos] }
+    let corto = std.num.min<u64>(antes.len(), ahora.len())
+    // El cursor dice dónde acaba lo cambiado: con dos iguales seguidos, sin él no se sabe cuál se ha tocado.
+    let (cola, tope) = (0u64, std.num.min<u64>(corto, ahora.len().saturating_sub(cursor)))
+    while cola < tope && antes.byte(antes.len() - 1 - cola) == ahora.byte(ahora.len() - 1 - cola) { cola += 1 }
+    let cabeza: u64 = 0
+    while cabeza < corto - cola && antes.byte(cabeza) == ahora.byte(cabeza) { cabeza += 1 }
+    // Sin el cursor en su sitio (un pegado, otro que escribe) puede quedar cola por contar.
+    while cola < corto - cabeza && antes.byte(antes.len() - 1 - cola) == ahora.byte(ahora.len() - 1 - cola) { cola += 1 }
+    let (fin_antes, fin_ahora) = (antes.len() - cola, ahora.len() - cola)
+    let hay = corchetes_de(ahora)
+    let cogidos: Set<u64> = Set.new()
+    let out: Vec<Puesto_en_linea> = []
+    let caen: Vec<Puesto_en_linea> = []
+    for p in puestos {
+        let (a, b) = if p.hasta <= cabeza { (p.desde, p.hasta) } else if p.desde >= fin_antes { (p.desde + fin_ahora - fin_antes, p.hasta + fin_ahora - fin_antes) } else { caen.push(p.clone()); continue }
+        if hay.contains((a, b)) { let _ = cogidos.insert(a); out.push(Puesto_en_linea { desde: a, hasta: b, ..p.clone() }) } else { caen.push(p.clone()) }
+    }
+    for p in caen {
+        let queda: Option<(u64, u64)> = .None
+        for (a, b) in hay {
+            if cogidos.contains(a) { continue }
+            // Conserva su principio o su final: se ha escrito dentro.
+            let por_delante = p.desde + 2 <= cabeza && a == p.desde
+            let por_detras = p.hasta >= fin_antes + 2 && b == p.hasta + fin_ahora - fin_antes
+            if por_delante || por_detras { queda = .Some((a, b)); break }
+        }
+        if queda is .Some((a, b)) { let _ = cogidos.insert(a); out.push(Puesto_en_linea { desde: a, hasta: b, nombre: ahora[a + 2..b - 2].clone(), va: p.va.clone() }) } else {
+            sueltos.push((p.nombre.clone(), p.va.clone()))
+            if sueltos.len() > 40 { sueltos.drop_front(1) }
+        }
+    }
+    // Lo que acaba de aparecer con el nombre de uno que se quitó es ese, que se ha movido de sitio.
+    for (a, b) in hay {
+        if cogidos.contains(a) || b <= cabeza || a >= fin_ahora { continue }
+        let nombre = ahora[a + 2..b - 2].clone()
+        for k in 0..sueltos.len() {
+            let i = sueltos.len() - 1 - k
+            if sueltos[i].0 == nombre { out.push(Puesto_en_linea { desde: a, hasta: b, nombre: nombre.clone(), va: sueltos[i].1.clone() }); break }
+        }
+    }
+    out.sort_by { x, y => x.desde.cmp(y.desde) }
+    out
 }
 
 /// Enseña una línea guardada en el campo de la nota.
 pub fn poner_en_el_campo(mut s: Estado, linea: str) {
-    let (escrito, pares) = linea_para_escribir(linea)
-    s.enlaces_linea = pares
+    let (escrito, puestos) = linea_para_escribir(linea)
+    s.enlaces_linea = puestos
     s.campo_nota.set(escrito)
+}
+
+/// Lleva los enlaces de la línea de como estaba el campo, `antes`, a como ha quedado.
+pub fn recolocar_enlaces(mut s: Estado, antes: str) {
+    let ahora = s.campo_nota.value.clone()
+    let era = std.mem.take(mut s.enlaces_linea)
+    s.enlaces_linea = seguir_enlaces(antes, ahora, std.num.min<u64>(s.campo_nota.selection.caret, ahora.len()), era, mut s.enlaces_sueltos)
 }
 
 /// La línea que se está escribiendo, como se guarda.
 pub fn linea_del_campo(s: Estado) -> str { linea_para_guardar(s.campo_nota.value, s.enlaces_linea) }
 
-/// Pone el enlace elegido donde se escribía «[[»: cómo queda escrito y dónde sigue el cursor.
-pub fn tomar_enlace(mut s: Estado, desde: u64, hasta: u64, b: library.Bookmark) -> (str, u64) needs { sql.Db } {
-    let escrito = s.campo_nota.value.clone()
-    let va = library.bmq_de_id(b.id) ?? .None
-    let (destino, nombre) = (va ?? "", nombre_de_enlace(b))
-    if destino.is_empty() || desde > hasta || hasta > escrito.len() { return (escrito, s.campo_nota.selection.caret) }
-    // En su sitio entre los demás, que dos pueden llamarse igual.
-    let antes = escrito[0..desde].clone()
-    let puesto: u64 = 0
-    for p in antes.split("]]") { if p.contains("[[") { puesto += 1 } }
-    s.enlaces_linea.insert(std.num.min<u64>(puesto, s.enlaces_linea.len()), (nombre.clone(), destino)) ?? ()
+/// Pone el enlace elegido donde se escribía «[[», y deja el cursor detrás.
+pub fn tomar_enlace(mut s: Estado, desde: u64, hasta: u64, b: library.Bookmark) needs { sql.Db } {
+    let antes = s.campo_nota.value.clone()
+    let va = (library.bmq_de_id(b.id) ?? .None) ?? return
+    if desde > hasta || hasta > antes.len() { return }
+    let nombre = nombre_de_enlace(b)
     let dicho = "[[$nombre]]"
-    ("$antes$dicho${escrito[hasta..escrito.len()]}", desde + dicho.len())
+    let cursor = desde + dicho.len()
+    s.campo_nota.set("${antes[0..desde]}$dicho${antes[hasta..antes.len()]}")
+    s.campo_nota.select(cursor, cursor)
+    recolocar_enlaces(mut s, antes)
+    s.enlaces_linea = [p.clone() for p in s.enlaces_linea if p.desde != desde]
+    s.enlaces_linea.push(Puesto_en_linea { desde, hasta: cursor, nombre, va })
+    s.enlaces_linea.sort_by { x, y => x.desde.cmp(y.desde) }
 }
 
 /// Cuál queda elegido al subir o bajar en la lista, dando la vuelta por arriba y por abajo. Sin nada elegido, baja al primero o sube al último.

@@ -8,6 +8,8 @@ set -eu
 PUBLICAR= OMP=
 for a in "$@"; do case $a in publicar) PUBLICAR=1 ;; con-omp) OMP=1 ;; *) echo "No entiendo: $a" >&2; exit 1 ;; esac; done
 cd "$(dirname "$0")/.."
+# La app lee por conexiones que no escriben: un INSERT, UPDATE o DELETE que devuelve algo y se lee con `scalar` o `query` no se guardaría, y casi siempre en silencio.
+if grep -rnE --include='*.blood' '"(INSERT|UPDATE|DELETE|REPLACE|WITH)[^"]*RETURNING[^"]*"\.(scalar|query)|"PRAGMA wal_checkpoint[^"]*"\.(scalar|query)' apps pkg; then echo "Eso de arriba no se guardaría: usa returning_one, returning_opt o exec_script" >&2; exit 1; fi
 # Con qué se firma lo que macOS tiene que reconocer de una versión a otra (la app, la barra y el ayudante de red): el certificado propio que hace
 # empaquetado/identidad.sh. Quien compile por su cuenta no lo tiene y firma en local.
 F=$(cat empaquetado/firma.huella 2>/dev/null || true)

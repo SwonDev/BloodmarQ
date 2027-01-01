@@ -1,0 +1,142 @@
+/// Los servidores MCP que la persona tiene en otras apps. Lo que enseña uno de ellos —sus herramientas y cómo se describen— lo ha escrito otro y llega al modelo, así
+/// que solo entran los que ella enciende en Ajustes, uno a uno. Se recuerda cómo era el que encendió: si cambia lo que ejecuta o a dónde va, vuelve a estar apagado.
+/// El puente de BloodmarQ no es de estos.
+namespace bloodmarq
+
+/// Dónde los guardan los agentes que la persona pueda tener.
+priv const SITIOS_MCP: [(str, str); 5] = [(".omp/agent/mcp.json", "omp"), (".claude.json", "Claude Code"), ("Library/Application Support/Claude/claude_desktop_config.json", "Claude"), (".cursor/mcp.json", "Cursor"), (".codeium/windsurf/mcp_config.json", "Windsurf")]
+
+/// Uno tal como está escrito. `datos` es lo que hace falta para conectarlo y puede llevar claves: no se guarda ni se enseña.
+pub struct Servidor_leido {
+    pub nombre: str
+    pub de: str = ""
+    pub hace: str = ""
+    pub huella: str = ""
+    pub datos: str = ""
+    /// Otra app tiene uno que se llama igual y es distinto.
+    pub repetido: bool = false
+}
+
+/// Uno en Ajustes. `cambiado`: estuvo encendido y ya no es el que era.
+@derive(Eq)
+pub struct Servidor_mcp { pub nombre: str, pub de: str = "", pub hace: str = "", pub huella: str = "", pub puesto: bool = false, pub cambiado: bool = false }
+
+/// Lo que se recuerda de los encendidos. Sin huella es que ha cambiado.
+@derive(std.Json)
+priv struct Encendido { nombre: str, huella: str = "" }
+
+/// Un campo, como está escrito; vacío si falta. Si está dos veces vale el último, que es el que leerá el arnés.
+priv fn campo_mcp(v: std.json.Value, clave: str) -> str {
+    let .Object { keys, values } = v else { return "" }
+    let out = ""
+    for i in 0..keys.len() { if keys[i] == clave { out = if values[i] is .Null { "" } else { std.json.encode<std.json.Value>(values[i]) } } }
+    out
+}
+priv fn claves_mcp(v: std.json.Value, clave: str) -> str {
+    let .Some(.Object { keys, .. }) = v.get_view(clave) else { return "" }
+    let out: Vec<str> = [keys[i].clone() for i in 0..keys.len()]
+    out.sort()
+    std.text.join(out, ",")
+}
+
+/// Qué es, en corto y sin sus argumentos sueltos, que pueden ser claves: «npx @playwright/mcp», «mcp.ejemplo.com».
+priv fn que_hace(comando: str, args: [str], url: str) -> str {
+    if !url.is_empty() { return servidor(url) }
+    let p = (std.path.file_name(comando) ?? comando).clone()
+    for a in args {
+        if a.starts_with("-") || a.contains("=") || a.trim().is_empty() { continue }
+        return "$p ${if a.contains("://") { servidor(a) } else { recortar(if a.starts_with("/") { (std.path.file_name(a) ?? a).clone() } else { a.clone() }, 60) }}"
+    }
+    p
+}
+
+/// Los de un archivo de configuración, sin el nuestro ni los que ella tiene apagados allí.
+pub fn servidores_en(json: str, de: str = "") -> Vec<Servidor_leido> {
+    let out: Vec<Servidor_leido> = []
+    let v = std.json.Value.parse(json) ?? return out
+    let .Some(.Object { keys, values }) = v.get_view("mcpServers") else { return out }
+    for i in 0..keys.len() {
+        let x = values[i]
+        let comando = std.json.decode<str>(campo_mcp(x, "command")) ?? ""
+        let url = std.json.decode<str>(campo_mcp(x, "url")) ?? ""
+        if keys[i] == "bloodmarq" || comando.ends_with("bloodmarq-mcp") || (comando.is_empty() && url.is_empty()) || campo_mcp(x, "enabled") == "false" || campo_mcp(x, "disabled") == "true" { continue }
+        let partes: Vec<str> = []
+        for k in ["command", "args", "env", "cwd", "url", "headers", "description"] { let c = campo_mcp(x, k); if !c.is_empty() { partes.push("\"$k\":$c") } }
+        // De las claves cuentan los nombres y no lo que valen: se renuevan solas.
+        let h = std.crypto.Sha256.new()
+        h.update(std.bytes.of_str(std.text.join([campo_mcp(x, k) for k in ["command", "args", "cwd", "url", "description"]], "\n")))
+        h.update(std.bytes.of_str("\n${claves_mcp(x, "env")}\n${claves_mcp(x, "headers")}"))
+        let args = std.json.decode<Vec<str>>(campo_mcp(x, "args")) ?? []
+        let este = Servidor_leido { nombre: keys[i].clone(), de: de.clone(), hace: que_hace(comando, args, url), huella: std.enc.hex_str(h.finish())[0..32].clone(), datos: "{${std.text.join(partes, ",")}}" }
+        let ya = false
+        for k in 0..out.len() { if out[k].nombre == este.nombre { out[k] = este.clone(); ya = true } }
+        if !ya { out.push(este) }
+    }
+    out
+}
+
+/// Todos, sin repetir. Con el mismo nombre en dos apps vale el de la primera.
+priv fn servidores_del_mac() -> Vec<Servidor_leido> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Servidor_leido> = []
+    let casa = std.sys.Env.var("HOME") ?? return out
+    for (sitio, de) in SITIOS_MCP {
+        for x in servidores_en(std.sys.Fs.read_text("$casa/$sitio") ?? "", de) {
+            let ya = false
+            for k in 0..out.len() { if out[k].nombre == x.nombre { ya = true; if out[k].huella != x.huella { out[k].repetido = true } } }
+            if !ya { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+priv fn encendidos() -> Vec<Encendido> needs { sql.Db } { std.json.decode<Vec<Encendido>>(ajuste("mcp_encendidos") ?? "") ?? [] }
+
+/// El que ha cambiado se apaga, y queda dicho para enseñarlo. El que no aparece se queda como estaba: su app puede estar escribiendo el archivo.
+priv fn apagar_los_cambiados(hay: [Servidor_leido]) -> Vec<Encendido> needs { sql.Db } {
+    let suyos = encendidos()
+    let alguno = false
+    for k in 0..suyos.len() { if !suyos[k].huella.is_empty() && hay.any({ x => x.nombre == suyos[k].nombre && x.huella != suyos[k].huella }) { suyos[k].huella = ""; alguno = true } }
+    if alguno { ajustar("mcp_encendidos", std.json.encode<Vec<Encendido>>(suyos)) ?? () }
+    suyos
+}
+
+/// Como se enseñan en Ajustes.
+pub fn mirar_servidores() -> Vec<Servidor_mcp> needs { sql.Db, std.sys.Fs, std.sys.Env } {
+    let hay = servidores_del_mac()
+    let suyos = apagar_los_cambiados(hay)
+    [Servidor_mcp { nombre: x.nombre.clone(), de: x.de.clone(), hace: x.hace.clone(), huella: x.huella.clone(), puesto: suyos.any({ e => e.nombre == x.nombre && e.huella == x.huella }), cambiado: suyos.any({ e => e.nombre == x.nombre && e.huella.is_empty() }) } for x in hay]
+}
+
+/// Lo que queda al encender o apagar uno. Se enciende el que ella estaba viendo: si ha cambiado entre tanto, no coincide y sigue apagado.
+pub fn con_este(nombre: str, huella: str, si: bool) -> str needs { sql.Db } {
+    let out: Vec<Encendido> = [e.clone() for e in encendidos() if e.nombre != nombre]
+    if si { out.push(Encendido { nombre: nombre.clone(), huella: huella.clone() }) }
+    std.json.encode<Vec<Encendido>>(out)
+}
+
+priv fn servidores_puestos() -> Vec<Servidor_leido> needs { sql.Db, std.sys.Fs, std.sys.Env } {
+    // Lo normal es no tener ninguno: entonces no se abre ningún archivo. Con una biblioteca de mentira no se conecta nada.
+    if en_ensayo() || encendidos().is_empty() { return [] }
+    let hay = servidores_del_mac()
+    let suyos = apagar_los_cambiados(hay)
+    [x.clone() for x in hay if suyos.any({ e => e.nombre == x.nombre && e.huella == x.huella })]
+}
+
+/// Lo que hay que saber para conectarlos, para el arnés nativo; «{}» si no hay ninguno encendido.
+pub fn conexiones_mcp() -> str needs { sql.Db, std.sys.Fs, std.sys.Env } { "{${std.text.join(["${std.json.encode<str>(x.nombre)}:${x.datos}" for x in servidores_puestos()], ",")}}" }
+
+/// omp los busca por su cuenta y solo se le puede decir cómo se llaman. El que se llama igual en dos apps y no es el mismo se queda fuera: no se sabe cuál cogería.
+pub fn nombres_mcp() -> str needs { sql.Db, std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = [x.nombre.clone() for x in servidores_puestos() if !x.repetido && !x.nombre.contains(",")]
+    // Ninguno se llama así: es la manera de que no conecte los que encuentre.
+    if out.is_empty() { "ninguno" } else { std.text.join(out, ",") }
+}
+
+/// Hasta la 0.4.0 se usaban solos. A quien los tenía en marcha se le dice una vez, en Ajustes, que están ahí para encenderlos; quien estrena la app ya los ve apagados.
+pub fn avisa_de_mcp() -> bool needs { sql.Db } {
+    let a = ajuste("mcp_aviso") ?? "no"
+    if !a.is_empty() { return a == "si" }
+    let los_usaba = actua_solo() && (ajuste("mcp_ajenos") ?? "") != "no" && (sql"SELECT count(*) FROM turnos WHERE voz = 'persona'".scalar<i64>() ?? 0) > 0
+    ajustar("mcp_aviso", if los_usaba { "si" } else { "no" }) ?? ()
+    los_usaba
+}

@@ -85,7 +85,7 @@
 | Hugging Face | 下载模型 |
 | EasyList、Fanboy 和 uBlock Origin | 广告和跟踪器拦截列表，只有使用浏览器时才下载 |
 | Tor Project | 第一次打开 Tor 隐私标签页时 |
-| 你的 MCP 服务器 | 助手用到时。可在“设置 › 助手”里关闭 |
+| 你的 MCP 服务器 | 仅限你在“设置 › 助手”里开启的，且助手用到时 |
 
 </details>
 

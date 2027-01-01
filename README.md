@@ -85,7 +85,7 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 | Hugging Face | Para descargar los modelos |
 | EasyList, Fanboy y uBlock Origin | Las listas contra anuncios y rastreo, solo si usas el navegador |
 | Tor Project | La primera vez que abres una pestaña privada por Tor |
-| Tus servidores MCP | Si el asistente los usa. Se apagan en Ajustes › Asistente |
+| Tus servidores MCP | Solo los que enciendas en Ajustes › Asistente, cuando el asistente los usa |
 
 </details>
 

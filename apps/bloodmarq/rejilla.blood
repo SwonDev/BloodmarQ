@@ -73,20 +73,172 @@ fn Estado.pie_de(s: Estado, x: Vistos, b: library.Bookmark, w: f32) -> f32 {
     s.pie_tarjeta(x, resumen, s.etiquetas_de.contains(b.id), b.source != "x" && !b.note.trim().is_empty()) - (if (s.medidas.lookup(t) ?? tijera.ancho(t).to_f32() * 7.4) <= util { 17.0 } else { 0.0 })
 }
 
+/// Lo que se puede gastar en una vuelta midiendo títulos: por debajo de cuatro milisegundos, con margen para el reparto.
+const MEDIR_TIEMPO_NS: u64 = 1_800_000
+/// Si en la misma vuelta hay que medir por encima de lo que se ve, se deja tiempo para volver a repartir y sujetar la lista.
+const MEDIR_ARRIBA_NS: u64 = 700_000
+
+priv fn y_de_sitio(cols: [Vec<Sitio>], i: u64) -> f32 { for c in cols { for x in c { if x.i == i { return x.y } } }; 0.0 }
+
+priv fn y_desde_fila(c: [Sitio], i: u64) -> f32 {
+    for x in c { if x.i >= i { return x.y } }
+    if c.is_empty() { 0.0 } else { c[c.len() - 1].y + c[c.len() - 1].h }
+}
+
+/// Las filas que quedan a la vista en esta ventana y lo necesario para sujetarlas si después se mide alguna por encima.
+pub fn apuntar_tramo(mut s: Estado, cols: [Vec<Sitio>]) {
+    if s.filas.is_empty() || cols.is_empty() { s.medir_tramo = false; return }
+    let (_, alto) = s.area()
+    let a: u64 = s.filas.len()
+    let b: u64 = 0
+    let hay = false
+    for c in cols {
+        let (x, z) = a_la_vista(c, s.desplazado, alto)
+        for j in x..z {
+            let i = c[j].i
+            if i >= s.filas.len() { continue }
+            if !hay { a = i; b = i; hay = true } else { if i < a { a = i }; if i > b { b = i } }
+        }
+    }
+    if !hay { s.medir_tramo = false; return }
+    s.medir_desde = a
+    s.medir_hasta = b
+    s.medir_ancla = 0
+    s.medir_ancla_y = 0.0
+    s.medir_fin = []
+    let n = cols.len()
+    let y_a = y_de_sitio(cols, a)
+    let qa = a
+    if s.vista == .Tarjetas { for c in cols { for x in c { if std.f32.abs(x.y - y_a) < 0.5 && x.i < qa { qa = x.i } } } }
+    s.medir_ancla = s.filas[qa].row()
+    s.medir_ancla_y = y_a
+    s.medir_fin = if s.vista == .Tarjetas { Vec.filled<f32>(n, y_a) } else { [y_desde_fila(c, a) for c in cols] }
+    s.medir_tramo = true
+    s.medir_y = s.desplazado
+    s.medir_vista = s.vista
+    s.medir_ancho = s.area().0
+    s.medir_alto = s.area().1
+    s.medir_n = n
+}
+
+/// Arriba del todo, cuántas filas pueden asomar: se mide de más a propósito para que ninguna tarjeta cambie de alto después de verse.
+priv fn tramo_de_arriba(s: Estado) -> (u64, u64) {
+    if s.filas.is_empty() { return (0, 0) }
+    let n = std.num.max<u64>(1, s.columnas().0)
+    let (_, alto) = s.area()
+    let alto_tarjeta: f32 = if s.ve(.Portada) { 140.0 } else { 80.0 }
+    let filas = ((alto + 320.0) / alto_tarjeta).to_u64() + 1
+    let cuantas = std.num.min<u64>(s.filas.len(), std.num.max<u64>(n * 2, n * filas))
+    (0, cuantas - 1)
+}
+
 /// Mide en una sola línea los títulos que aún no se han medido, con la letra de los que quedan por leer, que es la más ancha: así leer uno no mueve
-/// a los demás.
-pub fn medir_titulos(mut s: Estado) needs { ui.WindowHost } {
+/// a los demás. Primero las que se ven; el resto se reparte entre vueltas, sin pasar del presupuesto.
+pub fn medir_titulos(mut s: Estado, gastado_ns: u64 = 0) needs { ui.WindowHost } {
     componer_publicadas(mut s)
     if s.lienzo == 0 || !(s.vista is .Mosaico | .Tarjetas) { return }
-    if s.medidas.len() > 20_000 { s.medidas = Map.new() }
-    let medidas_nuevas = false
-    for b in s.filas {
-        let x = s.titulo_tarjeta(b)
-        if s.medidas.contains(x) { continue }
-        s.medidas.insert(x.clone(), ui.WindowHost.measure_text(s.lienzo, std.bytes.of_str(x), 13.5, ui.FACE_SEMIBOLD.to_u64(), std.bytes.of_str("")) + 0.5)
-        medidas_nuevas = true
+    if !s.medir_falta { return }
+    let n = s.filas.len()
+    if n == 0 { s.medir_falta = false; return }
+    let tope = std.num.max<u64>(20_000, n * 2)
+    if s.medidas.len() > tope {
+        s.medidas = Map.new()
+        s.medir_en = 0
+        s.medir_tramo = false
     }
-    if medidas_nuevas { s.reparto += 1 }
+    // Que el mapa no se agrande a mitad de una vuelta: crecer con miles de títulos dentro se notaba como un tirón.
+    if s.medidas.capacity() < n { s.medidas.reserve(n) }
+    let t0 = ui.WindowHost.now_ns().saturating_sub(gastado_ns)
+    let a: u64 = 0
+    let b: u64 = 0
+    let ancla = false
+    if s.medir_tramo && s.medir_y == s.desplazado && s.medir_vista == s.vista && s.medir_ancho == s.area().0 && s.medir_alto == s.area().1 && s.medir_n == s.columnas().0 && s.medir_hasta < n {
+        a = s.medir_desde
+        b = s.medir_hasta
+        ancla = s.desplazado >= 1.0 && s.medir_ancla != 0 && s.medir_fin.len() == s.columnas().0
+    } else if s.desplazado < 1.0 {
+        let (x, z) = tramo_de_arriba(s)
+        a = x
+        b = z
+        s.medir_desde = a
+        s.medir_hasta = b
+        s.medir_ancla = 0
+        s.medir_ancla_y = 0.0
+        s.medir_fin = []
+        s.medir_tramo = true
+        s.medir_y = s.desplazado
+        s.medir_vista = s.vista
+        s.medir_ancho = s.area().0
+        s.medir_alto = s.area().1
+        s.medir_n = s.columnas().0
+    } else {
+        let cols = repartir(s)
+        apuntar_tramo(mut s, cols)
+        if s.medir_tramo {
+            a = s.medir_desde
+            b = s.medir_hasta
+            ancla = s.medir_ancla != 0 && s.medir_fin.len() == s.columnas().0
+        } else {
+            let (x, z) = tramo_de_arriba(s)
+            a = x
+            b = z
+        }
+    }
+    let nuevo = false
+    let arriba = false
+    let vieja: f32 = 0.0
+    let old_desplazado = s.desplazado
+    // Lo que se ve primero.
+    let i = a
+    while i <= b && i < n {
+        if ui.WindowHost.now_ns().saturating_sub(t0) >= MEDIR_TIEMPO_NS { break }
+        let t = s.titulo_tarjeta(s.filas[i])
+        if !s.medidas.contains(t) {
+            s.medidas.insert(t.clone(), ui.WindowHost.measure_text(s.lienzo, std.bytes.of_str(t), 13.5, ui.FACE_SEMIBOLD.to_u64(), std.bytes.of_str("")) + 0.5)
+            nuevo = true
+        }
+        i += 1
+    }
+    // El resto de la lista, por orden, en lo que queda de vuelta.
+    let j = s.medir_en
+    while j < n {
+        let pasado = ui.WindowHost.now_ns().saturating_sub(t0)
+        if pasado >= MEDIR_TIEMPO_NS || (arriba && pasado >= MEDIR_ARRIBA_NS) { break }
+        let idx = j
+        let t = s.titulo_tarjeta(s.filas[idx])
+        if s.medidas.contains(t) {
+            j += 1
+            s.medir_en = j
+            continue
+        }
+        if idx < a {
+            if ancla {
+                if pasado >= MEDIR_ARRIBA_NS { break }
+                if !arriba {
+                    vieja = s.medir_ancla_y
+                    old_desplazado = s.desplazado
+                    s.quilla = .Some(Quilla { fila: s.medir_ancla, fin: s.medir_fin.clone() })
+                    arriba = true
+                }
+            }
+        }
+        s.medidas.insert(t.clone(), ui.WindowHost.measure_text(s.lienzo, std.bytes.of_str(t), 13.5, ui.FACE_SEMIBOLD.to_u64(), std.bytes.of_str("")) + 0.5)
+        nuevo = true
+        j += 1
+        s.medir_en = j
+    }
+    if s.medir_en >= n { s.medir_falta = false }
+    if nuevo {
+        if arriba {
+            let cols2 = repartir(s)
+            let y2 = y_de_sitio(cols2, a)
+            s.desplazado = std.f32.clamp(y2 - vieja + old_desplazado, 0.0, s.fondo(cols2))
+            if s.desplazado < 1.0 { s.quilla = .None }
+            s.medir_ancla_y = y2
+            s.medir_y = s.desplazado
+        }
+        s.reparto += 1
+    }
 }
 
 /// Una fila que se queda en su columna, con todo lo que la sigue; `fin` es dónde empezaba cada columna a su altura. Lo de delante se coloca de ella hacia arriba.
@@ -197,6 +349,7 @@ pub fn mostrar(mut s: Estado, id: i64) {
             // La que no cabe entera se ve desde el principio, que es donde dice de quién es.
             if x.y + x.h > s.desplazado + h - s.aire_abajo() { s.desplazado = std.num.min<f32>(x.y, x.y + x.h - h + s.aire_abajo()) }
             s.desplazado = std.f32.clamp(s.desplazado, 0.0, s.fondo(cols))
+            apuntar_tramo(mut s, cols)
             return
         }
     }

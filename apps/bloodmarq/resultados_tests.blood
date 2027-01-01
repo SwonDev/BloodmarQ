@@ -1,0 +1,419 @@
+/// Lo que devuelve una herramienta dice qué ha pasado —hecho, argumentos mal, no existe, no permitido,
+/// pasajero, sin cambios o fallo— sin perder el detalle; y la biblioteca solo cambia cuando de verdad cambia.
+namespace bloodmarq
+
+// Nombres locales para que estas pruebas se compilen y fallen en rojo también sobre la versión sin el arreglo.
+priv const T_HECHO: str = "hecho"
+priv const T_ARGUMENTOS: str = "argumentos"
+priv const T_NO_EXISTE: str = "no_existe"
+priv const T_NO_PERMITIDO: str = "no_permitido"
+priv const T_PASAJERO: str = "pasajero"
+priv const T_SIN_CAMBIOS: str = "sin_cambios"
+priv const T_FALLO: str = "fallo"
+
+priv fn tipo_de_prueba(r: str) -> str { std.json.Cursor.new(std.bytes.of_str(r)).str_or("tipo", "") ?? "" }
+priv fn campo_de_prueba(r: str, c: str) -> str { std.json.Cursor.new(std.bytes.of_str(r)).str_or(c, "") ?? "" }
+
+priv fn hechos_de(canal: std.sync.Channel<Resultado>) -> Vec<str> {
+    let v: Vec<str> = []
+    while canal.try_recv() is .Ok(x) { if x is .Hecho(t) { v.push(t.clone()) } }
+    v
+}
+
+/// Todo lo que la persona ve de su biblioteca, en una línea, para comparar antes y después.
+priv fn foto_de_la_biblioteca() -> str needs { sql.Db } fails { sql.Error } {
+    let out = "${library.count(.All)?}|${library.count(.Trash)?}|${library.collections()?.len()}|${library.all_tags()?.len()}"
+    for c in library.collections()? { out.push("|c:${c.id}:${c.name}:${c.parent}") }
+    for b in library.ids()? {
+        if library.get(b)? is .Some(x) {
+            out.push("|e:${x.id}:${x.title}:${x.note}:${x.collection}:${x.deleted_ms}:${x.reminder_ms}:${x.source}:${x.updated_ms}:${if x.favorite { "f" } else { "" }}${if x.read { "l" } else { "" }}")
+            out.push("|t:${b}:${std.text.join(library.tags_of(b)?, ",")}")
+            out.push("|h:${b}:${library.highlights_of(b)?.len()}")
+        }
+    }
+    out
+}
+
+test "el resultado dice su tipo y conserva el detalle del error" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (bien, _) = ejecutar(agent.ToolCall { id: "1", name: "crear_coleccion", arguments_json: "{\"nombre\":\"Cocina\"}" }, 1)
+        assert tipo_de_prueba(bien) == T_HECHO && bien.starts_with("{\"hecho\"") && bien.contains("\"tipo\":\"hecho\"")
+        assert library.collections()?.len() == 1
+        let (mal, _) = ejecutar(agent.ToolCall { id: "2", name: "crear_coleccion", arguments_json: "no es json" }, 2)
+        assert tipo_de_prueba(mal) == T_ARGUMENTOS && mal.starts_with("{\"error\"") && mal.contains("JSON")
+        let (falta, _) = ejecutar(agent.ToolCall { id: "3", name: "crear_coleccion", arguments_json: "{}" }, 3)
+        assert tipo_de_prueba(falta) == T_ARGUMENTOS && falta.contains("Falta un nombre válido")
+        let (no, _) = ejecutar(agent.ToolCall { id: "4", name: "anotar_enlace", arguments_json: "{\"id\":999,\"texto\":\"hola\"}" }, 4)
+        assert tipo_de_prueba(no) == T_NO_EXISTE && no.contains("Ese enlace no existe")
+        let (sinc, _) = ejecutar(agent.ToolCall { id: "5", name: "crear_coleccion", arguments_json: "{\"nombre\":\"Cocina\"}" }, 5)
+        assert tipo_de_prueba(sinc) == T_SIN_CAMBIOS && sinc.contains("ya existía")
+        assert library.collections()?.len() == 1 && library.count(.All)? == 0
+    }
+}
+
+test "lo que no está permitido dice no permitido y conserva el motivo" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let r = usar(llamada("navegar", "{\"buscar\":\"volcanes\",\"donde\":\"x\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_NO_PERMITIDO && r.starts_with("{\"error\"") && r.contains("No hay cuenta de X conectada")
+        let r2 = usar(llamada("editar_enlace", "{\"accion\":\"anotar\",\"id\":999,\"texto\":\"hola\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r2) == T_NO_EXISTE && r2.contains("Ese enlace no existe")
+    }
+}
+
+test "repetir lo que ya está no dice hecho ni toca la biblioteca" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let cocina = library.ensure_collection("Cocina", 0)?
+        let (x, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno", collection: cocina, tags: ["Pan"] }, 1)?
+        library.set_note(x, "- [x] pan", 1)?
+        let _ = library.add_highlight(x, "sangre", "", "rojo", 1)?
+        // Sin recuerdos, vaciar no cambia nada y ver tampoco inventa nada que mirar.
+        let vacia = usar(llamada("memoria", "{\"accion\":\"vaciar\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(vacia) == T_SIN_CAMBIOS && vacia.contains("no sabía nada") && hechos_de(canal).is_empty()
+        let ver = usar(llamada("memoria", "{\"accion\":\"ver\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(ver) == T_NO_EXISTE && ver.contains("Todavía no sabes nada")
+        // Guardar el mismo enlace sin cambiar nada no crea otro ni lo cuenta.
+        let antes = foto_de_la_biblioteca()?
+        let r = usar(llamada("guardar_enlace", "{\"url\":\"https://a.es/1\",\"coleccion\":\"Cocina\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya estaba guardado") && campo_de_prueba(r, "sin_cambios") != "" && campo_de_prueba(r, "error") == "" && !r.starts_with("{\"error\"") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("mover_enlaces", "{\"ids\":[$x],\"coleccion\":\"Cocina\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("No se ha cambiado nada") && campo_de_prueba(r, "sin_cambios") != "" && campo_de_prueba(r, "error") == "" && hechos_de(canal).is_empty()
+        let r = usar(llamada("colecciones", "{\"accion\":\"crear\",\"nombre\":\"Cocina\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya existía") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("editar_enlace", "{\"accion\":\"anotar\",\"id\":$x,\"texto\":\"- [x] pan\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("la nota ya decía eso") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("editar_enlace", "{\"accion\":\"titular\",\"id\":$x,\"nombre\":\"Uno\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya tenía eso") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("editar_enlace", "{\"accion\":\"casilla\",\"id\":$x,\"texto\":\"pan\",\"hecha\":true}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("las casillas ya estaban así") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("editar_enlace", "{\"accion\":\"subrayar\",\"id\":$x,\"texto\":\"sangre\",\"color\":\"rojo\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("el subrayado ya estaba así") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("editar_enlace", "{\"accion\":\"recordar\",\"id\":$x,\"cuando\":\"\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("no tenía ningún recordatorio") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("colecciones", "{\"accion\":\"renombrar\",\"coleccion\":\"Cocina\",\"nombre\":\"Cocina\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya se llamaba") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("colecciones", "{\"accion\":\"meter\",\"coleccion\":\"Cocina\",\"dentro_de\":\"\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("al primer nivel") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("colecciones", "{\"accion\":\"colocar\",\"coleccion\":\"Cocina\",\"antes_de\":\"primera\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya estaba en ese sitio") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("cambiar_enlaces", "{\"accion\":\"restaurar\",\"ids\":[$x]}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("no estaban en la papelera") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("cambiar_enlaces", "{\"accion\":\"quitar_etiquetas\",\"ids\":[$x],\"etiquetas\":[\"No existe\"]}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("no estaban") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let r = usar(llamada("cambiar_enlaces", "{\"accion\":\"marcar\",\"ids\":[$x],\"favorito\":false,\"leido\":false}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya estaban así") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        // Cambiar algo de verdad sí cuenta y se ve en la biblioteca.
+        let r = usar(llamada("guardar_enlace", "{\"url\":\"https://a.es/1\",\"etiquetas\":[\"Nueva\"]}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_HECHO && library.tags_of(x)?.any({ t => library.same_tag(t, "Nueva") }) && library.count(.All)? == 1 && hechos_de(canal).len() == 1
+        // Lo que ya está en la papelera no se vuelve a tirar ni se cuenta.
+        guardar_turno(Turno { voz: .Persona, texto: "tira el enlace" }, 1, 1)?
+        let (y, _) = library.add(library.NewBookmark { url: "https://a.es/2", title: "Dos" }, 2)?
+        library.trash(y, 2)?
+        let con_y = foto_de_la_biblioteca()?
+        let r = usar(llamada("cambiar_enlaces", "{\"accion\":\"tirar\",\"ids\":[$y],\"pedido\":\"tira el enlace\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya estaba en la papelera") && foto_de_la_biblioteca()? == con_y && hechos_de(canal).is_empty()
+        // Un recuerdo fijado dos veces: la segunda no lo apunta otra vez.
+        let rec = usar(llamada("memoria", "{\"accion\":\"recordar\",\"texto\":\"Resúmenes cortos\",\"tema\":\"estilo\",\"tipo\":\"preferencia\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(rec) == T_HECHO
+        let rid = recuerdos()?[0].id
+        let _ = hechos_de(canal)
+        let pri = usar(llamada("memoria", "{\"accion\":\"fijar\",\"id\":$rid}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(pri) == T_HECHO && recuerdos()?[0].fijo == true && hechos_de(canal).len() == 1
+        let seg = usar(llamada("memoria", "{\"accion\":\"fijar\",\"id\":$rid}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(seg) == T_SIN_CAMBIOS && seg.contains("ya estaba fijado") && recuerdos()?[0].fijo == true && hechos_de(canal).is_empty()
+    }
+}
+
+test "sin cambios no es un error y las instrucciones no lo cuentan como fallo ni lo repiten" {
+    let s = instrucciones("español")
+    assert s.contains("sin_cambios") && s.contains("no es un fallo") && s.contains("no lo repitas")
+}
+
+test "las acciones de la ventana que no cambian nada dicen sin cambios" {
+    let s = Estado {}
+    s.web.pestanas.push(Pestana { id: 1, url: "https://a.es/", titulo: "A", llego: true })
+    s.web.pestanas.push(Pestana { id: 2, url: "https://b.es/", titulo: "B", llego: true })
+    s.web.activa = 1
+    let r = mandar_pestanas(mut s, .Elegir(1), false)
+    assert tipo_de_prueba(r) == T_SIN_CAMBIOS && s.web.pides.is_empty() && s.web.activa == 1
+    assert mandar_pestanas(mut s, .Agrupar { ids: [1, 2], nombre: "Portugal" }, false).is_empty() && s.web.grupos.len() == 1
+    let r = mandar_pestanas(mut s, .Agrupar { ids: [1, 2], nombre: "Portugal" }, false)
+    assert tipo_de_prueba(r) == T_SIN_CAMBIOS && s.web.grupos.len() == 1 && s.web.del_grupo(s.web.grupos[0].id) == [1, 2]
+    s.web.grupos = []
+    let r = mandar_pestanas(mut s, .Desagrupar([1]), false)
+    assert tipo_de_prueba(r) == T_SIN_CAMBIOS && s.web.pides.is_empty()
+    let r = mandar_pestanas(mut s, .Cerrar([99]), false)
+    assert tipo_de_prueba(r) == T_ARGUMENTOS && r.contains("No se ha tocado nada")
+}
+
+test "los aplazamientos para la ventana que no cambian nada dicen sin cambios" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let antes = foto_de_la_biblioteca()?
+        let r = usar(llamada("manejar_app", "{\"accion\":\"ajuste\",\"valor\":\"serifa\",\"poner\":true}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("la serifa ya estaba así") && hechos_de(canal).is_empty() && foto_de_la_biblioteca()? == antes
+        let r = usar(llamada("manejar_app", "{\"accion\":\"captura\",\"valor\":\"si\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("la captura ya estaba puesta") && hechos_de(canal).is_empty() && foto_de_la_biblioteca()? == antes
+    }
+}
+
+test "un corte pasajero se repite una vez solo si repetir no puede duplicar nada" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, std.tasks.PoolTasks } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        // Leer la página se repite una vez: la primera vez no responde, la segunda sí.
+        let cuenta = std.sync.Channel.unbounded<u64>()
+        defer std.sync.Channel.release(move cuenta)
+        scope {
+            let va = fork {
+                let n: u64 = 0
+                for _ in 0..30u64 {
+                    if n >= 2 { break }
+                    while canal.try_recv() is .Ok(x) {
+                        if x is .Web(_) {
+                            let _ = mandos.try_send(if n == 0 { "{\"error\":\"La página no responde.\",\"tipo\":\"pasajero\"}" } else { "{\"url\":\"https://a.es/\",\"titulo\":\"A\"}" })
+                            n += 1
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let _ = cuenta.try_send(n)
+            }
+            let r = usar(llamada("pagina", "{\"accion\":\"ver\"}"), true, trabajos, canal, mandos)
+            std.tasks.Task.join_ok(move va)
+            assert tipo_de_prueba(r) != T_PASAJERO && r.contains("\"titulo\":\"A\"")
+        }
+        assert cuenta.try_recv() is .Ok(2u64)
+        // Guardar la página abierta no se repite: si falla, el fallo se conserva y la biblioteca sigue igual.
+        let dio = std.sync.Channel.unbounded<u64>()
+        defer std.sync.Channel.release(move dio)
+        scope {
+            let va = fork {
+                let n: u64 = 0
+                for _ in 0..20u64 {
+                    if n >= 2 { break }
+                    while canal.try_recv() is .Ok(x) {
+                        if x is .Web(_) {
+                            let _ = mandos.try_send(if n == 0 { "{\"error\":\"La página no responde.\",\"tipo\":\"pasajero\"}" } else { "{\"url\":\"https://a.es/\",\"titulo\":\"A\"}" })
+                            n += 1
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let _ = dio.try_send(n)
+            }
+            let r = usar(llamada("guardar_enlace", "{\"pagina_abierta\":true}"), true, trabajos, canal, mandos)
+            std.tasks.Task.join_ok(move va)
+            assert tipo_de_prueba(r) == T_PASAJERO && r.contains("La página no responde.") && library.count(.All)? == 0 && hechos_de(canal).is_empty()
+        }
+        assert dio.try_recv() is .Ok(1u64)
+    }
+}
+
+test "sin arnés se ofrecen las agrupadas, no se pierde ninguna acción y los permisos siguen" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let ofrecer: Vec<str> = [h.name.clone() for h in del_bucle()]
+        assert ofrecer.len() == 18 && ofrecer == [h.name.clone() for h in ofrecidas()] && !ofrecer.contains("anotar_enlace") && ofrecer.contains("editar_enlace")
+        let hay: Vec<str> = [h.name.clone() for h in herramientas()]
+        let llegan: Vec<str> = [n.clone() for n in ofrecer if hay.contains(n)]
+        for (grupo, accion, suya, _) in ACCIONES {
+            assert ofrecer.contains(grupo) && hay.contains(suya)
+            let q = por_dentro(agent.ToolCall { id: "7", name: grupo.clone(), arguments_json: "{\"accion\":\"$accion\",\"id\":3}" })
+            assert q.name == suya
+            llegan.push(suya.clone())
+        }
+        for (n, args) in [("manejar_app", "{\"accion\":\"abrir_en_mac\",\"valor\":\"/a\"}"), ("guardar_enlace", "{\"pagina_abierta\":true}")] { llegan.push(por_dentro(agent.ToolCall { id: "1", name: n.clone(), arguments_json: args.clone() }).name.clone()) }
+        for n in hay { assert llegan.contains(n) }
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        ajustar("permisos", "preguntar")?
+        provide { Caja(canal, trabajos, mandos, 1, false) } {
+            for (n, args) in [
+                ("cambiar_enlaces", "{\"accion\":\"tirar\",\"ids\":[1],\"pedido\":\"tira\"}"),
+                ("colecciones", "{\"accion\":\"borrar\",\"coleccion\":\"Cocina\"}"),
+                ("memoria", "{\"accion\":\"programar\",\"texto\":\"resume\",\"hora\":\"9:00\",\"dia\":\"todos\"}"),
+                ("manejar_app", "{\"accion\":\"abrir_en_mac\",\"valor\":\"/Applications/Calculadora.app\"}"),
+                ("cambiar_enlaces", "{\"accion\":\"borrar_para_siempre\",\"ids\":[1],\"pedido\":\"borra\"}"),
+                ("memoria", "{\"accion\":\"vaciar\"}"),
+            ] {
+                let q = agent.ToolCall { id: "1", name: n.clone(), arguments_json: args.clone() }
+                assert agent.Toolbox.needs_approval(q, [])
+            }
+            for (n, args) in [
+                ("buscar_enlaces", "{\"consulta\":\"x\"}"),
+                ("cambiar_enlaces", "{\"accion\":\"mover\",\"ids\":[1],\"coleccion\":\"Cocina\"}"),
+                ("editar_enlace", "{\"accion\":\"anotar\",\"id\":1,\"texto\":\"hola\"}"),
+            ] {
+                let q = agent.ToolCall { id: "1", name: n.clone(), arguments_json: args.clone() }
+                assert !agent.Toolbox.needs_approval(q, [])
+            }
+        }
+    }
+}
+
+test "el bucle sin arnés ejecuta una acción agrupada tras pedir permiso y no toca nada si se niega" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        ajustar("permisos", "preguntar")?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 1)?
+        let (otro, _) = library.add(library.NewBookmark { url: "https://a.es/2", title: "Dos" }, 1)?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let cfg = agent.Config { base_url: "http://127.0.0.1:8080", model: "local", max_steps: 8 }
+        let listo = "{\"choices\":[{\"message\":{\"content\":\"Listo\"}}]}"
+        let pide = "{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"t\",\"type\":\"function\",\"function\":{\"name\":\"cambiar_enlaces\",\"arguments\":{\"accion\":\"tirar\",\"ids\":[$id],\"pedido\":\"tira el enlace\"}}}]}}]}"
+        let historia: Vec<agent.Message> = [agent.Message { role: .User, content: "tira el enlace" }]
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, pide.clone())
+        let r = provide { Caja(canal, trabajos, mandos, 1, false) } { agent.turn(cfg, mut historia, del_bucle())? }
+        let .NeedsApproval(q) = r else { assert false; return }
+        assert q.name == "tirar_enlaces" && !q.id.is_empty()
+        assert (library.get(id)? ?? { assert false; return }).deleted_ms == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, listo.clone())
+        let r = provide { Caja(canal, trabajos, mandos, 1, false) } { agent.approve(cfg, mut historia, del_bucle(), q.clone(), false)? }
+        let .Done(dicho) = r else { assert false; return }
+        assert dicho == "Listo" && (library.get(id)? ?? { assert false; return }).deleted_ms == 0 && historia.len() == 4
+        assert tipo_de_prueba(historia[2].content) == T_NO_PERMITIDO && historia[2].content.contains("no ha autorizado")
+        // Ahora sí: al aprobar, se tira el otro y el resultado dice hecho.
+        let pide2 = "{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"u\",\"type\":\"function\",\"function\":{\"name\":\"cambiar_enlaces\",\"arguments\":{\"accion\":\"tirar\",\"ids\":[$otro],\"pedido\":\"tira el enlace\"}}}]}}]}"
+        let h2: Vec<agent.Message> = [agent.Message { role: .User, content: "tira el enlace" }]
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, pide2)
+        let r2 = provide { Caja(canal, trabajos, mandos, 1, false) } { agent.turn(cfg, mut h2, del_bucle())? }
+        let .NeedsApproval(q2) = r2 else { assert false; return }
+        assert q2.name == "tirar_enlaces" && (library.get(otro)? ?? { assert false; return }).deleted_ms == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, listo)
+        let r2 = provide { Caja(canal, trabajos, mandos, 1, false) } { agent.approve(cfg, mut h2, del_bucle(), q2, true)? }
+        let .Done(dicho2) = r2 else { assert false; return }
+        assert dicho2 == "Listo" && (library.get(otro)? ?? { assert false; return }).deleted_ms != 0 && tipo_de_prueba(h2[2].content) == T_HECHO
+        assert (library.get(id)? ?? { assert false; return }).deleted_ms == 0
+    }
+}
+
+test "traer de X sin cuenta no llega como hecho ni manda abrir X" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let r = usar(llamada("manejar_app", "{\"accion\":\"traer_x\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_NO_PERMITIDO && r.starts_with("{\"error\"") && r.contains("No puedo traer tus guardados de X") && hechos_de(canal).is_empty()
+        let r2 = usar(llamada("manejar_app", "{\"accion\":\"completar_x\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r2) == T_NO_PERMITIDO && r2.contains("No puedo traer tus guardados de X") && hechos_de(canal).is_empty()
+    }
+}
+
+test "repetir un enlace de X dice sin cambios y no toca su fila" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, std.tasks.PoolTasks } {
+        library.migrate()?
+        memoria_migrar()?
+        let (id, _) = library.add(library.NewBookmark { url: "https://x.com/a/status/1", title: "Tuit", source: "x" }, 100)?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        let antes = foto_de_la_biblioteca()?
+        let r = usar(llamada("guardar_enlace", "{\"url\":\"https://x.com/a/status/1\"}"), true, trabajos, canal, mandos)
+        assert tipo_de_prueba(r) == T_SIN_CAMBIOS && r.contains("ya estaba guardado") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+        let b = library.get(id)? ?? { assert false; return }
+        assert b.source == "x" && b.updated_ms == 100
+        // Guardar la misma página abierta tampoco pisa la fila si no cambia nada.
+        scope {
+            let va = fork {
+                let n: u64 = 0
+                for _ in 0..30u64 {
+                    if n >= 1 { break }
+                    while canal.try_recv() is .Ok(x) {
+                        if x is .Web(_) { let _ = mandos.try_send("{\"url\":\"https://x.com/a/status/1\",\"titulo\":\"Tuit\"}"); n += 1 }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+            let r2 = usar(llamada("guardar_pagina", "{}"), true, trabajos, canal, mandos)
+            std.tasks.Task.join_ok(move va)
+            assert tipo_de_prueba(r2) == T_SIN_CAMBIOS && r2.contains("ya estaba guardado") && foto_de_la_biblioteca()? == antes && hechos_de(canal).is_empty()
+            assert (library.get(id)? ?? { assert false; return }).source == "x"
+        }
+        let b2 = library.get(id)? ?? { assert false; return }
+        assert b2.source == "x" && b2.updated_ms == 100
+    }
+}
+
+test "elegir o agrupar en pestañas sin cambios no cuenta hecho" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, std.tasks.PoolTasks } {
+        library.migrate()?
+        memoria_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let mandos = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move mandos)
+        scope {
+            let va = fork {
+                let n: u64 = 0
+                for _ in 0..40u64 {
+                    if n >= 2 { break }
+                    while canal.try_recv() is .Ok(x) {
+                        if x is .Web(_) { let _ = mandos.try_send("{\"sin_cambios\":\"No se ha cambiado nada: ya era esa pestaña.\",\"tipo\":\"sin_cambios\"}"); n += 1 }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+            let r = usar(llamada("pestanas", "{\"accion\":\"elegir\",\"id\":1}"), true, trabajos, canal, mandos)
+            let r2 = usar(llamada("pestanas", "{\"accion\":\"agrupar\",\"ids\":[1,2],\"nombre\":\"Casa\"}"), true, trabajos, canal, mandos)
+            std.tasks.Task.join_ok(move va)
+            assert tipo_de_prueba(r) == T_SIN_CAMBIOS && tipo_de_prueba(r2) == T_SIN_CAMBIOS && hechos_de(canal).is_empty()
+        }
+    }
+}
+

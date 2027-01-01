@@ -32,13 +32,11 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="290" alt="下载 Mac 版"></a></p>
 
-## 正在使用 Raindrop.io？
+## 原生、轻量，为智能体工作流设计
 
-BloodmarQ 是 Raindrop.io 的免费、开源、本地优先的替代选择，适用于搭载 Apple 芯片的 Mac。
+BloodmarQ 是用 Blood 编写的 Mac 原生书签库，以日常轻量使用及智能体工作流为设计目标。本机 AI 助手可以搜索、收藏、整理资料库，并通过 MCP 使用工具。AI 资源需求取决于所选模型与硬件。
 
-你的书签库保存在自己的 Mac 上，无需账号。按关键词或按含义搜索已保存的内容、保留网页副本、提醒和助手都已包含，没有付费方案。想换过来，只需从 Raindrop.io 导出书签，再导入该文件。
-
-如果你需要在手机、Windows 或网页上使用书签，或者要与他人共享收藏夹，Raindrop.io 更适合你：它的免费方案就支持这些，书签和设备数量不限。它的 [Pro 方案](https://help.raindrop.io/limitations)增加了全文搜索、网页存档、提醒和 AI 助手。BloodmarQ 需要 macOS 15 或更高版本，只通过你的本地网络在你自己的 Mac 之间同步，并会联网获取网页、封面和模型。[完整对比（英文）](https://swondev.github.io/BloodmarQ/compare-raindrop.html)。
+资料库保留在自己的 Mac，无需账号或订阅。可以按语义搜索、阅读保存的内容、存档支持的网页并在 Mac 之间直接同步。[书签管理器比较](https://swondev.github.io/BloodmarQ/compare-zh.html)。
 
 <details>
 <summary><b>你的 Mac 会安装哪个 AI 模型</b></summary>

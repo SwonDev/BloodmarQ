@@ -32,13 +32,11 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-en.webp" width="290" alt="Download for Mac"></a></p>
 
-## Coming from Raindrop.io?
+## Native, lightweight and built for agents
 
-BloodmarQ is a free, open-source, local-first alternative to Raindrop.io for Apple silicon Macs.
+BloodmarQ is a native bookmark library for Mac, built in Blood. It is designed to be lightweight for everyday use and agentic by design: a local assistant can search, save and organize your library and use tools through MCP. AI resource requirements vary with the model you choose and your hardware.
 
-Your library lives on your Mac, with no account. Searching inside what you saved, by words or by meaning, keeping copies of pages, reminders and the assistant are included, and there is no paid plan. To switch, export your bookmarks from Raindrop.io and import the file.
-
-Raindrop.io suits you better if you need your bookmarks on a phone, on Windows or on the web, or if you share collections: its free plan does all of that with no limit on bookmarks or devices. Its [Pro plan](https://help.raindrop.io/limitations) adds full-text search, web archive, reminders and the AI assistant. BloodmarQ needs macOS 15 or later, syncs only between your own Macs over your network, and uses the internet to fetch pages, covers and models. [Full comparison](https://swondev.github.io/BloodmarQ/compare-raindrop.html).
+Your library stays on your Mac, with no account or subscription. Search by meaning, read saved content, archive supported pages and sync directly between your Macs. [Compare bookmark managers](https://swondev.github.io/BloodmarQ/compare.html).
 
 <details>
 <summary><b>Which AI model goes on your Mac</b></summary>

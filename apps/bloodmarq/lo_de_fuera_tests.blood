@@ -1,0 +1,197 @@
+/// Lo que llega de fuera: páginas que fallan, descargas, otras apps y otros navegadores.
+namespace bloodmarq
+
+priv fn sitio_que_dice(oyente: std.os.Fd, trozos: [(str, i64)]) needs { std.sys.Clock, std.os.Libc } {
+    let _ = try {
+        let quien = std.os.accept(oyente)?
+        defer std.os.close_quiet(move quien)
+        let pedido = Vec.filled<u8>(4096, 0)
+        let _ = std.os.recv(quien, mut pedido.items.slice_mut(0, 4096))?
+        for (x, ms) in trozos { if !x.is_empty() { std.os.send_all(quien, std.bytes.of_str(x))? }; std.sys.Clock.sleep(std.time.millis(ms)) }
+    }
+}
+
+test "ir a otra página que corta la conexión tiene que decir que esa no se ha abierto" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory, std.sys.SystemFs } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork {
+                sitio_que_dice(oyente, [("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<p>Primera ", 80)])
+                for _ in 0..12u64 { if (try std.os.accept(oyente)) is .Ok(q) { std.os.close_quiet(move q) } }
+            }
+            let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+            let s = Estado { ensayando: true }
+            let p = Pestana { id: 1, url: "http://127.0.0.1:$puerto/a", privada: true }
+            s.web.activa = 1
+            let otras: Vec<(str, bool)> = []
+            let sale: Vec<Msg> = []
+            assert w.visitar("http://127.0.0.1:$puerto/a")
+            for _ in 0..60u64 { let _ = oir_pagina(w, mut p, mut s, 1, mut otras, mut sale); if p.llego || p.url.ends_with("/a") && s.web.diario.any({ x => x.starts_with("LLEGA") }) { break }; macos.rodar(0.05) }
+            macos.rodar(0.4)
+            let _ = oir_pagina(w, mut p, mut s, 1, mut otras, mut sale)
+            // Sin ventana no llega el aviso de que se ha pintado: es lo que pone WebKit en la app.
+            p.pintada = true
+            assert w.visitar("http://127.0.0.1:$puerto/b")
+            for _ in 0..100u64 { let _ = oir_pagina(w, mut p, mut s, 1, mut otras, mut sale); if s.web.diario.any({ x => x.starts_with("FALLA") }) { break }; macos.rodar(0.05) }
+            w.retirar()
+            for _ in 0..12u64 { if (try std.os.tcp_connect(0x7f000001u32, puerto, .None)) is .Ok(fd) { std.os.close_quiet(move fd) } }
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(p.fallo == .Cortada, "fallo=${p.fallo} url=${p.url} avisos=${sale.len()} diario=${std.text.join(s.web.diario, " | ")}")
+        }
+    }
+}
+
+test "lo que ya se estaba leyendo no se tapa falle como falle lo que quedaba" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory, std.sys.SystemFs } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork { sitio_que_dice(oyente, [("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n1a\r\n<p>Escribe:<textarea>aqui \r\n", 900), ("zz;malo\r\nxx\r\n", 300)]) }
+            let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+            let s = Estado { ensayando: true }
+            let p = Pestana { id: 1, url: "http://127.0.0.1:$puerto/a", privada: true }
+            s.web.activa = 1
+            let otras: Vec<(str, bool)> = []
+            let sale: Vec<Msg> = []
+            assert w.visitar("http://127.0.0.1:$puerto/a")
+            for _ in 0..120u64 {
+                let _ = oir_pagina(w, mut p, mut s, 1, mut otras, mut sale)
+                if s.web.diario.any({ x => x.starts_with("CORTA") }) { break }
+                if s.web.diario.any({ x => x.starts_with("LLEGA") }) { p.pintada = true }
+                macos.rodar(0.05)
+            }
+            w.retirar()
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(s.web.diario.any({ x => x.starts_with("CORTA") }) && p.fallo == .Ninguno, "fallo=${p.fallo} diario=${std.text.join(s.web.diario, " | ")}")
+        }
+    }
+}
+
+test "otra app no puede saber por la respuesta si algo se guardó en privado" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let cmds = ui.Cmds.new<Msg>()
+        let s = Estado {}
+        let _ = library.add(library.NewBookmark { url: "https://normal.es/uno", title: "Normal" }, 5)?
+        let _ = library.add(library.NewBookmark { url: "https://secreto.es/diario", title: "Diario", source: DE_TOR }, 5)?
+        let normal = guardar_para_guion(mut s, "https://normal.es/uno", "zzz", [], trabajos, mut cmds)
+        let nueva = guardar_para_guion(mut s, "https://nueva.es/uno", "zzz", [], trabajos, mut cmds)
+        let secreta = guardar_para_guion(mut s, "https://secreto.es/diario", "zzz", [], trabajos, mut cmds)
+        std.test.assert_msg(secreta == normal && normal == nueva, "normal: $normal · nueva: $nueva · privada: $secreta")
+    }
+}
+
+test "un archivo abierto en la única pestaña de Tor se puede bajar" {
+    provide { macos.Sys, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory, std.sys.SystemFs } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        scope {
+            let oyente = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.os.close_quiet(move oyente)
+            let puerto = std.os.port_of(oyente)?
+            let sitio = fork { sitio_que_dice(oyente, [("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=a.zip\r\nContent-Length: 1000\r\n\r\nPK", 1500)]) }
+            let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true, privada: true }) else { assert false; return }
+            let s = Estado { ensayando: true }
+            s.web.pestanas = [Pestana { id: 1, url: "https://normal.es/", llego: true }, Pestana { id: 2, url: "http://127.0.0.1:$puerto/a.zip", privada: true, tor: true, cargando: true }]
+            s.web.activa = 2
+            s.web.tor = .Listo(9050)
+            let otras: Vec<(str, bool)> = []
+            let sale: Vec<Msg> = []
+            let p = s.web.pestanas[1].clone()
+            assert w.visitar(p.url)
+            let cierra = false
+            for _ in 0..100u64 { if oir_pagina(w, mut p, mut s, 1, mut otras, mut sale) { cierra = true }; if s.web.diario.any({ x => x == "SEBAJA" }) { break }; mirar_pagina(w, mut p); macos.rodar(0.05) }
+            // Lo mismo que hace `mover_navegador` con lo que devuelve.
+            if cierra { quitar_pestana(mut s, 2, 1) }
+            w.retirar()
+            std.tasks.Task.join_ok(move sitio)
+            std.test.assert_msg(s.web.diario.any({ x => x == "SEBAJA" }) && !s.web.pide_tor.any({ x => x == .Apaga }), "cierra=$cierra, apaga Tor=${s.web.pide_tor.any({ x => x == .Apaga })}, pestañas=${s.web.pestanas.len()}")
+        }
+    }
+}
+
+test "la recarga sola no se lleva el teclado de quien escribe en la barra" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, sql.sqlite.Memory, std.sys.MemFs } {
+        let .Some(w) = macos.Web.pestana(macos.Nueva_pestana { efimera: true }) else { assert false; return }
+        let s = Estado {}
+        s.web.pestanas = [Pestana { id: 1, url: "https://a.es/", fallo: .SinRed, fallo_url: "https://a.es/x" }]
+        s.web.activa = 1
+        s.web.escribir("lo que estaba escribiendo")
+        s.web.editando = true
+        let g = Paginas {}
+        g.vivas.push(Viva { id: 1, web: .Some(w) })
+        assert reintentar_al_volver_red(mut s.web, false, true)
+        let sale: Vec<Msg> = []
+        for p in std.mem.take(mut s.web.pides) { atender_pide(mut g, mut s, p, mut sale) }
+        w.retirar()
+        std.test.assert_msg(g.enfoca == 0, "enfoca=${g.enfoca}")
+    }
+}
+
+test "un recado de otro programa solo trae páginas, y no sin fin" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sql.sqlite.Memory, macos.Sys, ui.WindowHost } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("recado")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all("$dir/fuera")?
+        let partes: Vec<str> = ["abre", "javascript:alert(1)", "file:///etc/passwd", "data:text/html,hola"]
+        for i in 0..5000u64 { partes.push("https://a.es/$i") }
+        std.sys.Fs.write("$dir/fuera/abre-1", std.bytes.of_str(std.text.join(partes, macos.ENTRE_DATOS)))?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let s = Estado { capturar: false, datos: dir.clone() }
+        let urls: Vec<str> = if s.novedad(canal) is .Some(.AbrirDeFuera(x)) { x.clone() } else { [] }
+        std.test.assert_msg(urls.len() <= 200 && !urls.any({ u => !u.starts_with("http") }), "${urls.len()} direcciones, la primera ${if urls.is_empty() { "" } else { urls[0] }}")
+    }
+}
+
+test "un marcador de Firefox sin fecha no tira los demás" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("marca")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp).clone()
+        let fuente = "$raiz/places.sqlite"
+        provide { sql.sqlite.Open(fuente.clone(), .{}) } {
+            sql.exec_script("CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT); CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title TEXT, dateAdded INTEGER, guid TEXT); INSERT INTO moz_places VALUES (1,'https://uno.es/','Uno'),(2,'https://dos.es/','Dos'); INSERT INTO moz_bookmarks VALUES (1,2,NULL,0,0,'',0,'root________'),(3,2,NULL,1,0,'Barra',0,'toolbar_____'),(10,1,1,3,0,'Uno',1700000000000000,'b10'),(11,1,2,3,1,'Dos',NULL,'b11');")?
+        }
+        let r = leer_fuente(Fuente_marcadores { id: fuente.clone(), navegador: "Firefox", perfil: "d", ruta: fuente.clone(), clase: .Firefox }, "$raiz/datos", Idioma.Es)
+        std.test.assert_msg(r is .Ok(x) && x.items.len() == 2, match r { .Ok(x) => "${x.items.len()}", .Err(e) => e.clone() })
+    }
+}
+
+test "una descarga por Tor cuyo aviso llega tras cerrar la última no deja su nombre" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        navegador_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("bajada")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = macos.sucesos_de_descargas()
+        let s = Estado { ensayando: true, datos: std.r#test.TempDir.path(tmp).clone() }
+        s.web.pestanas = [Pestana { id: 1, url: "https://normal.es/", llego: true }]
+        s.web.activa = 1
+        let sale: Vec<Msg> = []
+        macos.fingir_descarga("DESTINO\n7\ntor\nhttps://oculto.onion/secreto.pdf\nsecreto.pdf")
+        mover_descargas(mut s, 0, mut sale)
+        macos.fingir_descarga("MALBAJADA\n7\n-1005")
+        mover_descargas(mut s, 0, mut sale)
+        mover_descargas(mut s, 0, mut sale)
+        std.test.assert_msg(s.web.descargas.is_empty(), "queda ${s.web.descargas.len()}")
+    }
+}

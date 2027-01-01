@@ -1,0 +1,136 @@
+/// El repaso propio: qué le falta a cada enlace —su texto, su título, su portada, su copia, su hilo, su ficha, sus etiquetas, su sitio y lo que lo hace encontrable por el sentido— y por
+/// qué. Lo que falta está en una cola, espera una hora o tiene un motivo; lo que no, se pone en la suya. Cada parte de la app ya hace lo que tiene en su cola: aquí
+/// solo se comprueba que no se haya quedado nada fuera de todas.
+namespace bloodmarq
+
+/// Cómo está lo que falta: alguien lo va a hacer, lo hará a partir de una hora, o no se puede y se sabe por qué.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Como_falta { Cola, Espera, Motivo }
+
+@derive(Eq, Show, std.Json)
+pub struct Falta_parte { pub parte: str, pub como: Como_falta, pub porque: str = "", pub n: i64 = 0 }
+
+/// `puestos`, los que se han metido en su cola en el último repaso.
+@derive(Eq, Show, std.Json)
+pub struct Entereza { pub total: i64 = 0, pub huecos: Vec<Falta_parte> = [], pub puestos: i64 = 0, pub cuando: i64 = 0 }
+pub fn Entereza.faltan(e: Entereza, parte: str) -> i64 { let n: i64 = 0; for h in e.huecos { if h.parte == parte { n += h.n } }; n }
+
+/// Cuántos se ponen en cola de una vez, y lo que se descansa después: con veinte mil, la biblioteca sigue siendo de quien la usa.
+priv const DE_UNA_TIRADA: i64 = 250
+priv const RESPIRA_MS: i64 = 60
+priv const ENTRE_VISITAS: i64 = 20_000
+/// Una vez al día, y con el Mac a solas.
+priv const CADA_REPASO: i64 = 86_400_000
+
+pub fn entereza_migrar() needs { sql.Db } fails { sql.Error } {
+    // `repasados`: lo que ya se ha probado y no puede salir mejor; sin esto se intentaría cada día.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS repasados(id INTEGER NOT NULL, parte TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(parte, id)) WITHOUT ROWID;")?
+}
+
+// Lo que se ha quedado fuera de todas las colas. Cada consulta empieza por una tabla corta o un índice: la biblioteca entera no se lee.
+
+/// Nunca se ha buscado su portada, que es lo primero que hace una visita: nadie ha ido a verla.
+priv const SIN_VISITAR: str = "FROM breves b WHERE b.deleted_ms = 0 AND b.file = '' AND b.id NOT IN (SELECT id FROM portadas) AND b.id NOT IN (SELECT id FROM visitas) AND b.id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor')"
+/// Se visitó, y ni hay texto ni se dijo que faltara.
+priv const SIN_TEXTO: str = "FROM breves b WHERE b.id IN (SELECT id FROM bookmarks WHERE body = '') AND b.deleted_ms = 0 AND b.file = '' AND b.kind IN ('link', 'article') AND b.site NOT IN ('x.com', 'twitter.com') AND b.id NOT IN (SELECT id FROM repasados WHERE parte = 'visita') AND b.id NOT IN (SELECT id FROM fallidas) AND b.id NOT IN (SELECT id FROM visitas) AND b.id IN (SELECT id FROM portadas) AND b.id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor')"
+/// Ni tiene copia ni espera para tenerla. Lo de X no se copia: se guarda la publicación.
+priv const SIN_COPIAR: str = "FROM breves b WHERE b.deleted_ms = 0 AND b.file = '' AND b.site NOT IN ('x.com', 'twitter.com') AND b.id NOT IN (SELECT bookmark FROM page_copies) AND b.id NOT IN (SELECT id FROM por_copiar) AND b.id NOT IN (SELECT id FROM visitas) AND b.id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor')"
+/// De una publicación solo se sabe lo que se guardó con el enlace, y nadie va a ir a por el resto.
+priv const SIN_PUBLICACION: str = "FROM x_vistos v JOIN breves b ON b.id = v.marcador WHERE b.deleted_ms = 0 AND v.tuit NOT IN (SELECT tuit FROM x_posts) AND v.tuit NOT IN (SELECT tuit FROM x_ausentes) AND v.tuit NOT IN (SELECT post FROM tossed) AND b.id NOT IN (SELECT id FROM visitas) AND b.id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor')"
+/// En la Bandeja sin que la haya dejado ahí nadie.
+priv const SIN_SU_SITIO: str = "FROM breves b WHERE b.deleted_ms = 0 AND b.collection = 0 AND b.id NOT IN (SELECT id FROM por_ordenar) AND b.id NOT IN (SELECT enlace FROM gestos WHERE que = 'coloca') AND b.id NOT IN (SELECT id FROM repasados WHERE parte = 'coleccion')"
+/// Con su ficha hecha y ninguna etiqueta: se le pide otra vez, y una sola.
+priv const SIN_ETIQUETAS: str = "FROM breves b WHERE b.deleted_ms = 0 AND b.id NOT IN (SELECT bookmark_id FROM bookmark_tags) AND b.id IN (SELECT bookmark FROM enrichments) AND b.id NOT IN (SELECT bookmark FROM enrich_again) AND b.id NOT IN (SELECT id FROM repasados WHERE parte = 'etiquetas')"
+/// Un archivo del que no se ha mirado lo de dentro.
+priv const SIN_ABRIR: str = "FROM breves b WHERE b.deleted_ms = 0 AND b.file <> '' AND b.id NOT IN (SELECT bookmark FROM stored_files)"
+
+priv fn guarda_copias() -> bool needs { sql.Db } { (ajuste("copiar_paginas") ?? "") != "no" }
+
+@derive(sql.Row)
+priv struct Suelto_de { pub id: i64, pub url: str }
+
+/// Pone en su cola lo que falta y no está en ninguna. Devuelve cuántos ha puesto; con cero, no queda ninguno fuera. Va por tiradas cortas, y cerrarla a mitad no deja nada raro: la
+/// siguiente sigue por donde iba.
+pub fn poner_en_cola(ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = 0
+    // Una detrás de otra y con aire en medio: nadie las está esperando.
+    let turno = std.num.max<i64>(ahora_ms, sql"SELECT coalesce(max(despues), 0) FROM visitas WHERE intentos = 0 AND despues < ${ahora_ms + CADA_REPASO}".scalar<i64>()?)
+    for x in sql"SELECT b.id AS id, (SELECT url FROM bookmarks WHERE id = b.id) AS url ${sql.frag(SIN_VISITAR)} ORDER BY b.created_ms DESC LIMIT $DE_UNA_TIRADA".query_as<Suelto_de>()? {
+        n += 1
+        // Visitar uno de un solo uso lo gastaría: no se va, y queda dicho.
+        if un_solo_uso(x.url) { anotar_portada(x.id, 0, 0)?; repasado(x.id, "visita", ahora_ms)?; continue }
+        turno += ENTRE_VISITAS
+        let _ = sql"INSERT INTO visitas(id, despues) VALUES(${x.id}, $turno) ON CONFLICT(id) DO NOTHING".exec()?
+    }
+    // Que se haya quedado sin texto y sin decirlo es cosa de una versión anterior: se dice, y se vuelve a mirar al reintentarlo.
+    for x in sql"SELECT b.id AS id, '' AS url ${sql.frag(SIN_TEXTO)} LIMIT $DE_UNA_TIRADA".query_as<Suelto_de>()? { let b = library.get(x.id)? ?? continue; library.set_shortfall(x.id, VACIA, !b.title.is_empty() && b.title != b.url)?; n += 1 }
+    if guarda_copias() {
+        for x in sql"SELECT b.id AS id, (SELECT url FROM bookmarks WHERE id = b.id) AS url ${sql.frag(SIN_COPIAR)} ORDER BY b.created_ms DESC LIMIT $DE_UNA_TIRADA".query_as<Suelto_de>()? { encargar_copia(x.id, false, true)?; n += 1 }
+    }
+    // Lo que vino de la lista de X se mira con las demás sin confirmar, unas pocas al día; lo que pegó la persona, antes.
+    n += sql"INSERT INTO x_ausentes(tuit, motivo) SELECT v.tuit, CASE WHEN v.lote = 0 THEN 'falta' ELSE 'duda' END ${sql.frag(SIN_PUBLICACION)} LIMIT $DE_UNA_TIRADA ON CONFLICT(tuit) DO NOTHING".exec()?
+    for x in sql"SELECT b.id AS id, '' AS url ${sql.frag(SIN_SU_SITIO)} LIMIT $DE_UNA_TIRADA".query_as<Suelto_de>()? { apuntar_orden(x.id)?; n += 1 }
+    for x in sql"SELECT b.id AS id, '' AS url ${sql.frag(SIN_ETIQUETAS)} LIMIT $DE_UNA_TIRADA".query_as<Suelto_de>()? { library.explain_again(x.id, ahora_ms)?; repasado(x.id, "etiquetas", ahora_ms)?; n += 1 }
+    let _ = poner_grados(DE_UNA_TIRADA)?
+    n
+}
+
+priv fn repasado(id: i64, parte: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO repasados(id, parte, ms) VALUES($id, $parte, $ahora_ms) ON CONFLICT DO NOTHING".exec()? }
+
+/// Los que están fuera de todo. La regla es que no haya ninguno.
+pub fn fuera_de_toda_cola() -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(i64, str)> = []
+    for (parte, de) in [("visita", SIN_VISITAR), ("texto", SIN_TEXTO), ("copia", SIN_COPIAR), ("publicacion", SIN_PUBLICACION), ("coleccion", SIN_SU_SITIO), ("etiquetas", SIN_ETIQUETAS), ("dentro", SIN_ABRIR)] {
+        if parte == "copia" && !guarda_copias() { continue }
+        for x in sql"SELECT b.id AS id, '' AS url ${sql.frag(de)}".query_as<Suelto_de>()? { out.push((x.id, parte.clone())) }
+    }
+    out
+}
+
+// Contarlo
+
+@derive(sql.Row)
+priv struct Cuantos_por { pub como: i64, pub porque: str, pub n: i64 }
+
+priv fn sumar_huecos(mut e: Entereza, parte: str, filas: [Cuantos_por]) { for f in filas { if f.n > 0 { e.huecos.push(Falta_parte { parte: parte.clone(), como: if f.como == 0 { .Cola } else if f.como == 1 { .Espera } else { .Motivo }, porque: f.porque.clone(), n: f.n }) } } }
+
+/// Lo guardado en privado tiene sus reglas, y no se cuenta con lo demás.
+priv const A_LA_VISTA: str = "b.id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor')"
+
+/// Qué le falta a la biblioteca y por qué. Solo mira.
+pub fn mirar_entereza(ahora_ms: i64) -> Entereza needs { sql.Db } fails { sql.Error } {
+    let e = Entereza { total: library.count_matching(.All, "", true, false)?, cuando: ahora_ms }
+    sumar_huecos(mut e, "texto", sql"SELECT 0 AS como, '' AS porque, count(*) AS n FROM visitas v JOIN breves b ON b.id = v.id WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} UNION ALL SELECT 2, f.motivo, count(*) FROM fallidas f JOIN breves b ON b.id = f.id WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND f.id NOT IN (SELECT id FROM visitas) GROUP BY f.motivo".query_as<Cuantos_por>()?)
+    // Lo que se descarga, o es de un solo uso, no se copia nunca: no le falta nada.
+    sumar_huecos(mut e, "copia", sql"SELECT CASE WHEN c.motivo <> '' THEN 2 WHEN c.despues > $ahora_ms THEN 1 ELSE 0 END AS como, c.motivo AS porque, count(*) AS n FROM por_copiar c JOIN breves b ON b.id = c.id WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND c.motivo NOT IN ($DE_X_NO, $ES_DESCARGA, $NO_ES_PAGINA) AND c.id NOT IN (SELECT bookmark FROM page_copies) GROUP BY 1, 2".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "x", sql"SELECT CASE WHEN p.luego > $ahora_ms THEN 1 ELSE 0 END AS como, CASE WHEN p.grado = 3 THEN 'articulo' ELSE 'hilo' END AS porque, count(*) AS n FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN breves b ON b.id = v.marcador WHERE p.mirado = 1 AND p.grado <> 0 AND b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} GROUP BY 1, 2 UNION ALL SELECT CASE WHEN a.motivo NOT IN ('falta', 'rara', 'duda') THEN 2 WHEN a.luego > $ahora_ms THEN 1 ELSE 0 END, a.motivo, count(*) FROM x_ausentes a JOIN x_vistos v ON v.tuit = a.tuit JOIN breves b ON b.id = v.marcador WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND a.tuit NOT IN (SELECT tuit FROM x_posts) GROUP BY 1, 2".query_as<Cuantos_por>()?)
+    let idioma = idioma_en_uso()
+    sumar_huecos(mut e, "ficha", sql"SELECT CASE WHEN w.next_ms > $ahora_ms THEN 1 ELSE 0 END AS como, '' AS porque, count(*) AS n FROM breves b LEFT JOIN enrich_waits w ON w.bookmark = b.id WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND b.id NOT IN (SELECT bookmark FROM enrichments WHERE lang = $idioma) GROUP BY 1".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "titulo", sql"SELECT CASE WHEN f.bookmark IS NULL OR v.id IS NOT NULL THEN 0 ELSE 2 END AS como, '' AS porque, count(*) AS n FROM bookmarks t JOIN breves b ON b.id = t.id LEFT JOIN enrichments f ON f.bookmark = t.id AND f.lang = $idioma LEFT JOIN visitas v ON v.id = t.id WHERE t.title = '' AND b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND coalesce(f.title, '') = '' GROUP BY 1".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "sentido", sql"SELECT 0 AS como, '' AS porque, count(*) AS n FROM breves b WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND b.id NOT IN (SELECT id FROM vectores)".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "etiquetas", sql"SELECT CASE WHEN b.id IN (SELECT id FROM repasados WHERE parte = 'etiquetas') AND b.id NOT IN (SELECT bookmark FROM enrich_again) THEN 2 ELSE 0 END AS como, '' AS porque, count(*) AS n FROM breves b WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND b.id NOT IN (SELECT bookmark_id FROM bookmark_tags) GROUP BY 1".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "coleccion", sql"SELECT CASE WHEN p.intentos >= 3 THEN 2 ELSE 0 END AS como, '' AS porque, count(*) AS n FROM por_ordenar p JOIN breves b ON b.id = p.id WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND b.collection = 0 GROUP BY 1".query_as<Cuantos_por>()?)
+    sumar_huecos(mut e, "dentro", sql"SELECT 0 AS como, '' AS porque, count(*) AS n FROM stored_files s JOIN breves b ON b.id = s.bookmark WHERE b.deleted_ms = 0 AND ${sql.frag(A_LA_VISTA)} AND s.opened = 0".query_as<Cuantos_por>()?)
+    e
+}
+
+/// El repaso entero. Lo lleva el hilo que hace lo que no corre prisa.
+pub fn repasar_entereza() -> i64 needs { sql.Db, std.sys.Clock } {
+    let puestos: i64 = 0
+    while true {
+        let n = poner_en_cola(ahora()) ?? 0
+        puestos += n
+        if n == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(RESPIRA_MS))
+    }
+    let e = mirar_entereza(ahora()) ?? return puestos
+    e.puestos = puestos
+    ajustar("entereza", std.json.encode(e)) ?? ()
+    puestos
+}
+
+/// Si toca hoy. El reloj echado atrás no lo deja sin hacer.
+pub fn toca_entereza(ahora_ms: i64) -> bool needs { sql.Db } { let u = (std.json.decode<Entereza>(ajuste("entereza") ?? "") ?? Entereza {}).cuando; u == 0 || ahora_ms - u >= CADA_REPASO || u > ahora_ms }
+
+/// El último repaso, para contarlo sin mirar otra vez.
+pub fn ultima_entereza() -> Option<Entereza> needs { sql.Db } { .Some(std.json.decode<Entereza>(ajuste("entereza") ?? "") ?? return .None) }

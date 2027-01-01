@@ -41,6 +41,10 @@ priv enum Ventana { Panel, Aviso, Gotas, Cancelada, Dictado }
 @derive(Copy, Eq)
 priv enum Abre_despues { Menu(Option<macos.Marco>), Panel(Option<macos.Marco>) }
 
+/// Lo que se sabe de lo copiado sin leerlo en macOS con aviso: si aún no se ha preguntado, si se espera respuesta, o si parece enlace o no.
+@derive(Copy, Eq)
+priv enum Patron { Sin_mirar, Espera, Si, No }
+
 priv enum Msg { Info(ui.WindowInfo), Escribe(str), Entra, Mueve(i64), Cierra, Abre(i64), AbreApp, Captura, Sesion, Pestanas, Late, Nada, Cancela(i64), CancelaTodas, Descancela, Guarda(i64), Para(i64), Sigue(i64), Elige(i64), En_menu(u64), Del_menu(u64), Vuelve, Entra_en, Rueda(f32), Fuera, Texto_en(u64), Texto_hace(u64), Texto_fuera, Texto_sale, Texto_entra, Texto_mueve(i64) }
 
 priv struct Estado {
@@ -78,6 +82,11 @@ priv struct Estado {
     menu: Option<bloodmarq.Menu> = .None
     hoja: bloodmarq.Hoja_icono = .Principal
     del_icono: bloodmarq.Del_icono = bloodmarq.Del_icono {}
+    /// Cómo deja macOS leer el portapapeles ahora, y lo que se ha preguntado sin leerlo para saber si parece un enlace.
+    acceso: bloodmarq.Acceso_copiado = .Leer
+    patron: Patron = .Sin_mirar
+    patron_cambios: i64 = -1
+    patron_bloque: u64 = 0
     cambia_ms: i64 = 0
     /// Lo elegido en él, que se hace en cuanto se atienda; y lo que se abre cuando la ventana de lo otro ya se haya ido: el menú, con `true`, o el panel.
     hacer: str = ""
@@ -490,14 +499,56 @@ priv fn acotar_menu(cuantas: u64, cual: i64, desde: u64) -> (i64, u64) {
     (std.num.min<i64>(cual, ultima), if desde >= cuantas { 0 } else { desde })
 }
 
+/// En macOS con aviso no se lee al abrir el menú: se pregunta si lo copiado parece un enlace, sin leerlo ni avisar.
+/// No se lanza otra pregunta mientras la anterior no conteste, para no confundir una respuesta vieja con la de ahora.
+priv fn lanzar_patron(mut s: Estado, cambios: i64) needs { macos.Sys } {
+    s.patron_cambios = cambios
+    s.patron_bloque = macos.detectar_enlace()
+    s.patron = if s.patron_bloque == 0 { .Si } else { .Espera }
+}
+
+priv fn revisar_patron(mut s: Estado) needs { macos.Sys } {
+    let n = macos.cambios_portapapeles()
+    if s.patron == .Espera {
+        if macos.enlace_detectado(s.patron_bloque) is .Some(si) {
+            if n != s.patron_cambios { lanzar_patron(mut s, n) } else { s.patron = if si { .Si } else { .No } }
+        }
+        return
+    }
+    if s.patron_cambios != n || s.patron == .Sin_mirar { lanzar_patron(mut s, n) }
+}
+
+/// Con el menú a la vista, pone al día si sale «Guardar lo copiado» cuando contesta la detección. Dice si hay que repintar.
+priv fn al_dia_el_copiado(mut s: Estado) -> bool needs { sql.Db, macos.Sys } {
+    if s.acceso != .Al_pulsar || s.menu is .None { return false }
+    let antes = s.patron
+    revisar_patron(mut s)
+    if s.patron == antes { return false }
+    let h = s.hoja
+    llenar_menu_icono(mut s, h)
+    true
+}
+
 /// Mira cómo está todo y llena la página del menú que toque.
 priv fn llenar_menu_icono(mut s: Estado, hoja: bloodmarq.Hoja_icono) needs { sql.Db, macos.Sys } {
     let l = bloodmarq.Idioma.de(s.idioma)
-    let copiado = if macos.texto_portapapeles() is .Some(x) && x.len() < 4096 && bloodmarq.es_enlace(x) { library.site_of(x.trim()) } else { "" }
+    let acceso = bloodmarq.acceso_del_copiado(macos.permiso_portapapeles())
+    s.acceso = acceso
+    let copiado = ""
+    let generico = false
+    if acceso == .Leer {
+        if macos.texto_portapapeles() is .Some(x) && x.len() < 4096 && bloodmarq.es_enlace(x) { copiado = library.site_of(x.trim()) }
+    } else if acceso == .Denegado {
+        // Denegado: no se toca el portapapeles. La opción sale igualmente para decir cómo pegar o dónde dar permiso.
+        generico = true
+    } else {
+        revisar_patron(mut s)
+        generico = s.patron != .No
+    }
     s.capturar = (bloodmarq.ajuste("capturar") ?? "no") != "no"
     s.sesion = macos.con_la_sesion()
     s.del_icono = bloodmarq.Del_icono {
-        idioma: l, viva: s.ensaya || macos.esta_abierta(APP), modelo: bloodmarq.modelo_apuntado(), captura: s.capturar, con_sesion: s.sesion == 1, copiado, atajo: s.atajo_nombre.clone()
+        idioma: l, viva: s.ensaya || macos.esta_abierta(APP), modelo: bloodmarq.modelo_apuntado(), captura: s.capturar, con_sesion: s.sesion == 1, copiado, copiado_generico: generico, atajo: s.atajo_nombre.clone()
         hablar: if (bloodmarq.ajuste("hablar_estado") ?? "") == "ok" && bloodmarq.leer_atajo(s.hablar) is .Some(a) { a.nombre.clone() } else { "" }
         con_x: bloodmarq.hay_de_x(), tema: s.tema
         ultimos: bloodmarq.en_idioma(bloodmarq.ultimos_a_la_vista(ULTIMOS) ?? [], s.idioma)
@@ -572,7 +623,10 @@ priv fn elegir_del_icono(mut s: Estado, que: str, de_prueba: bool, mut cmds: ui.
         "buscar" => s.despues = .Some(.Panel(s.icono))
         // Un toque: se queda escuchando hasta que se vuelva a pulsar la tecla o se deje de hablar.
         "dictar" => { macos.fingir_recado("habla"); macos.fingir_recado("suelta") }
-        "copiado" => if macos.texto_portapapeles() is .Some(u) { let _ = guardar(mut s, u) }
+        // Con el permiso denegado no se lee: se dice cómo pegarlo o dónde dar permiso. Si no, se lee solo ahora.
+        "copiado" => if s.acceso == .Denegado {
+            s.aviso = bloodmarq.AVISO_PORTAPAPELES_DENEGADO; s.aviso_ms = bloodmarq.ahora()
+        } else if macos.texto_portapapeles() is .Some(u) { let _ = guardar(mut s, u) }
         "pestanas" => atender(mut s, .Pestanas, mut cmds)
         "captura" => atender(mut s, .Captura, mut cmds)
         "sesion" => if !de_prueba { atender(mut s, .Sesion, mut cmds) }
@@ -1080,6 +1134,7 @@ priv fn vivir(datos: str, abierta: (u64, u64), pedidos: std.sync.Channel<bool>, 
             bloodmarq.hacer_en_campo(que, s.campo, mut r, .Panel)
             r.invalidate(.Panel)
         }
+        if s.abierto && s.menu is .Some(_) && al_dia_el_copiado(mut s) { r.invalidate_all() }
         if s.se_va_ms != 0 && t - s.se_va_ms > IDA { s.se_va_ms = 0; s.ancla = .None; s.menu = .None; r.invalidate_all() }
         if !s.hacer.is_empty() { let que = std.mem.take(mut s.hacer); if elegir_del_icono(mut s, que, de_prueba, mut sobra) { irse(de_prueba); return }; if s.abierto && s.menu is .Some(_) { let h = s.hoja; llenar_menu_icono(mut s, h) }; r.invalidate_all() }
         // Son la misma ventana con otra medida: la de antes tiene que haberse ido.

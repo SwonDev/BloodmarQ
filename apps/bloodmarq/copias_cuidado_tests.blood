@@ -1,0 +1,120 @@
+/// Lo que no se puede perder al copiar fuera, al volver a copiar una página y al abrir otra vez un libro.
+namespace bloodmarq
+
+test "cinco copias a medias seguidas no echan a la entera" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/a", title: "A" }, 1)?
+        // Como las dejaba la 0.4.0: una a medias, la entera y otra a medias, que es la última.
+        library.add_copy_of(a, 1, "1-1.html", 9, true, "")?
+        library.add_copy_of(a, 2, "1-2.html", 90_000, false, "entera")?
+        library.add_copy_of(a, 3, "1-3.html", 9, true, "")?
+        for k in 4..9i64 { encargar_copia(a, true)?; copia_hecha(a, "1-$k.html", Copiada { tipo: "html", bytes: 9, partida: true }, k)? }
+        let cs = library.copies_of(a)?
+        std.test.assert_msg(cs.any({ c => !c.partial }), "quedan ${cs.len()} copias y ninguna entera")
+    }
+}
+
+@derive(std.Json)
+priv struct Indice_viejo { pub forma: i64 = 1, pub ms: i64, pub faltan: i64 = 0 }
+
+test "la 0.4.0 entiende el índice de una copia de la 0.4.1" {
+    let i = std.json.decode<Indice_viejo>("{\"forma\":1,\"ms\":5,\"faltan\":1,\"sin_copia\":[\"archivos/a/b.txt\"]}")?
+    assert i.ms == 5 && i.faltan == 1
+}
+
+test "una copia de fuera hecha cuando falta un archivo lo dice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, Sin_parar } {
+        let tmp = std.r#test.TempDir.with_prefix("fuera-falta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        for d in ["mac", "disco", "otro"] { std.sys.Fs.make_dir_all("$raiz/$d")? }
+        let datos = "$raiz/mac"
+        let a = estrenar_almacen("$raiz/disco", datos, "", .Es)?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            let _ = sembrar(datos)?
+            let archivos = library.kept_files()?.0
+            let uno = ""
+            for n in archivos.items_view() { uno = n.clone() }
+            assert !uno.is_empty()
+            // Aún no ha llegado del otro Mac, o alguien lo quitó: el enlace sigue nombrándolo.
+            std.sys.Fs.remove("$datos/archivos/$uno") ?? ()
+            std.sys.Fs.remove("$datos/copias/archivos/$uno") ?? ()
+            let _ = a.hacer(datos, NACE_F)?
+            let i = a.copias()[0].i
+            let r = a.traer_archivos(i, "$raiz/otro")
+            std.test.assert_msg(a.faltan_en(i) == 1 && r.son() == 1, "falta «$uno» y la copia dice que le faltan ${a.faltan_en(i)}; al recuperarla, ${r.son()}")
+            // No es que no quepa: eso no se puede decir de él.
+            assert i.no_estaban == 1 && i.sin_copia == ["archivos/$uno"]
+        }
+    }
+}
+
+test "al quitar una parte auxiliar de un libro se sigue por el mismo renglón y la voz por el mismo capítulo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (id, _) = library.add_file(library.NewFile { sha: "b1", name: "libro.epub", title: "Libro", kind: "book", bytes: 10 }, 10)?
+        library.file_opened(id, "Libro", "", "", ["Primero", "Nota", "Tercero", "Cuarto"], 20)?
+        library.set_chapter(id, 2)?
+        let _ = sql"INSERT INTO lecturas(id, capitulo, parte, quedan, vista_ms) VALUES($id, 2, 0.6, 5, 20)".exec()?
+        let _ = sql"INSERT INTO escuchas(id, capitulo, bloque, palabra) VALUES($id, 2, 7, 3)".exec()?
+        library.file_opened(id, "Libro", "", "", ["Primero", "Tercero", "Cuarto"], 30)?
+        remapear_parte(id, ["Primero", "Nota", "Tercero", "Cuarto"], .Some(2))?
+        let va = if library.stored_file(id)? is .Some(f) { f.chapter } else { -1 }
+        let leia = sql"SELECT capitulo FROM lecturas WHERE id = $id".scalar<i64>()?
+        let oia = sql"SELECT capitulo FROM escuchas WHERE id = $id".scalar<i64>()?
+        std.test.assert_msg(va == 1 && leia == va && oia == va, "«Tercero» es ahora la parte $va; lo leído sigue apuntado en la $leia y la voz en la $oia, que es «Cuarto»")
+    }
+}
+
+test "al abrir otra vez un libro, con partes que se llaman igual se sigue en la misma, y si la suya ya no está se empieza la más cercana" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (id, _) = library.add_file(library.NewFile { sha: "b1", name: "libro.epub", title: "Libro", kind: "book", bytes: 10 }, 10)?
+        let antes = ["Nota", "Capítulo", "Capítulo", "Notas del final"]
+        library.file_opened(id, "Libro", "", "", antes, 20)?
+        library.set_chapter(id, 2)?
+        let _ = sql"INSERT INTO lecturas(id, capitulo, parte, quedan, vista_ms) VALUES($id, 2, 0.6, 5, 20)".exec()?
+        let _ = sql"INSERT INTO escuchas(id, capitulo, bloque, palabra) VALUES($id, 3, 7, 3)".exec()?
+        library.file_opened(id, "Libro", "", "", ["Capítulo", "Capítulo"], 30)?
+        remapear_parte(id, antes, .Some(2))?
+        assert library.stored_file(id)?.map({ move f => f.chapter }) == .Some(1)
+        assert sql"SELECT capitulo FROM lecturas WHERE id = $id AND parte > 0.5".scalar_opt<i64>()? == .Some(1)
+        assert sql"SELECT capitulo FROM escuchas WHERE id = $id AND bloque = 0 AND palabra = 0".scalar_opt<i64>()? == .Some(1)
+    }
+}
+
+priv fn medidas_de(texto: str, mut anchos: Map<str, f32>) {
+    for t in palabras_con_espacio(texto) {
+        let p = t.trim_end()
+        if !p.is_empty() { anchos.insert(p.clone(), 10.0 * letras(p).len().to_f32()) }
+        let i: u64 = 0
+        while i < p.len() { let d = std.text.decode_char(p, i); anchos.insert(p[i..i + d.len].clone(), 10.0); i += d.len }
+    }
+}
+
+test "cada palabra conserva su número en el reparto, con cualquier espacio, en español, inglés, chino y mezclado" {
+    provide { ui.WindowHost } {
+        let trozos = ["casa", "perro,", "«hola»", "中文", "世界。", "「あ」", "iPhone手机", "の", "supercalifragilistico", "¿qué?", "，", "—", "https://a.es/1", "한국어", "👩‍👩‍👧", "é", "1.234", "\u{a0}", "\u{3000}", "\u{2003}", "a\u{a0}b", "中\u{3000}文"]
+        let n: u64 = 88_172_645_463_325_252
+        let malos: Vec<str> = []
+        for k in 0..3000u64 {
+            let t = ""
+            for _ in 0..12u64 { n = n ^ (n << 13); n = n ^ (n >> 7); n = n ^ (n << 17); t.push(trozos[(n >> 11) % trozos.len()]); t.push([" ", " ", "  ", ""][(n >> 31) % 4]) }
+            let anchos: Map<str, f32> = Map.new()
+            medidas_de(t, mut anchos)
+            let ls = partir_renglones(0, t, 16.0, false, 60.0 + (k % 9).to_f32() * 20.0, 5.0, mut anchos)
+            let ps = palabras_de(t)
+            let hay: u64 = if ls.is_empty() { 0 } else { ls[ls.len() - 1].primera + ls[ls.len() - 1].finales.len() }
+            // Sin espacios, lo pintado es lo escrito.
+            let pintado = std.text.join([l.texto.clone() for l in ls], "").replace(" ", "")
+            let escrito = t.replace(" ", "")
+            if malos.len() < 5 && (hay != ps.len()) { malos.push("«$t»: ${ps.len()} palabras y el reparto cuenta $hay") }
+            else if malos.len() < 5 && pintado != escrito { malos.push("«$t» se pinta «$pintado»") }
+        }
+        std.test.assert_msg(malos.is_empty(), std.text.join(malos, "\n"))
+    }
+}

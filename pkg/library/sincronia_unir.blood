@@ -312,10 +312,12 @@ priv fn unir(mut tx: sql.Tx, mut o: Obra, x: str, y: str) needs { sql.Db } fails
     escribir(mut tx, mut o, va, Celda { campo: "alias", valor: queda.clone(), hora: 0, autor: "", base: "" })?
     let _ = tx.exec(sql"DELETE FROM sinc_celdas WHERE uid = $va AND campo <> 'alias'")?
     o.celdas.remove(va.clone())
+    let pedida = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid = $va AND pide = 1")? is .Some(_)
     let _ = tx.exec(sql"DELETE FROM sinc_espera WHERE uid = $va")?
     let (id_queda, id_va) = (id_de(mut tx, queda)?, id_de(mut tx, va)?)
     let muerta = hay.lookup("estado") is .Some(e) && e.valor == "x"
-    let era_muerta = muerta
+    // De lo que se borró aquí, sea cual sea de los dos, ya no quedan ni sus celdas ni sus subrayados; tampoco si acaba de saberse que sigue y se iba a pedir.
+    let falta_algo = muerta || pedida || (suyas.lookup("estado") is .Some(e) && e.valor == "x")
     if suyas.lookup("estado") is .Some(e) {
         if elegir(hay.lookup("estado"), e) is .Some(c) {
             escribir(mut tx, mut o, queda, c)?
@@ -323,8 +325,9 @@ priv fn unir(mut tx: sql.Tx, mut o: Obra, x: str, y: str) needs { sql.Db } fails
             if muerta { let _ = tx.exec(sql"DELETE FROM sinc_celdas WHERE uid = $queda AND campo NOT IN ('estado', 'alias')")?; o.celdas.remove(queda.clone()) }
         }
     }
-    // Estaba borrado aquí y se junta con uno vivo: lo que el otro Mac sabía de él, salvo el estado, no está aquí y hay que pedírselo entero.
-    if era_muerta && !muerta { esperar(mut tx, queda.clone())?; let _ = tx.exec(sql"UPDATE sinc_espera SET pide = 1 WHERE uid = $queda")? }
+    // Uno estaba borrado aquí y el otro, vivo: lo que el otro Mac sabía de él, salvo el estado, hay que pedírselo entero. Con los
+    // dos nombres: puede que allí aún no se hayan juntado.
+    if falta_algo && !muerta { for u in [queda.clone(), va.clone()] { let _ = tx.exec(sql"INSERT INTO sinc_espera(uid, pide) VALUES($u, 1) ON CONFLICT(uid) DO UPDATE SET pide = 1")? } }
     // De cuál de las dos filas es el texto que se queda, si no acaba de llegar.
     let manda = id_queda
     if !muerta { for (k, c) in suyas.entries() {
@@ -334,6 +337,8 @@ priv fn unir(mut tx: sql.Tx, mut o: Obra, x: str, y: str) needs { sql.Db } fails
             if k == "texto" { manda = id_va; let _ = o.textos.remove(queda); if o.textos.remove(va) is .Some(t) { o.textos.insert(queda.clone(), t.clone()) } }
         }
     } }
+    // Un texto que se quitó no espera en ninguna parte, como los demás: hay que decirlo, o se quedaría el de la otra fila.
+    if !muerta && !o.textos.contains(queda) && valor_en(celdas_de(mut tx, queda)?, "texto").is_empty() && (hay.contains("texto") || suyas.contains("texto")) { o.textos.insert(queda.clone(), "") }
     // Eran el mismo archivo y cada uno se cambió por su lado: el que no se queda aquí sigue teniendo su enlace.
     if !muerta && hay.lookup("archivo") is .Some(a) && suyas.lookup("archivo") is .Some(b) {
         let (aqui, alli) = (suma_en(a.valor), suma_en(b.valor))
@@ -347,7 +352,9 @@ priv fn unir(mut tx: sql.Tx, mut o: Obra, x: str, y: str) needs { sql.Db } fails
         let campo = "u|${duplicate_key(c.valor)}"
         if elegir(celdas_de(mut tx, queda)?.lookup(campo), Celda { campo, valor: "${c.valor}\n${address_name(c.valor)}", hora: c.hora, autor: c.autor.clone(), base: "" }) is .Some(z) { escribir(mut tx, mut o, queda, z)? }
     }
-    if va.starts_with("b") && manda != 0 && id_va != 0 && !o.textos.contains(queda) { if tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = $manda")? is .Some(t) { o.textos.insert(queda.clone(), t.name.clone()) } }
+    // Si el que gana espera aún en su celda, el de la fila es el de antes.
+    let espera_texto = if celdas_de(mut tx, queda)?.lookup("texto") is .Some(t) { !t.base.is_empty() } else { false }
+    if va.starts_with("b") && manda != 0 && id_va != 0 && !espera_texto && !o.textos.contains(queda) { if tx.query_opt<Nombre>(sql"SELECT body AS name FROM bookmarks WHERE id = $manda")? is .Some(t) { o.textos.insert(queda.clone(), t.name.clone()) } }
     if va.starts_with("c") {
         for u in tx.query_as<Uid>(sql"SELECT uid FROM sinc_celdas WHERE campo = ${"c|$va"}")? {
             let del = celdas_de(mut tx, u.uid)?
@@ -452,6 +459,7 @@ priv fn plasmar_coleccion(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db 
         for b in tx.query_as<Uid>(sql"SELECT e.uid AS uid FROM bookmarks b JOIN sinc_entes e ON e.tipo = 'b' AND e.id = b.id WHERE b.collection = $id")? { o.tocados.push(b.uid.clone()) }
         o.movidas.push(uid.clone())
         let _ = tx.exec(sql"DELETE FROM sinc_entes WHERE uid = $uid")?
+        soltar_callados(mut tx, id)?
         let _ = tx.exec(sql"DELETE FROM collections WHERE id = $id")?
         pedir_orden(mut tx)?
         return
@@ -483,6 +491,15 @@ priv fn plasmar_coleccion(mut tx: sql.Tx, mut o: Obra, uid: str) needs { sql.Db 
         for h in tx.query_as<Uid>(sql"SELECT uid FROM sinc_celdas WHERE campo = 'madre' AND valor = $uid")? { o.tocados.push(h.uid.clone()) }
         pedir_orden(mut tx)?
     } else { let _ = tx.exec(sql"UPDATE collections SET name = $nombre, icon = $icono, view = $vista, sort = $orden, hide = $oculta WHERE id = $id")? }
+}
+
+/// Si de esto se ha contado algo a otro Mac: entonces son sus celdas las que dicen dónde va.
+priv fn contado(mut tx: sql.Tx, tipo: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Uid>(sql"SELECT e.uid AS uid FROM sinc_entes e JOIN sinc_celdas x ON x.uid = e.uid AND x.campo = 'estado' WHERE e.tipo = $tipo AND e.id = $id LIMIT 1")? is .Some(_) }
+/// Lo que no se cuenta a nadie sale de una colección que borró otro Mac como si se borrara aquí.
+priv fn soltar_callados(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    recordar_callada(mut tx, id)?
+    for b in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE collection = $id AND deleted_ms >= 0")? { if !contado(mut tx, "b", b.id)? { let _ = tx.exec(sql"UPDATE bookmarks SET collection = 0 WHERE id = ${b.id}")?; ascender(mut tx, b.id)? } }
+    for c in tx.query_as<Id>(sql"SELECT id FROM collections WHERE parent = $id")? { if !contado(mut tx, "c", c.id)? { let _ = tx.exec(sql"UPDATE collections SET parent = (SELECT parent FROM collections WHERE id = $id) WHERE id = ${c.id}")? } }
 }
 
 priv fn borrada(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails { sql.Error } { if celdas_de(mut tx, uid)?.lookup("estado") is .Some(e) { e.valor == "x" } else { false } }
@@ -867,6 +884,6 @@ pub fn sync_copy_here(id: i64, name: str, file: str, text: str) needs { sql.Db }
         let p = valor_en(celdas_de(mut tx, uid.uid)?, "k|$name").split("|")
         if p.len() != 3 { return }
         let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) VALUES($id, ${std.num.parse_i64(p[0]) ?? 0}, $file, ${std.num.parse_i64(p[1]) ?? 0}, ${p[2] == "1"}, $text)")?
-        let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id AND id <> (SELECT id FROM page_copies WHERE bookmark = $id ORDER BY made_ms, file LIMIT 1) AND id NOT IN (SELECT id FROM page_copies WHERE bookmark = $id ORDER BY made_ms DESC, file DESC LIMIT ${MAX_COPIAS - 1})")?
+        recortar_copias(mut tx, id)?
     })?
 }

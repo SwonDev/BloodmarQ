@@ -1,0 +1,67 @@
+/// Leer en X, de una en una, las publicaciones que no vinieron enteras: cuándo toca, adónde se va y qué queda escrito de cada vez.
+namespace bloodmarq
+
+/// Cuántas lecturas se recuerdan.
+priv const LECTURAS: i64 = 300
+
+pub fn lecturas_x_migrar() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_lecturas(n INTEGER PRIMARY KEY, cuando INTEGER NOT NULL, que TEXT NOT NULL, fin TEXT NOT NULL, dice TEXT NOT NULL DEFAULT '');")?
+}
+
+@derive(sql.Row, Copy)
+priv struct Leyendo { pub grado: i64, pub mirado: i64, pub luego: i64, pub articulo: bool }
+
+/// Termina una lectura: si ha traído lo que faltaba ya consta, y si no, cuenta como intento. Deja escrito qué clase de página era, cómo ha acabado y qué contestó X, sin
+/// decir de cuál ni de quién: con eso se sabe por qué no vienen. Lo que X niega no es un intento: no se ha podido ni preguntar.
+pub fn cerrar_lectura(tuit: str, ahora_ms: i64, dice: str = "", negada: i64 = 0) -> str needs { sql.Db } fails { sql.Error } {
+    let p = sql"SELECT grado, mirado, luego, coalesce(json_extract(datos, '$$.articulo'), '') <> '' AS articulo FROM x_posts WHERE tuit = $tuit".query_opt<Leyendo>()?
+    let suelta = sql"SELECT count(*) FROM (SELECT luego FROM x_ausentes WHERE tuit = $tuit AND motivo IN ('falta', 'rara', 'duda') UNION ALL SELECT luego FROM x_salidas WHERE tuit = $tuit) WHERE luego <= $ahora_ms".scalar<i64>()? > 0
+    let hilo = p is .Some(x) && x.mirado == 1 && x.luego <= ahora_ms
+    let fin = if negada != 0 { "niega $negada" } else if !hilo && !suelta { "llega" } else if dice.is_empty() { "sin respuesta" } else if dice.contains("\"suyas\":0") { "nada" } else { "a medias" }
+    if negada == 0 { if hilo { hilo_sin_leer(tuit, ahora_ms)? }; if suelta { suelta_sin_leer(tuit, ahora_ms)? } }
+    let que = match p { .Some(x) => if x.articulo { "articulo" } else if x.grado > 0 { "hilo" } else { "quiza" }, _ => "suelta" }
+    let _ = sql"INSERT INTO x_lecturas(cuando, que, fin, dice) VALUES($ahora_ms, $que, $fin, $dice)".exec()?
+    let _ = sql"DELETE FROM x_lecturas WHERE n <= (SELECT max(n) FROM x_lecturas) - $LECTURAS".exec()?
+    fin
+}
+
+// Ponerse al día
+
+/// Lo que se lee al día sin que nadie lo pida, además de lo de cada tanda. A este paso, seiscientas son cuatro días.
+pub const AL_DIA_HOY: i64 = 160
+/// Las que van en un rato, y lo que se descansa después.
+priv const SEGUIDAS_X: u64 = 12
+priv const DESCANSO_X: i64 = 1_500_000
+/// Lo que tiene que llevar la app sin que nadie la toque.
+priv const SIN_USO_X: i64 = 120_000
+
+/// Cuántas van hoy de las de ponerse al día, y hasta cuándo es hoy.
+fn al_dia_hoy(ahora_ms: i64) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let van = ajuste("x_al_dia")?
+    let i = van.find("|") ?? return (0, ahora_ms + UN_DIA_X)
+    let (hasta, n) = (std.num.parse_i64(van[0..i]) ?? 0, std.num.parse_i64(van[i + 1..van.len()]) ?? 0)
+    if hasta <= ahora_ms || hasta > ahora_ms + UN_DIA_X { (0, ahora_ms + UN_DIA_X) } else { (n, hasta) }
+}
+
+/// Si es un buen momento para leer una de las que faltan: con el Mac enchufado, holgado y en una red que no se paga, y con la app quieta. Cuando no, deja dicho cuándo volver a
+/// mirarlo: preguntar cuesta poco, pero no se pregunta en cada vuelta.
+fn toca_ponerse_al_dia(mut e: Equis, t: i64, sin_uso: i64, buen_rato: || -> bool) -> bool needs { sql.Db } {
+    if !e.conectada || !e.solos || t < e.al_dia_toca || t < e.hasta || e.fase is .SinSesion | .Bloqueada | .Trayendo { return false }
+    if sin_uso < SIN_USO_X { e.al_dia_toca = t + 30_000; return false }
+    // Recién abierta la app aún no se ha contado lo que falta.
+    if e.cuentas.tengo == 0 { e.cuentas = cuentas_x() ?? Cuentas {} }
+    if e.cuentas.leer == 0 || e.cuentas.leer > t { e.al_dia_toca = t + 600_000; return false }
+    let (van, hasta) = al_dia_hoy(t) ?? (AL_DIA_HOY, t + UN_DIA_X)
+    if van >= AL_DIA_HOY { e.al_dia_toca = hasta; return false }
+    if !buen_rato() { e.al_dia_toca = t + 300_000; return false }
+    ajustar("x_al_dia", "$hasta|${van + 1}") ?? ()
+    true
+}
+
+/// Entre una y otra pasa lo que le llevaría a una persona leerla, y cada docena, un descanso.
+fn descansar_de_leer(mut e: Equis, t: i64) {
+    e.al_dia = false
+    e.al_dia_van += 1
+    e.al_dia_toca = t + 45_000 + t % 50_000
+    if e.al_dia_van >= SEGUIDAS_X { e.al_dia_van = 0; e.al_dia_toca = t + DESCANSO_X + t % 600_000 }
+}

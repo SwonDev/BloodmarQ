@@ -23,18 +23,47 @@ priv fn prepare_files() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n)); CREATE TABLE IF NOT EXISTS file_doors(file TEXT PRIMARY KEY, bookmark INTEGER NOT NULL, sha TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL, since_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS fallidas(id INTEGER PRIMARY KEY, motivo TEXT NOT NULL);")?
     if !columns_of("stored_files")?.contains("ms") { sql.exec_script("ALTER TABLE stored_files ADD COLUMN ms INTEGER NOT NULL DEFAULT 0;")? }
     if !columns_of("fallidas")?.contains("parcial") { sql.exec_script("ALTER TABLE fallidas ADD COLUMN parcial INTEGER NOT NULL DEFAULT 0;")? }
+    // `dejado`: la persona ya sabe lo que le falta y lo quiere así.
+    if !columns_of("fallidas")?.contains("dejado") { sql.exec_script("ALTER TABLE fallidas ADD COLUMN dejado INTEGER NOT NULL DEFAULT 0;")? }
 }
 /// Fuera los archivos vigilados que dejó sin enlace una versión anterior: su número puede ser ya de otro.
 priv fn doors_without_owner() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM file_doors WHERE bookmark NOT IN (SELECT id FROM bookmarks)".exec()? }
 
-/// Lo que no se pudo guardar, entero o en parte: su página, o la copia de ella.
-priv fn incompletos() -> sql.Query { sql"(id IN (SELECT id FROM fallidas) OR id IN (SELECT id FROM bookmarks WHERE archive = 'failed' AND id NOT IN (SELECT bookmark FROM page_copies)))" }
+/// Con más letras que estas, lo que decía una página está guardado.
+pub const ENOUGH_TEXT: i64 = 200
+/// Separa, en lo guardado de un enlace, lo que dice su página de lo que se dijo de ella en X.
+pub const FROM_X: str = "\n\n[En X]\n"
+
+/// Lo que no se pudo guardar, entero o en parte: su página o, si tampoco hay texto que leer, la copia de ella. Lo que la persona ha dejado así no cuenta.
+pub fn incomplete() -> sql.Query { sql"(id IN (SELECT id FROM fallidas WHERE dejado = 0) OR id IN (SELECT b.id FROM bookmarks b WHERE b.archive = 'failed' AND b.id NOT IN (SELECT id FROM fallidas) AND b.id NOT IN (SELECT bookmark FROM page_copies) AND length(trim(substr(b.body, 1, instr(b.body || $FROM_X, $FROM_X) - 1))) <= $ENOUGH_TEXT))" }
+priv fn incompletos() -> sql.Query { incomplete() }
 
 pub fn ids_incomplete() -> Vec<i64> needs { sql.Db } fails { sql.Error } { [r.id for r in sql"SELECT id FROM breves WHERE ${donde(.Incomplete)}".query_as<Id>()?] }
 
+pub fn is_incomplete(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT EXISTS(SELECT 1 FROM breves WHERE id = $id AND ${donde(.Incomplete)})".scalar<i64>()? != 0 }
+
 /// Cómo ha quedado guardado un enlace: con `partial`, a medias; si no, no se ha podido.
 @derive(sql.Row, Eq, Show)
-pub struct Shortfall { pub partial: bool, pub reason: str }
+pub struct Shortfall { pub partial: bool, pub reason: str, pub left: bool = false }
+
+/// La persona deja unos como están, sabiendo lo que les falta, o deja de dejarlos.
+pub fn leave_many(ids: [i64], left: bool) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE fallidas SET dejado = $left WHERE id IN (${lista_ids(ids)})".exec()? }
+
+/// Uno que no se guardó entero, y por qué: lo que falta de él o, si es solo su copia, vacío.
+@derive(sql.Row)
+pub struct Unfinished { pub id: i64, pub url: str, pub file: str, pub source: str, pub reason: str }
+pub fn unfinished() -> Vec<Unfinished> needs { sql.Db } fails { sql.Error } { sql"SELECT b.id AS id, b.url AS url, b.file AS file, b.source AS source, coalesce(f.motivo, '') AS reason FROM bookmarks b LEFT JOIN fallidas f ON f.id = b.id WHERE b.id IN (SELECT id FROM breves WHERE ${donde(.Incomplete)}) ORDER BY b.created_ms DESC, b.id DESC".query_as<Unfinished>()? }
+
+pub fn unfinished_for(reasons: [str]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for r in reasons { for x in sql"SELECT f.id AS id FROM fallidas f JOIN breves b ON b.id = f.id WHERE f.motivo = $r AND f.dejado = 0 AND b.deleted_ms = 0".query_as<Id>()? { out.push(x.id) } }
+    out
+}
+
+/// Cuántos hay por cada motivo.
+@derive(sql.Row, Eq, Show)
+pub struct Reason { pub reason: str, pub n: i64 }
+pub fn unfinished_reasons() -> Vec<Reason> needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce(f.motivo, '') AS reason, count(*) AS n FROM (SELECT id FROM breves WHERE ${donde(.Incomplete)}) x LEFT JOIN fallidas f ON f.id = x.id GROUP BY 1 ORDER BY n DESC".query_as<Reason>()? }
 
 /// Todos los que no quedaron enteros, y por qué.
 pub fn shortfalls() -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
@@ -43,11 +72,15 @@ pub fn shortfalls() -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-pub fn shortfall_of(id: i64) -> Option<Shortfall> needs { sql.Db } fails { sql.Error } { sql"SELECT parcial AS partial, motivo AS reason FROM fallidas WHERE id = $id".query_opt<Shortfall>()? }
+@derive(sql.Row)
+pub struct Lacks { pub id: i64, pub reason: str }
+pub fn shortfalls_of(ids: [i64]) -> Vec<Lacks> needs { sql.Db } fails { sql.Error } { sql"SELECT id, motivo AS reason FROM fallidas WHERE id IN (${lista_ids(ids)})".query_as<Lacks>()? }
+
+pub fn shortfall_of(id: i64) -> Option<Shortfall> needs { sql.Db } fails { sql.Error } { sql"SELECT parcial AS partial, motivo AS reason, dejado AS \"left\" FROM fallidas WHERE id = $id".query_opt<Shortfall>()? }
 
 /// Apunta qué le falta a lo guardado; sin motivo, que no le falta nada.
 pub fn set_shortfall(id: i64, reason: str, partial: bool) needs { sql.Db } fails { sql.Error } {
-    let _ = if reason.is_empty() { sql"DELETE FROM fallidas WHERE id = $id".exec()? } else { sql"INSERT INTO fallidas(id, motivo, parcial) SELECT id, $reason, $partial FROM bookmarks WHERE id = $id ON CONFLICT(id) DO UPDATE SET motivo = excluded.motivo, parcial = excluded.parcial".exec()? }
+    let _ = if reason.is_empty() { sql"DELETE FROM fallidas WHERE id = $id".exec()? } else { sql"INSERT INTO fallidas(id, motivo, parcial) SELECT id, $reason, $partial FROM bookmarks WHERE id = $id ON CONFLICT(id) DO UPDATE SET dejado = CASE WHEN motivo = excluded.motivo THEN dejado ELSE 0 END, motivo = excluded.motivo, parcial = excluded.parcial".exec()? }
 }
 
 /// La dirección de un archivo guardado es su contenido: el mismo archivo, con otro nombre, tiene la misma.

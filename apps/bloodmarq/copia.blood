@@ -166,22 +166,24 @@ pub fn encargar_copia(id: i64, otra: bool, calma: bool = false) needs { sql.Db }
 @derive(sql.Row)
 pub struct PorCopiar { pub id: i64, pub url: str, pub calma: bool }
 
-/// La siguiente, primero lo último que se guardó. Lo que tiene `motivo` ya no se intenta: se queda apuntado para decirlo en su ficha.
+/// La siguiente: primero lo que se acaba de guardar; de lo atrasado, lo que ya ha dado un aviso de que puede desaparecer y después lo más nuevo. Lo que tiene `motivo` ya no se intenta: se queda apuntado para decirlo en su ficha.
 pub fn por_copiar(ahora_ms: i64) -> Option<PorCopiar> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT c.id AS id, b.url AS url, c.calma AS calma FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.deleted_ms = 0 AND b.source <> $DE_TOR AND c.motivo = '' AND c.despues <= $ahora_ms ORDER BY c.calma, c.intentos, c.id DESC LIMIT 1".query_opt<PorCopiar>()?
+    let con_importado = ajuste("copiar_importado")? != "no"
+    sql"SELECT c.id AS id, b.url AS url, c.calma AS calma FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE b.deleted_ms = 0 AND b.source <> $DE_TOR AND c.motivo = '' AND c.despues <= $ahora_ms AND (c.calma = 0 OR b.source <> 'importado' OR $con_importado) ORDER BY c.calma, c.intentos, (c.calma = 1 AND c.id IN (SELECT id FROM salud WHERE fallos = 1)) DESC, c.id DESC LIMIT 1".query_opt<PorCopiar>()?
 }
 
 /// Cómo está la copia de un enlace que no la tiene: nada si no toca, vacío si está en camino y, si no se puede, por qué.
 pub fn copia_pendiente(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT motivo FROM por_copiar WHERE id = $id".scalar_opt<str>()? }
 
 @derive(Copy, sql.Row)
-priv struct En_cola { pub luego: bool, pub calma: bool }
+priv struct En_cola { pub luego: bool, pub calma: bool, pub importado: bool }
 
 /// Lo que se dice de una copia que está en la cola: si se está haciendo, si le toca ya o si espera a un rato libre. Vacío si nadie la va a hacer.
 pub fn turno_de_copia(id: i64) -> str needs { sql.Db } fails { sql.Error } {
-    let q = sql"SELECT despues > CAST(strftime('%s', 'now') AS INTEGER) * 1000 AS luego, calma FROM por_copiar WHERE id = $id AND motivo = ''".query_opt<En_cola>()? ?? return ""
+    let q = sql"SELECT c.despues > CAST(strftime('%s', 'now') AS INTEGER) * 1000 AS luego, c.calma AS calma, b.source = 'importado' AS importado FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.id = $id AND c.motivo = ''".query_opt<En_cola>()? ?? return ""
     if (ajuste("copiando") ?? "") == "$id" { return "Se está copiando" }
-    if (ajuste("copiar_paginas") ?? "") == "no" || (q.calma && (ajuste("copiar_importado") ?? "") == "no") { return "" }
+    if (ajuste("copiar_paginas") ?? "") == "no" || (q.importado && q.calma && (ajuste("copiar_importado") ?? "") == "no") { return "" }
+    if q.calma && !cabe_en_calma() { return "No cabe en lo que dejas ocupar. Lo que ya tienes sigue aquí" }
     if q.luego { "Se volverá a intentar más tarde" } else if q.calma { "Se copiará en un rato libre" } else { "Se copiará enseguida" }
 }
 
@@ -232,17 +234,20 @@ pub fn queda_por_guardar() -> i64 needs { sql.Db } {
 }
 priv const SIN_FIN: i64 = 4_000_000_000_000_000_000
 
-/// Lo que va de copiar lo importado: páginas hechas, las que faltan y lo que suele ocupar cada una.
+/// Lo que va de copiar lo importado: páginas hechas, las que faltan y lo que suele ocupar cada una. `atrasadas`, las de lo demás que ya se tenía y no llegó a copiarse.
 @derive(sql.Row, Copy, Eq, Show)
-pub struct MarchaCopias { pub hechas: i64 = 0, pub faltan: i64 = 0, pub cada: i64 = 0, pub fallidas: i64 = 0 }
+pub struct MarchaCopias { pub hechas: i64 = 0, pub faltan: i64 = 0, pub cada: i64 = 0, pub fallidas: i64 = 0, pub atrasadas: i64 = 0 }
 
 pub fn MarchaCopias.parte(m: MarchaCopias) -> f32 { m.hechas.to_f32() / std.num.max<i64>(1, m.hechas + m.faltan).to_f32() }
+
+/// A lo atrasado se le deja hasta aquí: lo que se guarde a partir de ahora tiene que seguir cabiendo.
+fn cabe_en_calma() -> bool needs { sql.Db } { cabe_guardar(limite_guardado() * 100_000_000) }
 
 /// Lo que ocupa una página corriente con sus imágenes, mientras no haya bastantes copias propias con que calcularlo.
 priv const PAGINA_MEDIA: i64 = 2_500_000
 
 pub fn marcha_copias() -> MarchaCopias needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0) AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada, (SELECT count(*) FROM bookmarks WHERE archive = 'failed' AND deleted_ms = 0 AND id NOT IN (SELECT bookmark FROM page_copies)) AS fallidas".query_one<MarchaCopias>()?
+    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source = 'importado') AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada, (SELECT count(*) FROM bookmarks WHERE archive = 'failed' AND deleted_ms = 0 AND id NOT IN (SELECT bookmark FROM page_copies)) AS fallidas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source <> 'importado') AS atrasadas".query_one<MarchaCopias>()?
 }
 
 /// Lo importado deja libre una décima parte del límite, para que lo que se guarde a partir de ahora siga teniendo su copia.
@@ -268,14 +273,17 @@ fn Corriente.hay(mut c: Corriente) -> bool needs { macos.Sys, std.sys.Clock } {
 
 /// Si es buen momento para lo que no corre prisa: enchufado, sin conversación, con sitio en el disco y con una red que no se pague por lo que gasta.
 priv fn hay_calma(datos: str) -> bool needs { macos.Sys, std.sys.Clock } {
-    if !macos.enchufado() { return false }
+    if !macos.enchufado() || macos.sin_fuelle() { return false }
     if (macos.libre(datos) ?? 0) < 10_240_000_000 { return false }
     red_sin_limite()
 }
 
-/// Con alguien delante, una página de vez en cuando; si no, seguidas.
+/// Lo que hace que no haya nadie delante, y lo menos que pasa entre dos páginas de las atrasadas.
 const SIN_NADIE_MS: i64 = 120_000
 priv const ENTRE_COPIAS_MS: i64 = 30_000
+
+/// Lo que se descansa tras una de las atrasadas que ha llevado `tardo`: así, por pesada que sea, el Mac trabaja en esto menos de la octava parte del tiempo.
+pub fn descanso_tras(tardo: i64) -> i64 { std.num.max<i64>(ENTRE_COPIAS_MS, 7 * tardo) }
 
 pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, macos.Sys, http.HostLookup } {
     let dir = carpeta_paginas(datos)
@@ -289,21 +297,26 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
     ajustar("copiando", "") ?? ()
     senalar_fallidas() ?? ()
     repasar_capturas() ?? ()
+    repasar_carencias() ?? ()
     repescar_vacias() ?? ()
     let mirado: i64 = 0
     let calma = false
-    let ultima: i64 = 0
+    let (ultima, descanso): (i64, i64) = (0, 0)
+    let visto = Ultima_visita {}
     while true {
         if macos.apurado(datos) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
-        std.sys.Clock.sleep(std.time.seconds(5))
+        // Lo que la persona ha pedido reintentar va seguido y delante.
+        if atender_reintento(datos, mut visto, canal, poses, reveladas) { continue }
+        for _ in 0..10u64 { if (ajuste("reintento") ?? "") == "va" && hay_que_visitar() { break }; std.sys.Clock.sleep(std.time.millis(500)) }
         if (ajuste("copiar_paginas") ?? "") == "no" { esperar_timbre(oido, 60); continue }
         volver_a_probar(ahora()) ?? ()
         let v = (por_copiar(ahora()) ?? .None) ?? { esperar_timbre(oido, 60); continue }
         if v.calma {
-            if (ajuste("copiar_importado") ?? "") == "no" || conversando() || !cabe_guardar(limite_guardado() * 100_000_000) { continue }
-            if macos.sin_tocar_ms() < SIN_NADIE_MS && ahora() - ultima < ENTRE_COPIAS_MS { continue }
+            if conversando() || !cabe_en_calma() { esperar_timbre(oido, 60); continue }
+            // Con alguien delante de la app, nada; y detrás de cada una se descansa varias veces lo que ha costado.
+            if (app_delante() && macos.sin_tocar_ms() < SIN_NADIE_MS) || ahora() - ultima < descanso { continue }
             if ahora() - mirado > 300_000 { calma = hay_calma(datos); mirado = ahora() }
-            if !calma { continue }
+            if !calma { esperar_timbre(oido, 60); continue }
             let no = no_copiable(v.url)
             if !no.is_empty() { copia_fallida(v.id, Copiada { falta: no }, ahora()) ?? (); continue }
         }
@@ -324,6 +337,7 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         if r.sin_red { std.sys.Clock.sleep(std.time.seconds(60)); continue }
         if r.falta.is_empty() { copia_hecha(v.id, "$nombre.${r.tipo}", r, t) ?? () } else { copia_fallida(v.id, r, ahora()) ?? () }
         ultima = ahora()
+        descanso = descanso_tras(ultima - t)
         limpiar_copias(dir, v.id)
         let _ = canal.try_send(.Guardado(v.id))
     }
@@ -331,7 +345,10 @@ pub fn copiar_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
 
 /// Abre la página como la abriría una persona, espera a que se dibuje y se queda con ella: su copia y, si no se había podido leer, su texto. Nada si tampoco así.
 priv fn dibujar_y_copiar(datos: str, v: PorCopiar, destino: str, poses: std.sync.Channel<Pose>, reveladas: std.sync.Channel<Revelado>) -> Option<Copiada> needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, macos.Sys, http.HostLookup } {
-    let .Pagina { url, titulo, texto, html, parcial } = retratar(v.url, poses, reveladas, true) else { return .None }
+    let r = retratar(v.url, poses, reveladas, true)
+    // Un navegador de verdad sí sabe si la página está: el sitio se lo negaba a un programa.
+    if r is .Estado(n) && (n == 404 || n == 410) && sigue_siendo(v.id, v.url) { visita_fallida(v.id, ahora(), NO_ESTA) ?? () }
+    let .Pagina { url, titulo, texto, html, parcial } = r else { return .None }
     if es_de_entrar(url) && !es_de_entrar(v.url) { return .None }
     if !sigue_siendo(v.id, v.url) { return .None }
     // También la que llegó a medias deja lo que enseña de más: completar_dibujada solo cambia lo que estaba peor.
@@ -354,7 +371,7 @@ pub fn completar_dibujada(id: i64, url: str, titulo: str, texto: str, ahora_ms: 
         let _ = sql"DELETE FROM vectores WHERE id = $id".exec()?
     }
     // Hay páginas que son un dibujo o un mapa, sin letras: lo que se ve es lo que hay.
-    if library.shortfall_of(id)? is .Some(f) && (f.reason == VACIA || f.reason == CON_PROGRAMAS || f.reason == NO_DEJA) { library.set_shortfall(id, "", false)? }
+    if library.shortfall_of(id)? is .Some(f) && (f.reason == VACIA || f.reason == CON_PROGRAMAS || f.reason == NO_DEJA || (es_de_visita(f.reason) && texto.trim().len().to_i64() > library.ENOUGH_TEXT)) { library.set_shortfall(id, "", false)? }
 }
 
 /// Las que se dieron por perdidas antes de que la app supiera dibujarlas: otra oportunidad a todas, una sola vez.

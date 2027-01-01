@@ -4,7 +4,7 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-en.webp" width="290" alt="Download for Mac"></a><br><sub>Free and open source · Apple silicon · macOS 15 or later</sub><br><sub><a href="README.md">Español</a> · <b>English</b> · <a href="README.zh.md">中文</a></sub></p>
 
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-en.webp"><img src="arte/video-en.webp" width="100%" alt="Watch the video, 40 seconds"></picture></a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/presentacion-en.webp"><img src="arte/presentacion-en.webp" width="100%" alt="Watch the video, 42 seconds"></picture></a></p>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/gota-en.webp"><img src="arte/gota-en.webp" width="100%" alt="WebKit’s address is copied, a drop of blood hangs for a few seconds, falls, and the link shows up in the library with its cover"></picture></p>
 
@@ -23,6 +23,8 @@
 <p align="center"><img src="arte/datos-en.webp" width="100%" alt="Your data is yours: on your disk, backed up daily, synced between your Macs over your network, with encrypted passwords, exportable as HTML, CSV or ZIP, and open source"></p>
 
 <p align="center"><img src="arte/mas-en.webp" width="100%" alt="Also included: imports from Raindrop, browsers and CSV; saves PDF, EPUB, photos and video; reads text in images; searches what’s said in videos and podcasts; brings your X bookmarks; reminders; highlights with notes; full links instead of t.co"></p>
+
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=en#primero"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-en.webp"><img src="arte/video-en.webp" width="100%" alt="Watch the first video, 40 seconds"></picture></a></p>
 
 <p align="center"><img src="arte/instalar-en.webp" width="100%" alt="Install in three steps: drag the app to Applications, close the warning and click “Open Anyway” in System Settings, Privacy & Security"></p>
 

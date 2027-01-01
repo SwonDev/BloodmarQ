@@ -4,7 +4,7 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-es.webp" width="290" alt="Descargar para Mac"></a><br><sub>Gratis y de código abierto · Apple silicon · macOS 15 o posterior</sub><br><sub><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.zh.md">中文</a></sub></p>
 
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-es.webp"><img src="arte/video-es.webp" width="100%" alt="Ver el vídeo, 40 segundos"></picture></a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/presentacion-es.webp"><img src="arte/presentacion-es.webp" width="100%" alt="Ver el vídeo, 42 segundos"></picture></a></p>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/gota-es.webp"><img src="arte/gota-es.webp" width="100%" alt="Se copia la dirección de WebKit, una gota de sangre cuelga unos segundos, cae y el enlace aparece en la biblioteca con su portada"></picture></p>
 
@@ -23,6 +23,8 @@
 <p align="center"><img src="arte/datos-es.webp" width="100%" alt="Tus datos son tuyos: en tu disco, con copia diaria, al día entre tus Mac por tu red, con las contraseñas cifradas, exportables en HTML, CSV o ZIP y con código abierto"></p>
 
 <p align="center"><img src="arte/mas-es.webp" width="100%" alt="Y además: importa de Raindrop, navegadores y CSV; guarda PDF, EPUB, fotos y vídeo; lee el texto de las imágenes; busca lo que se dice en vídeos y pódcast; trae tus guardados de X; avisa el día que digas; subrayados con notas; enlaces enteros en vez de t.co"></p>
+
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=es#primero"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-es.webp"><img src="arte/video-es.webp" width="100%" alt="Ver el primer vídeo, 40 segundos"></picture></a></p>
 
 <p align="center"><img src="arte/instalar-es.webp" width="100%" alt="Instalar en tres pasos: arrastra la app a Aplicaciones, cierra el aviso y pulsa «Abrir igualmente» en Ajustes del Sistema, Privacidad y seguridad"></p>
 

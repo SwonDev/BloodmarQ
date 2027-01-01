@@ -4,7 +4,7 @@
 
 <p align="center"><a href="https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg"><img src="arte/boton-zh.webp" width="290" alt="下载 Mac 版"></a><br><sub>免费开源 · Apple 芯片 · macOS 15 或更高版本</sub><br><sub><a href="README.md">Español</a> · <a href="README.en.md">English</a> · <b>中文</b></sub></p>
 
-<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-zh.webp"><img src="arte/video-zh.webp" width="100%" alt="观看视频（40 秒）"></picture></a></p>
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/presentacion-zh.webp"><img src="arte/presentacion-zh.webp" width="100%" alt="观看视频（42 秒）"></picture></a></p>
 
 <p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/gota-zh.webp"><img src="arte/gota-zh.webp" width="100%" alt="复制 WebKit 的地址，一滴血悬挂几秒后落下，链接带着封面出现在收藏库里"></picture></p>
 
@@ -23,6 +23,8 @@
 <p align="center"><img src="arte/datos-zh.webp" width="100%" alt="数据归你所有：存在你的硬盘上，每日备份，多台 Mac 经你的网络加密同步，密码加密，可导出 HTML、CSV 或 ZIP，代码开源"></p>
 
 <p align="center"><img src="arte/mas-zh.webp" width="100%" alt="还有这些：从 Raindrop、浏览器和 CSV 导入；保存 PDF、EPUB、照片和视频；识别图中文字；搜索视频和播客里说的话；X 收藏；提醒；带笔记的高亮；用完整链接取代 t.co"></p>
+
+<p align="center"><a href="https://swondev.github.io/BloodmarQ/?l=zh#primero"><picture><source media="(prefers-reduced-motion: reduce)" srcset="arte/quieto/video-zh.webp"><img src="arte/video-zh.webp" width="100%" alt="观看第一支视频（40 秒）"></picture></a></p>
 
 <p align="center"><img src="arte/instalar-zh.webp" width="100%" alt="三步安装：把应用拖进“应用程序”，关掉提示，在系统设置的“隐私与安全性”里点按“仍要打开”"></p>
 

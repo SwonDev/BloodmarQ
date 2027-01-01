@@ -189,6 +189,7 @@ struct Band {
     /// A row of colours blended already with what is below.
     mixed: Vec<u32> = []
     stretch: Stretch = Stretch {}
+    cuts: Cuts = Cuts {}
     /// Work since the last look at the clock, and whether it was too late.
     work: u64 = 0
     over: bool = false
@@ -459,14 +460,25 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
     for _i in 0..bands { lists.push([]) }
     // blending has to see that there is nothing below yet; the rest can start from the paper
     let bare = !white || s.below.len() > 0
+    // the last element of each band that hides all those before it, and where the outermost group that is open ends
+    let tops: Vec<u64> = Vec.filled(bands, 0)
+    let ends: u64 = 0
     for i in 0..s.ops.len() {
         let o = s.ops[i]
         if o.r.empty() || o.level != 0 { continue }
         if o.blend != 0 || o.replace { bare = true }
-        for b in (o.r.y0.to_u64() / BAND)..((o.r.y1.to_u64() - 1) / BAND + 1) { lists[b].push(i.to_u32()) }
+        if o.kind == O_BEGIN { ends = std.num.max<u64>(ends, o.b.to_u64()) }
+        let hides = i >= ends && s.opaque_box(o)
+        for b in (o.r.y0.to_u64() / BAND)..((o.r.y1.to_u64() - 1) / BAND + 1) {
+            if hides && s.fills(o, b) { tops[b] = lists[b].len() }
+            lists[b].push(i.to_u32())
+        }
     }
     let strips: Vec<Strip> = []
     for _i in 0..bands { strips.push(Strip {}) }
+    let nests = false
+    if !s.fine && s.w <= WIDEST_NEST { for l in lists { if !nests && s.nested(l) is .Some(_) { nests = true } } }
+    let heights = if nests { s.heights() } else { Heights {} }
     // a worker keeps its buffers for a few bands
     let run = bands / 48 + 1
     let from = prof.clock()
@@ -481,10 +493,14 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
             let r = Rect { x0: 0, y0, x1: s.w, y1: std.num.min<i32>(y0 + BAND.to_i32(), s.h) }
             let list = lists[i * run + j].view_of()
             let (k, n) = s.detail(list, r)
-            if k > 1 && !s.fine && s.w <= WIDEST_NEST && s.nested(list) {
+            if k > 1 && nests && s.nested(list) is .Some(lead) {
+                let paper: Vec<u32> = if lead > 0 {
+                    // on the grid of the whole band: with one colour for each pixel, what goes over a shape along the same side would let it through
+                    b.part(s, [], list[0..lead], k, r, i * run + j, bare, false)
+                } else if s.below.len() > 0 { s.below[i * run + j].clone() } else { Vec.filled(w * (r.y1 - r.y0).to_u64(), if bare { 0 } else { 0xffffffff }) }
                 b.prof.turn(T_CLIP)
-                let paper: Vec<u32> = if s.below.len() > 0 { s.below[i * run + j].clone() } else { Vec.filled(w * (r.y1 - r.y0).to_u64(), if bare { 0 } else { 0xffffffff }) }
-                let (px, done) = s.nest(list, r, paper)
+                let (px, done) = s.nest(heights, list[lead..list.len()], r, paper, if lead > 0 { k.to_u64() } else { 1 })
+                done += lead
                 if done < list.len() {
                     let rest = list[done..list.len()]
                     let part = b.part(s, px, rest, s.detail(rest, r).0, r, i * run + j, bare, false)
@@ -495,6 +511,12 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
                 if white && bare { for k in 0..px.len() { px[k] = over(px[k], 0xffffffff) } }
                 out[j].px = px
                 continue
+            }
+            // Nobody has to paint what is hidden. It still counts for how fine the grid is, or what is over it would be drawn in another way, but not for the
+            // corners that others share with it (`meet_corners`) nor for whether the layer needs 16 bits: a pixel may change by a level
+            if tops[i * run + j] >= n {
+                list = list[tops[i * run + j]..list.len()]
+                n = 0
             }
             // the specks and what goes before them, and then the rest over it. If they do not lie apart, all of it again
             let step = if !s.fine && n == 0 && s.below.len() == 0 { s.slices(list, r, k) } else { 0 }
@@ -532,6 +554,27 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
     }
     prof.join(all, from)
     px
+}
+
+/// Whether a rectangle lets nothing through, but at its sides.
+priv fn Scene.opaque_box(s: Scene, o: Op) -> bool {
+    let c = s.clips[o.clip.to_u64()]
+    o.kind == O_RECT && o.paint == 0 && o.color >> 24 == 255 && o.alpha >= 1.0 && o.blend == 0 && !o.replace && c.mask == 0 && !c.sheer
+}
+
+/// Whether nothing of what was painted before `o` is seen.
+fn Scene.hides_all(s: Scene, o: Op) -> bool {
+    if !s.opaque_box(o) { return false }
+    for b in 0..(s.h.to_u64() + BAND - 1) / BAND { if !s.fills(o, b) { return false } }
+    true
+}
+
+/// Whether one of those has none of its sides, nor of those of its clip, in band `b`.
+priv fn Scene.fills(s: Scene, o: Op, b: u64) -> bool {
+    let c = s.clips[o.clip.to_u64()].box
+    let y0 = (b * BAND).to_i32()
+    let y1 = std.num.min<i32>(y0 + BAND.to_i32(), s.h)
+    o.r.x0 <= 0 && o.r.y0 <= y0 && o.r.x1 >= s.w && o.r.y1 >= y1 && max32(o.box[0], c[0]) <= 0.0 && max32(o.box[1], c[1]) <= y0.to_f32() && min32(o.box[2], c[2]) >= s.w.to_f32() && min32(o.box[3], c[3]) >= y1.to_f32()
 }
 
 /// Paints some elements of band `i` on a grid `k` times finer, over `px`, of the size of the page, or if there is nothing over
@@ -1369,6 +1412,7 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
     let wide: i32 = -1
     let kind = if o.replace && o.paint != 0 { s.paints[(o.paint - 1).to_u64()].kind } else { PT_WARP }
     let hollow = kind != PT_WARP && kind != PT_GRID && kind != PT_GROW
+    let picture = o.replace && o.paint != 0 && !hollow && !s.is_group(o)
     for y in r.y0..r.y1 {
         // a row that a million sides cross takes as long as thousands of elements
         if deep && s.tired() {
@@ -1423,7 +1467,15 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
         // between the marks of a pattern, or beyond the ends of a shading, there is nothing to take the place of others
         // (MuPDF, PDFium and Poppler do so with patterns; beyond the ends of a translucent shading MuPDF hides what is there)
         if hollow { for x in x0..x1 { if row[x] >> 24 == 0 { b.cov[x] = 0 } } }
-        b.blend(s, y, x0, x1, row, o.blend, o.alpha, o.replace, o.clip)
+        // the masks of a picture are part of its shape, soft ones too, as in MuPDF, PDFium and Poppler
+        if picture {
+            let whole = row.clone()
+            for x in x0..x1 { if row[x] >> 24 != 255 {
+                b.cov[x] = mul255(b.cov[x], (row[x] >> 24).to_u8())
+                if b.cov[x] != 0 { whole[x] = opaque(row[x]) }
+            } }
+            b.blend(s, y, x0, x1, whole, o.blend, o.alpha, true, o.clip)
+        } else { b.blend(s, y, x0, x1, row, o.blend, o.alpha, o.replace, o.clip) }
         if b.k == 1 { b.row = row } else { b.wide = row }
     }
 }
@@ -1431,7 +1483,7 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
 /// The colours of a paint in a row of the page, into `row`.
 fn Band.colours(mut b: Band, s: Scene, paint: u32, y: i32, x0: u64, x1: u64) {
     let p = (paint - 1).to_u64()
-    if s.paints[p].kind == PT_GROW { b.stretch.row(s.paints[p], paint, s.images[s.paints[p].image.to_u64()], y, x0, x1, mut b.row) } else { s.paint_row(paint - 1, y, x0, x1, mut b.row) }
+    if s.paints[p].kind == PT_GROW { b.stretch.row(s.paints[p], paint, s.images[s.paints[p].image.to_u64()], y, x0, x1, mut b.row) } else { s.paint_row(paint - 1, y, x0, x1, mut b.row, mut b.cuts) }
 }
 
 @overflow(wrap)

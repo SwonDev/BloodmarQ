@@ -81,6 +81,9 @@ pub struct Doc {
     pub apart: bool = false
     /// Layers that are seen or not whatever the document says, by the numbers of `layers`: the rest are as it says.
     pub shown: Map<u64, bool> = Map.new()
+    /// The numbers of the layers that the document lists, once they have been needed: see `find_layers`.
+    real: Map<u64, bool> = Map.new()
+    real_known: bool = false
     /// Where links go: see `links`.
     nav: Nav = Nav {}
     watch: Watch = Watch {}
@@ -157,6 +160,8 @@ struct Parts {
     brought_letters: u64 = 0
     turn: u32 = 0
     shown: Map<u64, bool> = Map.new()
+    real: Map<u64, bool> = Map.new()
+    real_known: bool = false
     nav: Nav = Nav {}
     watch: Watch = Watch {}
     reads: bool = false
@@ -207,6 +212,8 @@ fn Doc.trade(mut d: Doc, mut b: Parts) {
     std.mem.swap(mut d.brought_letters, mut b.brought_letters)
     std.mem.swap(mut d.turn, mut b.turn)
     std.mem.swap(mut d.shown, mut b.shown)
+    std.mem.swap(mut d.real, mut b.real)
+    std.mem.swap(mut d.real_known, mut b.real_known)
     std.mem.swap(mut d.nav, mut b.nav)
     std.mem.swap(mut d.watch, mut b.watch)
     std.mem.swap(mut d.reads, mut b.reads)
@@ -271,6 +278,7 @@ pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj {
 /// Drops what was parsed before the key was known.
 pub fn Doc.forget(mut d: Doc) {
     for i in 0..d.cache.len() { d.cache[i] = Obj { k: UNSET } }
+    d.real_known = false
 }
 
 fn Doc.set_xref(mut d: Doc, num: u64, x: Xref) {
@@ -453,7 +461,7 @@ fn Doc.object_at(mut d: Doc, at: u64, want: u32) -> Obj {
     if p >= d.file.len() || !is_digit(d.file[p]) { return Obj { k: UNSET } }
     let num = read_number(d.file, mut p).int().to_u32()
     skip_ws(d.file, mut p)
-    if p >= d.file.len() || !is_digit(d.file[p]) { return Obj { k: UNSET } }
+    if p >= d.file.len() || !is_numeric(d.file[p]) { return Obj { k: UNSET } }
     let gen = read_number(d.file, mut p).int().to_u32()
     skip_ws(d.file, mut p)
     if !has_at(d.file, p, b"obj") || (want != 0xffffffff && num != want) { return Obj { k: UNSET } }
@@ -571,6 +579,8 @@ pub fn Doc.repair(mut d: Doc) {
     d.prof.enter(P_REPAIR)
     d.xref.clear()
     d.cache.clear()
+    d.pages.skim = Skim {}
+    d.real_known = false
     let old = d.trailer
     d.trailer = Obj {}
     let stms: Vec<u32> = []
@@ -580,11 +590,13 @@ pub fn Doc.repair(mut d: Doc) {
         if p >= d.file.len() { break }
         let at = p
         p += 3
+        // "objects", as in ordinary text. Only null, true and false may begin with a letter
+        if p < d.file.len() && (d.file[p] | 32) >= 'a' && (d.file[p] | 32) <= 'z' && d.file[p] != 'n' && d.file[p] != 't' && d.file[p] != 'f' { continue }
         let q = at
         while q > 0 && is_space(d.file[q - 1]) { q -= 1 }
         let e = q
-        while q > 0 && is_digit(d.file[q - 1]) && e - q < 6 { q -= 1 }
-        if q == e || q == 0 || !is_space(d.file[q - 1]) { continue }
+        while q > 0 && is_numeric(d.file[q - 1]) && e - q < 40 { q -= 1 }
+        if q == e || q == 0 || !is_digit(d.file[e - 1]) || !is_space(d.file[q - 1]) { continue }
         while q > 0 && is_space(d.file[q - 1]) { q -= 1 }
         let e2 = q
         while q > 0 && is_digit(d.file[q - 1]) && e2 - q < 10 { q -= 1 }
@@ -685,6 +697,8 @@ pub struct Decoded {
     pub rest: u8 = 0
     pub parms: Obj = Obj {}
     pub bad: bool = false
+    /// LZW or ASCII85 stopped at what makes no sense. Flate says it for files that lose nothing.
+    pub torn: bool = false
 }
 
 pub fn Doc.raw_stream(d: Doc, s: Obj) -> [u8] {
@@ -763,13 +777,14 @@ fn Doc.unfilter_upto(mut d: Doc, dict: Obj, move raw: Vec<u8>, most: u64) -> Dec
     let n: u64 = if f.k == NAME { 1 } else if f.k == ARR { f.a.to_u64() } else { 0 }
     let cur = raw
     let bad = false
+    let torn = false
     let filters = std.num.min<u64>(n, 16)
     for i in 0..filters {
         let name = if f.k == NAME { f } else { d.at(f, i) }
         let pm = d.parms(dict, i)
         let tag = d.filter_tag(name)
         if tag < 10 {
-            return Decoded { data: cur, rest: tag, parms: pm, bad }
+            return Decoded { data: cur, rest: tag, parms: pm, bad: bad || torn, torn }
         }
         if tag == 255 { return Decoded { data: [], bad: true } }
         if tag == 15 { continue }
@@ -777,13 +792,13 @@ fn Doc.unfilter_upto(mut d: Doc, dict: Obj, move raw: Vec<u8>, most: u64) -> Dec
         if tag == 16 && d.get(pm, "D").k == STREAM { return Decoded { data: [], bad: true } }
         let limit = std.num.min<u64>(if i + 1 == filters { most } else { d.most }, if d.inflated < MAX_INFLATED { MAX_INFLATED - d.inflated } else { 0 })
         d.prof.enter(if tag == 10 { P_FLATE } else { P_FILTER })
-        let out: Vec<u8> = if tag == 10 { inflate_told(cur, limit, mut bad) } else if tag == 11 { lzw(cur, d.get(pm, "EarlyChange"), limit) } else if tag == 12 { ascii85(cur, limit) } else if tag == 13 { ascii_hex(cur) } else if tag == 16 { brotli(cur, limit, d.until, mut d.words, mut bad) } else { run_length(cur, limit) }
+        let out: Vec<u8> = if tag == 10 { inflate_told(cur, limit, mut bad) } else if tag == 11 { lzw(cur, d.get(pm, "EarlyChange"), limit, mut torn) } else if tag == 12 { ascii85(cur, limit, mut torn) } else if tag == 13 { ascii_hex(cur) } else if tag == 16 { brotli(cur, limit, d.until, mut d.words, mut bad) } else { run_length(cur, limit) }
         d.prof.leave()
         d.inflated += out.len()
         if out.len() >= limit { bad = true }
         cur = if tag <= 11 || tag == 16 { d.unpredict(pm, move out) } else { out }
     }
-    Decoded { data: cur, bad }
+    Decoded { data: cur, bad: bad || torn, torn }
 }
 
 /// Undoes the predictor that the parameters of a filter name, if any.
@@ -1040,7 +1055,8 @@ pub fn ascii_hex(s: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn ascii85(s: [u8], limit: u64) -> Vec<u8> {
+/// `bad` is set if it is damaged.
+pub fn ascii85(s: [u8], limit: u64, mut bad: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     out.reserve(std.num.min<u64>(s.len() / 5 * 4 + 8, limit + 8))
     let v: u64 = 0
@@ -1057,7 +1073,12 @@ pub fn ascii85(s: [u8], limit: u64) -> Vec<u8> {
             i = to
             continue
         }
-        if c < '!' || c > 'u' { continue }
+        if is_space(c) { continue }
+        // what follows a byte that is of no group would only be noise. Other readers stop too
+        if c < '!' || c > 'u' {
+            bad = true
+            break
+        }
         v = v * 85 + (c - '!').to_u64()
         n += 1
         if n == 5 {
@@ -1092,7 +1113,8 @@ pub fn run_length(s: [u8], limit: u64) -> Vec<u8> {
     out
 }
 
-pub fn lzw(s: [u8], early: Obj, limit: u64) -> Vec<u8> {
+/// `bad` is set if it is damaged.
+pub fn lzw(s: [u8], early: Obj, limit: u64, mut bad: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     let e: u64 = if early.is_num() && early.int() == 0 { 0 } else { 1 }
     // each entry is a run of the output: where it starts and how long it is
@@ -1121,10 +1143,14 @@ pub fn lzw(s: [u8], early: Obj, limit: u64) -> Vec<u8> {
         let at = out.len()
         if code < 256 { out.push_byte(code.to_u8()) } else if code < next {
             for i in 0..size[code] { out.push_byte(out[start[code] + i]) }
-        } else if plen > 0 {
+        } else if plen > 0 && code == next {
             for i in 0..plen { out.push_byte(out[prev + i]) }
             out.push_byte(out[prev])
-        } else { break }
+        } else {
+            // no code has that meaning yet: the rest would be noise
+            bad = true
+            break
+        }
         if plen > 0 && next < 4096 {
             // previous string plus the first byte of this one: they are contiguous in the output
             start[next] = prev
@@ -1240,6 +1266,8 @@ pub struct Pages {
     last: Option<(u64, Page)> = .None
     /// And the place in the last long list of kids where it was found: the next one is usually near.
     near: Near = Near {}
+    /// What each object is in a tree that is very deep, once a page far down is asked for.
+    skim: Skim = Skim {}
 }
 
 /// A kid of a list, and how many pages there are before it in that list.
@@ -1381,7 +1409,10 @@ fn Doc.kid_with(mut d: Doc, kids: Obj, left: u64) -> (Obj, u64) {
 }
 
 /// Page `n`, from 0. In huge trees it goes down by /Count, without visiting the rest.
-pub fn Doc.page(mut d: Doc, n: u64) -> Option<Page> {
+pub fn Doc.page(mut d: Doc, n: u64) -> Option<Page> { d.page_by(n, false) }
+
+/// With `ask` it stops where the tree is too deep to go down like this, once, and `skim.wanted` says so.
+fn Doc.page_by(mut d: Doc, n: u64, ask: bool) -> Option<Page> {
     let total = d.page_count()
     if n >= total { return .None }
     if d.pages.walked { return .Some(d.pages.list[n]) }
@@ -1398,6 +1429,17 @@ pub fn Doc.page(mut d: Doc, n: u64) -> Option<Page> {
     while d.is_tree_node(node) {
         steps += 1
         if steps > d.xref.len() { break }
+        if steps == LEVELS {
+            if ask && !d.pages.skim.done {
+                d.pages.skim.wanted = true
+                return .None
+            }
+            if !d.pages.skim.done { d.skim_alone() }
+            if d.fall(n) is .Some(p) {
+                d.pages.last = .Some((n, p))
+                return .Some(p)
+            }
+        }
         let kids = d.get(node, "Kids")
         let (next, before) = d.kid_with(kids, left)
         left -= before
@@ -1531,11 +1573,25 @@ test "an object that a hybrid table hides from old readers is there" {
 }
 
 test "ASCII85 stops at its limit, and has the zeros of each z" {
-    assert ascii85("87cURzz!!!!!zzz5l~>", 1000).eq(b"Hell\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0A")
+    let bad = false
+    assert ascii85("87cURzz!!!!!zzz5l~>", 1000, mut bad).eq(b"Hell\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0A")
     let zs: Vec<u8> = Vec.filled(1000, 'z')
-    assert ascii85(zs, 4000).len() == 4000 && ascii85(zs, 1000).len() < 1008 && ascii85(zs, 0).len() == 0
+    assert ascii85(zs, 4000, mut bad).len() == 4000 && ascii85(zs, 1000, mut bad).len() < 1008 && ascii85(zs, 0, mut bad).len() == 0
     let words: Vec<u8> = Vec.filled(1000, '5')
-    assert ascii85(words, 100).len() == 100
+    assert ascii85(words, 100, mut bad).len() == 100
+}
+
+test "ASCII85 and LZW stop at what makes no sense, and say so" {
+    for (text, seen, hurt) in [("87cU\nR87cUR~>", "HellHell", false), ("87cURv87cUR~>", "Hell", true), ("87cUR87z87cUR~>", "HellH", true), ("87cUR\u{7f}", "Hell", true)] {
+        let bad = false
+        assert ascii85(std.bytes.of_str(text), 1000, mut bad).eq(std.bytes.of_str(seen)) && bad == hurt
+    }
+    // codes of 9 bits: a letter, one more, another letter and the end. 258 is the first letter twice, and 259 is nothing yet
+    for (code, seen, hurt) in [(66u64, "ABC", false), (258, "AAAC", false), (259, "A", true), (400, "A", true)] {
+        let v = (((((65u64 << 9) | code) << 9) | 67) << 9 | 257) << 4
+        let bad = false
+        assert lzw([((v >> 32) & 255).to_u8(), ((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()], Obj {}, 1000, mut bad).eq(std.bytes.of_str(seen)) && bad == hurt
+    }
 }
 
 test "the ends of streams whose lengths lie are looked for once, in any order" {

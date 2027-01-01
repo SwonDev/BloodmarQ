@@ -487,6 +487,8 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
     // Las del que hace las veces del bueno mientras no hay sitio: no son culpa de este, que se quedaría fuera.
     let suyas: u64 = 0
     let avisa_de = ""
+    // Lo último dicho al esperar al modelo elegido a mano, para no repetirlo en cada vuelta.
+    let aviso_espera = ""
     // Cuándo se apagó por no usarlo.
     let suelto: i64 = 0
     // Cuándo se cerró el último, que macOS tarda un momento en recuperar lo suyo.
@@ -501,16 +503,34 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         // Antes que nada, qué hay elegido: si cambia mientras se prepara esto, se nota enseguida.
         let elegido = lo_elegido()
         let e = Equipo { manda: Con_motor.de(ajuste("motor_modelo") ?? ""), ..este_equipo(dir) }
-        if e.ocupado() && ahora() - cerrado < 6_000 { std.sys.Clock.sleep(std.time.millis(500)); continue }
+        let a_mano = elegido_a_mano()
         // Mientras no haya ninguno bajado no hay nada que levantar: en cuanto lo haya se apunta, y eso toca el timbre.
         let buscada = receta_buscada(dir, e)
+        if e.ocupado() && ahora() - cerrado < 6_000 {
+            // Al acabarse de cerrar el anterior aún no se puede medir bien: que no se quede callado si se espera al elegido.
+            if a_mano && receta_lista(dir, buscada) { aviso_espera = avisar_espera(dir, e, buscada, caidas, suyas, aviso_espera, canal) }
+            std.sys.Clock.sleep(std.time.millis(500)); continue
+        }
         // Quedarse sin su disco no es culpa del modelo: al volver empieza de cero.
         if !receta_lista(dir, buscada) { caidas = 0 }
         let .Some((r, a)) = la_mejor_lista(dir, e, buscada, caidas, suyas) else {
-            if e.ocupado() && receta_lista(dir, buscada) && avisa_de != "espera" { avisa_de = "espera"; let _ = canal.try_send(.Motor { texto: "Otro programa está usando la memoria. Te contesto en cuanto haya sitio", parte: 0.0 }) }
+            // Sin modelo en marcha, ya no contesta uno más pequeño.
+            if apretado { apretado = false; let _ = canal.try_send(.Haz([.Apretado(false)])) }
+            if a_mano && receta_lista(dir, buscada) {
+                // Lo prestado que no ha podido arrancar no se queda puesto: vale solo si se usa.
+                if hay_prestamo() { gastar_prestamo() }
+                aviso_espera = avisar_espera(dir, e, buscada, caidas, suyas, aviso_espera, canal)
+            } else if e.ocupado() && receta_lista(dir, buscada) && avisa_de != "espera" {
+                avisa_de = "espera"; aviso_espera = ""
+                let _ = canal.try_send(.Motor { texto: "Otro programa está usando la memoria. Te contesto en cuanto haya sitio", parte: 0.0 })
+            }
             esperar_timbre(oido, 10)
             continue
         }
+        // Ya hay con qué arrancar: lo prestado se gasta aquí, en este arranque, y el aviso de espera deja paso.
+        if hay_prestamo() { gastar_prestamo() }
+        aviso_espera = ""
+        let _ = canal.try_send(.Prestamo(""))
         if caidas > 0 && r.id == buscada.id && ultimo != r.id { caidas = 0; ultimo = r.id.clone(); continue }
         if ultimo != r.id { suyas = 0 }
         ultimo = r.id.clone()
@@ -527,7 +547,7 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         let nada = std.bytes.Bytes.new()
         let al_arrancar = e
         let desde = ahora()
-        if avisa_de != r.id && r.id != buscada.id && (caidas > 0 || e.ocupado()) && receta_lista(dir, buscada) && e.queda < 12_000_000_000 { let _ = canal.try_send(.Nota("Queda poca memoria: sigo con uno más pequeño hasta que haya sitio")) }
+        if !a_mano && avisa_de != r.id && r.id != buscada.id && (caidas > 0 || e.ocupado()) && receta_lista(dir, buscada) && e.queda < 12_000_000_000 { let _ = canal.try_send(.Nota("Queda poca memoria: sigo con uno más pequeño hasta que haya sitio")) }
         avisa_de = r.id.clone()
         // El aviso pasa; en la cabecera se ve mientras dure.
         let ahora_apretado = r.id != buscada.id && e.ocupado() && receta_lista(dir, buscada)
@@ -563,6 +583,7 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
             // Lo recién elegido entra enseguida. Si le toca al mismo (el nuevo aún se descarga, por ejemplo), no se recarga nada.
             if lo_elegido() != elegido {
                 let ahora_elegido = lo_elegido()
+                a_mano = elegido_a_mano()
                 let otro = Equipo { manda: Con_motor.de(ajuste("motor_modelo") ?? ""), ..este_equipo(dir) }
                 if !r.es_del_mac() && la_mejor_lista(dir, otro, receta_buscada(dir, otro), caidas) is .Some((r2, a2)) && r2.id == r.id && a2.splash == a.splash && a2.contexto == a.contexto { elegido = ahora_elegido; e = otro; mirado = 0 } else { caidas = 0; break }
             }
@@ -601,10 +622,13 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         // Lo recién elegido no ha podido, ni lo va a volver a intentar porque ya tocaría otro: vuelve lo de antes, y se dice.
         if caidas == 1 && en_prueba() { std.sys.Clock.sleep(std.time.seconds(2)) }
         let queda_otra = la_mejor_lista(dir, Equipo { manda: e.manda, ..este_equipo(dir) }, receta_buscada(dir, e), caidas) is .Some((x, _)) && x.id == r.id
-        if (caidas > 1 || (caidas == 1 && !queda_otra)) && !sano && esta && en_prueba() && r.id == receta_buscada(dir, e).id && lo_elegido() == elegido {
+        // Con el modelo elegido a mano, si ahora no hay sitio no es que haya fallado: se espera, no se vuelve al de antes.
+        let espera_memoria = a_mano && !queda_otra
+        if !espera_memoria && (caidas > 1 || (caidas == 1 && !queda_otra)) && !sano && esta && en_prueba() && r.id == receta_buscada(dir, e).id && lo_elegido() == elegido {
             let nombre = nombre_de_receta(r)
             volver_al_de_antes(dir, sitios_de_modelos(datos), e)
             caidas = 0
+            a_mano = elegido_a_mano()
             let _ = canal.try_send(.Nota(if (ajuste("eleccion") ?? "").is_empty() { "$nombre no ha podido arrancar en este Mac. Elige otro" } else { "$nombre no ha podido arrancar en este Mac. Sigo con el de antes" }))
             let _ = canal.try_send(.Haz([.MirarModelos]))
         }
@@ -616,7 +640,19 @@ pub fn servir_siempre(datos: str, canal: std.sync.Channel<Resultado>, oido: std.
         let _ = canal.try_send(.Vela(false))
         // Las primeras veces se arregla solo, con menos contexto o con el otro motor. Si ni así, se dice.
         let van = if r.id == buscada.id { caidas } else { suyas }
-        if van > 4 { let _ = canal.try_send(.Motor { texto: if macos.memoria_justa() { "El asistente no arranca: falta memoria libre. Cierra alguna app grande" } else { "El asistente no arranca. Sigo intentándolo" }, parte: -1.0 }) }
+        // Elegido a mano no se da por roto ni se cambia solo mientras falte sitio: se dice que se espera y se ofrece el pequeño.
+        if a_mano {
+            let eq_final = Equipo { manda: Con_motor.de(ajuste("motor_modelo") ?? ""), ..este_equipo(dir) }
+            let busca_final = receta_buscada(dir, eq_final)
+            if receta_lista(dir, busca_final) {
+                let cabe = la_mejor_lista(dir, eq_final, busca_final, caidas, suyas) is .Some(_)
+                if van > 4 || (!sano && (macos.memoria_justa() || !cabe)) { aviso_espera = avisar_espera(dir, eq_final, busca_final, caidas, suyas, "", canal) }
+            } else if van > 4 {
+                let _ = canal.try_send(.Motor { texto: if macos.memoria_justa() { "El asistente no arranca: falta memoria libre. Cierra alguna app grande" } else { "El asistente no arranca. Sigo intentándolo" }, parte: -1.0 })
+            }
+        } else if van > 4 {
+            let _ = canal.try_send(.Motor { texto: if macos.memoria_justa() { "El asistente no arranca: falta memoria libre. Cierra alguna app grande" } else { "El asistente no arranca. Sigo intentándolo" }, parte: -1.0 })
+        }
         for _ in 0..(if van == 0 { 0 } else { std.num.min<u64>(1 + van * 3, 30) }) {
             std.sys.Clock.sleep(std.time.seconds(1))
             if !(ajuste("motor_ya") ?? "").is_empty() { ajustar("motor_ya", "") ?? (); caidas = 0; suyas = 0; break }
@@ -799,15 +835,38 @@ fn es_grande(dir: str, r: Receta) -> bool needs { std.sys.Fs } { if r.id == TUYO
 priv fn Ajuste.lo_justo(a: Ajuste) -> Ajuste { if a.splash { a } else { Ajuste { contexto: 16_384, ligera: true, ..a } } }
 
 /// La buscada si está entera, y cómo arrancarla tras esas caídas; si no, o si no hay manera de que arranque, la mayor de las demás que puedan.
-fn la_mejor_lista(dir: str, e: Equipo, buscada: Receta, caidas: u64, suyas: u64 = 0) -> Option<(Receta, Ajuste)> needs { std.sys.Fs } {
+/// Si la persona lo eligió a mano no se cambia solo: se espera a que haya sitio, salvo que haya pedido el pequeño para esta vez.
+fn la_mejor_lista(dir: str, e: Equipo, buscada: Receta, caidas: u64, suyas: u64 = 0) -> Option<(Receta, Ajuste)> needs { sql.Db, std.sys.Fs } {
+    la_mejor_lista_para(dir, e, buscada, caidas, suyas, elegido_a_mano(), hay_prestamo())
+}
+
+priv fn la_mejor_lista_para(dir: str, e: Equipo, buscada: Receta, caidas: u64, suyas: u64, a_mano: bool, prestado: bool) -> Option<(Receta, Ajuste)> needs { std.sys.Fs } {
     // Con otro programa ocupando la memoria no se mete uno grande encima: contesta el pequeño si está y, si no, se espera.
     let llena = e.ocupado()
     let esta = receta_lista(dir, buscada) && !(llena && es_grande(dir, buscada))
-    if esta && caidas < 4 { if como_va(e, buscada, caidas) is .Some(a) { return .Some((buscada.clone(), a)) } }
+    if esta && (caidas < 4 || a_mano) { if como_va(e, buscada, caidas) is .Some(a) { return .Some((buscada.clone(), a)) } }
+    if a_mano && !prestado && receta_lista(dir, buscada) {
+        // El elegido no se cambia por otro. Su último intento de siempre —con lo mínimo— se queda: macOS aparta lo que no se usa.
+        if !(llena && es_grande(dir, buscada)) && como_va(Equipo { queda: e.grafica, ..e }, buscada, std.num.min<u64>(std.num.max<u64>(caidas, suyas), 3)) is .Some(a) { return .Some((buscada.clone(), a.lo_justo())) }
+        return .None
+    }
+    // Si el elegido no está en el Mac —se está bajando o falta su disco— se contesta con lo que haya, como hoy.
     for r in todas() { if r.id != buscada.id && r.gb < buscada.gb && receta_lista(dir, r) && !(llena && es_grande(dir, r)) { if como_va(e, r, std.num.max<u64>(caidas.saturating_sub(4), suyas)) is .Some(a) { return .Some((r.clone(), if llena { a.lo_justo() } else { a })) } } }
     // Con el Mac lleno puede que no quepa ni la más pequeña. Se intenta con lo mínimo la menor que haya: macOS aparta lo que no se usa.
-    for i in 0..RECETAS.len() { let r = RECETAS[RECETAS.len() - 1 - i].clone(); if receta_lista(dir, r) && !(llena && es_grande(dir, r)) { if como_va(Equipo { queda: e.grafica, ..e }, r, std.num.min<u64>(std.num.max<u64>(caidas, suyas), 3)) is .Some(a) { return .Some((r, a.lo_justo())) } } }
+    for i in 0..RECETAS.len() { let r = RECETAS[RECETAS.len() - 1 - i].clone(); if a_mano && r.gb > buscada.gb { continue }; if receta_lista(dir, r) && !(llena && es_grande(dir, r)) { if como_va(Equipo { queda: e.grafica, ..e }, r, std.num.min<u64>(std.num.max<u64>(caidas, suyas), 3)) is .Some(a) { return .Some((r, a.lo_justo())) } } }
     .None
+}
+
+/// Dice por qué se espera al modelo elegido a mano y, si hay uno más pequeño ya bajado, ofrece usarlo solo esta vez.
+priv fn avisar_espera(dir: str, e: Equipo, buscada: Receta, caidas: u64, suyas: u64, aviso: str, canal: std.sync.Channel<Resultado>) -> str needs { sql.Db, std.sys.Fs } {
+    let pequeno = la_mejor_lista_para(dir, e, buscada, caidas, suyas, true, true)
+    let nombre = if pequeno is .Some((p, _)) && p.id != buscada.id { p.nombre.clone() } else { "" }
+    let marca = "espera|${buscada.id}|$nombre"
+    if aviso != marca {
+        let _ = canal.try_send(.Motor { texto: "Queda poca memoria para ${nombre_de_receta(buscada)}: espero a que haya sitio", parte: 0.0 })
+        let _ = canal.try_send(.Prestamo(nombre))
+    }
+    marca
 }
 
 // Al día

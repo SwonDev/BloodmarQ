@@ -1,0 +1,181 @@
+/// La biblioteca con sus tres lectores, varias hebras a la vez y un archivo de verdad.
+namespace bloodmarq
+
+priv fn escribe_lr(desde: u64, hasta: u64, c: i64) -> str needs { sql.Db } {
+    let mal: Vec<str> = []
+    for i in desde..hasta {
+        let t = i.to_i64() + 10
+        let r: Result<(), sql.Error> = try {
+            let (id, nuevo) = library.add(library.NewBookmark { url: "https://h.es/$i", title: "H$i", body: "cuerpo $i ".repeat(40), tags: ["e${i % 7}"] }, t)?
+            if !nuevo { mal.push("$i ya estaba") }
+            library.set_note(id, "nota $i", t + 1)?
+            library.add_to_collection([id], c, t + 2)?
+            // Lo que se acaba de escribir se lee en el acto, también por un lector.
+            if (library.get(id)? is .Some(b) && b.note == "nota $i") == false { mal.push("$i no se lee lo recién escrito") }
+            if i % 9 == 0 { library.trash(id, t + 3)?; library.restore_many([id], t + 4)? }
+            if i % 11 == 0 { ajustar("k$i", "$i")?; if ajuste("k$i")? != "$i" { mal.push("ajuste $i") } }
+        }
+        if r is .Err(e) { mal.push("$i: $e") }
+    }
+    std.text.join([x.clone() for x in mal[0..std.num.min<u64>(mal.len(), 5)]], "; ")
+}
+priv fn lee_lr(para: std.sync.Atomic<u64>) -> str needs { sql.Db } {
+    let mal: Vec<str> = []
+    let veces: u64 = 0
+    while std.sync.Atomic.load(para, .SeqCst) == 0 {
+        veces += 1
+        let r: Result<(), sql.Error> = try {
+            let roto = sql"SELECT (SELECT count(*) FROM bookmarks) - (SELECT count(*) FROM breves)".scalar<i64>()?
+            if roto != 0 { mal.push("breves $roto") }
+            let _ = library.list_sorted(.All, "cuerpo", .Relevance, false, 20, 0, true)?
+            let _ = library.tally()?
+            let _ = library.collections()?
+        }
+        if r is .Err(e) { mal.push("leer: $e") }
+        if mal.len() > 5 { break }
+    }
+    std.text.join(mal, "; ")
+}
+
+test "con lectores, dos escriben, tres leen y otro compacta, y no falta nada" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks } {
+        let dir = "/private/tmp/bq-hebras-hebras"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let base = "$dir/biblioteca.sqlite"
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let dicho: Vec<str> = []
+        provide { sql.sqlite.Open(base, .{ readers: LECTORES }) } {
+            let c = library.ensure_collection("Todo", 0)?
+            let para = std.sync.Atomic.new(0u64)
+            scope {
+            let e1 = fork { escribe_lr(0, 250, c) }
+            let e2 = fork { escribe_lr(250, 500, c) }
+            let l1 = fork { lee_lr(para) }
+            let l2 = fork { lee_lr(para) }
+            let l3 = fork { lee_lr(para) }
+            let k = fork { let n: u64 = 0; for _ in 0..12u64 { if library.compact() { n += 1 }; std.sys.Clock.sleep(std.time.millis(60)) }; "$n" }
+            for x in [std.tasks.Task.join_ok(move e1), std.tasks.Task.join_ok(move e2)] { if !x.is_empty() { dicho.push("escribe: $x") } }
+            let compactadas = std.tasks.Task.join_ok(move k)
+            if compactadas == "0" { dicho.push("nunca se pudo compactar") }
+            std.sync.Atomic.store(para, 1, .SeqCst)
+            for x in [std.tasks.Task.join_ok(move l1), std.tasks.Task.join_ok(move l2), std.tasks.Task.join_ok(move l3)] { if !x.is_empty() { dicho.push("lee: $x") } }
+            }
+            let n = library.count(.All)?
+            let m = library.count(.Collection(c))?
+            if n != 500 || m != 500 { dicho.push("hay $n y en la colección $m") }
+        }
+        if !backup.verify(base) { dicho.push("el archivo no está sano") }
+        provide { sql.sqlite.Open(base, .{}) } { if library.count(.All)? != 500 { dicho.push("al abrir otra vez hay ${library.count(.All)?}") } }
+        std.test.assert_msg(dicho.is_empty(), std.text.join(dicho, "\n"))
+    }
+}
+
+test "con lectores, borrar a fondo mientras otros leen sin parar no deja lo borrado en el disco" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks } {
+        let dir = "/private/tmp/bq-hebras-fondo"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let base = "$dir/biblioteca.sqlite"
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let dice = ""
+        provide { sql.sqlite.Open(base, .{ readers: LECTORES }) } {
+            for i in 0..400u64 { let _ = library.add(library.NewBookmark { url: "https://p.es/$i", title: "P$i", body: "zanahoriasecreta$i ".repeat(80) }, 10)? }
+            library.trash_many(library.ids()?, 30)?
+            let para = std.sync.Atomic.new(0u64)
+            scope {
+            let l1 = fork { lee_lr(para) }
+            let l2 = fork { lee_lr(para) }
+            let l3 = fork { lee_lr(para) }
+            let _ = vaciar_papelera() ?? 0
+            let hecho = borrar_a_fondo()
+            let queda = ajuste("por_borrar") ?? "?"
+            let esta: Vec<str> = []
+            for cola in ["", "-wal"] { if lleva_octetos(std.sys.Fs.read("$base$cola") ?? [], "zanahoriasecreta") { esta.push("biblioteca$cola") } }
+            if hecho && !esta.is_empty() { dice = "$dice dice que está borrado (por_borrar «$queda») y sigue en ${std.text.join(esta, " y ")}" }
+            if !hecho && queda != "si" { dice = "$dice no lo hizo y no queda pendiente" }
+            std.sync.Atomic.store(para, 1, .SeqCst)
+            for x in [std.tasks.Task.join_ok(move l1), std.tasks.Task.join_ok(move l2), std.tasks.Task.join_ok(move l3)] { if !x.is_empty() { dice = "$dice lee: $x" } }
+            }
+        }
+        std.test.assert_msg(dice.is_empty(), dice)
+    }
+}
+
+test "con lectores, volver a una copia mientras otros leen y cerrar en el acto" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks } {
+        let dir = "/private/tmp/bq-hebras-copia"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let base = "$dir/biblioteca.sqlite"
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let dice = ""
+        provide { sql.sqlite.Open(base, .{ readers: LECTORES }) } {
+            for i in 0..80u64 { let _ = library.add(library.NewBookmark { url: "https://p.es/$i", title: "P$i", note: "n$i", body: "cuerpo $i" }, 10)? }
+            let copia = backup.make(dir, 1_700_000_000_000)?
+            for i in 80..120u64 { let _ = library.add(library.NewBookmark { url: "https://p.es/$i", title: "P$i", body: "cuerpo $i" }, 20)? }
+            library.trash_many([1, 2, 3], 30)?
+            let _ = vaciar_papelera()?
+            let para = std.sync.Atomic.new(0u64)
+            scope {
+            let l1 = fork { lee_lr(para) }
+            let l2 = fork { lee_lr(para) }
+            let l3 = fork { lee_lr(para) }
+            if !volver_a_copia(dir, dir, copia, ahora()) { dice = "no se pudo volver" }
+            std.sync.Atomic.store(para, 1, .SeqCst)
+            for x in [std.tasks.Task.join_ok(move l1), std.tasks.Task.join_ok(move l2), std.tasks.Task.join_ok(move l3)] { if !x.is_empty() { dice = "$dice lee: $x" } }
+            }
+            if library.count(.All)? != 80 || library.list(.All, "cuerpo", 200, 0)?.len() != 80 { dice = "$dice; hay ${library.count(.All)?} y se encuentran ${library.list(.All, "cuerpo", 200, 0)?.len()}" }
+        }
+        if !backup.verify(base) { dice = "$dice; no está sana" }
+        std.test.assert_msg(dice.is_empty(), dice)
+    }
+}
+
+test "fuera, un enlace a un archivo guardado o a uno con paréntesis" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (_, a) = uno_suelto()?
+        let (f, _) = library.add_file(library.NewFile { sha: "a".repeat(64), name: "Contrato.pdf", title: "Contrato", kind: "document", bytes: 5 }, 5)?
+        let (w, _) = library.add(library.NewBookmark { url: "https://es.wikipedia.org/wiki/Pan_(alimento)", title: "Pan" }, 6)?
+        let (r, _) = library.add(library.NewBookmark { url: "https://raro.es/a)b(c", title: "Raro" }, 6)?
+        let n = "[Contrato](${library.bmq_de_id(f)? ?? ""}) [Pan](${library.bmq_de_id(w)? ?? ""}) [Raro](${library.bmq_de_id(r)? ?? ""})"
+        library.set_note(a, n, 7)?
+        let b = library.get(a)? ?? return
+        let sale = nota_para_fuera(b)
+        std.test.assert_msg(!sale.contains("archivo:") && !sale.contains("bmq:") && !sale.contains("(https://raro.es/a)b(c)"), "sale «$sale»")
+    }
+}
+/// Otro programa, o una copia, que lee más de cinco segundos: lo borrado sigue en el disco y no queda apuntado para repetirlo.
+priv fn lee_largo_lr(base: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r: Result<(), sql.Error> = try { provide { sql.sqlite.Open(base, .{}) } { sql.tx(|mut tx: sql.Tx| -> () { let _ = tx.scalar<i64>(sql"SELECT count(*) FROM bookmarks")?; std.sys.Clock.sleep(std.time.millis(9000)) })? } }
+    if r is .Err(e) { "$e" } else { "" }
+}
+test "con una lectura larga a la vez, lo borrado a fondo no se da por hecho si sigue en el disco" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks } {
+        let dir = "/private/tmp/bq-hebras-largo"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let base = "$dir/biblioteca.sqlite"
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let dice = ""
+        provide { sql.sqlite.Open(base, .{ readers: LECTORES }) } {
+            for i in 0..50u64 { let _ = library.add(library.NewBookmark { url: "https://p.es/$i", title: "P$i", body: "zanahoriasecreta$i ".repeat(80) }, 10)? }
+            library.trash_many(library.ids()?, 30)?
+            let _ = vaciar_papelera()?
+            scope {
+                let l = fork { lee_largo_lr(base) }
+                std.sys.Clock.sleep(std.time.millis(500))
+                let hecho = borrar_a_fondo()
+                let queda = ajuste("por_borrar") ?? "?"
+                let _ = std.tasks.Task.join_ok(move l)
+                let esta = lleva_octetos(std.sys.Fs.read(base) ?? [], "zanahoriasecreta") || lleva_octetos(std.sys.Fs.read("$base-wal") ?? [], "zanahoriasecreta")
+                if esta && queda == "" { dice = "hecho $hecho, pendiente «$queda», y sigue en el disco" }
+            }
+        }
+        std.test.assert_msg(dice.is_empty(), dice)
+    }
+}

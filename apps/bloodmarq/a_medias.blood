@@ -45,8 +45,9 @@ pub struct Reintento { pub va: Como_va = .Nada, pub total: i64 = 0, pub hechos: 
 pub fn Reintento.sin_arreglo(r: Reintento) -> i64 { let n: i64 = 0; for (p, k) in r.pegas { if p.sin_arreglo() { n += k } }; n }
 
 pub fn medias_migrar() needs { sql.Db } fails { sql.Error } {
+    // `copia`: por qué no se pudo copiar la página, que se quita al empezar y vuelve si se para antes de llegar a él.
     // `via`: «web», se visita y, si no basta, se abre en el navegador de la app; «x», se lee su página con la cuenta; «archivo», se vuelve a abrir. `fase`: 0, espera; 1, ya se ha intentado.
-    sql.exec_script("CREATE TABLE IF NOT EXISTS reintentos(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, via TEXT NOT NULL, tuit TEXT NOT NULL DEFAULT '', fase INTEGER NOT NULL DEFAULT 0, intentos INTEGER NOT NULL DEFAULT 0, caidas INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS reintentos_esperan ON reintentos(fase, via, intentos, n);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS reintentos(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, via TEXT NOT NULL, tuit TEXT NOT NULL DEFAULT '', fase INTEGER NOT NULL DEFAULT 0, intentos INTEGER NOT NULL DEFAULT 0, caidas INTEGER NOT NULL DEFAULT 0, copia TEXT NOT NULL DEFAULT '', copia_intentos INTEGER NOT NULL DEFAULT 0, copia_despues INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS reintentos_esperan ON reintentos(fase, via, intentos, n);")?
 }
 
 @derive(sql.Row, Copy)
@@ -103,18 +104,23 @@ pub fn empezar_reintento(ids: [i64]) -> i64 needs { sql.Db } fails { sql.Error }
     sql"SELECT count(*) FROM reintentos".scalar<i64>()?
 }
 
+@derive(sql.Row)
+priv struct Copia_de_antes { pub motivo: str = "", pub intentos: i64 = 0, pub despues: i64 = 0 }
+
 priv fn apuntar_reintento(u: library.Unfinished, n: u64) needs { sql.Db } fails { sql.Error } {
     if u.source == DE_TOR && u.file.is_empty() { return }
     let pega = pega_de(u.reason)
     let (via, tuit) = if !u.file.is_empty() { ("archivo", "") } else if pega is .PorLeer | .XNoDa | .NoEstaEnX { ("x", preparar_en_x(u.id)?) } else { ("web", "") }
     if via == "x" && tuit.is_empty() { via = "web" }
+    let era = Copia_de_antes {}
     if via == "web" {
         if es_de_visita(u.reason) && ya_tiene_su_texto(u.id)? { library.set_shortfall(u.id, "", false)?; return }
         // Las visita quien lleva esto, de una en una: que no las repita nadie.
         let _ = sql"DELETE FROM visitas WHERE id = ${u.id}".exec()?
+        if sql"SELECT motivo, intentos, despues FROM por_copiar WHERE id = ${u.id} AND motivo <> ''".query_opt<Copia_de_antes>()? is .Some(c) { era = c.clone() }
         if sql"DELETE FROM por_copiar WHERE id = ${u.id} AND motivo <> ''".exec()? > 0 || u.reason.is_empty() { library.set_archive(u.id, "")? }
     }
-    let _ = sql"INSERT INTO reintentos(id, n, via, tuit) VALUES(${u.id}, ${n.to_i64()}, $via, $tuit) ON CONFLICT(id) DO UPDATE SET fase = 0, intentos = 0, caidas = 0, via = excluded.via, tuit = excluded.tuit".exec()?
+    let _ = sql"INSERT INTO reintentos(id, n, via, tuit, copia, copia_intentos, copia_despues) VALUES(${u.id}, ${n.to_i64()}, $via, $tuit, ${era.motivo}, ${era.intentos}, ${era.despues}) ON CONFLICT(id) DO UPDATE SET fase = 0, intentos = 0, caidas = 0, via = excluded.via, tuit = excluded.tuit, copia = CASE WHEN excluded.copia <> '' THEN excluded.copia ELSE copia END, copia_intentos = max(copia_intentos, excluded.copia_intentos), copia_despues = max(copia_despues, excluded.copia_despues)".exec()?
 }
 
 /// La publicación que hay que ir a leer, con todo a cero para que se vaya ya. Vacía si no hay ninguna.
@@ -136,7 +142,11 @@ priv fn acabar_reintento() needs { sql.Db } fails { sql.Error } { if ajuste("rei
 /// Lo deja donde iba. Lo que no se ha intentado sigue como estaba.
 pub fn parar_reintento() needs { sql.Db } fails { sql.Error } {
     if ajuste("reintento")? != "va" { return }
-    let _ = sql"DELETE FROM reintentos WHERE fase = 0".exec()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO por_copiar(id, motivo, intentos, despues) SELECT id, copia, copia_intentos, copia_despues FROM reintentos WHERE fase = 0 AND copia <> '' AND id IN (SELECT id FROM bookmarks) AND id NOT IN (SELECT bookmark FROM page_copies) ON CONFLICT(id) DO NOTHING")?
+        let _ = tx.exec(sql"UPDATE bookmarks SET archive = 'failed' WHERE id IN (SELECT id FROM reintentos WHERE fase = 0 AND copia <> '') AND archive = '' AND id NOT IN (SELECT bookmark FROM page_copies)")?
+        let _ = tx.exec(sql"DELETE FROM reintentos WHERE fase = 0")?
+    })?
     ajustar("reintento", "parado")?
 }
 /// La persona ya ha leído cómo ha acabado.
@@ -149,9 +159,15 @@ priv struct Espera_x { pub tuit: str, pub usuario: str, pub grado: i64, pub inte
 /// La siguiente que se ha pedido reintentar, y su dirección.
 pub fn siguiente_de_reintento() -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
     if ajuste("reintento")? != "va" { return .None }
-    let e = sql"SELECT r.tuit AS tuit, coalesce(p.usuario, '') AS usuario, coalesce(p.grado, 0) AS grado, r.intentos AS intentos FROM reintentos r LEFT JOIN x_posts p ON p.tuit = r.tuit WHERE r.fase = 0 AND r.via = 'x' ORDER BY r.intentos, r.n LIMIT 1".query_opt<Espera_x>()? ?? return .None
+    let e = sql"SELECT r.tuit AS tuit, coalesce(p.usuario, '') AS usuario, coalesce(p.grado, 0) AS grado, r.intentos AS intentos FROM reintentos r LEFT JOIN x_posts p ON p.tuit = r.tuit WHERE r.fase = 0 AND r.via = 'x' AND r.id IN (SELECT id FROM breves WHERE deleted_ms = 0) ORDER BY r.intentos, r.n LIMIT 1".query_opt<Espera_x>()? ?? { soltar_tirados()?; return .None }
     .Some((e.tuit.clone(), donde_se_lee(e.tuit, e.usuario, e.grado, e.intentos)))
 }
+/// Lo que se ha tirado entretanto ya no se reintenta.
+priv fn soltar_tirados() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM reintentos WHERE fase = 0 AND id NOT IN (SELECT id FROM breves WHERE deleted_ms = 0)".exec()?; acabar_reintento()? }
+
+/// X ha negado esta. Pasa detrás de las demás, para que no las tape, y a la tercera se deja.
+pub fn negada_en_reintento(tuit: str) needs { sql.Db } fails { sql.Error } { if sql"UPDATE reintentos SET fase = CASE WHEN intentos >= 2 THEN 1 ELSE 0 END, intentos = intentos + 1 WHERE tuit = $tuit AND via = 'x' AND fase = 0".exec()? > 0 { acabar_reintento()? } }
+
 /// Se ha ido a leer una. A un artículo que no venía en su publicación le queda su propia página. Dice si era de las pedidas.
 pub fn leida_en_reintento(tuit: str) -> bool needs { sql.Db } fails { sql.Error } {
     let falta = sql"SELECT count(*) FROM x_posts WHERE tuit = $tuit AND grado = 3 AND mirado = 1".scalar<i64>()? > 0
@@ -168,9 +184,9 @@ priv struct Por_reintentar { pub id: i64, pub via: str, pub url: str }
 /// Coge el siguiente. Cuenta antes de empezar: si la app cae tres veces con él en la mano, se deja.
 priv fn tomar_reintento() -> Option<Por_reintentar> needs { sql.Db } fails { sql.Error } {
     if ajuste("reintento")? != "va" { return .None }
-    let r = sql"SELECT r.id AS id, r.via AS via, b.url AS url FROM reintentos r JOIN bookmarks b ON b.id = r.id WHERE r.fase = 0 AND r.via <> 'x' ORDER BY r.intentos, r.n LIMIT 1".query_opt<Por_reintentar>()?
+    let r = sql"SELECT r.id AS id, r.via AS via, b.url AS url FROM reintentos r JOIN bookmarks b ON b.id = r.id WHERE r.fase = 0 AND r.via <> 'x' AND b.deleted_ms = 0 ORDER BY r.intentos, r.n LIMIT 1".query_opt<Por_reintentar>()?
     if r is .Some(x) { let _ = sql"UPDATE reintentos SET caidas = caidas + 1, intentos = CASE WHEN caidas >= 2 THEN intentos + 1 ELSE intentos END, fase = CASE WHEN caidas >= 2 THEN 1 ELSE fase END WHERE id = ${x.id}".exec()? }
-    else { let _ = sql"DELETE FROM reintentos WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?; acabar_reintento()? }
+    else { soltar_tirados()? }
     r
 }
 

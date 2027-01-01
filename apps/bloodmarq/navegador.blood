@@ -171,6 +171,8 @@ pub struct Navegador {
     pub sellos: Map<str, Sello_sitio> = Map.new()
     pub sellos_van: u64 = 0
     pub descargas: Vec<Descarga> = []
+    /// Las que se están volviendo a bajar y aún no tienen número nuevo de WebKit: si falla antes de tener destino, vuelve a la lista con su motivo.
+    pub reintentos: Vec<Descarga> = []
     /// Preguntar dónde se deja cada descarga, y con quién se busca lo que se escribe en la barra.
     pub pregunta_destino: bool = false
     pub buscador: u64 = 0
@@ -1002,6 +1004,8 @@ fn solo_bajaba(p: Pestana) -> bool { p.id != 0 && !p.llego && p.titulo.is_empty(
 /// Lo que cuenta WebKit de una página. `otras` son las que hay que abrir a su lado, y si van detrás. Cierto si la página se ha cerrado sola.
 fn oir_pagina(w: macos.Web, mut p: Pestana, mut s: Estado, t: i64, mut otras: Vec<(str, bool)>, mut sale: Vec<Msg>) -> bool needs { sql.Db, macos.Sys, std.sys.Fs } {
     let cierra = false
+    // Solo si este fallo es el del envío que se acaba de intentar.
+    let envio = false
     for x in w.sucesos() {
         if s.ensayando && x != "PINTA" { s.web.diario.push(una_linea(x, 160)) }
         let c = x.split("\n")
@@ -1020,6 +1024,7 @@ fn oir_pagina(w: macos.Web, mut p: Pestana, mut s: Estado, t: i64, mut otras: Ve
                 p.url = url
                 p.fallo = .Ninguno
                 p.enviaba = false
+                envio = false
                 p.paradas = 0
                 p.icono_nuevo = true
                 p.de_antes = ""
@@ -1034,10 +1039,10 @@ fn oir_pagina(w: macos.Web, mut p: Pestana, mut s: Estado, t: i64, mut otras: Ve
                 w.zoom(p.zoom.to_f64() / 100.0)
             }
             // No se ha podido ir: se dice, aunque debajo siga la página de antes.
-            "FALLA" => poner_fallo(mut p, c[1], tras(x, 2))
+            "FALLA" => { p.enviaba = envio; envio = false; poner_fallo(mut p, c[1], tras(x, 2)) }
             // Ya se estaba leyendo y se ha roto lo que faltaba: lo que ha llegado no se tapa ni se vuelve a pedir, sea lo que sea lo que ha fallado.
             "CORTA" => if p.pintada { p.cargando = false; p.paradas = 0; if p.id == s.web.activa { sale.push(.AvisaWeb("Se ha cortado la conexión: puede que falte parte de la página")) } } else { poner_fallo(mut p, c[1], tras(x, 2)) }
-            "ENVIABA" => p.enviaba = true
+            "ENVIABA" => { p.enviaba = true; envio = true }
             "CASA" => { p.paradas = 0; p.doc += 1; p.fallo = .Casa; p.fallo_url = tras(x, 1); p.cargando = false }
             // Lo que iba a abrirse era un archivo. Si la pestaña no había enseñado nada, no tiene para qué quedarse.
             "SEBAJA" => {
@@ -1243,7 +1248,8 @@ fn atender_pide(mut g: Paginas, mut s: Estado, p: PideWeb, mut sale: Vec<Msg>) n
             let i = for i in 0..s.web.descargas.len() { if s.web.descargas[i].n == n && s.web.descargas[i].fin == .Mal { break i } } else { return }
             let d = s.web.descargas[i].clone()
             if !puede_reintentar(d, if en_x { .None } else { s.web.actual() }) { return }
-            if w is .Some(x) && x.bajar(d.origen) { s.web.descargas.retain({ e => e.n != n }) }
+            let origen = d.origen.clone()
+            if w is .Some(x) && x.bajar(origen) { s.web.descargas.retain({ e => e.n != n }); s.web.reintentos.push(d.clone()) }
         }
         .Fuente => if w is .Some(x) { if s.web.privada() || !x.pedir_documento() { x.manos("fuente()") } }
         .Nada => {}
@@ -1391,6 +1397,14 @@ fn mover_x_paseo(mut g: Paginas, mut s: Estado, w: macos.Web, t: i64, mut sale: 
     if s.equis.viendo && !p.cargando && t - g.x_mirada > 4000 && antes == p.url { g.x_mirada = t; w.vela("sitio()") }
 }
 
+/// Quita de los reintentos pendientes el que acaba de tener destino: el de esa dirección o, si ha cambiado al redirigir, el primero de su misma clase.
+fn quitar_reintento(mut w: Navegador, origen: str, privada: bool, tor: bool) {
+    let i: i64 = -1
+    for k in 0..w.reintentos.len() { if w.reintentos[k].origen == origen { i = k.to_i64(); break } }
+    if i < 0 { for k in 0..w.reintentos.len() { if w.reintentos[k].privada == privada && w.reintentos[k].tor == tor { i = k.to_i64(); break } } }
+    if i >= 0 { let _ = w.reintentos.try_remove(i.to_u64()) }
+}
+
 fn mover_descargas(mut s: Estado, t: i64, mut sale: Vec<Msg>) needs { sql.Db, macos.Sys, std.sys.Fs, std.sys.Env } {
     if !s.web.descargas.any({ d => d.fin == .Va }) && t % 3 != 0 && s.web.descargas.is_empty() && !s.web.se_ve() && !s.equis.viendo { return }
     for x in macos.sucesos_de_descargas() {
@@ -1402,10 +1416,12 @@ fn mover_descargas(mut s: Estado, t: i64, mut sale: Vec<Msg>) needs { sql.Db, ma
                 let estado = if c.len() > 2 { c[2].clone() } else { "normal".clone() }
                 let privada = estado == "privada" || estado == "tor"
                 let tor = estado == "tor"
+                let origen = if c.len() > 3 { c[3].clone() } else { "" }
                 // Ya se ha cerrado la última de Tor: ni puede bajar ni tiene que quedar su nombre.
-                if tor && !s.web.pestanas.any({ p => p.tor }) { macos.descargar_en(n, ""); continue }
+                if tor && !s.web.pestanas.any({ p => p.tor }) { quitar_reintento(mut s.web, origen.clone(), privada, tor); macos.descargar_en(n, ""); continue }
+                quitar_reintento(mut s.web, origen.clone(), privada, tor)
                 let donde = donde_baja(s, nombre)
-                empezar_descarga(mut s, n, nombre, privada, donde, t, if c.len() > 3 { c[3].clone() } else { "" }, tor)
+                empezar_descarga(mut s, n, nombre, privada, donde, t, origen, tor)
                 macos.descargar_en(n, donde.0)
             }
             "BAJADA" => for i in 0..s.web.descargas.len() { if s.web.descargas[i].n == n {
@@ -1417,8 +1433,18 @@ fn mover_descargas(mut s: Estado, t: i64, mut sale: Vec<Msg>) needs { sql.Db, ma
                 sale.push(.Nada)
             } }
             "MALBAJADA" => {
-                let motivo = if c.len() > 2 { motivo_descarga(std.num.parse_i64(c[2].clone()) ?? 0) } else { "No se ha podido terminar la descarga" }
-                for i in 0..s.web.descargas.len() { if s.web.descargas[i].n == n { s.web.descargas[i].fin = .Mal; s.web.descargas[i].motivo = motivo.clone(); tirar_a_medias(s.web.descargas[i]); sale.push(.Nada) } }
+                let codigo = if c.len() > 2 { std.num.parse_i64(c[2].clone()) ?? 0 } else { 0 }
+                let motivo = if c.len() > 2 { motivo_descarga(codigo) } else { "No se ha podido terminar la descarga" }
+                let origen = if c.len() > 3 { c[3].clone() } else { "" }
+                let hay = false
+                for i in 0..s.web.descargas.len() { if s.web.descargas[i].n == n { hay = true; s.web.descargas[i].fin = .Mal; s.web.descargas[i].motivo = motivo.clone(); tirar_a_medias(s.web.descargas[i]); sale.push(.Nada) } }
+                // Si falla antes de tener destino, su número aún no estaba en la lista: se le devuelve su fila, con el motivo nuevo.
+                if !hay && codigo != -999 {
+                    let k: i64 = -1
+                    if !origen.is_empty() { for q in 0..s.web.reintentos.len() { if s.web.reintentos[q].origen == origen { k = q.to_i64(); break } } }
+                    if k < 0 && origen.is_empty() && !s.web.reintentos.is_empty() { k = 0 }
+                    if k >= 0 { if s.web.reintentos.try_remove(k.to_u64()) is .Some(p) { s.web.descargas.push(Descarga { n, fin: .Mal, motivo: motivo.clone(), ms: t, ..p }); sale.push(.Nada) } }
+                }
             }
             _ => {}
         }

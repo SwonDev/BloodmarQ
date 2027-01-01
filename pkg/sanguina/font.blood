@@ -13,6 +13,11 @@ priv fn number_of(o: Obj) -> u32 { std.num.clamp<i64>(o.int(), 0, 0xffffff).to_u
 
 /// Rows of `CMap.bare`. A true map has a few, and they are looked at one by one for each letter without a CID.
 const MAX_BARE: u64 = 256
+/// Rows of `CMap.spaces`, with those of all the maps that one is built on: 1.6 MB. None of Adobe has more than 5, nor any of 1040 in test
+/// files more than 7. Of more than that the shortest stay, which are the ones that cover most codes.
+const MAX_SPACES: u64 = 100000
+/// And those of them with holes, as <8140> <FEFE>, where each byte goes by itself: they are looked at one by one for each letter.
+const MAX_HOLED: u64 = 1000
 
 struct CMap {
     /// Two bytes, code = CID.
@@ -22,11 +27,12 @@ struct CMap {
     /// A name that nobody knows: what the codes mean is a guess.
     unknown: bool = false
     vertical: bool = false
+    /// In the order of `tidy`. `cid` is 1 for those with holes.
     spaces: Vec<CRange> = []
     ranges: Vec<CRange> = []
     /// What is shown for the codes that `ranges` does not have: all of each row, the same CID. The last ones win.
     bare: Vec<CRange> = []
-    /// `ranges` are in order, for binary search.
+    /// `ranges` go by the length of the codes and then by where they begin. This says that they are in order whatever the length.
     sorted: bool = false
     /// The codes that stand for several characters, or for one beyond 16 bits.
     long: Map<u64, Vec<u32>> = Map.new()
@@ -591,7 +597,7 @@ test "a CMap that uses a vertical one is not vertical if it does not say so" {
         let map = "/Identity-V usecmap ${t.1}1 begincidchar <0061> 5 endcidchar"
         let d = Doc.open(page_of("/X 5 0 R", "", "5 0 obj<</Type/CMap/UseCMap/Identity-V${t.0}/Length ${map.len}>>stream\n$map\nendstream endobj\n"))
         let o = d.load(5)
-        let c = d.cmap(o, 0)
+        let c = d.cmap(o)
         assert c.vertical == t.2 && c.next([0u8, 0x61], 0).2 == 5
     }
 }
@@ -766,7 +772,7 @@ fn Doc.load_composite(mut d: Doc, f: Obj, mut q: Font, mut all: Fonts) needs { s
     let desc = d.get(df, "FontDescriptor")
     q.face = d.program(desc)
     let enc = d.get(f, "Encoding")
-    q.cmap = d.cmap(enc, 0)
+    q.cmap = d.cmap(enc)
     q.said = d.get(f, "ToUnicode")
     let info = d.get(df, "CIDSystemInfo")
     let ordering = d.get(info, "Ordering")
@@ -776,7 +782,7 @@ fn Doc.load_composite(mut d: Doc, f: Obj, mut q: Font, mut all: Fonts) needs { s
         if d.table(mut c, of, b"unicode", 0) { q.order = .Some(c) }
     }
     // a table that gives each code itself says nothing of glyphs with numbers
-    if q.face.kind == FACE_NONE && q.said.k != NULL && d.get(df, "CIDToGIDMap").k != STREAM && d.cmap(q.said, 0).mute() { q.said = Obj {} }
+    if q.face.kind == FACE_NONE && q.said.k != NULL && d.get(df, "CIDToGIDMap").k != STREAM && d.cmap(q.said).mute() { q.said = Obj {} }
     // without anything that says the characters, the codes are glyphs of the very font that is missing
     let mute = of == COLLECTIONS && q.cmap.form == 0 && q.said.k == NULL
     if q.face.kind == FACE_NONE && mute && d.brought(d.get(df, "BaseFont"), mut q.face, mut all) { q.stand_in = true } else if q.face.kind == FACE_NONE {
@@ -788,7 +794,7 @@ fn Doc.load_composite(mut d: Doc, f: Obj, mut q: Font, mut all: Fonts) needs { s
         let near = stand_in(d.st.bytes(called), flags)
         q.family = if near < 12 { near } else { 0 }
         q.stand_in = true
-        if q.said.k == STREAM || q.said.k == NAME { q.uni = .Some(d.cmap(q.said, 0)) }
+        if q.said.k == STREAM || q.said.k == NAME { q.uni = .Some(d.cmap(q.said)) }
         // glyph numbers of a font that nobody has: those of the usual ones follow the order of the first Macintosh
         if mute && q.cmap.identity && d.has(df, "Subtype", "CIDFontType2") {
             let names: [u8] = MAC_ORDER
@@ -861,7 +867,7 @@ fn Doc.load_composite(mut d: Doc, f: Obj, mut q: Font, mut all: Fonts) needs { s
 
 /// The Unicode of a code of a composite font, as far as the font tells; 0 if it does not.
 fn Doc.char_of(mut d: Doc, mut q: Font, s: [u8], cid: u32) -> u32 {
-    if q.uni is .None { q.uni = .Some(if q.said.k == STREAM || q.said.k == NAME { d.cmap(q.said, 0) } else { CMap { sorted: true } }) }
+    if q.uni is .None { q.uni = .Some(if q.said.k == STREAM || q.said.k == NAME { d.cmap(q.said) } else { CMap { sorted: true } }) }
     let u: u32 = 0
     if q.cmap.form != 0 { u = q.cmap.next(s, 0).0 } else if q.uni is .Some(t) {
         u = t.next(s, 0).2
@@ -871,29 +877,38 @@ fn Doc.char_of(mut d: Doc, mut q: Font, s: [u8], cid: u32) -> u32 {
     u
 }
 
-fn Doc.cmap(mut d: Doc, o: Obj, depth: u32) -> CMap {
+/// How many maps may be built one on another.
+const MAX_PARENTS: u64 = 100
+
+fn Doc.cmap(mut d: Doc, o: Obj) -> CMap {
     let c = CMap { room: if d.reads { MAX_LONG_CODES } else { 0 } }
-    if o.k == NAME {
-        d.named_cmap(mut c, d.st.bytes(o).to_vec())
-        return c
+    // from the map itself to the one that they all begin from
+    let all: Vec<Obj> = []
+    let from = o
+    let again = false
+    while from.k == STREAM && all.len() < MAX_PARENTS && !again {
+        all.push(from)
+        from = d.get(from, "UseCMap")
+        for m in all { if from.k == STREAM && m.b == from.b { again = true } }
     }
-    if o.k != STREAM || depth > 4 {
-        c.identity = true
-        return c
-    }
-    let use = d.get(o, "UseCMap")
-    if use.k != NULL {
-        c = d.cmap(use, depth + 1)
+    if from.k == NAME { d.named_cmap(mut c, d.st.bytes(from).to_vec()) } else if from.k != NULL || all.len() == 0 { c.identity = true }
+    if from.k == STREAM && !again { d.short = true }
+    while all.try_pop() is .Some(m) {
+        // each one may take long
+        if !d.spare_time() {
+            d.short = true
+            break
+        }
         // the way of writing is not taken from the other one
         c.vertical = false
+        let wm = d.get(m, "WMode")
+        if wm.is_num() { c.vertical = wm.int() == 1 }
+        let data = d.decode(m).data
+        // whoever only reads the page cannot wait for more than any true one has
+        if d.reads { data.truncate(std.num.min<u64>(data.len(), MAX_MAP)) }
+        c.read(data)
+        if c.short { d.short = true }
     }
-    let wm = d.get(o, "WMode")
-    if wm.is_num() { c.vertical = wm.int() == 1 }
-    let data = d.decode(o).data
-    // whoever only reads the page cannot wait for more than any true one has
-    if d.reads { data.truncate(std.num.min<u64>(data.len(), MAX_MAP)) }
-    c.read(data)
-    if c.short { d.short = true }
     c
 }
 
@@ -979,7 +994,7 @@ fn Doc.table(mut d: Doc, mut c: CMap, of: u64, name: [u8], depth: u32) -> bool {
         for _i in 0..group(b, mut p) {
             let len = group(b, mut p).to_u8()
             let lo = group(b, mut p)
-            c.spaces.push(CRange { len, lo, hi: group(b, mut p), cid: 0 })
+            c.space(len, lo, group(b, mut p))
         }
         for len in 1u8..5 {
             let lo: u32 = 0
@@ -998,7 +1013,7 @@ fn Doc.table(mut d: Doc, mut c: CMap, of: u64, name: [u8], depth: u32) -> bool {
     if !found { return false }
     if base.len() > 0 && depth < 4 { let _b = d.table(mut c, of, base, depth + 1) }
     c.ranges = laid_over(c.ranges, more)
-    c.shortest_first()
+    c.tidy()
     c.sorted = true
     true
 }
@@ -1048,6 +1063,13 @@ test "a code that a table gives twice is what the last one says" {
     let many = CMap { ranges: last_wins(r), sorted: true }
     assert std.perf.now_ns() - from < 2000000000
     assert many.find(5, 4) == 5 && many.find(199999, 4) == 199999 && many.find(500000, 4) == 500000 && many.find(999999, 4) == 999999
+}
+
+test "codes of several lengths with the same numbers are each what their own row says" {
+    let c = CMap {}
+    c.read("3 begincodespacerange <00> <7f> <8000> <80ff> <81000000> <8100ffff> endcodespacerange 4 begincidrange <00> <7f> 100 <81000041> <81000050> 400 <8000> <80ff> 200 <00000000> <0000ffff> 500 endcidrange 2 begincidchar <81000045> 7 <45> 8 endcidchar")
+    assert !c.sorted
+    for v in [(0x41u32, 1u64, 165u32), (0x45, 1, 8), (0x80, 1, 0), (0x8041, 2, 265), (0x41, 2, 0), (0x81000044, 4, 403), (0x81000045, 4, 7), (0x81000046, 4, 405), (0x41, 4, 565), (0xffff0001, 4, 0), (0x41, 3, 0), (0x45, 0, 8), (0x8041, 0, 265)] { assert c.find(v.0, v.1) == v.2 }
 }
 
 test "ranges laid over others" {
@@ -1120,7 +1142,7 @@ fn CMap.read(mut c: CMap, data: [u8]) {
     c.list(list, st, args)
     if st.full { c.short = true }
     c.identity = c.ranges.len() == 0 && (had || c.spaces.len() == 0)
-    c.shortest_first()
+    c.tidy()
     // a code that is given twice is what the last one says; codes of another length are others
     let all: Vec<CRange> = []
     std.mem.swap(mut all, mut c.ranges)
@@ -1129,7 +1151,6 @@ fn CMap.read(mut c: CMap, data: [u8]) {
         for r in all { if r.len == n && r.lo <= r.hi { same.push(r) } }
         c.ranges.append_copy(last_wins(same))
     }
-    c.ranges.sort_by { (a: CRange, b: CRange) -> Ordering => if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal } }
     c.sorted = true
     for i in 1..c.ranges.len() { if c.ranges[i].lo <= c.ranges[i - 1].hi { c.sorted = false } }
 }
@@ -1151,7 +1172,7 @@ priv fn CMap.list(mut c: CMap, kind: [u8], st: Store, args: Vec<Obj>) {
         let hi = if k == 3 || kind[0] == 'c' && kind[1] == 'o' { code_of(st.bytes(args[i + 1])) } else { lo }
         i += k
         if kind[0] == 'c' && kind[1] == 'o' {
-            if a.len() > 0 && a.len() <= 4 { c.spaces.push(CRange { len, lo, hi, cid: 0 }) }
+            if a.len() > 0 && a.len() <= 4 { c.space(len, lo, hi) }
         } else if kind[0] == 'c' { c.ranges.push(CRange { len, lo, hi, cid: number_of(o) }) } else if kind[0] == 'n' {
             if c.bare.len() < MAX_BARE { c.bare.push(CRange { len, lo, hi, cid: number_of(o) }) } else { c.short = true }
         } else if k == 3 && o.k == ARR {
@@ -1178,6 +1199,19 @@ test "a list of a map that is cut, or has something odd in it, gives the codes t
         c.read("1 begincodespacerange <00> <ff> endcodespacerange 2 begincidchar $t")
         assert c.next(b"A", 0).2 == 7 && c.next(b"B", 0).2 == 8
     }
+}
+
+test "a map keeps so many rows of spaces of codes, with those of the map that it is built on, and then says that it is short" {
+    let row = "1 begincodespacerange <00> <ff> endcodespacerange "
+    let half = ""
+    for _i in 0..MAX_SPACES / 2 { half.push(row) }
+    let c = CMap {}
+    c.read("$half 1 begincidchar <41> 7 endcidchar")
+    c.read(half)
+    assert !c.short && c.spaces.len() == MAX_SPACES
+    c.read("$row 1 begincidchar <42> 8 endcidchar")
+    // the codes are still those that it has
+    assert c.short && c.spaces.len() == MAX_SPACES && c.next(b"A", 0).2 == 7 && c.next(b"B", 0).2 == 8
 }
 
 test "a ToUnicode table gives characters one by one, in rows and in lists" {
@@ -1248,6 +1282,64 @@ test "a code takes the bytes of its space, however many there are" {
     assert std.perf.now_ns() - from < 1000000000
 }
 
+test "the shortest spaces of codes stay when there are too many, and a code of none of them is looked for in few" {
+    // all of four bytes but the last one, and then as many with holes, by themselves and after the others
+    let (plain, holed) = ("1 begincodespacerange ", "1 begincodespacerange ")
+    let hex = "0123456789abcdef"
+    for i in 0u64..200000 {
+        let v = ""
+        for j in 0u64..5 { v.push(str.from_utf8([hex.byte((i >> (16 - j * 4)) & 15)]) ?? "") }
+        plain.push("<010$v> <010$v> ")
+        if i < 3000 { holed.push("<02${v}1> <03${v}2> ") }
+        // a list has up to a hundred
+        if i % 100 == 99 {
+            plain.push("endcodespacerange 100 begincodespacerange ")
+            holed.push("endcodespacerange 100 begincodespacerange ")
+        }
+    }
+    plain.push("<0000> <00ff> endcodespacerange ")
+    holed.push("<8140> <fefe> endcodespacerange ")
+    for (text, two, most) in [("$plain$holed", 0x24u32, MAX_HOLED + 100), (plain, 0x24, 100), (holed, 0x8150, MAX_HOLED + 100)] {
+        let c = CMap {}
+        c.read(text)
+        assert c.short && c.spaces.len() <= MAX_SPACES && c.next([(two >> 8).to_u8(), (two & 255).to_u8(), 0, 0], 0).1 == 2
+        for v in [0u32, 0x01000001, 0x0200ff00, 0x80000000, 0xffffffff] { for len in 1u8..5 {
+            let looked: u64 = 0
+            let _b = c.has(v, len, mut looked)
+            assert looked <= most
+        } }
+    }
+}
+
+test "what is in the spaces of codes is what it is when they are looked at one by one" {
+    let seed: u64 = 7
+    for _ in 0..300 {
+        let c = CMap {}
+        let all: Vec<CRange> = []
+        for _ in 0..12 {
+            // few numbers for each byte, for them to meet
+            let v: [u32; 3] = [0; 3]
+            for i in 0u64..3 { for j in 0u32..4 {
+                seed = (seed * 1103515245 + 12345) & 0x7fffffff
+                v[i] = v[i] << 8 | [0u32, 1, 2, 254, 255][(seed >> 12) % 5]
+            } }
+            let len = (v[2] % 4).to_u8() + 1
+            let mask: u32 = if len == 4 { 0xffffffff } else { (1 << (len * 8).to_u32()) - 1 }
+            let r = CRange { len, lo: v[0] & mask, hi: if v[2] & 0x200 == 0 { (v[0] | 0xff) & mask } else { v[1] & mask }, cid: 0 }
+            all.push(r)
+            c.space(r.len, r.lo, r.hi)
+            if all.len() % 5 == 0 { c.tidy() }
+        }
+        c.tidy()
+        for r in all { for len in 1u8..5 { for v in [r.lo, r.hi, r.lo + (r.hi.saturating_sub(r.lo)) / 2, r.lo ^ 1, r.hi ^ 0x100] {
+            let want = false
+            for q in all { if q.len == len && inside(v, q) { want = true } }
+            let looked: u64 = 0
+            assert c.has(v, len, mut looked) == want
+        } } }
+    }
+}
+
 test "ranges at the end of 32 bits do not overflow" {
     let c = CMap {}
     c.read("1 begincodespacerange <00000000> <ffffffff> endcodespacerange 2 beginbfrange <00000000> <fffffffe> <0041> <ffffffff> <ffffffff> [<0042> <0043>] endbfrange 1 begincidrange <00000001> <fffffff0> -7 endcidrange")
@@ -1255,8 +1347,63 @@ test "ranges at the end of 32 bits do not overflow" {
     let _b = c.next([255u8, 255, 255, 240], 0)
 }
 
-/// The lengths of codes in order: a file may bring a hundred thousand of them, and each letter goes only as far as its own.
-priv fn CMap.shortest_first(mut c: CMap) { c.spaces.sort_by { (a: CRange, b: CRange) -> Ordering => a.len.cmp(b.len) } }
+/// Adds a row of spaces of codes.
+priv fn CMap.space(mut c: CMap, len: u8, lo: u32, hi: u32) {
+    // without holes if, after the first byte where its ends are not the same, one has all zeros and the other all ones
+    let below: u32 = if lo ^ hi < 0x100 { 0 } else if lo ^ hi < 0x10000 { 0xff } else if lo ^ hi < 0x1000000 { 0xffff } else { 0xffffff }
+    c.spaces.push(CRange { len, lo, hi, cid: if lo & below == 0 && hi & below == below { 0 } else { 1 } })
+    // now and then, and not for each one
+    if c.spaces.len() >= MAX_SPACES * 2 { c.tidy() }
+}
+
+/// Puts the rows of spaces by their length, those without holes first, and each kind by where it begins, and leaves out what is over the limits.
+/// One without holes goes as far as any of those before it, for them to be searched by halves.
+priv fn CMap.tidy(mut c: CMap) {
+    c.spaces.sort_by { (a: CRange, b: CRange) -> Ordering => if before(a, b.len, b.cid, b.lo) { .Less } else if before(b, a.len, a.cid, a.lo) { .Greater } else { .Equal } }
+    let (n, holed) = (0u64, 0u64)
+    for i in 0..c.spaces.len() {
+        let r = c.spaces[i]
+        if n == MAX_SPACES || (r.cid == 1 && holed == MAX_HOLED) {
+            c.short = true
+            continue
+        }
+        if r.cid == 1 { holed += 1 } else if n > 0 && c.spaces[n - 1].len == r.len { r.hi = std.num.max<u32>(r.hi, c.spaces[n - 1].hi) }
+        c.spaces[n] = r
+        n += 1
+    }
+    c.spaces.truncate(n)
+}
+
+@inline
+priv fn before(r: CRange, len: u8, kind: u32, lo: u32) -> bool {
+    if r.len != len { return r.len < len }
+    if r.cid != kind { return r.cid < kind }
+    r.lo < lo
+}
+
+/// Whether a number of `len` bytes is a code. `looked` counts the rows that it looks at.
+priv fn CMap.has(c: CMap, v: u32, len: u8, mut looked: u64) -> bool {
+    // the last one without holes that begins at it or before, and then all those with holes that do
+    for kind in 0u32..2 {
+        let (i, hi) = (0u64, c.spaces.len())
+        while i < hi {
+            let mid = (i + hi) / 2
+            looked += 1
+            let r = c.spaces[mid]
+            if before(r, len, kind, v) || (r.len == len && r.cid == kind && r.lo == v) { i = mid + 1 } else { hi = mid }
+        }
+        while i > 0 && c.spaces[i - 1].len == len && c.spaces[i - 1].cid == kind {
+            i -= 1
+            looked += 1
+            if kind == 0 {
+                if v <= c.spaces[i].hi { return true }
+                break
+            }
+            if inside(v, c.spaces[i]) { return true }
+        }
+    }
+    false
+}
 
 /// Next character of a string: (code, bytes, cid).
 fn CMap.next(c: CMap, s: [u8], at: u64) -> (u32, u64, u32) {
@@ -1268,17 +1415,12 @@ fn CMap.next(c: CMap, s: [u8], at: u64) -> (u32, u64, u32) {
     let n: u64 = 2
     if c.spaces.len() > 0 {
         n = 0
-        let v: u32 = 0
+        let looked: u64 = 0
         for k in 1..std.num.min<u64>(4, left) + 1 {
-            v = code_of(s[at..at + k])
-            for r in c.spaces {
-                if r.len.to_u64() > k { break }
-                if r.len.to_u64() == k && inside(v, r) {
-                    n = k
-                    break
-                }
+            if c.has(code_of(s[at..at + k]), k.to_u8(), mut looked) {
+                n = k
+                break
             }
-            if n != 0 { break }
         }
         if n == 0 {
             // not a valid code: as many bytes as the shortest one
@@ -1328,22 +1470,20 @@ priv fn CMap.character(c: CMap, s: [u8]) -> (u32, u64) {
 fn CMap.find(c: CMap, v: u32, n: u64) -> u32 { c.place(v, n) ?? 0 }
 
 priv fn CMap.place(c: CMap, v: u32, n: u64) -> Option<u32> {
-    if c.sorted {
+    if n > 0 || c.sorted {
         let lo: u64 = 0
         let hi = c.ranges.len()
         while lo < hi {
             let mid = (lo + hi) / 2
-            if c.ranges[mid].hi < v { lo = mid + 1 } else { hi = mid }
+            let r = c.ranges[mid]
+            if if c.sorted || r.len.to_u64() == n { r.hi < v } else { r.len.to_u64() < n } { lo = mid + 1 } else { hi = mid }
         }
         return if lo < c.ranges.len() && c.ranges[lo].lo <= v && (n == 0 || c.ranges[lo].len.to_u64() == n) { .Some(c.ranges[lo].at(v)) } else { .None }
     }
-    let i = c.ranges.len()
-    while i > 0 {
-        i -= 1
-        let r = c.ranges[i]
-        if (n == 0 || r.len.to_u64() == n) && v >= r.lo && v <= r.hi { return .Some(r.at(v)) }
-    }
-    .None
+    // codes of several lengths with the same numbers: the one that begins last
+    let found: Option<CRange> = .None
+    for r in c.ranges { if v >= r.lo && v <= r.hi && (found is .None || r.lo >= (found ?? r).lo) { found = .Some(r) } }
+    if found is .Some(r) { .Some(r.at(v)) } else { .None }
 }
 
 /// Each byte has to be within its own range.
@@ -1451,14 +1591,18 @@ fn Gen.smear(mut g: Gen, x0: f64, y0: f64, ink: f64, mut b: Bounds) {
     let dx = x1 - x0
     let dy = y1 - y0
     let k = ink / n / n
-    if dx * up.d - dy * up.c < 0.0 { k = -k }
+    let back = dx * up.d - dy * up.c < 0.0
+    if back { k = -k }
     let px = -dy * k
     let py = dx * k
     let xs: [f64; 4] = [x0, x1, x1 + px, x0 + px]
     let ys: [f64; 4] = [y0, y1, y1 + py, y0 + py]
-    for i in 0..4 {
-        side(mut g.s.edges, xs[i], ys[i], xs[(i + 1) & 3], ys[(i + 1) & 3])
-        b.add(near(xs[i]), near(ys[i]))
+    for i in 0u64..4 {
+        // it turns the same way as the outlines
+        let j = if back { 3 - i } else { i }
+        let to = if back { (j + 3) & 3 } else { (j + 1) & 3 }
+        side(mut g.s.edges, xs[j], ys[j], xs[to], ys[to])
+        b.add(near(xs[j]), near(ys[j]))
     }
 }
 
@@ -1469,8 +1613,34 @@ fn Gen.flush_text(mut g: Gen, mut d: Doc, a: u64, b: Bounds) needs { std.tasks.T
     if g.s.edges.len() > a && g.g.tr & 3 == 0 && !g.g.one_by_one() {
         let from = g.s.ops.len()
         g.fill_edges(mut d, a, b, false, false)
-        g.spoken(from)
+        let em = Mat { a: g.g.size * g.g.tz, d: g.g.size }.then(g.tm).then(g.g.m)
+        if g.s.ops.len() == from + 1 && std.f64.abs(em.a) + std.f64.abs(em.b) < 1.0 && std.f64.abs(em.c) + std.f64.abs(em.d) < 1.0 {
+            if g.join_small(from) { return }
+            g.small = from + 1
+        }
+        g.spoken(from, false)
     }
+}
+
+/// Sides that strings of small letters may have together.
+const MAX_SMALL: u32 = 1000000
+
+/// Strings of letters under a pixel, one after another in one colour, are one shape: many of them pass through each pixel, and painted
+/// one over another they let through what is below, also where they cover all of it.
+fn Gen.join_small(mut g: Gen, at: u64) -> bool {
+    // those of a run of specks have to stay in the list one by one (`Gen.hold`), and share out their pixels anyway
+    if at == 0 || g.small != at || g.row > 0 { return false }
+    let p = g.s.ops[at - 1]
+    let o = g.s.ops[at]
+    if p.kind != O_FILL || p.paint != 0 || p.b != o.a || o.b - p.a > MAX_SMALL { return false }
+    if p.color != o.color || p.rest != o.rest || p.alpha != o.alpha || p.blend != o.blend || p.clip != o.clip || p.level != o.level || p.replace != o.replace || p.eo != o.eo { return false }
+    // those that let something through mix, but not in a text object
+    if (o.alpha < 1.0 || o.blend != 0 || g.g.soft != 0) && (g.words == GONE || at <= g.words) { return false }
+    p.b = o.b
+    p.r = p.r.join(o.r)
+    g.s.ops[at - 1] = p
+    let _o = g.s.ops.try_pop()
+    true
 }
 
 fn Gen.text(mut g: Gen, mut d: Doc, s: [u8], mut b: Bounds) needs { std.tasks.Tasks } {
@@ -1783,7 +1953,7 @@ fn Gen.glyph(mut g: Gen, mut d: Doc, mut q: Font, home: (u64, u64), gid: u32, pl
         g.g = dashed
     }
     if both is .Some(open) { g.end_both(open, save) }
-    g.spoken(from)
+    g.spoken(from, false)
 }
 
 fn Gen.type3(mut g: Gen, mut d: Doc, q: Font, code: u32, pos: Mat) needs { std.tasks.Tasks } {
@@ -1799,6 +1969,9 @@ fn Gen.type3(mut g: Gen, mut d: Doc, q: Font, code: u32, pos: Mat) needs { std.t
     let res = if q.res.k == DICT { q.res } else if g.near.k == DICT { g.near } else { g.page_res }
     let apart = g.apart
     g.apart = true
+    let from = g.s.ops.len()
+    // a letter may have text of its own
+    let words = (g.words, g.said, g.sheer)
     // the current font may be used inside: put it back for a moment
     g.depth += HEAVIER
     g.stream(mut d, p, res)
@@ -1808,8 +1981,13 @@ fn Gen.type3(mut g: Gen, mut d: Doc, q: Font, code: u32, pos: Mat) needs { std.t
     g.apart = apart
     let _p = g.busy.try_pop()
     g.path = path
+    let one = g.fixed
     g.fixed = fixed
     g.g = save
+    g.words = words.0
+    g.said = words.1
+    g.sheer = words.2
+    g.spoken(from, one)
 }
 
 fn Gen.begin_text(mut g: Gen) {
@@ -1820,14 +1998,39 @@ fn Gen.begin_text(mut g: Gen) {
     g.sheer = false
 }
 
-/// What was painted from `from` on is a string or a letter of the text object, if it is one op. What takes more, as a letter with its fill and its line, or
-/// a pattern painted cell by cell, is not counted, and then `knock_text` does nothing: a group takes the place of others in whole pixels, also at its edges,
-/// and there was a light line where a letter ended on the one before.
-fn Gen.spoken(mut g: Gen, from: u64) {
+/// Elements that a letter of a Type 3 font may have and still be looked at one by one.
+const MAX_STROKES: u64 = 32
+
+/// What was painted from `from` on is a string or a letter of the text object, and `knock_text` may take it apart: one element, the fill and the line of
+/// a letter in their own group (`begin_both`), or several: if they do not mix with each other, or if they are `one` shape, as the letters of a Type 3 font
+/// that take their colour from outside, which are only a mask for MuPDF and PDFium. Anything else, as a pattern painted cell by cell, is not
+/// counted, and then `knock_text` does nothing: a group takes the place of others in whole pixels if what it has inside is translucent, also at its
+/// edges, and there was a light line where a letter ended on the one before.
+fn Gen.spoken(mut g: Gen, from: u64, one: bool) {
     let n = g.s.ops.len()
-    if g.words == GONE || n != from + 1 { return }
-    if g.said > 0 && (g.g.fa < 1.0 || g.g.sa < 1.0 || g.g.blend != 0 || g.g.soft != 0) { g.sheer = true }
-    g.said += 1
+    // a run of specks may take from the list more than was put in it
+    if g.words == GONE || n <= from { return }
+    let gone = true
+    for i in from..n { if !g.s.ops[i].r.empty() { gone = false } }
+    if gone {
+        g.said += n - from
+        return
+    }
+    let (a, b) = if g.s.ops[from].kind == O_BEGIN && g.s.ops[n - 1].kind == O_END { (from + 1, n - 1) } else { (from, n) }
+    if b - a > MAX_STROKES { return }
+    let sheer = g.g.fa < 1.0 || g.g.sa < 1.0 || g.g.blend != 0 || g.g.soft != 0
+    let plain = true
+    for i in a..b {
+        let o = g.s.ops[i]
+        if o.kind == O_BEGIN || o.kind == O_END || (a > from && !o.replace) { return }
+        // only the soft mask is on the group, and a gradient may have a clip of its own
+        if a > from && g.s.ops[from].clip != 0 && o.clip != g.s.clips[g.s.ops[from].clip.to_u64()].parent { return }
+        if o.alpha < 1.0 || o.blend != 0 { sheer = true }
+        if o.paint != 0 { plain = false }
+    }
+    if a == from && n - from > 1 && !one && (sheer || !plain) && g.words_meet(from) { return }
+    if g.said > 0 && sheer { g.sheer = true }
+    g.said += n - from
 }
 
 /// Comparisons between the boxes of the elements of a text object. Past them two of them lie on each other for all that is known.
@@ -1838,8 +2041,14 @@ fn Gen.words_meet(g: Gen, from: u64) -> bool {
     let all = Rect {}
     let seen: Vec<Rect> = []
     let looks: u64 = 0
+    let inside = false
     for i in from..g.s.ops.len() {
         let o = g.s.ops[i]
+        // a letter with its line is one element: its group
+        let part = inside
+        if o.kind == O_BEGIN || o.kind == O_END { inside = o.kind == O_BEGIN }
+        // what is not seen at all lies on nothing
+        if part || o.r.empty() || (o.kind == O_FILL && o.alpha <= 0.0) { continue }
         if !o.r.meet(all).empty() {
             looks += seen.len()
             if looks > MAX_MEETS { return true }
@@ -1860,8 +2069,14 @@ fn Gen.knock_text(mut g: Gen) {
     let own = g.s.ops[from..].to_vec()
     g.s.ops.truncate(from)
     let open = g.begin(1.0, 0, false, 0, g.s.clips[0].r)
+    let both = Op {}
     for o in own {
+        if o.kind == O_BEGIN || o.kind == O_END { both = if o.kind == O_BEGIN { o } else { Op {} } }
+        if o.kind == O_BEGIN || o.kind == O_END || o.r.empty() { continue }
         let q = o
+        // the fill and the line of a letter, out of their group
+        if both.blend != 0 { q.blend = both.blend }
+        if both.clip != 0 { q.clip = both.clip }
         // in other readers, what is not seen at all does not take the place of others
         q.replace = q.alpha > 0.0
         g.s.ops.push(q)
@@ -1891,6 +2106,36 @@ test "letters of a Type 3 font that take their colour from outside take a patter
             let px = drawn("/Font<</F 5 0 R>>/Pattern<</P 7 0 R>>", "/Pattern cs /P scn BT /F 100 Tf 0 0 Td (a) Tj ET", "$font$tile")
             for x in 0i32..100 { assert px[5000 + x.to_u64()] == (if x % step < half { 0xff0000ff } else { 0xffff0000 }) }
         }
+    }
+}
+
+test "strings of letters under a pixel are one shape: where they cover all nothing is seen through them" {
+    provide { std.tasks.PoolTasks } {
+        let res = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>/ExtGState<</A<</ca .5>>>>"
+        for size in [0.1f64, 0.2, 0.7] {
+            for (apart, state, low, high) in [(false, "", 0u32, 3u32), (true, "", 0, 3), (false, "/A gs", 126, 130)] {
+                // rows that are nearer than the letters are tall, also as bars with the same ink that are longer, and in each one letters that touch,
+                // in one string or in many
+                let ink = "0 g $state BT /F $size Tf "
+                let n = (6.0 / (size * 0.14)).to_u64()
+                for y in 0..(6.0 / (size * 0.3)).to_u64() {
+                    let up = 40.0 + y.to_f64() * size * 0.3
+                    if apart { for x in 0..n { ink.push("1 0 0 1 ${40.0 + x.to_f64() * size * 0.14} $up Tm (I) Tj ") } } else {
+                        ink.push("1 0 0 1 40 $up Tm [")
+                        for _x in 0..n { ink.push("(I) 138 ") }
+                        ink.push("] TJ ")
+                    }
+                }
+                ink.push("ET")
+                let px = drawn(res, ink, "")
+                for y in 42u64..45 { for x in 42u64..45 { assert px[(99 - y) * 100 + x] & 255 >= low && px[(99 - y) * 100 + x] & 255 <= high } }
+            }
+        }
+        // two colours are two shapes, and a text that is written the other way round makes no hole in the one before
+        let row = "(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII) Tj"
+        let once = drawn(res, "0 g BT /F .2 Tf 40 50 Td $row ET", "")
+        let both = drawn(res, "0 g BT /F .2 Tf 40 50 Td $row -1 0 0 1 44.4 50 Tm $row ET", "")
+        for x in 40u64..45 { assert both[4900 + x] & 255 <= (once[4900 + x] & 255) + 1 }
     }
 }
 
@@ -1958,6 +2203,24 @@ test "the line of a letter that is filled and stroked takes the place of its fil
     }
 }
 
+test "a map of codes may be built on another, that one on another, and so on" {
+    // how many there are, whether the last one goes back to the first, and whether they are too many
+    for (n, round, cut) in [(1u64, false, false), (6, false, false), (21, false, false), (100, false, false), (101, false, true), (3, true, false)] {
+        let more = ""
+        for i in 0..n {
+            // only the last one has something, and all but the first are written downwards
+            let last = i == n - 1
+            let map = if last { "1 begincidchar <0061> 7 endcidchar" } else { "" }
+            let use = if !last { "/UseCMap ${6 + i} 0 R" } else if round { "/UseCMap 5 0 R" } else { "" }
+            more.push("${5 + i} 0 obj<</Type/CMap$use/WMode ${if i == 0 { 0u64 } else { 1u64 }}/Length ${map.len}>>stream\n$map\nendstream endobj\n")
+        }
+        let d = Doc.open(page_of("", "", more))
+        let o = d.load(5)
+        let c = d.cmap(o)
+        assert (c.next([0u8, 0x61], 0).2 == 7) == !cut && !c.vertical && d.short == cut
+    }
+}
+
 test "without text knockout a translucent letter is over the one before, and with it they are one shape" {
     provide { std.tasks.PoolTasks } {
         let font = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>"
@@ -1994,7 +2257,7 @@ test "without text knockout a translucent letter is over the one before, and wit
 
 test "the strings of a text object do not mix where they lie on each other, and those of two objects do" {
     provide { std.tasks.PoolTasks } {
-        let res = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>/ExtGState<</A<</ca .5/CA .5>>/Z<</ca 0>>/M<</BM/Multiply>>/N<</TK false>>>>"
+        let res = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>/ExtGState<</A<</ca .5/CA .5>>/L<</ca .5/CA 0>>/Z<</ca 0>>/M<</BM/Multiply>>/N<</TK false>>>>"
         // a bar round the point 67.8, on yellow, that is written again in the same place or turned round
         let two = "1 0 0 1 40 -20 Tm (I) Tj"
         for t in [
@@ -2004,8 +2267,10 @@ test "the strings of a text object do not mix where they lie on each other, and 
             ("ET /N gs BT /A gs 0 0 1 rg $two $two", 0xffbf4040)
             // what has no opacity leaves the others as they are
             ("1 0 0 rg $two /Z gs 0 0 1 rg $two", 0xff0000ff), ("/Z gs 0 0 1 rg $two /A gs $two /Z gs $two", 0xff808080)
-            // each letter with a line is a group: they are as in two objects
-            ("/A gs 0 0 1 rg 0 0 1 RG 2 Tr $two $two", 0xffbf4040)
+            // a letter with a line counts as one, whatever those before are and also if its line has no opacity
+            ("/A gs 0 0 1 rg 0 0 1 RG 2 Tr $two $two", 0xff808080), ("1 0 0 rg 1 0 0 RG 2 Tr $two /A gs 0 0 1 rg 0 0 1 RG $two", 0xff808080)
+            ("2 Tr 0 0 1 rg 0 0 1 RG /A gs 900 900 Td (I) Tj $two 0 Tr $two", 0xff808080), ("2 Tr 0 0 1 rg /L gs $two $two", 0xff808080)
+            ("/M gs 2 Tr 1 0 0 rg 1 0 0 RG $two 0 1 1 rg 0 1 1 RG $two", 0xff00ff00)
             ("/M gs 1 0 0 rg $two 0 1 1 rg $two", 0xff00ff00), ("1 0 0 rg $two 0 0 1 rg $two", 0xffff0000)
             // something else among them: they are as in two objects
             ("/A gs 0 0 1 rg $two 0 0 1 1 re f $two", 0xffbf4040)
@@ -2027,6 +2292,27 @@ test "the strings of a text object do not mix where they lie on each other, and 
             assert half[i] & 255 <= 135
         } }
         assert black > 500
+    }
+}
+
+test "letters of a Type 3 font take the place of others in their text object too" {
+    provide { std.tasks.PoolTasks } {
+        let at = "1 0 0 1 0 0 Tm (a) Tj"
+        for t in [
+            // a square; one in two halves; one with its own colour; and one with text inside. On yellow, red and then half of blue
+            ("1 0 0 0 1 1 d1 0 0 1 1 re f", "1 0 0 rg $at /A gs 0 0 1 rg $at", 0xff808080u32), ("1 0 0 0 1 1 d1 0 0 .7 1 re f .3 0 .7 1 re f", "1 0 0 rg $at /A gs 0 0 1 rg $at", 0xff808080)
+            ("1 0 d0 0 0 1 rg 0 0 1 1 re f", "/A gs $at $at", 0xff808080), ("1 0 0 0 1 1 d1 BT ET 0 0 1 1 re f", "/A gs 0 0 1 rg $at $at", 0xff808080)
+            // in two objects they mix
+            ("1 0 0 0 1 1 d1 0 0 1 1 re f", "/A gs 0 0 1 rg $at ET BT /F 100 Tf $at", 0xffbf4040)
+        ] {
+            let font = "5 0 obj<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FontBBox[0 0 1 1]/FirstChar 97/LastChar 97/Widths[1]/Encoding<</Differences[97/a]>>/CharProcs<</a 6 0 R>>/Resources<<>>>>endobj\n6 0 obj<</Length ${t.0.len}>>stream\n${t.0}\nendstream endobj\n"
+            let px = drawn("/Font<</F 5 0 R>>/ExtGState<</A<</ca .5>>>>", "1 1 0 rg 0 0 100 100 re f BT /F 100 Tf ${t.1} ET", font)
+            for i in 0u32..3 {
+                let a = (px[5050] >> (i * 8)) & 255
+                let b = (t.2 >> (i * 8)) & 255
+                assert a <= b + 2 && b <= a + 2
+            }
+        }
     }
 }
 

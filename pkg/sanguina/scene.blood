@@ -123,6 +123,8 @@ pub struct Scene {
     piled: bool = false
     /// On a page with copies of groups, whether something is blended.
     blends: bool = false
+    /// In the picture of a group, whether strokes that fold over themselves count their ink once. See `Gen.may_fold`.
+    folds: bool = false
     /// The pictures of groups, that go from one list to another as the functions do. `Paint.image` of a `PT_COPY` is one of them.
     pub groups: Vec<Image> = []
     /// The picture of a group: it gives `fine_rows`, eight numbers for each pixel as in `Image.deep`.
@@ -183,6 +185,8 @@ struct Band {
     acc: Acc = Acc {}
     dense: Dense = Dense {}
     cov: Vec<u8> = []
+    /// What is painted now goes below the specks.
+    under: bool = false
     row: Vec<u32> = []
     /// A row of a paint, whose colours are by pixel of the page, on the finer grid.
     wide: Vec<u32> = []
@@ -193,6 +197,8 @@ struct Band {
     /// Work since the last look at the clock, and whether it was too late.
     work: u64 = 0
     over: bool = false
+    /// Work on the finer grid of the soft masks of this band.
+    veiled: u64 = 0
     layers: Vec<Layer> = []
     masks: Vec<Mask> = []
     spare: Vec<Vec<u8>> = []
@@ -492,7 +498,8 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
             let y0 = ((i * run + j) * BAND).to_i32()
             let r = Rect { x0: 0, y0, x1: s.w, y1: std.num.min<i32>(y0 + BAND.to_i32(), s.h) }
             let list = lists[i * run + j].view_of()
-            let (k, n) = s.detail(list, r)
+            b.veiled = 0
+            let (k, from, n) = s.detail(list, r)
             if k > 1 && nests && s.nested(list) is .Some(lead) {
                 let paper: Vec<u32> = if lead > 0 {
                     // on the grid of the whole band: with one colour for each pixel, what goes over a shape along the same side would let it through
@@ -532,7 +539,10 @@ fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) 
                 if white && bare { for k in 0..out[j].px.len() { out[j].px[k] = over(out[j].px[k], 0xffffffff) } }
                 continue
             }
-            let first = if n > 0 { b.part(s, [], list[0..n], 1, r, i * run + j, bare, true) } else { [] }
+            b.under = n > 0 && from > 0
+            let under = if b.under { coarser(b.part(s, [], list[0..from], k, r, i * run + j, bare, false), b.w, b.k.to_u64()) } else { [] }
+            b.under = false
+            let first = if n > 0 { b.part(s, under, list[from..n], 1, r, i * run + j, bare, true) } else { [] }
             let px = if first.len() == 0 { b.part(s, [], list, k, r, i * run + j, bare, false) } else if n < list.len() { b.part(s, first, list[n..list.len()], k, r, i * run + j, bare, false) } else { first }
             b.prof.turn(T_PAPER)
             if s.fine {
@@ -593,7 +603,7 @@ fn Band.part(mut b: Band, s: Scene, px: Vec<u32>, list: [u32], k: i32, r: Rect, 
     b.settle_all()
     b.specks.on = false
     // what goes over the specks begins from these pixels
-    if !s.fine || specks { b.flatten(0) }
+    if !s.fine || specks || b.under { b.flatten(0) }
     while b.masks.try_pop() is .Some(m) { b.spare.push(m.m) }
     let l = b.layers.try_pop() ?? Layer { px: [], r: Rect {}, op: NONE }
     if s.fine && ok { b.last = l.gather(b.w, n) }
@@ -630,8 +640,9 @@ const FINE_PAGE: i64 = 2000000
 /// How many times finer than the page the grid of a band has to be. The coverage of each element is exact, but where
 /// the sides of several meet in a pixel nobody knows which part of it each one covers, and multiplying coverages is
 /// only right on average. That does not show where sides are few. Where more of them pass than there are pixels, it does.
-/// Specks know how to lie side by side, so if it is only for a row of them, they do without: it says up to where in the list.
-priv fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64) {
+/// Specks know how to lie side by side, so if it is only for a row of them, they do without: it says up to where in the list, and from where if
+/// what goes before them wants the finer grid.
+fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64, u64) {
     let area = ((band.x1 - band.x0).to_i64() * (band.y1 - band.y0).to_i64()).to_u64()
     let sides: u64 = 0
     let work: u64 = 0
@@ -644,7 +655,15 @@ priv fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64) {
     // sides of the specks in a row, and of the longest such row
     let row: u64 = 0
     let long: u64 = 0
+    let begin: u64 = 0
+    let from: u64 = 0
+    // those that tile with the one before, as the cells of a heat map (`tiles`), and whether most of the longest row do
+    let touch: u64 = 0
+    let last: [f32; 4] = [-1e9; 4]
+    let tiled = false
     let end: u64 = 0
+    // the first shape with sides of its own in a crowd, as a string of letters under a pixel: its box does not tell
+    let dense = list.len()
     let plain = true
     let copy = false
     for m in s.softs { most = std.num.max<u64>(most, m.level.to_u64() * 2) }
@@ -663,10 +682,21 @@ priv fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64) {
         // one under a soft mask that covers all the band has its sides elsewhere
         if o.kind == O_RECT && s.clips[s.clips[o.clip.to_u64()].mask.to_u64()].soft != 0 && o.box[0] <= band.x0.to_f32() && o.box[1] <= band.y0.to_f32() && o.box[2] >= band.x1.to_f32() && o.box[3] >= band.y1.to_f32() { n = 0 }
         if o.kind == O_FILL || o.kind == O_RECT || o.kind >= O_DOTS { sides += n }
-        if o.kind == O_DOTS || s.speck(o) { row += n } else { row = 0 }
+        if o.kind == O_DOTS || s.speck(o) {
+            row += n
+            if o.kind == O_RECT && tiles(o.box, last) { touch += 1 }
+            last = o.box
+        } else {
+            row = 0
+            begin = i + 1
+            touch = 0
+            if o.kind == O_FILL && dense > i && (o.b - o.a).to_u64() > around(o.r).0 * CROWD { dense = i }
+        }
         if row > long {
             long = row
+            from = begin
             end = i + 1
+            tiled = touch * 2 > end - from
         }
         let m = s.clips[o.clip.to_u64()].mask
         // a soft mask has no sides of its own, wherever it ends
@@ -679,12 +709,15 @@ priv fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64) {
         clip = m
     }
     // blends of copies that lie on each other are only right point by point
-    if copy { return (s.copies, 0) }
-    if sides < area * CROWD { return (1, 0) }
+    if copy { return (s.copies, 0, 0) }
+    if sides < area * CROWD { return (1, 0, 0) }
     let room = area * most
     // with those apart, there may be nothing that asks for more
     let calm = if plain && sides - long < area * CROWD { end } else { 0 }
-    if s.w.to_i64() * s.h.to_i64() <= FINE_PAGE && work * 16 <= FINE_WORK && room * 16 <= FINE_ROOM && veils * 16 <= FINE_VEILS { (4, calm) } else if work * 4 <= FINE_WORK * 8 && room * 4 <= FINE_ROOM && veils * 4 <= FINE_VEILS { (2, calm) } else { (1, calm) }
+    let k: i32 = if s.w.to_i64() * s.h.to_i64() <= FINE_PAGE && work * 16 <= FINE_WORK && room * 16 <= FINE_ROOM && veils * 16 <= FINE_VEILS { 4 } else if work * 4 <= FINE_WORK * 8 && room * 4 <= FINE_ROOM && veils * 4 <= FINE_VEILS { 2 } else { 1 }
+    if dense >= end { return (k, 0, calm) }
+    // specks at random come out better on the finest grid too, and those side by side, or on a coarser one, do not
+    if k == 4 && !tiled { (4, 0, 0) } else { (k, from, calm) }
 }
 
 /// Rows of the page to paint at once in a band with a deep layer and much over it: a deep layer has to fit in the cache of a processor, as
@@ -704,6 +737,21 @@ priv fn Scene.slices(s: Scene, list: [u32], band: Rect, k: i32) -> i32 {
     if sum < area * 3 || sum < list.len() * 6000 { return 0 }
     let fit: i32 = 16384 / std.num.max<i32>(s.w * k * k, 1)
     std.num.max<i32>(1, fit)
+}
+
+/// Area of the cells from which those in no order count as tiles: smaller ones come out better on the finer grid.
+const LEAST_CELL: f32 = 1.0 / 32.0
+
+/// Whether a cell begins where another ends, or they are of one size and a whole number of times that size apart: a heat map may be written in any order.
+fn tiles(b: [f32; 4], c: [f32; 4]) -> bool {
+    if std.f32.abs(b[0] - c[2]) < SAME_SIDE || std.f32.abs(b[1] - c[3]) < SAME_SIDE || std.f32.abs(b[2] - c[0]) < SAME_SIDE || std.f32.abs(b[3] - c[1]) < SAME_SIDE { return true }
+    if (b[2] - b[0]) * (b[3] - b[1]) < LEAST_CELL { return false }
+    for i in 0u64..2 {
+        let n = b[i + 2] - b[i]
+        let by = (b[i] - c[i]) / n
+        if !(std.f32.abs(c[i + 2] - c[i] - n) < n * 0.1 && std.f32.abs(by - std.f32.floor(by + 0.5)) < 0.1) { return false }
+    }
+    true
 }
 
 /// The pixels of a rectangle, and about how many a shape of that size has on its sides.
@@ -899,7 +947,10 @@ fn Band.run(mut b: Band, s: Scene, list: [u32]) -> bool {
             b.work = 0
             b.over = std.perf.now_ns() > s.until || std.tasks.scope_cancelled()
         }
-        let joins = s.joins(o)
+        // `i` is that of the next one
+        let beside = (i < list.len() && s.joins(s.ops[list[i].to_u64()])) || (i > 1 && s.joins(s.ops[list[i - 2].to_u64()]))
+        let near = (i < list.len() && b.flat(s, s.ops[list[i].to_u64()])) || (i > 1 && b.flat(s, s.ops[list[i - 2].to_u64()]))
+        let joins = s.joins(o) || (b.flat(s, o) && (beside || b.seams.cells.len() > 0))
         if !joins && b.seams.cells.len() > 0 { b.close_seams() }
         // those of a run may be pending
         if o.kind != O_DOTS && !b.specks.on && b.specks.touched.len() > 0 {
@@ -940,8 +991,7 @@ fn Band.run(mut b: Band, s: Scene, list: [u32]) -> bool {
             }
             b.settle_all()
         }
-        // `i` is that of the next one
-        if joins && ((i < list.len() && s.joins(s.ops[list[i].to_u64()])) || (i > 1 && s.joins(s.ops[list[i - 2].to_u64()]))) {
+        if joins && (beside || near || b.seams.cells.len() > 0) {
             if o.kind == O_FILL { b.turned(s, id, r) } else { b.tile(s, id, r) }
         } else { b.paint(s, id, r) }
     }
@@ -1151,7 +1201,8 @@ priv fn Soft.lets(q: Soft, c: u32, back: u32) -> u8 {
 /// Paints the ops of a soft mask apart and turns them into coverage.
 fn Band.soft_mask(mut b: Band, s: Scene, id: u32, r: Rect, mut m: Vec<u8>) {
     let q = s.softs[id.to_u64()]
-    let sub = Band { y0: b.y0, y1: b.y1, w: b.w, k: b.k }
+    // a mask inside this one goes on with what is left
+    let sub = Band { y0: b.y0, y1: b.y1, w: b.w, k: b.k, veiled: b.veiled }
     sub.cov = Vec.filled(b.w + 64, 0)
     sub.row = Vec.filled(b.w + 64, 0)
     sub.wide = Vec.filled(b.w + 64, 0)
@@ -1162,7 +1213,33 @@ fn Band.soft_mask(mut b: Band, s: Scene, id: u32, r: Rect, mut m: Vec<u8>) {
         if o.level == q.level && !o.r.times(b.k).meet(r).empty() { list.push(i) }
     }
     sub.prof = std.mem.replace(mut b.prof, Prof {})
-    let _ok = sub.run(s, list)
+    if b.k == 1 && !s.fine {
+        let band = Rect { x0: 0, y0: b.y0, x1: s.w, y1: b.y1 }
+        let (k, from, n) = s.detail(list, r)
+        let work: u64 = around(band).0
+        let inside = false
+        // paints and blends cost as in `Scene.detail`
+        for id in list {
+            let o = s.ops[id.to_u64()]
+            let a = around(o.r.meet(band)).0
+            work += if o.paint != 0 || o.blend != 0 { a * 16 } else { a }
+            // what is inside another mask is not counted here: with one the grid stays coarse, and that one chooses its own
+            let m = s.clips[o.clip.to_u64()].mask
+            while m != 0 && s.clips[m.to_u64()].soft == 0 { m = s.clips[s.clips[m.to_u64()].parent.to_u64()].mask }
+            if m != 0 { inside = true }
+        }
+        if k > 1 && !inside && b.veiled + work * 16 <= FINE_VEILS * 4 {
+            sub.veiled += work * 16
+            // as in `Scene.render`: the specks and what goes before them, apart if it wants the finer grid, and then the rest. Below there is nothing, and not the page
+            let none: Vec<u32> = Vec.filled(around(band).0, 0)
+            let under = if n > 0 && from > 0 { coarser(sub.part(s, none, list[0..from], k, band, 0, true, false), sub.w, sub.k.to_u64()) } else { [] }
+            let first = if n > 0 { sub.part(s, if under.len() > 0 { under } else { none }, list[from..n], 1, band, 0, true, true) } else { [] }
+            let px = if first.len() == 0 { sub.part(s, none, list, k, band, 0, true, false) } else if n < list.len() { sub.part(s, first, list[n..list.len()], k, band, 0, true, false) } else { first }
+            if px.len() == 0 { b.over = true }
+            sub.layers.push(Layer { px: if px.len() > 0 { coarser(px, sub.w, sub.k.to_u64()) } else { none }, r, op: NONE })
+        } else { let _ok = sub.run(s, list) }
+    } else { let _ok = sub.run(s, list) }
+    b.veiled = sub.veiled
     sub.flatten(0)
     b.prof = std.mem.replace(mut sub.prof, Prof {})
     b.prof.turn(T_CLIP)
@@ -1256,6 +1333,37 @@ fn Band.meet_corners(mut b: Band, s: Scene, list: [u32]) {
             }
         }
     }
+    // Rectangles thinner than a point between two others: which of them has the point is told by a place in it that is not
+    // always the same (`chosen`), or in strips of two colours by turns it could always be the same one
+    let fine = 1.0 / b.k.to_f32()
+    for id in list {
+        let o = s.ops[id.to_u64()]
+        if o.kind != O_RECT { continue }
+        for i in 0u64..2 {
+            let d = o.box[i + 2] - o.box[i]
+            if d >= fine || !(d > 0.0) { continue }
+            let both: u8 = if i == 0 { 3 } else { 12 }
+            let at: [Option<u64>; 4] = [.None; 4]
+            for j in 0u32..4 { at[j.to_u64()] = b.corner_at(s.corner(o, j), both) }
+            // an end of each of its two sides
+            let (lo, hi) = if i == 0 { ([0u64, 2], [1u64, 3]) } else { ([0u64, 1], [2u64, 3]) }
+            if (at[lo[0]] is .None && at[lo[1]] is .None) || (at[hi[0]] is .None && at[hi[1]] is .None) { continue }
+            // places noted to 1/32 of a pixel do not tell the sides of the thinnest from each other: there they are what they are
+            let mark: u8 = if d >= 0.0625 { 16 } else { 80 }
+            for a in at { if a is .Some(n) { b.ends[n] |= if i == 0 { mark } else { mark * 2 } } }
+        }
+    }
+}
+
+/// Where a corner is noted, if `both` opposite sides of rectangles end there.
+priv fn Band.corner_at(b: Band, h: u64, both: u8) -> Option<u64> {
+    for j in 0u64..8 {
+        let n = (h / 2 + j) & (b.corners.len() - 1)
+        let c = b.corners[n]
+        if c == 0 { return .None }
+        if c >> 32 == h { return if b.ends[n] & both == both { .Some(n) } else { .None } }
+    }
+    .None
 }
 
 /// Whether all the corners of a shape are corners of others: then it lies side by side with them, and does not just cross them.
@@ -1280,13 +1388,15 @@ fn Band.touches(b: Band, s: Scene, id: u32) -> bool {
 /// Puts on a line of the grid the sides that a rectangle shares with others: those where, at an end, another has the opposite side. Both
 /// go to the same line, so nothing is seen between them however thin they are. The other sides stay where they are: a rule drawn twice has
 /// the same sides, not opposite ones. Neither do those too near to tell one end from the other, nor specks so small that all are near.
-fn Band.join_sides(b: Band, s: Scene, id: u32, mut box: [f32; 4]) {
-    if b.corners.len() == 0 { return }
+/// Where thinner ones than a point lie side by side the sides are left as they are, and it says which, a bit for each: there `chosen` has the word.
+fn Band.join_sides(b: Band, s: Scene, id: u32, mut box: [f32; 4]) -> u32 {
+    let loose: u32 = 0
+    if b.corners.len() == 0 { return 0 }
     let o = s.ops[id.to_u64()]
     // the places as they are noted, which are the same for both
     let at: [f32; 4] = [0.0; 4]
     for i in 0..4 { at[i] = std.f32.floor(o.box[i] * 32.0 + 0.5) }
-    if (o.box[2] - o.box[0]) * 32.0 < 1.0 && (o.box[3] - o.box[1]) * 32.0 < 1.0 { return }
+    if (o.box[2] - o.box[0]) * 32.0 < 1.0 && (o.box[3] - o.box[1]) * 32.0 < 1.0 { return 0 }
     let k = b.k.to_f32() / 32.0
     let was = box
     let on: [bool; 4] = [false; 4]
@@ -1296,8 +1406,10 @@ fn Band.join_sides(b: Band, s: Scene, id: u32, mut box: [f32; 4]) {
             let n = (h / 2 + j) & (b.corners.len() - 1)
             let c = b.corners[n]
             if c >> 32 == h { for (both, side) in [(3u8, (i % 2 * 2).to_u64()), (12, (i / 2 * 2 + 1).to_u64())] {
-                if b.ends[n] & both == both && at[side] != at[side ^ 2] {
-                    box[side] = std.f32.floor(at[side] * k + 0.5)
+                let marks = b.ends[n].to_u32() >> (if both == 3 { 4u32 } else { 5 })
+                if b.ends[n] & both == both && (at[side] != at[side ^ 2] || marks & 4 != 0) {
+                    if marks & 1 != 0 { loose |= 1u32 << side.to_u32() }
+                    box[side] = if marks & 4 != 0 { was[side] } else if marks & 1 != 0 { at[side] * k } else { std.f32.floor(at[side] * k + 0.5) }
                     on[side] = true
                 }
             } }
@@ -1316,6 +1428,20 @@ fn Band.join_sides(b: Band, s: Scene, id: u32, mut box: [f32; 4]) {
         box[i] = was[i] + by
         box[i + 2] = was[i + 2] + by
     } }
+    loose
+}
+
+/// The place in a point of the grid that says which of the thin rectangles side by side has all of it. In the 16 points of a pixel
+/// they are at 16 heights, and at 16 places across, and others in the next pixel, up to 16 pixels away: whatever the pitch of the strips is, each colour has its part.
+@inline
+@overflow(wrap)
+priv fn chosen(x: u64, y: u64) -> (f32, f32) {
+    let n = (x & 63).to_u32() * 0x9e3779b9 + y.to_u32() * 0x6f1bbcdc
+    let turned: [u32; 4] = [0, 2, 1, 3]
+    // in parts of 256, which a number of 32 bits still has at the end of the largest page
+    let across = turned[y & 3] << 6 | (n * 0x2545f491) >> 26
+    let down = turned[x & 3] << 6 | n >> 26
+    (x.to_f32() + (across.to_f32() + 0.5) / 256.0, y.to_f32() + (down.to_f32() + 0.5) / 256.0)
 }
 
 /// Points of the grid under which a rectangle keeps its width before the place of its free side.
@@ -1362,11 +1488,15 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
     let k = b.k.to_f32()
     let r = all
     for i in 0..4 { o.box[i] *= k }
-    if o.kind == O_RECT && b.k > 1 { b.join_sides(s, id, mut o.box) }
+    let loose: u32 = if o.kind == O_RECT && b.k > 1 { b.join_sides(s, id, mut o.box) } else { 0 }
     // a picture is cut by its clip here as it is in `Band.tile`: which of them paints it goes by what else there is in the band
     let tile = s.tile(o)
     let boxed = o.kind == O_RECT && !s.is_group(o)
-    if tile { s.cut(o.clip, k, mut o.box) }
+    if tile {
+        let was = o.box
+        s.cut(o.clip, k, mut o.box)
+        for i in 0u64..4 { if o.box[i] != was[i] { loose &= ~(1u32 << i.to_u32()) } }
+    }
     // `whole` is the rectangle as it was, and `ends` where the clip cuts it
     let whole = o.box
     let ends: [f32; 4] = if boxed && !tile { s.cuts(o.clip, k, s.ops[id.to_u64()].box) } else { [-1e9, -1e9, 1e9, 1e9] }
@@ -1394,17 +1524,19 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
     // the steps of a small shape are shorter than the clock
     let big = edges.len() >= 256 || (r.x1 - r.x0).to_i64() * (r.y1 - r.y0).to_i64() >= 4096
     b.prof.turn(if !big { T_SMALL } else if o.kind == O_FILL { T_EDGES } else { T_PLAIN })
-    let deep = o.kind == O_FILL && piled(edges, r, k)
-    if o.kind == O_FILL && (!deep || o.stroke) {
+    // the picture of a group is drawn once for many copies, so there is time to count once the ink of a stroke that folds over itself
+    let folds = o.stroke && s.folds && piled(edges, r, k, true)
+    let deep = folds || (o.kind == O_FILL && piled(edges, r, k))
+    if o.kind == O_FILL && !folds && (!deep || o.stroke) {
         b.acc.begin(r)
         b.acc.add(edges, k)
         if deep && b.acc.faint() { deep = false }
     }
-    if deep { b.dense.begin(edges, r, k) }
+    if deep { b.dense.begin(edges, r, k, folds) }
     if big { b.prof.turn(if o.blend != 0 { T_BLEND } else if o.paint != 0 { T_IMAGE } else { T_PLAIN }) }
-    let snap = b.k > 1 && !deep && b.touches(s, id) && (if o.kind == O_FILL { thick(edges, k) } else { whole[2] - whole[0] >= 1.0 && whole[3] - whole[1] >= 1.0 })
+    let snap = b.k > 1 && !deep && loose == 0 && b.touches(s, id) && (if o.kind == O_FILL { thick(edges, k) } else { whole[2] - whole[0] >= 1.0 && whole[3] - whole[1] >= 1.0 })
     // its own sides go to a line of the grid, and those of the clip stay where they are
-    if snap && boxed { o.box = whole }
+    if (snap || loose != 0) && boxed { o.box = whole }
     // what a speck covers may be less than a byte can say: up or down by turns, a crowd of them adds up to what it is
     let speck = o.kind == O_RECT && b.k > 1 && o.box[2] - o.box[0] < 1.0 && o.box[3] - o.box[1] < 1.0
     let turn = ((id.to_u64() * 2654435769 & 0xffffffff) >> 8).to_f32() / 16777216.0
@@ -1426,6 +1558,29 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
             if hi <= lo { continue }
             x1 = x0 + hi
             x0 += lo
+        } else if loose != 0 {
+            let q = o.box
+            for i in 0u64..4 { if loose >> i.to_u32() & 1 != 0 { q[i] = if i < 2 { -1e9 } else { 1e9 } } }
+            let ky = overlap(q[1], q[3], y.to_f32()) * 255.0 + 0.5
+            // away from its ends a row is the same again each 64 points, and a page may have a million rows as wide as itself
+            let again = if x1 - x0 > 132 { (x1 - x0 - 68) / 64 } else { 0 }
+            let any = false
+            for i in x0..x1 - again * 64 {
+                let x = if i < x0 + 66 { i } else { i + again * 64 }
+                let (u, v) = chosen(x, y.to_u64())
+                let out = (loose & 1 != 0 && u < o.box[0]) || (loose & 2 != 0 && v < o.box[1]) || (loose & 4 != 0 && u >= o.box[2]) || (loose & 8 != 0 && v >= o.box[3])
+                b.cov[x] = if out { 0 } else { (overlap(q[0], q[2], x.to_f32()) * ky).to_u32().to_u8() }
+                any = any || !out
+            }
+            if !any { continue }
+            if again > 0 {
+                let one: [u8; 64] = [0; 64]
+                for j in 0u64..64 { one[j] = b.cov[x0 + 2 + j] }
+                for i in 1..again + 1 {
+                    let to = b.cov.slice_mut(x0 + 2 + i * 64, x0 + 66 + i * 64)
+                    for j in 0u64..64 { to[j] = one[j] }
+                }
+            }
         } else if speck {
             let ky = overlap(o.box[1], o.box[3], y.to_f32()) * 255.0
             for x in x0..x1 { b.cov[x] = min32(overlap(o.box[0], o.box[2], x.to_f32()) * ky + turn, 255.0).to_u32().to_u8() }
@@ -1441,8 +1596,8 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
         }
         if snap {
             snap_row(mut b.cov.slice_mut(x0, x1))
-            if boxed { cut_row(mut b.cov.slice_mut(x0, x1), ends, x0, y) }
         }
+        if (snap || loose != 0) && boxed { cut_row(mut b.cov.slice_mut(x0, x1), ends, x0, y) }
         if !boxed { b.clip_row(s, o.clip, m, y, x0, x1) } else if m is .Some(i) {
             let at = (y - b.y0).to_u64() * b.w
             mul_row(mut b.cov.slice_mut(x0, x1), b.masks[i].m[at + x0..at + x1])
@@ -1452,8 +1607,11 @@ fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
             continue
         }
         if o.paint == 0 {
-            if o.blend == 0 && !o.replace { b.solid(y, x0, x1, o.color, o.rest, o.alpha, s.clips[o.clip.to_u64()].sheer)
-                continue }
+            if o.blend == 0 {
+                // ponytail: one that replaces leaves out what the bytes of its colour lack (`Op.rest`), as it always did
+                b.solid(y, x0, x1, o.color, if o.replace { 0 } else { o.rest }, o.alpha, o.replace, !o.replace && s.clips[o.clip.to_u64()].sheer)
+                continue
+            }
             if b.k == 1 { fill(mut b.row.slice_mut(x0, x1), o.color) } else { fill(mut b.wide.slice_mut(x0, x1), o.color) }
         } else if b.k == 1 { b.colours(s, o.paint, y, x0, x1) } else if wide != y / b.k {
             wide = y / b.k
@@ -1486,13 +1644,14 @@ fn Band.colours(mut b: Band, s: Scene, paint: u32, y: i32, x0: u64, x1: u64) {
     if s.paints[p].kind == PT_GROW { b.stretch.row(s.paints[p], paint, s.images[s.paints[p].image.to_u64()], y, x0, x1, mut b.row) } else { s.paint_row(paint - 1, y, x0, x1, mut b.row, mut b.cuts) }
 }
 
+/// A row of one colour over the top layer, or in the place of what it has.
 @overflow(wrap)
-fn Band.solid(mut b: Band, y: i32, x0: u64, x1: u64, color: u32, rest: u32, alpha: f32, soft: bool) {
+fn Band.solid(mut b: Band, y: i32, x0: u64, x1: u64, color: u32, rest: u32, alpha: f32, replace: bool, soft: bool) {
     let top = b.layers.len() - 1
     let at = (y - b.y0).to_u64() * b.w
     if b.layers[top].deep.len() > 0 {
-        if b.layers[top].spread.len() > 0 { b.layers[top].spreads(at + x0, b.cov.view_of()[x0..x1], [color], alpha, false, soft) }
-        lay(mut b.layers[top].deep.slice_mut((at + x0) * 4, (at + x1) * 4), b.cov.view_of()[x0..x1], [color], rest, alpha, false)
+        if b.layers[top].spread.len() > 0 { b.layers[top].spreads(at + x0, b.cov.view_of()[x0..x1], [color], rest, alpha, replace, soft) }
+        lay(mut b.layers[top].deep.slice_mut((at + x0) * 4, (at + x1) * 4), b.cov.view_of()[x0..x1], [color], rest, alpha, replace)
         return
     }
     let dst = b.layers[top].px.slice_mut(at + x0, at + x1)
@@ -1511,7 +1670,7 @@ fn Band.solid(mut b: Band, y: i32, x0: u64, x1: u64, color: u32, rest: u32, alph
                 i = to
                 continue
             }
-            if c >> 24 == 255 && (v == all).bitmask() == ONES {
+            if (replace || c >> 24 == 255) && (v == all).bitmask() == ONES {
                 for k in 0..4 { std.simd.u32x8.store_slice(std.simd.u32x8.splat(c), mut dst, i + k * 8) }
                 i = to
                 continue
@@ -1520,7 +1679,7 @@ fn Band.solid(mut b: Band, y: i32, x0: u64, x1: u64, color: u32, rest: u32, alph
         while i < to {
             // the same for 0 and for 255
             let q = mul8(c, cov[i].to_u32())
-            dst[i] = q + mul8(dst[i], 255 - (q >> 24))
+            dst[i] = q + mul8(dst[i], 255 - (if replace { cov[i].to_u32() } else { q >> 24 }))
             i += 1
         }
     }
@@ -1583,9 +1742,9 @@ fn lay(mut deep: [u16], cov: [u8], from: [u32], rest: u32, alpha: f32, replace: 
                 continue
             }
             // the same as `four`, where all of them let the same through, as under a flat soft mask
-            if one && !replace && (v == std.simd.u8x32.splat(cov[i])).bitmask() == ONES {
+            if one && (v == std.simd.u8x32.splat(cov[i])).bitmask() == ONES {
                 let t = high_half(every, std.simd.u16x16.splat((cov[i].to_u32() * 257).to_u16()))
-                fade(mut deep[i * 4..i * 4 + 128], high_half(t, std.simd.u16x16.splat(((from[0] >> 24) * 257).to_u16())) + std.simd.u16x16.splat(1), high_half(color, t))
+                if replace { fade(mut deep[i * 4..i * 4 + 128], t, high_half(high_half(color, part), t)) } else { fade(mut deep[i * 4..i * 4 + 128], high_half(t, std.simd.u16x16.splat(((from[0] >> 24) * 257).to_u16())) + std.simd.u16x16.splat(1), high_half(color, t)) }
                 i += 32
                 continue
             }
@@ -1653,7 +1812,7 @@ fn Band.blend(mut b: Band, s: Scene, y: i32, x0: u64, x1: u64, src: [u32], mode:
                 if b.cov[x] != 0 { b.mixed[x] = mix(mode, src[x], b.backdrop(s, top, at + x, replace)) }
             }
         }
-        if own { b.layers[top].spreads(at + x0, b.cov.view_of()[x0..x1], src[x0..x1], opacity, replace, !replace && s.clips[clip.to_u64()].sheer) }
+        if own { b.layers[top].spreads(at + x0, b.cov.view_of()[x0..x1], src[x0..x1], 0, opacity, replace, !replace && s.clips[clip.to_u64()].sheer) }
         lay(mut b.layers[top].deep.slice_mut((at + x0) * 4, (at + x1) * 4), b.cov.view_of()[x0..x1], if mode != 0 { b.mixed.view_of()[x0..x1] } else { src[x0..x1] }, 0, opacity, replace)
         return
     }
@@ -1946,9 +2105,20 @@ pub fn spread_of(deep: [u16]) -> Vec<u16> {
 
 /// What a row of colours, or one for all, does to the spread from pixel `at` on: `lay` does the rest, and has to come after it.
 /// With `soft`, `cov` has a soft mask in it, and is taken as opacity.
-fn Layer.spreads(mut l: Layer, at: u64, cov: [u8], from: [u32], alpha: f32, replace: bool, soft: bool) {
+fn Layer.spreads(mut l: Layer, at: u64, cov: [u8], from: [u32], rest: u32, alpha: f32, replace: bool, soft: bool) {
     let one = from.len() == 1
     let q = Moments.flat(from[0], std.f32.clamp(alpha, 0.0, 1.0))
+    // `lay` paints the colour with its rest: the square of another would be taken for a spread
+    if one && rest != 0 && from[0] >> 24 == 255 {
+        let c: [f32; 4] = [1.0; 4]
+        for i in 0u64..3 {
+            let at = (i * 8).to_u32()
+            c[i] = std.f32.clamp((((from[0] >> at) & 255) * 256).to_f32() + ((rest << (24 - at)).to_i32() >> 24).to_f32(), 0.0, DEEP_ONE) / DEEP_ONE
+        }
+        let a = std.f32.clamp(alpha, 0.0, 1.0)
+        let v = std.simd.f32x4.from_array(c)
+        q = Moments { m: v * all4(a), v: v * v * rgb_a(a, a * a) }
+    }
     // most of a big shape
     let whole: [u16; 4] = [0; 4]
     round_to(q.v, q.alpha(), mut whole[0..4])
@@ -2178,6 +2348,28 @@ test "on a finer grid a thin rule beside a fill keeps its ink, whichever side it
     }
 }
 
+test "thin strips of several colours by turns leave the mean of them, whatever their pitch is" {
+    provide { std.tasks.PoolTasks } {
+        // strips of the page's height or width, in thousandths of a pixel
+        for wide in [250i32, 125, 100, 62, 50, 40, 33] { for flat in [true, false] { for colours in [2i32, 3] {
+            let text = ""
+            for i in 0..100000 / wide {
+                let from = (i * wide).to_f64() / 1000.0
+                let w = wide.to_f64() / 1000.0
+                text.push("${["1 0 0", "0 1 0", "0 0 1"][(i % colours).to_u64()]} rg ")
+                text.push(if flat { "0 $from 100 $w re f " } else { "$from 0 $w 100 re f " })
+            }
+            let px = drawn("", text, "")
+            let sum: [u32; 3] = [0; 3]
+            for y in 30u64..70 { for x in 30u64..70 { for c in 0u64..3 { sum[c] += px[y * 100 + x] >> (c * 8).to_u32() & 255 } } }
+            for c in 0u64..3 {
+                let want = if c.to_i32() < colours { 255 / colours } else { 0 }
+                assert std.f64.abs(((sum[c] / 1600).to_i32() - want).to_f64()) <= 10.0
+            }
+        } } }
+    }
+}
+
 test "a blended rectangle so thin that no point is left for it is not drawn" {
     let text = ""
     for i in 0..4000 { text.push("${i % 100} ${i / 100 % 40} m ${i % 100 + 1} ${i / 100 % 40} l ${i % 100} ${i / 100 % 40 + 3} l f ") }
@@ -2258,6 +2450,85 @@ test "a group that is open when the time is over is blended, but not long after"
     }
 }
 
+test "the shapes of a soft mask that lie side by side cover what they cover on the page" {
+    // boxes of 0.45 all over the page, one by one and in one path, and triangles
+    for kind in 0..3 {
+        let mask = ""
+        for i in 0..49729 {
+            let x = (i % 223).to_f64() * 0.45
+            let y = (i / 223).to_f64() * 0.45
+            if kind == 2 { mask.push("$x $y m ${x + 0.45} $y l ${x + 0.45} ${y + 0.45} l f $x $y m $x ${y + 0.45} l ${x + 0.45} ${y + 0.45} l f ") } else { mask.push("$x $y .45 .45 re ${if kind == 0 { "f " } else { "" }}") }
+        }
+        if kind == 1 { mask.push("f") }
+        let more = "5 0 obj<</Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length ${mask.len + 4}>>stream\n1 g $mask\nendstream endobj\n"
+        provide { std.tasks.PoolTasks } {
+            let px = drawn("/ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>", "1 1 0 rg 0 0 100 100 re f /M gs 0 0 1 rg 0 0 100 100 re f", more)
+            let page = drawn("", "1 1 0 rg 0 0 100 100 re f 0 0 1 rg $mask", "")
+            for y in 0u64..100 { for x in 0u64..100 {
+                let blue = (px[y * 100 + x] >> 16 & 255).to_i32()
+                assert std.f64.abs((blue - (page[y * 100 + x] >> 16 & 255).to_i32()).to_f64()) <= 8.0
+                // the triangles are too thin to share the points out among them
+                if kind < 2 { assert blue >= 248 }
+            } }
+        }
+    }
+}
+
+/// How much is seen, in the first band of a page, through each of twelve masks of boxes side by side with some blends below them; `nested`, through a mask that is seen through that one.
+/// On the finer grid it is all, and on the coarse one not.
+fn seen_through(blends: u64, nested: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let boxes = "0 g /D gs ${"0 0 100 100 re f ".repeat(blends)}/N gs 1 g "
+    for i in 0i32..223 * 71 { boxes.push("${(i % 223).to_f64() * 0.45} ${68.0 + (i / 223).to_f64() * 0.45} .45 .45 re f ") }
+    let group = "/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>"
+    let more = "5 0 obj<<$group/Resources<</ExtGState<</D<</BM/Multiply>>/N<</BM/Normal>>>>>>/Length ${boxes.len}>>stream\n$boxes\nendstream endobj\n"
+    let states = ""
+    let page = "1 1 0 rg 0 0 100 100 re f 0 0 1 rg "
+    for i in 0u64..12 {
+        // a space more in each, for them not to be the same
+        let use = if nested { "/M gs 1 g 0 0 100 100 re f" } else { "/F Do" }
+        let text = "$use${" ".repeat(i)}"
+        more.push("${6 + i} 0 obj<<$group/Resources<</XObject<</F 5 0 R>>/ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>>>/Length ${text.len}>>stream\n$text\nendstream endobj\n")
+        states.push("/M$i<</SMask<</S/Luminosity/G ${6 + i} 0 R>>>>")
+        page.push("/M$i gs ${i * 8} 0 8 100 re f ")
+    }
+    let px = drawn("/ExtGState<<$states>>", page, more)
+    let out: Vec<u32> = []
+    for i in 0u64..12 { out.push(px[1600 + i * 8 + 4] >> 16 & 255) }
+    out
+}
+
+test "paints and blends count in the limit of what soft masks may take on the finer grid" {
+    provide { std.tasks.PoolTasks } {
+        for v in seen_through(0, false) { assert v >= 248 }
+        let some = seen_through(10, false)
+        assert some[0] >= 248 && some[11] < 230
+    }
+}
+
+test "a soft mask inside others goes on with what they have left of that limit" {
+    provide { std.tasks.PoolTasks } {
+        for v in seen_through(0, true) { assert v >= 248 }
+        let some = seen_through(10, true)
+        assert some[0] >= 248 && some[11] < 230
+    }
+}
+
+test "a soft mask with something seen through another stays on the coarse grid, and that other one chooses its own" {
+    let form = "/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>"
+    let boxes = "1 g "
+    for i in 0i32..223 * 71 { boxes.push("${(i % 223).to_f64() * 0.45} ${68.0 + (i / 223).to_f64() * 0.45} .45 .45 re f ") }
+    provide { std.tasks.PoolTasks } {
+        for inside in [false, true] {
+            // the boxes on the left, and on the right a rectangle, alone or through a mask of the same boxes
+            let text = "q 0 0 50 100 re W n $boxes Q ${if inside { "/M gs " } else { "" }}1 g 50 0 50 100 re f"
+            let more = "5 0 obj<<$form/Length ${boxes.len}>>stream\n$boxes\nendstream endobj\n6 0 obj<<$form/Resources<</ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>>>/Length ${text.len}>>stream\n$text\nendstream endobj\n"
+            let px = drawn("/ExtGState<</N<</SMask<</S/Luminosity/G 6 0 R>>>>>>", "1 1 0 rg 0 0 100 100 re f /N gs 0 0 1 rg 0 0 100 100 re f", more)
+            let left = px[1625] >> 16 & 255
+            assert (if inside { left < 230 } else { left >= 248 }) && px[1675] >> 16 & 255 >= 248
+        }
+    }
+}
+
 test "soft masks do not crowd a band, and each one is only made where something is seen through it" {
     provide { std.tasks.PoolTasks } {
         // the same ones over all the page, and over a corner of it
@@ -2275,7 +2546,7 @@ test "soft masks do not crowd a band, and each one is only made where something 
             s.finish()
             let list: Vec<u32> = []
             for i in 0u32..100 { list.push(i * 2 + 1) }
-            if seen == 4096 { assert s.detail(list, Rect { x1: 64, y1: 32 }) == (1, 0) }
+            if seen == 4096 { assert s.detail(list, Rect { x1: 64, y1: 32 }) == (1, 0, 0) }
             for i in 1u64..101 { assert around(s.needed[i]).0 == seen }
             let prof = Prof {}
             let px = s.paint(true, mut prof)
@@ -2297,5 +2568,34 @@ test "a row with the same cover all along is laid as pixel by pixel" {
         lay(mut a, Vec.filled(40, cov), [color], 0, alpha, false)
         for i in 0u64..40 { lay(mut b.slice_mut(i * 4, i * 4 + 4), [cov], [color], 0, alpha, false) }
         assert a == b
+    } } }
+    // and so is one that takes the place of what there is, as it was when a colour was given for each pixel
+    for color in [0xff2060a0u32, 0x80102030, 0xffffffff] { for cov in [1u8, 77, 128, 254, 255] { for alpha in [1.0f32, 0.37, 0.0] {
+        let a: Vec<u16> = []
+        for i in 0u32..160 { a.push((i * 397 % 65281).to_u16()) }
+        let b = a.clone()
+        let c = a.clone()
+        lay(mut a, Vec.filled(40, cov), [color], 0, alpha, true)
+        for i in 0u64..40 { lay(mut b.slice_mut(i * 4, i * 4 + 4), [cov], [color], 0, alpha, true) }
+        lay(mut c, Vec.filled(40, cov), Vec.filled(40, color), 0, alpha, true)
+        assert a == b && a == c
+    } } }
+}
+
+test "a plain colour that takes the place of what there is comes out as a row of that colour would" {
+    for deep in [false, true] { for color in [0xff2060a0u32, 0x80102030, 0] { for alpha in [1.0f32, 0.37, 0.0] {
+        let b = Band { y0: 0, y1: 2, w: 200, prof: Prof {} }
+        b.layers.push(Layer { px: Vec.filled(400, 0), r: Rect { x0: 0, y0: 0, x1: 200, y1: 2 }, op: NONE })
+        for i in 0u64..400 {
+            let v = (i.to_u32() % 200 * 7919) % 256
+            b.layers[0].px[i] = mul8(0xffc08040, v)
+        }
+        if deep { for i in 0u64..1600 { b.layers[0].deep.push((i.to_u32() % 800 * 397 % 65281).to_u16()) } }
+        // all covered, all by a half, all bare, and each one in its way
+        for x in 0u64..200 { b.cov.push(if x < 50 { 255 } else if x < 100 { 128 } else if x < 140 { 0 } else { (x * 37 % 256).to_u8() }) }
+        b.solid(0, 3, 197, color, 0, alpha, true, false)
+        b.blend(Scene.new(200, 2), 1, 3, 197, Vec.filled(200, color), 0, alpha, true, 0)
+        for x in 0u64..200 { assert b.layers[0].px[x] == b.layers[0].px[200 + x] }
+        if deep { for x in 0u64..800 { assert b.layers[0].deep[x] == b.layers[0].deep[800 + x] } }
     } } }
 }

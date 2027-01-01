@@ -45,6 +45,70 @@ priv fn post_step(config: Config, history: [Message], tools: [ToolSpec]) -> Step
     parse_step(body)?
 }
 
+/// La misma petición, pero por un transporte que se puede cortar cuando la persona pulsa Parar.
+/// El plazo de la petición es el de siempre: cancelar no acorta nada.
+priv fn pedir_stream(req: http.ClientRequest, token: std.tasks.CancelToken) -> Step needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    let config_stream: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let stream: http.HttpStream = try { http.HttpStream.open_with_cancel(req, config_stream, token)? } catch {
+        http.ClientError.Request { kind: .Cancelled, .. } => fail Error.Cancelled,
+        http.ClientError.Response { status, .. } => fail Error.Status(status.to_u64()),
+        _ => fail Error.Offline,
+    }
+    defer http.HttpStream.close(move stream)
+    let status: u16 = http.HttpStream.status(stream)
+    if !http.HttpStream.is_ok(stream) {
+        fail Error.Status(status.to_u64())
+    }
+    let body: str = try { http.HttpStream.read_all_text_with_cancel(mut stream, token)? } catch {
+        http.ClientError.Request { kind: .Cancelled, .. } => fail Error.Cancelled,
+        http.ClientError.Request { .. } => fail Error.Offline,
+        _ => fail Error.Malformed("No se pudo leer la respuesta como UTF-8"),
+    }
+    parse_step(body)?
+}
+
+priv fn post_step_cancelable(config: Config, history: [Message], tools: [ToolSpec]) -> Step needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, Toolbox } fails { Error } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: config.timeout_ms,
+        headers_ms: config.timeout_ms,
+        total_ms: config.timeout_ms,
+        idle_ms: config.timeout_ms,
+    }
+    let req: http.ClientRequest = http.ClientRequest
+        .post("${config.base_url}/v1/chat/completions")
+        .with_json_body(request_json(config, history, tools))
+        .with_timeout(timeout)
+    let fuente = std.tasks.CancelSource.new()
+    let token = fuente.token()
+    let r: Result<Step, Error> = scope {
+        let tarea = fork {
+            while !std.tasks.CancelToken.is_cancelled(token) {
+                if Toolbox.stopped() {
+                    std.tasks.CancelSource.cancel(fuente)
+                    break
+                }
+                let _ = std.tasks.CancelToken.wait_timeout(token, 100_000_000)
+            }
+        }
+        let hecho: Result<Step, Error> = try { .Ok(pedir_stream(req, token)?) } catch { e => .Err(e) }
+        std.tasks.CancelSource.cancel(fuente)
+        std.tasks.Task.join_ok(move tarea)
+        hecho
+    }
+    std.tasks.CancelSource.close(move fuente)
+    r?
+}
+
+priv fn pedir_cliente(config: Config, history: [Message], tools: [ToolSpec]) -> Result<Step, Error> needs { http.Client } {
+    let r: Result<Step, Error> = try { .Ok(post_step(config, history, tools)?) } catch { e => .Err(e) }
+    r
+}
+
+priv fn pedir_cancelable(config: Config, history: [Message], tools: [ToolSpec]) -> Result<Step, Error> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, Toolbox } {
+    let r: Result<Step, Error> = try { .Ok(post_step_cancelable(config, history, tools)?) } catch { e => .Err(e) }
+    r
+}
+
 priv fn calls_message(history: [Message]) -> Option<u64> {
     let i: u64 = history.len()
     while i > 0 {
@@ -132,7 +196,8 @@ priv fn run_loop(
     approval_name: str,
     has_approval: bool,
     allowed: bool,
-) -> Outcome needs { http.Client, Toolbox } fails { Error } {
+    pedir: (Config, [Message], [ToolSpec]) -> Result<Step, Error>,
+) -> Outcome needs { Toolbox } fails { Error } {
     if !is_loopback(config.base_url) {
         fail Error.NotLoopback
     }
@@ -146,7 +211,11 @@ priv fn run_loop(
         if steps >= config.max_steps {
             fail Error.TooManySteps
         }
-        let step: Step = post_step(config, history, tools)?
+        let step: Step = match pedir(config, history, tools) {
+            .Ok(step) => step,
+            .Err(Error.Cancelled) => return .Stopped,
+            .Err(e) => fail e,
+        }
         if Toolbox.stopped() { return .Stopped }
         match step {
             .Text(text) => {
@@ -174,11 +243,19 @@ priv fn run_loop(
 }
 
 pub fn turn(config: Config, mut history: Vec<Message>, tools: [ToolSpec]) -> Outcome needs { http.Client, Toolbox } fails { Error } {
-    run_loop(config, mut history, tools, "", "", false, false)?
+    run_loop(config, mut history, tools, "", "", false, false, pedir_cliente)?
 }
 
 pub fn approve(config: Config, mut history: Vec<Message>, tools: [ToolSpec], call: ToolCall, allowed: bool) -> Outcome needs { http.Client, Toolbox } fails { Error } {
-    run_loop(config, mut history, tools, call.id, call.name, true, allowed)?
+    run_loop(config, mut history, tools, call.id, call.name, true, allowed, pedir_cliente)?
+}
+
+pub fn turn_cancelable(config: Config, mut history: Vec<Message>, tools: [ToolSpec]) -> Outcome needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, Toolbox } fails { Error } {
+    run_loop(config, mut history, tools, "", "", false, false, pedir_cancelable)?
+}
+
+pub fn approve_cancelable(config: Config, mut history: Vec<Message>, tools: [ToolSpec], call: ToolCall, allowed: bool) -> Outcome needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, Toolbox } fails { Error } {
+    run_loop(config, mut history, tools, call.id, call.name, true, allowed, pedir_cancelable)?
 }
 
 /// Identificadores propios: hay modelos que repiten el suyo en dos llamadas del mismo paso o lo dejan vacío.

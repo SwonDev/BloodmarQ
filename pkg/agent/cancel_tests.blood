@@ -1,0 +1,99 @@
+/// Parar de verdad: una petición al modelo que se queda colgada se corta en cuanto la persona pulsa Parar.
+namespace agent
+
+priv struct Parada {
+    llamadas: u64,
+    parar_en: u64,
+}
+
+/// Un Toolbox que no para de primeras: «para» en la tercera vez que se le pregunta,
+/// como cuando la persona pulsa Parar con el modelo aún esperando.
+priv layer TrasN(estado: std.sync.Shared<std.sync.Mutex<Parada>>): Toolbox {
+    fn needs_approval(_call: ToolCall, _history: [Message]) -> bool { false }
+    fn stopped() -> bool {
+        estado.with_mutex { mut st =>
+            st.llamadas += 1
+            st.llamadas >= st.parar_en
+        }
+    }
+    fn run(_call: ToolCall) -> str { r#"{"error":"no debería correr"}"# }
+}
+
+/// Un Toolbox que nunca para y deja hacer todas las herramientas.
+priv layer Siempre(): Toolbox {
+    fn needs_approval(_call: ToolCall, _history: [Message]) -> bool { false }
+    fn stopped() -> bool { false }
+    fn run(_call: ToolCall) -> str { "{}" }
+}
+
+/// Contesta a cada conexión que llega con la siguiente respuesta, sin leer nada más.
+priv fn responder_rapido(oyente: std.os.Fd, respuestas: [str]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    for cuerpo in respuestas {
+        let quien = std.sys.Net.accept(oyente)?
+        let rx = std.bytes.Bytes.with_capacity(4096)
+        let _ = try { std.sys.Net.recv_upto(quien, mut rx, 4096)? } catch { _ => 0 }
+        let respuesta = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${cuerpo.len()}\r\nConnection: close\r\n\r\n${cuerpo}"
+        let _ = try { std.sys.Net.send(quien, std.bytes.of_str(respuesta))?; () } catch { _ => () }
+        std.sys.Net.close_quiet(move quien)
+    }
+}
+
+priv fn paso_herramienta() -> str {
+    r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"segura","arguments":{}}}]}}]}"#
+}
+
+priv fn paso_texto() -> str {
+    r#"{"choices":[{"message":{"content":"Listo"}}]}"#
+}
+
+test "Parar corta una petición al modelo que se ha quedado colgada" {
+    let estado: std.sync.Shared<std.sync.Mutex<Parada>> = std.sync.Shared.new_mutex<Parada>(Parada { llamadas: 0, parar_en: 3 })
+    defer std.sync.Shared.release_mutex(move estado)
+    provide { http.TlsNone, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, http.LiteralLookup, std.tasks.PoolTasks, TrasN(estado) } {
+        let oyente = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move oyente)
+        let puerto = std.sys.Net.local_port(oyente)?
+        scope {
+            let sitio = fork {
+                let _ = try {
+                    let quien = std.sys.Net.accept(oyente)?
+                    defer std.sys.Net.close_quiet(move quien)
+                    // No contesta: el modelo tarda más que el plazo.
+                    std.sys.Clock.sleep(std.time.millis(2500))
+                }
+            }
+            defer std.tasks.Task.join_ok(move sitio)
+            let inicio = std.time.Timer.start()
+            let history: Vec<Message> = [Message { role: .User, content: "Hola" }]
+            let cfg = Config { base_url: "http://127.0.0.1:${puerto}", model: "local", timeout_ms: 2000 }
+            let outcome: Outcome = turn_cancelable(cfg, mut history, [])?
+            let tardado: u64 = std.time.Timer.elapsed_ms(inicio)
+            assert outcome == .Stopped
+            assert tardado < 1000
+        }
+    }
+}
+
+test "Parar no añade espera al vigía cuando termina un paso" {
+    provide { http.TlsNone, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, http.LiteralLookup, std.tasks.PoolTasks, Siempre } {
+        let oyente = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move oyente)
+        let puerto = std.sys.Net.local_port(oyente)?
+        let respuestas: [str] = [paso_herramienta(), paso_herramienta(), paso_herramienta(), paso_herramienta(), paso_herramienta(), paso_herramienta(), paso_texto()]
+        let herramientas: Vec<ToolSpec> = [ToolSpec { name: "segura", description: "Segura", parameters_json: "{}", risky: false }]
+        scope {
+            let sitio = fork {
+                let _ = try { responder_rapido(oyente, respuestas)? }
+            }
+            defer std.tasks.Task.join_ok(move sitio)
+            let inicio = std.time.Timer.start()
+            let history: Vec<Message> = [Message { role: .User, content: "Hazlo" }]
+            let cfg = Config { base_url: "http://127.0.0.1:${puerto}", model: "local", max_steps: 8, timeout_ms: 2000 }
+            let outcome: Outcome = turn_cancelable(cfg, mut history, herramientas)?
+            let tardado: u64 = std.time.Timer.elapsed_ms(inicio)
+            assert outcome == .Done("Listo")
+            // Siete pasos: con un vigía que duerme 100 ms y no despierta al cancelar, serían unos 700 ms.
+            assert tardado < 350
+        }
+    }
+}

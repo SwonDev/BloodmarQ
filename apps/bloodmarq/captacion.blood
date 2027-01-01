@@ -6,7 +6,7 @@ pub enum Quedo { SinMirar, EnCamino, Entero, AMedias, Fallido }
 
 /// `insiste`: la app lo va a volver a intentar sola. `sin_video`, cuántos de sus vídeos no están en el Mac: con alguno fuera no está entero.
 @derive(Eq, Show)
-pub struct Captura { pub quedo: Quedo = .SinMirar, pub motivo: str = "", pub insiste: bool = false, pub sin_video: u64 = 0 }
+pub struct Captura { pub quedo: Quedo = .SinMirar, pub motivo: str = "", pub insiste: bool = false, pub dejado: bool = false, pub sin_video: u64 = 0 }
 
 pub const VACIA: str = "La página ha llegado vacía"
 pub const CON_PROGRAMAS: str = "La página se dibuja con programas y sin ellos no enseña nada"
@@ -63,16 +63,17 @@ priv fn dice_de_pago(fuente: str) -> bool {
 /// Cómo está lo guardado de un enlace. Lo que falta de su página manda sobre lo que falte de la copia.
 pub fn captura_de(b: library.Bookmark) -> Captura needs { sql.Db } fails { sql.Error } {
     let insiste = sql"SELECT count(*) FROM visitas WHERE id = ${b.id}".scalar<i64>()? > 0
-    if library.shortfall_of(b.id)? is .Some(f) { return Captura { quedo: if f.partial { .AMedias } else { .Fallido }, motivo: f.reason.clone(), insiste: insiste || (es_carencia(f.reason) && hilo_por_leer(b.id)?) } }
+    if library.shortfall_of(b.id)? is .Some(f) { return Captura { quedo: if f.partial { .AMedias } else { .Fallido }, motivo: f.reason.clone(), dejado: f.left, insiste: insiste || (es_carencia(f.reason) && hilo_por_leer(b.id, false)?) } }
     if insiste { return Captura { quedo: .EnCamino } }
-    if hilo_por_leer(b.id)? { return Captura { quedo: .AMedias, motivo: SOLO_EL_PRIMERO.clone(), insiste: true } }
+    if hilo_por_leer(b.id, true)? { return Captura { quedo: .AMedias, motivo: SOLO_EL_PRIMERO.clone(), insiste: true } }
     if se_lee(b.id)? && sql"SELECT count(*) FROM por_mirar WHERE id = ${b.id}".scalar<i64>()? > 0 { return Captura { quedo: .EnCamino } }
     if !b.file.is_empty() { return Captura { quedo: .Entero } }
     let de_x = detalle_de_x(b)?
     if es_tuit(b.url) && de_x is .Some(c) { return c.clone() }
     let copias = library.copies_of(b.id)?
     let falta = copia_pendiente(b.id)? ?? ""
-    if copias.is_empty() && !falta.is_empty() && !es_de_descarga(falta) && no_copiable(b.url).is_empty() { return Captura { quedo: .AMedias, motivo: "No tengo la copia de la página: $falta" } }
+    // Con su texto guardado no está a medias: que no haya copia lo dice donde van las copias.
+    if copias.is_empty() && !falta.is_empty() && !es_de_descarga(falta) && no_copiable(b.url).is_empty() && !ya_tiene_su_texto(b.id)? { return Captura { quedo: .AMedias, motivo: "$SIN_LA_COPIA$falta" } }
     if !copias.is_empty() && copias[0].partial { return Captura { quedo: .AMedias, motivo: SIN_ALGUNA_IMAGEN.clone() } }
     if de_x is .Some(c) && c.quedo != .Entero { return c.clone() }
     // Lo que aún no se ha visitado no está entero ni a medias.
@@ -103,9 +104,9 @@ priv fn videos_fuera(id: i64) -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
-/// Si es una publicación de X que sigue en otras y aún no se ha ido a por ellas.
-priv fn hilo_por_leer(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND p.mirado = 1 AND p.hilo = '' AND v.tuit NOT IN (SELECT post FROM tossed)".scalar<i64>()? > 0
+/// Si es una publicación de X que sigue en otras y aún no se ha ido a por ellas. Con `cierto`, no vale con que lo parezca.
+priv fn hilo_por_leer(id: i64, cierto: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $id AND p.mirado = 1 AND p.hilo = '' AND (NOT $cierto OR p.grado IN (-1, 1, 2)) AND v.tuit NOT IN (SELECT post FROM tossed)".scalar<i64>()? > 0
 }
 
 /// Vuelve a intentar lo que no se guardó: la página, el hilo, la copia o lo de dentro de un archivo. Lo que se decía sigue dicho hasta conseguirlo.
@@ -142,7 +143,9 @@ pub fn repasar_capturas() needs { sql.Db } fails { sql.Error } {
 /// Por qué está cada uno en la lista de lo que no se guardó del todo.
 pub fn motivos_de_captura(bs: [library.Bookmark]) -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
     let out: Map<i64, str> = Map.new()
-    for b in bs { let c = captura_de(b)?; if !c.motivo.is_empty() { out.insert(b.id, c.motivo.clone()) } }
+    // Casi todos lo llevan escrito: se leen de una vez, y solo se mira despacio el que no.
+    for r in library.shortfalls_of([b.id for b in bs])? { out.insert(r.id, r.reason.clone()) }
+    for b in bs { if out.contains(b.id) { continue }; let c = captura_de(b)?; if !c.motivo.is_empty() { out.insert(b.id, c.motivo.clone()) } }
     out
 }
 
@@ -162,19 +165,34 @@ fn ver_captura(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View
         }
         return
     }
+    if c.dejado {
+        v.col("motivo", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("que", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                icono(mut v, p, "icono", .Roto, 16.0, 0.0)
+                v.text_box("texto", "${di(t, c.motivo)}${di(t, ". Lo dejaste así")}", .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.suave)))
+            }
+            v.row("hacer", ui.Box { gap: 6.0 }) { mut v =>
+                enlace_texto(mut v, t, "otra", di(t, "Reintentar"), t.acento_texto, .Reintentar([b.id]))
+                enlace_texto(mut v, t, "volver", di(t, "Devolverlo a «A medias»"), t.media, .LoteDe([b.id], .DejarAsi(false)))
+            }
+        }
+        return
+    }
     // Lo de X que ya se está completando solo no es un fallo: una línea, y no un aviso.
-    if s.equis.conectada && s.equis.solos && ((es_de_su_detalle(c.motivo) && c.motivo != SIN_SUS_FOTOS) || es_de_hilo(c.motivo)) {
+    if s.equis.conectada && s.equis.solos && ((es_de_su_detalle(c.motivo) && c.motivo != SIN_SUS_FOTOS) || es_de_hilo(c.motivo) || c.motivo == ARTICULO_POR_LEER) {
         v.row("quedo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             icono(mut v, p, "icono", .Reloj, 16.0)
-            v.text("texto", di(t, if es_de_hilo(c.motivo) { "Guardada. Su hilo está en camino" } else { "Guardada. Completándola con X" }), v.style(t.texto(12.5, 0u8, t.suave)))
+            v.text("texto", di(t, if c.motivo == ARTICULO_POR_LEER { "Guardado. Falta leerlo entero en X" } else if es_de_hilo(c.motivo) { "Guardada. Su hilo está en camino" } else { "Guardada. Completándola con X" }), v.style(t.texto(12.5, 0u8, t.suave)))
             enlace_texto(mut v, t, "ya", di(t, "Traerla ya"), t.media, .Reintentar([b.id]))
         }
         return
     }
-    let no_esta = c.motivo == NO_ESTA
+    let pega = pega_de(c.motivo)
+    let no_esta = pega.sin_arreglo()
+    let de_x = es_carencia(c.motivo)
     // Lo que se arregla abriendo la página como una persona: lo que el sitio no enseña a un programa.
     let de_su_detalle = es_de_su_detalle(c.motivo) && c.motivo != SIN_SUS_FOTOS
-    let de_visita = b.file.is_empty() && !es_de_hilo(c.motivo) && s.motivo == c.motivo
+    let de_visita = b.file.is_empty() && !es_de_hilo(c.motivo) && !de_x && !es_motivo_de_x(c.motivo) && s.motivo == c.motivo
     v.col("motivo", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 11.0 }, style: v.style(ui.Style { bg: .Some(t.velo(0.06)), radius: 12.0, squircle: true }) }) { mut v =>
         v.row("que", ui.Box { gap: 9.0, align: .Center }) { mut v =>
             icono(mut v, p, "icono", .Roto, 22.0, 0.4)
@@ -184,11 +202,12 @@ fn ver_captura(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View
                 v.describe_live_polite()
             }
         }
-        let como = if es_de_hilo(c.motivo) { if s.equis.conectada && s.equis.solos { "Voy leyendo unos pocos cada tres horas. Este, en cuanto lo abras." } else if s.equis.conectada { "Lo leeré cuando pulses «Mirar ahora» en X." } else { "Entra en X y traeré los demás." } } else if de_su_detalle { if !s.equis.conectada { "Entra en X y la completo." } else if s.equis.solos { "Llegará sola en unos días. Si no quieres esperar, la traigo ahora." } else { "No miro tu lista de X, así que no llegará sola. Si quieres, la traigo ahora." } } else if de_visita && !no_esta { "Si lo abres en el navegador de la app se completa solo." } else if c.insiste { "Volveré a intentarlo en un rato." } else { "" }
+        let como = if de_x { if !s.equis.conectada { "Entra en X y la completo." } else { "" } } else if es_de_hilo(c.motivo) { if s.equis.conectada && s.equis.solos { "Voy leyendo unos pocos cada tres horas. Este, en cuanto lo abras." } else if s.equis.conectada { "Lo leeré cuando pulses «Mirar ahora» en X." } else { "Entra en X y traeré los demás." } } else if de_su_detalle { if !s.equis.conectada { "Entra en X y la completo." } else if s.equis.solos { "Llegará sola en unos días. Si no quieres esperar, la traigo ahora." } else { "No miro tu lista de X, así que no llegará sola. Si quieres, la traigo ahora." } } else if de_visita && !no_esta { "Si lo abres en el navegador de la app se completa solo." } else if c.insiste { "Volveré a intentarlo en un rato." } else { "" }
         if !como.is_empty() { v.text_box("como", di(t, como), .Fill, .Hug, v.style(t.texto(12.5, 0u8, t.suave))) }
         v.row("hacer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if (es_de_hilo(c.motivo) || de_su_detalle) && !s.equis.conectada { boton(mut v, t, p, "x", .X, di(t, "Entrar en X"), .VerX) }
+            if (es_de_hilo(c.motivo) || de_su_detalle || de_x) && !s.equis.conectada { boton(mut v, t, p, "x", .X, di(t, "Entrar en X"), .VerX) }
             else { boton(mut v, t, p, "otra", .Restaurar, di(t, if de_su_detalle { "Traerla entera" } else { "Reintentar" }), .Reintentar([b.id])) }
+            if no_esta { enlace_texto(mut v, t, "dejar", di(t, "Dejarlo así"), t.media, .LoteDe([b.id], .DejarAsi(true))) }
             if de_visita { enlace_texto(mut v, t, "abrir", di(t, if no_esta { "Abrirlo aquí" } else { "Abrir y completar" }), t.media, .VerAqui(b.id)) }
         }
     }

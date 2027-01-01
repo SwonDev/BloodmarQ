@@ -114,3 +114,266 @@ test "cambiar la dirección y deshacerlo devuelve lo dicho y lo leído" {
         assert library.media_text(a)?.len() == 1 && library.transcript_of(a)?.len() == 1
     }
 }
+
+/// Como llega una tecla mecanografiada al campo de la línea de la nota.
+priv fn teclear_linea_nota(mut s: Estado, texto: str) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    let sel = s.campo_nota.selection.clone()
+    al_llegar(mut s, .LineaNotaCambio(ui.FieldChange { operation: .Type, selection: sel, text: texto.clone() }))
+}
+
+/// Lo mismo que al_llegar, pero devolviendo lo que la ventana ha encargado al taller.
+priv fn mandar_y_ver_trabajos(mut s: Estado, move m: Msg) -> Vec<Trabajo> needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+    let c = ui.Cmds.new<Msg>()
+    actualizar(mut s, move m, mut c, t, o, r)
+    let salen: Vec<Trabajo> = []
+    while true {
+        if t.try_recv() is .Ok(x) { salen.push(move x) } else { break }
+    }
+    std.sync.Channel.release(move t)
+    std.sync.Channel.release(move o)
+    std.sync.Channel.release(move r)
+    salen
+}
+
+test "al escribir [[ en una nota se elige un enlace, Intro lo pone y Esc deja lo escrito" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        al_llegar(mut s, .Elegir(a))
+        al_llegar(mut s, .EditarLinea(0))
+        // Dos corchetes abren el selector, sin elegir nada mientras no haya texto.
+        teclear_linea_nota(mut s, "Mira [[ot")
+        assert s.campo_nota.value == "Mira [[ot" && s.fila(a) is .Some(x) && x.note == "Mira [[ot"
+        let e = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector"); return }
+        assert e.consulta == "ot" && e.desde == 5 && e.linea == 0 && e.turno > 0 && e.buscando && e.filas.is_empty()
+        // La búsqueda se encarga al taller fuera del hilo de la ventana y con su turno.
+        let pedidos = mandar_y_ver_trabajos(mut s, .PedirEnlacesNota(e.turno))
+        let vio = false
+        for x in pedidos { match x { .EnlacesNota { turno, consulta, excluir, privado, idioma } => { if turno == e.turno && consulta == "ot" && excluir == a && !privado && idioma == "es" { vio = true } }, _ => {} } }
+        assert vio
+        assert s.enlace_nota is .Some(x) && x.filas.is_empty()
+        let filas = buscar_enlaces_nota("ot", a, false, "es")
+        assert filas.len() == 1 && filas[0].id == b
+        al_llegar(mut s, .LleganEnlacesNota { turno: e.turno, filas: filas.clone() })
+        let listo = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector listo"); return }
+        assert !listo.buscando && listo.filas.len() == 1 && listo.cual is .Some(0)
+        al_llegar(mut s, .TomarEnlaceNota(0))
+        let puesta = "Mira [Otro]($va)"
+        assert s.linea_nota == 0 && s.fila(a) is .Some(x) && x.note == puesta
+        assert (library.get(a)? ?? { assert false; return }).note == puesta
+        assert s.campo_nota.value == puesta && s.campo_nota.selection.caret == puesta.len()
+        assert s.enlace_nota is .None
+        // Esc cierra la lista, deja lo escrito y no vuelve a salir en la misma tecla.
+        al_llegar(mut s, .PartirLinea)
+        assert s.linea_nota == 1
+        teclear_linea_nota(mut s, "[[x")
+        let abierto = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector en la línea nueva"); return }
+        let turno_viejo = abierto.turno
+        teclear_linea_nota(mut s, "y")
+        let nuevo = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector con dos letras"); return }
+        assert nuevo.consulta == "xy" && nuevo.turno > turno_viejo && nuevo.buscando
+        // Lo que llegue de un turno viejo no pisa lo que se escribe.
+        al_llegar(mut s, .LleganEnlacesNota { turno: turno_viejo, filas })
+        assert s.enlace_nota is .Some(x) && x.consulta == "xy" && x.buscando && x.filas.is_empty()
+        al_llegar(mut s, .CerrarEnlaceNota)
+        assert s.enlace_nota is .None
+        let tras_esc = "[[xy"
+        assert s.fila(a) is .Some(x) && x.note.ends_with(tras_esc)
+        teclear_linea_nota(mut s, "z")
+        assert s.enlace_nota is .None && s.fila(a) is .Some(x) && x.note.ends_with("[[xyz")
+    }
+}
+
+test "con el teclado a medio componer el selector no hace caso a las teclas" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        al_llegar(mut s, .Elegir(a))
+        al_llegar(mut s, .EditarLinea(0))
+        teclear_linea_nota(mut s, "[[")
+        let e = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector"); return }
+        let filas = buscar_enlaces_nota("", a, false, "es")
+        al_llegar(mut s, .LleganEnlacesNota { turno: e.turno, filas })
+        assert s.enlace_nota is .Some(x) && x.filas.len() == 1 && x.cual is .None
+        s.componiendo = true
+        al_llegar(mut s, .MoverEnlaceNota(1))
+        al_llegar(mut s, .TomarEnlaceNota(0))
+        al_llegar(mut s, .CerrarEnlaceNota)
+        al_llegar(mut s, .PartirLinea)
+        al_llegar(mut s, .EditarLinea(-1))
+        assert s.enlace_nota is .Some(x) && x.cual is .None && s.fila(a) is .Some(y) && y.note == "[[" && s.linea_nota == 0
+        s.componiendo = false
+        al_llegar(mut s, .MoverEnlaceNota(1))
+        assert s.enlace_nota is .Some(x) && x.cual is .Some(0)
+        al_llegar(mut s, .CerrarEnlaceNota)
+        assert s.enlace_nota is .None && s.fila(a) is .Some(y) && y.note == "[["
+    }
+}
+
+test "un enlace citado que se tira sigue en el texto y al pulsarlo avisa de que está en la papelera" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        library.set_note(a, "Mira [Otro]($va)", 3)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        al_llegar(mut s, .Elegir(a))
+        // Mientras está, abre su ficha.
+        al_llegar(mut s, .ElegirBmq(va.clone()))
+        assert s.elegido == b && s.lateral == .Ficha
+        // Al tirarlo, el texto sigue y el botón no lleva a una ficha vacía: lo dice.
+        library.trash(b, 4)?
+        al_llegar(mut s, .Elegir(a))
+        assert s.elegido == a
+        let (texto, citas) = en_linea_de_nota("Mira [Otro]($va)")
+        assert texto == "Mira Otro" && citas.len() == 1 && citas[0].va == va
+        al_llegar(mut s, .ElegirBmq(va))
+        assert s.elegido == a
+        assert s.aviso is .Some(a_v) && a_v.texto == "Ese enlace está en la papelera"
+    }
+}
+
+test "Lo citan se pide una vez al abrir la ficha, no en cada tecla, y se aplica el turno" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        library.set_note(a, "Mira [Otro]($va)", 3)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        let pedidos = mandar_y_ver_trabajos(mut s, .Elegir(b))
+        let turno = s.turno_entrantes
+        let pidio = false
+        for x in pedidos { match x { .Entrantes { id, turno: t } => { if id == b && t == turno { pidio = true } }, _ => {} } }
+        assert pidio
+        // Escribir en la nota no lo vuelve a pedir.
+        al_llegar(mut s, .EditarLinea(0))
+        let otros = mandar_y_ver_trabajos(mut s, .LineaNota("hola"))
+        assert !otros.any({ x => x is .Entrantes { .. } })
+        let filas = library.note_backlinks(b)?
+        assert filas.len() == 1 && filas[0].bookmark == a
+        al_llegar(mut s, .LleganEntrantes { id: b, turno, filas: filas.clone() })
+        assert s.enlaces_entrantes.len() == 1 && s.enlaces_entrantes[0].bookmark == a
+        // El turno viejo no pisa lo que se acaba de abrir.
+        al_llegar(mut s, .LleganEntrantes { id: b, turno: turno - 1, filas: [] })
+        assert s.enlaces_entrantes.len() == 1
+        // Y al abrir otro enlace, lo suyo sustituye a lo anterior.
+        al_llegar(mut s, .Elegir(a))
+        assert s.enlaces_entrantes.is_empty() && s.turno_entrantes > turno
+    }
+}
+
+test "deshacer la puesta de un enlace con Intro devuelve la línea y se sigue en ella" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        library.set_note(a, "pan\n", 4)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        al_llegar(mut s, .Elegir(a))
+        al_llegar(mut s, .EditarLinea(1))
+        teclear_linea_nota(mut s, "[[ot")
+        let e = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector"); return }
+        let filas = buscar_enlaces_nota("ot", a, false, "es")
+        assert filas.len() == 1
+        al_llegar(mut s, .LleganEnlacesNota { turno: e.turno, filas: filas.clone() })
+        al_llegar(mut s, .TomarEnlaceNota(0))
+        assert s.fila(a) is .Some(x) && x.note == "pan\n[Otro]($va)"
+        al_llegar(mut s, .Deshacer)
+        assert (library.get(a)? ?? { assert false; return }).note == "pan\n"
+        assert s.linea_nota == 1 && s.campo_nota.value == "" && s.enlace_nota is .None
+        assert s.fila(a) is .Some(x) && x.note == "pan\n"
+    }
+}
+
+test "al pulsar un enlace citado que está en la papelera también se cierra la barra de búsqueda" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        library.set_note(a, "Mira [Otro]($va)", 3)?
+        library.trash(b, 4)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        al_llegar(mut s, .Elegir(a))
+        s.busca_abierta = true
+        al_llegar(mut s, .ElegirBmq(va))
+        assert s.elegido == a
+        assert s.aviso is .Some(a_v) && a_v.texto == "Ese enlace está en la papelera"
+        assert !s.busca_abierta
+    }
+}
+
+/// Como llega una tecla al campo, pero devolviendo también lo que la ventana ha programado (después, foco…).
+priv fn mandar_y_ver_efectos(mut s: Estado, move m: Msg) -> (Vec<Trabajo>, Vec<ui.Effect<Msg>>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+    let c = ui.Cmds.new<Msg>()
+    actualizar(mut s, move m, mut c, t, o, r)
+    let salen: Vec<Trabajo> = []
+    while true {
+        if t.try_recv() is .Ok(x) { salen.push(move x) } else { break }
+    }
+    let efectos: Vec<ui.Effect<Msg>> = []
+    while c.pop() is .Some(e) { efectos.push(move e) }
+    std.sync.Channel.release(move t)
+    std.sync.Channel.release(move o)
+    std.sync.Channel.release(move r)
+    (move salen, move efectos)
+}
+
+test "recorrer la lista con las flechas no pide «Lo citan» hasta que la persona se para" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Mía" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.es/2", title: "Otro" }, 2)?
+        let va = library.bmq_de_id(b)? ?? ""
+        library.set_note(a, "Mira [Otro]($va)", 3)?
+        let s = Estado { alcance: .All }
+        recargar(mut s)
+        assert s.filas.len() == 2
+        let primero = s.filas[0].id
+        let segundo = s.filas[1].id
+        al_llegar(mut s, .Elegir(primero))
+        let (pedidos, efectos) = mandar_y_ver_efectos(mut s, .Vecino(0, 1))
+        assert s.elegido == segundo && s.lateral == .Ficha
+        // Al pasar de uno a otro con la flecha no se encarga nada todavía.
+        assert !pedidos.any({ x => x is .Entrantes { .. } })
+        let turno = s.turno_entrantes
+        let programado = false
+        for e in efectos {
+            match e {
+                .After { delay_ns, msg } => { match msg { .PedirEntrantes(id, t) => { if id == segundo && t == turno && delay_ns > 0 { programado = true } }, _ => {} } }
+                _ => {}
+            }
+        }
+        assert programado
+        // Cuando la persona se para, se pide una vez lo que la citan.
+        let al_parar = mandar_y_ver_trabajos(mut s, .PedirEntrantes(segundo, turno))
+        let pidio = false
+        for x in al_parar { match x { .Entrantes { id, turno: t } => { if id == segundo && t == turno { pidio = true } }, _ => {} } }
+        assert pidio
+        // Un aviso de un turno viejo no pide nada.
+        assert mandar_y_ver_trabajos(mut s, .PedirEntrantes(segundo, turno - 1)).is_empty()
+    }
+}

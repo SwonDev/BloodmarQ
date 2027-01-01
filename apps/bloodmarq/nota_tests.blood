@@ -83,3 +83,229 @@ test "una nota con un nombre de enlace lo enseña como enlace y un número viejo
     let (y, viejas) = en_linea_de_nota("Solo [Pan](bmq:7)")
     assert y == "Solo Pan" && viejas.is_empty()
 }
+test "el selector de enlaces abre con dos corchetes y deja el enlace escrito" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let m = enlace_en_marcha("Mira [[pan") ?? { std.test.fail_msg("falta el selector"); return }
+        assert m.desde == 5 && m.hasta == 10 && m.consulta == "pan"
+        assert enlace_en_marcha("sin corchetes") is .None
+        assert enlace_en_marcha("[[cerrado]]") is .None
+        assert enlace_en_marcha("Mira [[Otra]") is .None
+        let vacio = enlace_en_marcha("[[") ?? { std.test.fail_msg("falta el selector vacío"); return }
+        assert vacio.desde == 0 && vacio.consulta == ""
+        let base = con_enlaces(1, .Lista).filas[0].clone()
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/pan", title: "Pan con tomate [rápido]" }, 1)?
+        let b = library.Bookmark { id, title: "Pan con tomate [rápido]", ..base }
+        let va = library.bmq_de_id(id)? ?? ""
+        let escrita = poner_enlace_nota("Mira [[pan", m.desde, m.hasta, b.clone())
+        assert escrita == "Mira [Pan con tomate (rápido)]($va)"
+        // A mitad de línea conserva lo que sigue.
+        let linea = "Comprar [[otro y luego llamar a Marta"
+        let mm = enlace_en_marcha(linea, 14) ?? { std.test.fail_msg("falta el selector a mitad de línea"); return }
+        assert mm.consulta == "otro" && mm.hasta == 14
+        assert poner_enlace_nota(linea, mm.desde, mm.hasta, library.Bookmark { title: "Otro", ..b.clone() }) == "Comprar [Otro]($va) y luego llamar a Marta"
+        let vacio2 = enlace_en_marcha("Comprar [[ y luego llamar a Marta", 10) ?? { std.test.fail_msg("falta el selector vacío a mitad de línea"); return }
+        assert vacio2.consulta == "" && vacio2.desde == 8 && vacio2.hasta == 10
+        assert mover_enlace(.Some(0), 3, -1) is .Some(2) && mover_enlace(.Some(2), 3, 1) is .Some(0) && mover_enlace(.Some(0), 0, 1) is .None
+        assert mover_enlace(.None, 3, 1) is .Some(0) && mover_enlace(.None, 3, -1) is .Some(2) && mover_enlace(.None, 3, 0) is .None
+        assert library.bmq_id(va.clone())? == .Some(id)
+    }
+}
+
+test "la frase alrededor de un enlace quita las marcas y no confunde los nombres" {
+    let va = "bmq:b000000000000000000000001"
+    let otro = "bmq:b000000000000000000000002"
+    let linea = "- Antes de **cocinar**, mira [Pan con tomate]($va) y después."
+    let (pre, dentro, post) = alrededor_de(linea, va) ?? { std.test.fail_msg("falta el enlace"); return }
+    assert pre == "Antes de cocinar, mira " && dentro == "Pan con tomate" && post == " y después."
+    assert frase_alrededor(linea, va, 200) == "Antes de cocinar, mira Pan con tomate y después."
+    assert frase_alrededor("[otro]($otro)", va, 200) == ""
+    assert frase_alrededor("Sin enlaces aquí", va, 200) == ""
+    let largo = "Uno dos tres cuatro cinco seis [mi enlace]($va) siete ocho nueve diez once doce trece"
+    let f = frase_alrededor(largo, va, 34)
+    assert f.starts_with("…") && f.ends_with("…") && f.contains("mi enlace")
+    assert frase_alrededor("Mira [esto]($va)", va, 100) == "Mira esto"
+}
+
+test "las notas que enlazan a un enlace salen con su renglón y sin la papelera" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/a", title: "A" }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://a.es/b", title: "B" }, 2)?
+        let (c, _) = library.add(library.NewBookmark { url: "https://a.es/c", title: "C" }, 3)?
+        let (d, _) = library.add(library.NewBookmark { url: "https://a.es/d", title: "D" }, 4)?
+        let va = library.bmq_de_id(b)? ?? ""
+        let nombre = va[4..va.len()].clone()
+        // Otro nombre del mismo enlace, como los que da la sincronía.
+        let alias = "b000000000000000000000002"
+        assert library.bmq_adoptar(b, alias)?
+        library.set_note(a, "Ver [B]($va) una vez.\nOtra [C]($va)", 10)?
+        library.set_note(b, "Yo [B]($va)", 11)?
+        library.set_note(c, "También [B](bmq:$alias)", 12)?
+        library.set_note(d, "Casi [B](bmq:${nombre}0)", 13)?
+        let citas = library.note_backlinks(b)?
+        assert citas.len() == 2
+        assert citas[0].bookmark == c && citas[0].line == "También [B](bmq:$alias)" && citas[0].va == "bmq:$alias"
+        assert citas[1].bookmark == a && citas[1].line == "Ver [B]($va) una vez." && citas[1].va == va
+        assert frase_alrededor(citas[1].line, citas[1].va, 150) == "Ver B una vez."
+        library.trash(c, 20)?
+        let quedan = library.note_backlinks(b)?
+        assert quedan.len() == 1 && quedan[0].bookmark == a
+    }
+}
+
+test "lo que se ve en la ficha local no sale de ella y una nota pública no ofrece enlaces privados" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let (destino, _) = library.add(library.NewBookmark { url: "https://a.es/destino", title: "Destino" }, 1)?
+        let (privado, _) = library.add(library.NewBookmark { url: "https://a.es/privado", title: "Privado", source: DE_TOR }, 2)?
+        let (otro, _) = library.add(library.NewBookmark { url: "https://a.es/otro", title: "Otro secreto", source: DE_TOR }, 3)?
+        let (normal, _) = library.add(library.NewBookmark { url: "https://a.es/normal", title: "Normal" }, 4)?
+        let va_destino = library.bmq_de_id(destino)? ?? ""
+        let va_privado = library.bmq_de_id(privado)? ?? ""
+        library.set_note(privado, "Mira [Destino]($va_destino)", 5)?
+        library.set_note(otro, "Mira [Privado]($va_privado)", 6)?
+        // En este Mac y a la vista se ve; para consumidores que no lo enseñan, no.
+        let locales = library.note_backlinks(destino)?
+        assert locales.len() == 1 && locales[0].bookmark == privado
+        assert library.note_backlinks(destino, false)?.is_empty()
+        let suyas = library.note_backlinks(privado)?
+        assert suyas.len() == 1 && suyas[0].bookmark == otro
+        assert library.note_backlinks(privado, false)?.is_empty()
+        let publica = Estado { elegido: normal, idioma: "es", linea_nota: 0 }
+        assert enlaces_para(publica, "secreto").is_empty()
+        let en_privada = Estado { elegido: privado, idioma: "es", linea_nota: 0 }
+        let suyos = enlaces_para(en_privada, "secreto")
+        assert suyos.len() == 1 && suyos[0].id == otro
+    }
+}
+
+priv fn resolver_enlace(mut s: Estado) needs { sql.Db } {
+    if s.enlace_nota is .Some(e) {
+        let filas = buscar_enlaces_nota(e.consulta.clone(), s.elegido, e.privado, s.idioma)
+        let _ = llegan_enlaces_nota(mut s, e.turno, filas)
+    }
+}
+
+test "el selector busca enlaces guardados al escribir tras dos corchetes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let (uno, _) = library.add(library.NewBookmark { url: "https://a.es/uno", title: "Pan con tomate" }, 1)?
+        let (dos, _) = library.add(library.NewBookmark { url: "https://a.es/dos", title: "Pan dulce" }, 2)?
+        let (tres, _) = library.add(library.NewBookmark { url: "https://a.es/tres", title: "Otra cosa" }, 3)?
+        let va = library.bmq_de_id(dos)? ?? ""
+        let s = Estado { elegido: tres, idioma: "es", linea_nota: 0 }
+        let t1 = mirar_enlace_nota(mut s, "Mira [[tomate") ?? { std.test.fail_msg("falta el turno del selector"); return }
+        resolver_enlace(mut s)
+        let e = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector"); return }
+        assert e.consulta == "tomate" && e.desde == 5 && e.linea == 0 && !e.buscando
+        assert e.filas.len() == 1 && e.filas[0].id == uno && e.cual is .Some(0)
+        // Sin texto no se elige nada hasta que se baja con la flecha.
+        let t2 = mirar_enlace_nota(mut s, "Mira [[") ?? { std.test.fail_msg("falta el turno vacío"); return }
+        resolver_enlace(mut s)
+        let v = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector vacío"); return }
+        assert v.filas.len() == 2 && v.cual is .None
+        // Lo que llega del turno viejo no pisa lo que se está escribiendo.
+        let viejas = buscar_enlaces_nota("tomate", s.elegido, false, "es")
+        assert !llegan_enlaces_nota(mut s, t1, viejas)
+        let t3 = mirar_enlace_nota(mut s, "Mira [[dulce") ?? { std.test.fail_msg("falta el turno"); return }
+        assert !llegan_enlaces_nota(mut s, t2, buscar_enlaces_nota("", s.elegido, false, "es"))
+        let buenas = buscar_enlaces_nota("dulce", s.elegido, false, "es")
+        assert llegan_enlaces_nota(mut s, t3, buenas)
+        let f = s.enlace_nota.clone() ?? { std.test.fail_msg("falta el selector"); return }
+        assert f.filas.len() == 1 && f.filas[0].id == dos && f.cual is .Some(0)
+        let nota = poner_enlace_nota("Mira [[dulce", f.desde, f.hasta, f.filas[0].clone())
+        assert nota == "Mira [Pan dulce]($va)"
+        mirar_enlace_nota(mut s, "sin selector")
+        assert s.enlace_nota is .None
+        mirar_enlace_nota(mut s, "Mira [[Otra]")
+        assert s.enlace_nota is .None
+        let todos = enlaces_para(s, "")
+        assert todos.len() == 2 && !todos.any({ x => x.id == tres })
+    }
+}
+
+priv fn pintar_citas(s: Estado, mut v: ui.View<Msg>) {
+    v.col("todo", ui.Box { h: .Fill }) { mut v => ver_enlaces_entrantes(s, Tema.de(0), Pulso.de(1, 0), mut v) }
+}
+
+test "Lo citan solo sale si hay notas y enseña el título y la frase" {
+    let vacio = Estado {}
+    let w = ui.Scene.open<Msg>(2048, 600.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(vacio, mut sh, ui.OutlineText {}, pintar_citas)
+    let sin = std.text.from_utf8_lossy(w.slab.v.decl.bytes)
+    assert !sin.contains("Lo citan")
+    let va = "bmq:b000000000000000000000001"
+    let s = Estado { enlaces_entrantes: [library.Cita_nota { bookmark: 7, title: "Nota que cita", site: "a.es", line: "Mira [Destino]($va) y sigue", va }] }
+    let w2 = ui.Scene.open<Msg>(2048, 600.0, 400.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, pintar_citas)
+    let con = std.text.from_utf8_lossy(w2.slab.v.decl.bytes)
+    assert con.contains("Lo citan") && con.contains("Nota que cita") && con.contains("Mira Destino y sigue")
+}
+
+/// — Regresiones sobre lo que ya había: repetidos, dos Mac, colecciones y la frase alrededor del enlace.
+test "al juntar repetidos, «Lo citan» del que queda sale en el momento y sobrevive al borrado" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let (uno, _) = library.add(library.NewBookmark { url: "https://pan.es/pan", title: "Pan" }, 1)?
+        let dos = library.add_copy(library.NewBookmark { url: "https://www.pan.es/pan/", title: "Pan copia" }, 2)?
+        let (pag, _) = library.add(library.NewBookmark { url: "https://pag.es/1", title: "Página" }, 3)?
+        let token = library.bmq_de_id(dos)? ?? ""
+        library.set_note(pag, "Mira [Pan]($token)", 4)?
+        let quedan = library.keepers_of([uno, dos])?
+        assert quedan.lookup(dos) == .Some(uno)
+        let tirados = library.trash_repeats([dos], 5)?
+        assert tirados == [dos]
+        // Al juntarlos, los nombres pasan al que se queda: la cita sale enseguida, y sigue saliendo al borrarlo.
+        let en_el_momento = library.note_backlinks(uno)?
+        assert en_el_momento.len() == 1 && en_el_momento[0].bookmark == pag && en_el_momento[0].va == token
+        library.erase(dos)?
+        let citas = library.note_backlinks(uno)?
+        assert citas.len() == 1 && citas[0].bookmark == pag && citas[0].va == token
+    }
+}
+
+test "una nota que llega con el nombre de la sincronía sale en «Lo citan»" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        library.sync_start("aaaaaaaaaaaaaaaa")?
+        let (destino, _) = library.add(library.NewBookmark { url: "https://a.es/destino", title: "Destino" }, 1)?
+        while library.sync_seal(20)? {}
+        let uid = sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $destino".scalar<str>()?
+        assert !uid.is_empty()
+        // El otro Mac guarda la nota con el nombre de la sincronía, que es el mismo en los dos.
+        let (cita, _) = library.add(library.NewBookmark { url: "https://b.es/cita", title: "Cita" }, 2)?
+        library.set_note(cita, "Ver [Destino](bmq:$uid)", 3)?
+        let citas = library.note_backlinks(destino)?
+        assert citas.len() == 1 && citas[0].bookmark == cita && citas[0].va == "bmq:$uid"
+        assert library.bmq_id("bmq:$uid")? == .Some(destino)
+    }
+}
+
+test "desde una colección el selector busca en toda la biblioteca y no ofrece privados" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let coleccion = library.ensure_collection("Recetas", 0)?
+        let (fuera, _) = library.add(library.NewBookmark { url: "https://a.es/fuera", title: "De la colección", collection: coleccion }, 1)?
+        let (otra, _) = library.add(library.NewBookmark { url: "https://a.es/otra", title: "De fuera" }, 2)?
+        let (secreto, _) = library.add(library.NewBookmark { url: "https://a.es/secreto", title: "Secreto", source: DE_TOR }, 3)?
+        let s = Estado { alcance: .Collection(coleccion), elegido: fuera, idioma: "es", linea_nota: 0 }
+        let offered = enlaces_para(s, "")
+        assert offered.len() == 1 && offered[0].id == otra
+        // El que se está abriendo no se ofrece a sí mismo; en una nota privada sí se ven los privados.
+        let en_privada = Estado { elegido: secreto, idioma: "es", linea_nota: 0 }
+        let suyos = enlaces_para(en_privada, "")
+        assert !suyos.any({ x => x.id == secreto }) && suyos.len() == 2
+    }
+}
+
+test "la frase de «Lo citan» no se traga lo que va antes del enlace" {
+    let va = "bmq:b000000000000000000000001"
+    let f = frase_alrededor("Ver [1] y [Destino]($va)", va, 150)
+    let g = frase_alrededor("Pendiente [ ] llamar y [Teléfono]($va)", va, 150)
+    std.test.assert_msg(f == "Ver [1] y Destino" && g == "Pendiente [ ] llamar y Teléfono", "con corchete suelto salió «$f» y con casilla a mitad «$g»")
+}

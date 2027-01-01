@@ -1,0 +1,234 @@
+/// Notas enlazadas: con «[[» se elige otro enlace guardado y se pone su enlace `bmq:`, y la ficha enseña las notas que llevan a ella.
+namespace bloodmarq
+
+/// Lo que se está escribiendo con «[[» en una línea de la nota: dónde empieza, dónde acaba lo escrito y lo que va detrás.
+pub struct Enlace_marcha { pub desde: u64, pub hasta: u64, pub consulta: str }
+
+/// El selector que se abre mientras se escribe «[[» en la línea `linea` de la nota.
+pub struct Enlace_nota {
+    pub linea: u64,
+    pub desde: u64,
+    pub hasta: u64,
+    pub consulta: str = "",
+    pub filas: Vec<library.Bookmark> = [],
+    /// La fila marcada; nada hasta que se escribe algo o se baja con la flecha.
+    pub cual: Option<u64> = .None,
+    /// El turno de la última búsqueda pedida: lo que llegue de otro turno se ignora.
+    pub turno: u64 = 0,
+    pub buscando: bool = false,
+    /// Si la nota que se escribe es de algo privado: solo entonces se ofrecen los enlaces privados.
+    pub privado: bool = false,
+}
+
+/// Si el teclado está a medio componer una palabra (por ejemplo con el teclado chino): las teclas no son del selector.
+pub fn esta_componiendo(s: Estado) -> bool needs { ui.WindowHost } {
+    if s.componiendo { return true }
+    if s.lienzo == 0 { return false }
+    let buf: [u8; 64] = [0u8; 64]
+    ui.WindowHost.ime_preedit(s.lienzo, mut buf) > 0
+}
+
+/// Si la línea está escribiendo un enlace interno con «[[», desde dónde empieza, dónde acaba lo escrito hasta el cursor y lo que se lleva escrito después.
+pub fn enlace_en_marcha(linea: str, cursor: u64 = 18_446_744_073_709_551_615) -> Option<Enlace_marcha> {
+    let fin = if cursor <= linea.len() { linea.floor_char_boundary(cursor) } else { linea.len() }
+    let antes = linea[0..fin].clone()
+    let i = antes.rfind("[[") ?? return .None
+    let resto = antes[i + 2..fin].clone()
+    if resto.contains("]") || resto.contains("\n") || resto.len() > 80 { return .None }
+    .Some(Enlace_marcha { desde: i, hasta: fin, consulta: resto })
+}
+
+/// El nombre que se pone dentro del enlace: una línea y sin corchetes que rompan el Markdown.
+pub fn nombre_de_enlace(b: library.Bookmark) -> str {
+    let x = una_linea(titulo_de(b), 80)
+    x.replace("[", "(").replace("]", ")")
+}
+
+/// Cambia lo que se estaba escribiendo con «[[» por el enlace al enlace elegido, sin tocar lo que va después del cursor.
+/// El nombre `bmq:` es el común de la biblioteca; si el enlace ya no está, la línea se queda como estaba.
+pub fn poner_enlace_nota(linea: str, desde: u64, hasta: u64, b: library.Bookmark) -> str needs { sql.Db } {
+    let .Some(va) = library.bmq_de_id(b.id) ?? .None else { return linea.clone() }
+    let antes = if desde <= linea.len() { linea[0..desde].clone() } else { linea.clone() }
+    let queda = if hasta <= linea.len() && hasta >= desde { linea[hasta..linea.len()].clone() } else { "" }
+    "$antes[${nombre_de_enlace(b)}]($va)$queda"
+}
+
+/// Cuál queda elegido al subir o bajar en la lista, dando la vuelta por arriba y por abajo. Sin nada elegido, baja al primero o sube al último.
+pub fn mover_enlace(cual: Option<u64>, cuantas: u64, paso: i64) -> Option<u64> {
+    if cuantas == 0 { return .None }
+    let n = cuantas.to_i64()
+    let base = match cual { .Some(c) => c.to_i64(), .None => if paso > 0 { -1 } else if paso < 0 { n } else { return .None } }
+    let x = (base + paso) % n
+    .Some(if x < 0 { (x + n).to_u64() } else { x.to_u64() })
+}
+
+/// Lo que hay antes y después de un enlace con ese `va` en una línea, ya sin las marcas de Markdown.
+pub fn alrededor_de(linea: str, busca: str) -> Option<(str, str, str)> {
+    let (_, con_marcas) = separar_linea(linea)
+    let antes = ""
+    let resto = con_marcas.clone()
+    while true {
+        let m = resto.find("](") ?? return .None
+        // El título abre en el último «[» que le corresponde antes de «](»: un corchete suelto antes no se traga el enlace.
+        let abre: Option<u64> = .None
+        let dentro: u64 = 0
+        let j = m
+        while j > 0 {
+            j -= 1
+            if resto.byte(j) == ']' { dentro += 1 }
+            else if resto.byte(j) == '[' { if dentro == 0 { abre = .Some(j); break } else { dentro -= 1 } }
+        }
+        if abre is .None {
+            antes = "$antes${resto[0..m + 2]}"
+            resto = resto[m + 2..resto.len()].clone()
+            continue
+        }
+        let a = abre ?? 0
+        // La dirección puede llevar sus propios paréntesis.
+        let f = m + 2
+        let hondo: u64 = 0
+        while f < resto.len() && !(resto.byte(f) == ')' && hondo == 0) { if resto.byte(f) == '(' { hondo += 1 } else if resto.byte(f) == ')' { hondo -= 1 }; f += 1 }
+        if f >= resto.len() { return .None }
+        let titulo = resto[a + 1..m].trim().clone()
+        let va = resto[m + 2..f].trim().clone()
+        if va == busca {
+            let pre = en_linea_con_citas("$antes${resto[0..a]}").0
+            let post = en_linea_con_citas(resto[f + 1..resto.len()].clone()).0
+            return .Some((pre, en_linea_con_citas(titulo).0, post))
+        }
+        antes = "$antes${resto[0..f + 1]}"
+        resto = resto[f + 1..resto.len()].clone()
+    }
+    .None
+}
+
+/// Lo que cabe al principio de un texto, cortando por una palabra y con puntos si se ha cortado.
+priv fn cabeza_legible(s: str, letras: u64) -> str {
+    if tijera.cabe(s, letras) { return s.trim().clone() }
+    let h = tijera.hasta(s, letras).trim().clone()
+    let j = h.rfind(" ") ?? 0u64
+    let queda = if j > h.len() / 2 { h[0..j].trim_end().clone() } else { h.clone() }
+    "$queda…"
+}
+
+/// Lo que cabe al final de un texto, cortando por una palabra y con puntos si se ha cortado.
+priv fn cola_legible(s: str, letras: u64) -> str {
+    if tijera.cabe(s, letras) { return s.trim().clone() }
+    let i = s.len()
+    let n: u64 = 0
+    while i > 0 {
+        let k = s.floor_char_boundary(i - 1)
+        let w = tijera.ancho(s[k..i].clone())
+        if n + w > letras { break }
+        n += w
+        i = k
+    }
+    let tail = s[i..s.len()].trim().clone()
+    let j = tail.find(" ") ?? 0u64
+    let queda = if j > 0 && j < tail.len() { tail[j + 1..tail.len()].trim_start().clone() } else { tail.clone() }
+    "…$queda"
+}
+
+/// La frase de una línea alrededor del enlace con ese `va`, acotada a `tope` letras. Vacía si la línea no lleva ese enlace.
+pub fn frase_alrededor(linea: str, va: str, tope: u64 = 150) -> str {
+    let .Some((pre, texto, post)) = alrededor_de(linea, va) else { return "" }
+    let enlace = if tijera.ancho(texto) > tope { cabeza_legible(texto, tope) } else { texto.clone() }
+    let (ancho_pre, ancho_post, ancho_enlace) = (tijera.ancho(pre), tijera.ancho(post), tijera.ancho(enlace))
+    if ancho_pre + ancho_enlace + ancho_post <= tope { return "$pre$enlace$post".trim().clone() }
+    let queda = tope.saturating_sub(ancho_enlace)
+    let izquierda = queda / 2
+    let derecha = queda - izquierda
+    let izq = if ancho_pre > izquierda { let corte = cola_legible(pre.clone(), izquierda); if pre.ends_with(" ") { "$corte " } else { corte } } else { pre.clone() }
+    let sobra = if ancho_pre < izquierda { izquierda - ancho_pre } else { 0 }
+    let para_der = derecha + sobra
+    let der = if ancho_post > para_der { let corte = cabeza_legible(post.clone(), para_der); if post.starts_with(" ") { " $corte" } else { corte } } else { post.clone() }
+    "$izq$enlace$der".trim().clone()
+}
+
+/// Los enlaces guardados que casan con lo escrito tras «[[», sin el que se está abriendo y sin los privados si la nota no es privada.
+pub fn buscar_enlaces_nota(consulta: str, excluir: i64, privado: bool, idioma: str) -> Vec<library.Bookmark> needs { sql.Db } {
+    let q = consulta.trim().clone()
+    let crudos = if q.is_empty() { library.list_sorted(.All, "", .Newest, false, 12, 0, privado) ?? [] } else { library.list_sorted(.All, q, .Relevance, false, 12, 0, privado) ?? [] }
+    let out: Vec<library.Bookmark> = []
+    for b in en_idioma(crudos, idioma) { if b.id != excluir && out.len() < 8 { out.push(b.clone()) } }
+    out
+}
+
+/// Si la nota que se escribe es de un enlace guardado en privado.
+priv fn es_nota_privada(s: Estado) -> bool needs { sql.Db } { (library.get(s.elegido) ?? .None) is .Some(b) && b.source == DE_TOR }
+
+/// Los enlaces guardados que casan con lo escrito tras «[[», sin el que se está abriendo.
+pub fn enlaces_para(s: Estado, consulta: str) -> Vec<library.Bookmark> needs { sql.Db } { buscar_enlaces_nota(consulta, s.elegido, es_nota_privada(s), s.idioma) }
+
+/// Mira si la línea que se escribe lleva abierto un «[[» y deja pedida una búsqueda en su turno. Devuelve el turno que hay que pedir.
+pub fn mirar_enlace_nota(mut s: Estado, linea: str, cursor: u64 = 18_446_744_073_709_551_615) -> Option<u64> needs { sql.Db } {
+    if s.linea_nota < 0 { s.enlace_nota = .None; s.enlace_apagado = .None; return .None }
+    let .Some(m) = enlace_en_marcha(linea, cursor) else { s.enlace_nota = .None; s.enlace_apagado = .None; return .None }
+    if s.enlace_apagado is .Some((l, d)) && l == s.linea_nota && d == m.desde { s.enlace_nota = .None; return .None }
+    s.enlace_apagado = .None
+    let privado = es_nota_privada(s)
+    // Si ya está abierto en el mismo sitio y con lo mismo, no se vuelve a buscar ni se vacía la lista.
+    if s.enlace_nota is .Some(x) && x.linea == s.linea_nota.to_u64() && x.desde == m.desde && x.hasta == m.hasta && x.consulta == m.consulta && x.privado == privado { return .None }
+    s.turno_enlaces_nota += 1
+    let turno = s.turno_enlaces_nota
+    s.enlace_nota = .Some(Enlace_nota { linea: s.linea_nota.to_u64(), desde: m.desde, hasta: m.hasta, consulta: m.consulta.clone(), filas: [], cual: .None, turno, buscando: true, privado })
+    .Some(turno)
+}
+
+/// Aplica la respuesta de una búsqueda si es la del turno que se espera; la de un turno viejo se queda fuera.
+pub fn llegan_enlaces_nota(mut s: Estado, turno: u64, filas: Vec<library.Bookmark>) -> bool {
+    if s.enlace_nota is .Some(e) && e.turno == turno {
+        let e = e.clone()
+        let cual: Option<u64> = if e.consulta.trim().is_empty() || filas.is_empty() { .None } else { .Some(0) }
+        s.enlace_nota = .Some(Enlace_nota { filas: filas.clone(), cual, buscando: false, ..e })
+        return true
+    }
+    false
+}
+
+/// El selector de enlaces, debajo de la nota que se escribe.
+pub fn ver_enlace_nota(s: Estado, t: Tema, p: Pulso, e: Enlace_nota, mut v: ui.View<Msg>) {
+    v.col("enlaces-nota", ui.Box { gap: 2.0, pad: ui.Insets.all(4.0), style: v.style(hoja_flotante(t)) }) { mut v =>
+        if e.filas.is_empty() {
+            let texto = if e.buscando { "Buscando…" } else if e.consulta.trim().is_empty() { "Escribe para buscar un enlace" } else { "Nada coincide" }
+            v.text_box("nada", di(t, texto), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), ..t.texto(12.5, 0u8, t.media) }))
+            return
+        }
+        for k in 0..e.filas.len() {
+            let b = e.filas[k].clone()
+            let elegida = e.cual is .Some(y) && y == k
+            v.row_ix(k, ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(t.control(elegida)) }) { mut v =>
+                let vivo = v.spring("vivo", if encima(mut v) || elegida { 1.0 } else { 0.0 }, motion.POP)
+                icono(mut v, p, "icono", .Eslabon, 16.0 + 2.0 * vivo, ui.clamp01(vivo))
+                v.text_box("titulo", titulo_corto(b.clone()), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, if elegida { ui.FACE_SEMIBOLD } else { 0u8 }, t.tinta)))
+                if !b.site.is_empty() { v.text("sitio", recortar(b.site, 22), v.style(t.texto(11.5, 0u8, t.suave))) }
+            }
+            v.on_click(.TomarEnlaceNota(k))
+            nombrar_elegido(mut v, t.idioma, titulo_corto(b), elegida)
+        }
+    }
+}
+
+/// Las notas de otros enlaces que llevan a este, con la frase alrededor, al abrir su ficha.
+pub fn ver_enlaces_entrantes(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    if s.enlaces_entrantes.is_empty() { return }
+    v.col("enlazan", ui.Box { gap: 7.0 }) { mut v =>
+        v.text("epigrafe", di(t, "Lo citan"), v.style(t.texto(12.0, ui.FACE_SEMIBOLD, t.suave)))
+        let cuantas = std.num.min<u64>(100, s.enlaces_entrantes.len())
+        for k in 0..cuantas {
+            let c = s.enlaces_entrantes[k].clone()
+            let titulo = if c.title.is_empty() { c.site.clone() } else { recortar(c.title, 90) }
+            let frase = frase_alrededor(c.line.clone(), c.va.clone(), 150)
+            v.row("e$k", ui.Box { gap: 8.0, pad: ui.Insets { left: 10.0, top: 7.0, right: 8.0, bottom: 7.0 }, style: v.style(ui.Style { bg: .Some(t.velo(0.05)), hover_bg: .Some(t.velo(0.11)), pressed_bg: .Some(t.velo(0.15)), radius: 10.0, squircle: true }) }) { mut v =>
+                let vivo = v.spring("vivo", if encima(mut v) { 1.0 } else { 0.0 }, motion.POP)
+                v.row("caja", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v => icono(mut v, p, "icono", .Eslabon, 15.0 + 2.0 * vivo, ui.clamp01(vivo)) }
+                v.col("textos", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text_box("titulo", titulo.clone(), .Fill, .Hug, v.style(t.texto(13.0, ui.FACE_MEDIUM, t.tinta)))
+                    if !frase.is_empty() { v.text_box("frase", frase, .Fill, .Hug, v.style(t.texto(12.0, 0u8, t.media))) }
+                }
+            }
+            v.on_click(.Elegir(c.bookmark))
+            al_oido(mut v, di(t, "Abrir $titulo"))
+        }
+    }
+}

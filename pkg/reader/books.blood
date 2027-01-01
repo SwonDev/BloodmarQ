@@ -2,11 +2,20 @@
 /// índice que dice en qué orden van. Como todo lo que viene de fuera, puede estar roto: lo que no se entiende se salta.
 namespace reader
 
-pub struct Book { pub title: str = "", pub author: str = "", pub description: str = "", pub cover: Vec<u8> = [], pub chapters: Vec<Article> = [] }
+@derive(Copy, Eq, Show)
+pub enum LectorFalta { Nada, Grande, Letra, Recorte }
+
+pub struct Book { pub title: str = "", pub author: str = "", pub description: str = "", pub cover: Vec<u8> = [], pub chapters: Vec<Article> = [], pub falta: LectorFalta = .Nada }
 
 priv const MAX_CAPITULOS: u64 = 1500
 /// Lo que cabe en un capítulo hecho a base de partir un texto seguido.
 priv const POR_PARTE: u64 = 250
+/// Topes del libro: una página, los metadatos y el total que se lee. Un EPUB de bolsillo no puede hincharse hasta llenar la memoria o el disco.
+priv const MAX_PAGINA_EPUB: u64 = 16_000_000
+priv const MAX_META_EPUB: u64 = 4_000_000
+priv const MAX_PORTADA_EPUB: u64 = 16_000_000
+priv const MAX_TEXTO_EPUB: u64 = 32_000_000
+priv const MAX_BLOQUES_EPUB: u64 = 200_000
 
 priv struct Pieza { id: str, ruta: str, tipo: str, propiedades: str }
 
@@ -121,10 +130,27 @@ priv fn de_utf16(b: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-/// Cada pieza tiene su tope; las de un tomo de láminas, juntas, pueden pasar de lo que se da por bueno para un ZIP cualquiera.
-priv fn dentro_de(z: zip.Archive, ruta: str) -> Vec<u8> { z.bytes(ruta, topes()) ?? [] }
-/// Se lee en memoria y nada se escribe con el nombre que traiga: uno raro no tumba el libro entero.
-priv fn topes() -> zip.Options { zip.Options { validate_paths: false, max_archive_bytes: 400_000_000, max_inflated_bytes: 8_000_000_000, ..zip.Options.default() } }
+/// Los metadatos y el índice: en un libro honesto no pasan de unos megas.
+priv fn dentro_de(z: zip.Archive, ruta: str) -> Vec<u8> { let (b, _) = leer_parte(z, ruta, MAX_META_EPUB); b }
+
+/// Una parte del ZIP con su tope propio. `true` es que declara o suelta más de lo que se le permite inflar.
+priv fn leer_parte(z: zip.Archive, ruta: str, maximo: u64) -> (Vec<u8>, bool) {
+    let opciones = zip.Options { max_entry_bytes: maximo, max_inflate_bytes: maximo, ..topes() }
+    match (try z.bytes(ruta, opciones)) {
+        .Ok(b) => (b, false),
+        .Err(e) => {
+            let grande = match e {
+                zip.Error.EntryTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.TooManyEntries { .. } => true,
+                _ => false
+            }
+            ([], grande)
+        }
+    }
+}
+
+/// Se lee en memoria y nada se escribe con el nombre que traiga: uno raro no tumba el libro entero. En total, el libro no declara más de lo que cabe
+/// descomprimido con holgura para un tomo de láminas (el tope antiguo, 8.000 millones, dejaba pasar una bomba de ZIP).
+priv fn topes() -> zip.Options { zip.Options { validate_paths: false, max_archive_bytes: 400_000_000, max_inflated_bytes: 256_000_000, ..zip.Options.default() } }
 
 pub fn read_epub(datos: [u8]) -> Option<Book> {
     let z = zip.Archive.from_bytes_with(datos, topes()) ?? return .None
@@ -138,15 +164,19 @@ pub fn read_epub(datos: [u8]) -> Option<Book> {
     // La portada, como la señala EPUB 3 o como la señalaba EPUB 2.
     let cubierta = ""
     for m in etiquetas(opf, "meta") { if valor(m, "name") == "cover" { cubierta = valor(m, "content") } }
-    for x in piezas { if x.tipo.starts_with("image/") && (x.propiedades.contains("cover-image") || (!cubierta.is_empty() && x.id == cubierta)) { libro.cover = dentro_de(z, x.ruta); break } }
+    for x in piezas { if x.tipo.starts_with("image/") && (x.propiedades.contains("cover-image") || (!cubierta.is_empty() && x.id == cubierta)) { let (c, _) = leer_parte(z, x.ruta, MAX_PORTADA_EPUB); libro.cover = c; break } }
     let nombres = titulos_del_indice(piezas, z)
     let leido: u64 = 0
+    let bloques: u64 = 0
+    let falta: LectorFalta = .Nada
     for r in etiquetas(opf, "itemref") {
-        if libro.chapters.len() >= MAX_CAPITULOS || leido > 128_000_000 { break }
+        if libro.chapters.len() >= MAX_CAPITULOS || leido >= MAX_TEXTO_EPUB || bloques >= MAX_BLOQUES_EPUB { falta = .Recorte; break }
         let id = valor(r, "idref")
         for x in piezas {
             if x.id != id || !x.tipo.contains("html") { continue }
-            let doc = a_texto(dentro_de(z, x.ruta))
+            let (crudo, grande) = leer_parte(z, x.ruta, MAX_PAGINA_EPUB)
+            if grande { falta = .Grande; break }
+            let doc = a_texto(crudo)
             leido += doc.len()
             // Con ceros dentro no es una página: está cifrada.
             if doc.contains("\0") { break }
@@ -155,13 +185,25 @@ pub fn read_epub(datos: [u8]) -> Option<Book> {
             let a = de_bloques(emitir("", bytes, desde, bytes.len()))
             // La página de la cubierta y las que están en blanco no son un capítulo.
             if a.words == 0 { break }
+            if bloques + a.blocks.len() > MAX_BLOQUES_EPUB { falta = .Recorte; break }
+            bloques += a.blocks.len()
             a.title = nombres.lookup(x.ruta) ?? titulo_de_bloques(a.blocks)
             libro.chapters.push(move a)
             break
         }
     }
-    // Uno hecho de imágenes o protegido no tiene nada que leer, pero no está roto.
-    if libro.chapters.is_empty() && !piezas.any({ x => x.tipo.contains("html") && !dentro_de(z, x.ruta).is_empty() }) { .None } else { .Some(move libro) }
+    libro.falta = falta
+    // Uno hecho de imágenes o protegido no tiene nada que leer, pero no está roto. Una página que no cabe se dice, no se da por dañada.
+    if libro.chapters.is_empty() {
+        let hay = false
+        for x in piezas {
+            if !x.tipo.contains("html") { continue }
+            let (b, g) = leer_parte(z, x.ruta, MAX_PAGINA_EPUB)
+            if !b.is_empty() || g { hay = true; break }
+        }
+        if !hay { return .None }
+    }
+    .Some(move libro)
 }
 
 /// Cómo se llama cada página en el índice del libro: el de EPUB 3 es una página con enlaces; el de EPUB 2, un NCX.

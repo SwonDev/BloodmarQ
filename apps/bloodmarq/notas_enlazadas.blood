@@ -89,7 +89,8 @@ pub fn linea_para_guardar(escrito: str, puestos: [Puesto_en_linea]) -> str {
     let va: u64 = 0
     for p in puestos {
         if p.desde < va || p.hasta > escrito.len() || p.hasta < p.desde + 4 { continue }
-        let nombre = escrito[p.desde + 2..p.hasta - 2].clone()
+        // Un corchete o una barra dentro del nombre romperían el enlace al volver a leerlo.
+        let nombre = escrito[p.desde + 2..p.hasta - 2].clone().replace("[", "(").replace("]", ")").replace("\\", "/")
         out = "$out${escrito[va..p.desde]}[$nombre](${p.va})"
         va = p.hasta
     }
@@ -102,14 +103,14 @@ priv fn corchetes_de(t: str) -> Vec<(u64, u64)> {
     let va: u64 = 0
     while va < t.len() {
         let c = t.find_from("]]", va) ?? break
-        if (try t[va..c].rfind("[[")) is .Ok(a) { if c > va + a + 2 && !t[va + a + 2..c].contains("[") { out.push((va + a, c + 2)) } }
+        if (try t[va..c].rfind("[[")) is .Ok(a) { if c > va + a + 2 { out.push((va + a, c + 2)) } }
         va = c + 2
     }
     out
 }
 
 /// Tras un cambio en el campo, dónde ha quedado cada enlace. Se mira qué trozo se ha tocado: lo de antes y lo de después siguen siendo los mismos, y al que se le
-/// ha cambiado el nombre por dentro sigue llevando a donde iba. Los que se quitan pasan a `sueltos`; al pegar uno en otro sitio, o en otra línea, vuelve.
+/// ha cambiado el nombre por dentro sigue llevando a donde iba. Los que se quitan pasan a `sueltos`; al volver a escribir uno, lleva a donde iba si solo hay un sitio al que pueda ir.
 pub fn seguir_enlaces(antes: str, ahora: str, cursor: u64, puestos: [Puesto_en_linea], mut sueltos: Vec<(str, str)>) -> Vec<Puesto_en_linea> {
     if antes == ahora { return [p.clone() for p in puestos] }
     let corto = std.num.min<u64>(antes.len(), ahora.len())
@@ -136,24 +137,79 @@ pub fn seguir_enlaces(antes: str, ahora: str, cursor: u64, puestos: [Puesto_en_l
             // Conserva su principio o su final: se ha escrito dentro.
             let por_delante = p.desde + 2 <= cabeza && a == p.desde
             let por_detras = p.hasta >= fin_antes + 2 && b == p.hasta + fin_ahora - fin_antes
-            if por_delante || por_detras { queda = .Some((a, b)); break }
+            // Con un corchete dentro tienen que seguir los dos cabos: si no, el que se abrió antes se tragaría hasta el cierre de otro.
+            let vale = if ahora[a + 2..b - 2].contains("[") { por_delante && por_detras } else { por_delante || por_detras }
+            if vale { queda = .Some((a, b)); break }
         }
         if queda is .Some((a, b)) { let _ = cogidos.insert(a); out.push(Puesto_en_linea { desde: a, hasta: b, nombre: ahora[a + 2..b - 2].clone(), va: p.va.clone() }) } else {
             sueltos.push((p.nombre.clone(), p.va.clone()))
             if sueltos.len() > 40 { sueltos.drop_front(1) }
         }
     }
-    // Lo que acaba de aparecer con el nombre de uno que se quitó es ese, que se ha movido de sitio.
+    // Lo que acaba de aparecer con el nombre de uno que se quitó es ese. Con dos que se llaman igual y van a sitios distintos no se adivina.
     for (a, b) in hay {
         if cogidos.contains(a) || b <= cabeza || a >= fin_ahora { continue }
         let nombre = ahora[a + 2..b - 2].clone()
-        for k in 0..sueltos.len() {
-            let i = sueltos.len() - 1 - k
-            if sueltos[i].0 == nombre { out.push(Puesto_en_linea { desde: a, hasta: b, nombre: nombre.clone(), va: sueltos[i].1.clone() }); break }
-        }
+        let van = destinos_de(nombre, sueltos)
+        if van.len() == 1 { out.push(Puesto_en_linea { desde: a, hasta: b, nombre, va: van[0].clone() }) }
     }
     out.sort_by { x, y => x.desde.cmp(y.desde) }
     out
+}
+
+/// A cuántos sitios distintos llevan los enlaces que se llaman así.
+priv fn destinos_de(nombre: str, hay: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, va) in hay { if n == nombre && !out.contains(va) { out.push(va.clone()) } }
+    out
+}
+
+/// Lo último que se ha copiado o cortado de la nota, con los enlaces que lleva dentro contados desde su principio. En el portapapeles solo va el texto.
+pub struct Copiado_nota { pub texto: str, pub puestos: Vec<Puesto_en_linea> }
+
+/// Un paso del campo, para que al deshacer vuelva cada enlace a donde iba.
+pub struct Paso_nota { pub texto: str, pub puestos: Vec<Puesto_en_linea> }
+
+/// Lo que se recuerda de los enlaces mientras se escribe en una nota. Es de una sola ficha: lo de una nota no aparece en otra.
+pub struct Memoria_nota {
+    pub de: i64 = 0,
+    pub sueltos: Vec<(str, str)> = [],
+    pub pasos: Vec<Paso_nota> = [],
+    pub paso: u64 = 0,
+    pub copiado: Option<Copiado_nota> = .None,
+    /// Cuántas veces había cambiado el portapapeles la última vez que se miró.
+    pub cambios: i64 = -1,
+    /// Se acaba de cortar: el próximo cambio del portapapeles es ese.
+    pub cortado: bool = false,
+}
+
+priv fn tramo_elegido(s: Estado) -> (u64, u64) {
+    let (x, y, fin) = (s.campo_nota.selection.anchor, s.campo_nota.selection.caret, s.campo_nota.value.len())
+    (std.num.min<u64>(std.num.min<u64>(x, y), fin), std.num.min<u64>(std.num.max<u64>(x, y), fin))
+}
+
+priv fn copiar_elegido(mut s: Estado) {
+    let (a, b) = tramo_elegido(s)
+    if a == b { s.memoria_nota.copiado = .None; return }
+    let dentro: Vec<Puesto_en_linea> = [Puesto_en_linea { desde: p.desde - a, hasta: p.hasta - a, ..p.clone() } for p in s.enlaces_linea if p.desde >= a && p.hasta <= b]
+    s.memoria_nota.copiado = .Some(Copiado_nota { texto: s.campo_nota.value[a..b].clone(), puestos: dentro })
+}
+
+/// Se llama antes de atender cada gesto. Si el portapapeles ha cambiado desde el anterior, lo copiado es lo que estaba elegido.
+pub fn mirar_copiado(mut s: Estado, cambios: i64, corta: bool) {
+    if s.memoria_nota.de != s.elegido { s.memoria_nota = Memoria_nota { de: s.elegido, cambios } }
+    if cambios != s.memoria_nota.cambios {
+        if s.memoria_nota.cambios >= 0 && !s.memoria_nota.cortado && !corta { copiar_elegido(mut s) }
+        s.memoria_nota.cortado = false
+        s.memoria_nota.cambios = cambios
+    }
+    if corta { copiar_elegido(mut s); s.memoria_nota.cortado = true }
+}
+
+/// Empieza a contar los pasos desde cómo está el campo: lo de antes ya no se puede deshacer en él.
+priv fn empezar_pasos(mut s: Estado) {
+    s.memoria_nota.pasos = [Paso_nota { texto: s.campo_nota.value.clone(), puestos: s.enlaces_linea.clone() }]
+    s.memoria_nota.paso = 0
 }
 
 /// Enseña una línea guardada en el campo de la nota.
@@ -161,14 +217,62 @@ pub fn poner_en_el_campo(mut s: Estado, linea: str) {
     let (escrito, puestos) = linea_para_escribir(linea)
     s.enlaces_linea = puestos
     s.campo_nota.set(escrito)
+    if s.memoria_nota.de != s.elegido { s.memoria_nota = Memoria_nota { de: s.elegido, cambios: s.memoria_nota.cambios } }
+    empezar_pasos(mut s)
 }
 
-/// Lleva los enlaces de la línea de como estaba el campo, `antes`, a como ha quedado.
-pub fn recolocar_enlaces(mut s: Estado, antes: str) {
+/// Lleva los enlaces de la línea de como estaba el campo, `antes`, a como ha quedado. `nota` es la nota entera, que puede tener en otra línea el que se pega.
+/// Falso si se ha pegado o escrito uno que puede llevar a dos sitios: se queda sin enlazar y hay que elegirlo.
+pub fn recolocar_enlaces(mut s: Estado, antes: str, op: ui.FieldOperation, elegido: u64, nota: str) -> bool {
     let ahora = s.campo_nota.value.clone()
+    let cursor = std.num.min<u64>(s.campo_nota.selection.caret, ahora.len())
+    let m = s.memoria_nota.paso
+    if op is .Undo || op is .Redo {
+        let cual: Option<u64> = .None
+        if op is .Undo { for k in 0..m { if s.memoria_nota.pasos[m - 1 - k].texto == ahora { cual = .Some(m - 1 - k); break } } }
+        else { for k in m + 1..std.num.max<u64>(m + 1, s.memoria_nota.pasos.len()) { if s.memoria_nota.pasos[k].texto == ahora { cual = .Some(k); break } } }
+        if cual is .Some(k) { s.enlaces_linea = s.memoria_nota.pasos[k].puestos.clone(); s.memoria_nota.paso = k; return true }
+    }
     let era = std.mem.take(mut s.enlaces_linea)
-    s.enlaces_linea = seguir_enlaces(antes, ahora, std.num.min<u64>(s.campo_nota.selection.caret, ahora.len()), era, mut s.enlaces_sueltos)
+    let sigue = seguir_enlaces(antes, ahora, cursor, era, mut s.memoria_nota.sueltos)
+    let bien = true
+    if op is .Paste {
+        let largo = (ahora.len() + elegido).saturating_sub(antes.len())
+        let (a, b) = (cursor.saturating_sub(largo), cursor)
+        // Lo pegado dentro del nombre de un enlace es parte de su nombre.
+        sigue = [p.clone() for p in sigue if p.hasta <= a || p.desde >= b || (p.desde < a && p.hasta > b)]
+        if s.memoria_nota.copiado is .Some(c) && c.texto == ahora[a..b] {
+            for p in c.puestos { sigue.push(Puesto_en_linea { desde: p.desde + a, hasta: p.hasta + a, ..p.clone() }) }
+        } else {
+            let hay = s.memoria_nota.sueltos.clone()
+            for l in lineas_de(nota) { for p in linea_para_escribir(l).1 { hay.push((p.nombre.clone(), p.va.clone())) } }
+            for (x, y) in corchetes_de(ahora) {
+                if x < a || y > b || sigue.any({ p => p.desde < y && p.hasta > x }) { continue }
+                let nombre = ahora[x + 2..y - 2].clone()
+                let van = destinos_de(nombre, hay)
+                if van.len() == 1 { sigue.push(Puesto_en_linea { desde: x, hasta: y, nombre, va: van[0].clone() }) } else if van.len() > 1 { bien = false }
+            }
+        }
+        sigue.sort_by { x, y => x.desde.cmp(y.desde) }
+    } else if !(op is .Cut) {
+        // Al volver a cerrar uno que se había abierto, el texto es el de hace un momento: vale lo de entonces.
+        let (eran, son) = (corchetes_de(antes).len(), corchetes_de(ahora))
+        let (x, y) = (cursor.saturating_sub(2), cursor)
+        if son.len() > eran && son.any({ c => c.0 <= x && c.1 >= y && !sigue.any({ p => p.desde == c.0 }) && destinos_de(ahora[c.0 + 2..c.1 - 2].clone(), s.memoria_nota.sueltos).len() > 1 }) {
+            bien = false
+            for k in 0..m { let p = s.memoria_nota.pasos[m - 1 - k].clone(); if p.texto == ahora { sigue = p.puestos.clone(); bien = true; break } }
+        }
+    }
+    s.enlaces_linea = sigue
+    s.memoria_nota.pasos.truncate(m + 1)
+    s.memoria_nota.pasos.push(Paso_nota { texto: ahora, puestos: s.enlaces_linea.clone() })
+    if s.memoria_nota.pasos.len() > 400 { s.memoria_nota.pasos.drop_front(1) }
+    s.memoria_nota.paso = s.memoria_nota.pasos.len() - 1
+    bien
 }
+
+/// Lo que se dice cuando se pega «[[Pan]]» y hay dos que se llaman así.
+pub const ENLACE_DUDOSO: str = "Hay dos enlaces con ese nombre: escribe «[[» y elige cuál"
 
 /// La línea que se está escribiendo, como se guarda.
 pub fn linea_del_campo(s: Estado) -> str { linea_para_guardar(s.campo_nota.value, s.enlaces_linea) }
@@ -183,10 +287,12 @@ pub fn tomar_enlace(mut s: Estado, desde: u64, hasta: u64, b: library.Bookmark) 
     let cursor = desde + dicho.len()
     s.campo_nota.set("${antes[0..desde]}$dicho${antes[hasta..antes.len()]}")
     s.campo_nota.select(cursor, cursor)
-    recolocar_enlaces(mut s, antes)
+    let era = std.mem.take(mut s.enlaces_linea)
+    s.enlaces_linea = seguir_enlaces(antes, s.campo_nota.value.clone(), cursor, era, mut s.memoria_nota.sueltos)
     s.enlaces_linea = [p.clone() for p in s.enlaces_linea if p.desde != desde]
     s.enlaces_linea.push(Puesto_en_linea { desde, hasta: cursor, nombre, va })
     s.enlaces_linea.sort_by { x, y => x.desde.cmp(y.desde) }
+    empezar_pasos(mut s)
 }
 
 /// Para llevárselo a otro programa: cada enlace a otro guardado, con su dirección de verdad. El que ya no está, o es privado en una nota que no lo es, solo por
@@ -194,7 +300,8 @@ pub fn tomar_enlace(mut s: Estado, desde: u64, hasta: u64, b: library.Bookmark) 
 pub fn nota_para_fuera(b: library.Bookmark) -> str needs { sql.Db } {
     library.cambiar_bmq(library.quitar_bmq_viejo(b.note), { nombre, va =>
         let otro: Option<library.Bookmark> = if (library.bmq_id(va) ?? .None) is .Some(id) { library.get(id) ?? .None } else { .None }
-        if otro is .Some(x) && !x.url.is_empty() && x.deleted_ms == 0 && (x.source != DE_TOR || b.source == DE_TOR) { "[$nombre](${x.url})" } else { nombre.clone() }
+        // Un archivo guardado no tiene dirección que abra otro programa, y un paréntesis suelto cerraría el enlace antes de tiempo.
+        if otro is .Some(x) && !x.url.is_empty() && x.file.is_empty() && x.deleted_ms == 0 && (x.source != DE_TOR || b.source == DE_TOR) { "[$nombre](${x.url.replace("(", "%28").replace(")", "%29")})" } else { nombre.clone() }
     })
 }
 

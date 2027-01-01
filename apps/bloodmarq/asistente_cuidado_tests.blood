@@ -53,3 +53,105 @@ test "repetir la misma nota no cambia nada ni se cuenta como hecho, aunque tenga
     // Parte de una línea, o las mismas en otro orden, no es lo mismo.
     assert lleva_nota("a\n b \nc", "b\nc") && !lleva_nota("a b", "a") && !lleva_nota("a\nb", "b\na") && !lleva_nota("a", "")
 }
+
+priv struct Hilos_cu { trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str> }
+
+/// Una o varias órdenes seguidas del mismo encargo, con todo lo que se contesta y lo que se cuenta a la persona.
+priv fn usa_cu(ordenes: [(str, str)], privado: bool = false) -> (Vec<str>, Vec<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
+    let (trabajos, canal, mandos) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Resultado>(), std.sync.Channel.unbounded<str>())
+    let dicen: Vec<str> = []
+    for (nombre, args) in ordenes { dicen.push(usar(por_dentro(q_cu(nombre, args)), true, trabajos, canal, mandos, privado)) }
+    let out: Vec<Resultado> = []
+    while canal.try_recv() is .Ok(x) { out.push(x) }
+    std.sync.Channel.release(move trabajos)
+    std.sync.Channel.release(move canal)
+    std.sync.Channel.release(move mandos)
+    (dicen, out)
+}
+
+test "guardar una dirección que ya está en privado no la toca ni cuenta cuál es, salvo que se pida con las dos llaves" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let oculta = puesta_cu()?.2
+        let eran = library.collections()?.len()
+        for (args, llave) in [(r#"{"url":"https://secreto.es/medico"}"#, false), (r#"{"url":"https://secreto.es/medico","nota":"de una página","etiquetas":["colada"],"coleccion":"Salud"}"#, false), (r#"{"url":"https://secreto.es/medico","nota":"de una página"}"#, true)] {
+            let r = apunta_cu("guardar_enlace", args, llave)
+            std.test.assert_msg(tipo_del_resultado(r) == TIPO_NO_PERMITIDO && r.contains("guardada en privado") && !r.contains("$oculta") && !r.contains("Clínica") && !r.contains("Diario"), r)
+            assert nota_cu(oculta).is_empty() && library.tags_of(oculta)?.is_empty() && library.count(.All)? == 3 && library.collections()?.len() == eran
+        }
+        let r = apunta_cu("guardar_enlace", r#"{"url":"https://secreto.es/medico","nota":"cita el lunes","privado":true}"#, true)
+        std.test.assert_msg(r.contains("con la nota puesta") && nota_cu(oculta) == "cita el lunes", r)
+        assert library.get(oculta)? is .Some(b) && b.source == DE_TOR
+        // Con otra igual en público, se trabaja con la pública.
+        let publica = library.add(library.NewBookmark { url: "https://secreto.es/medico", title: "Médico" }, AHORA_CU + 9, false)?.0
+        let _ = apunta_cu("guardar_enlace", r#"{"url":"https://secreto.es/medico","nota":"pública"}"#)
+        assert publica != oculta && nota_cu(publica) == "pública" && nota_cu(oculta) == "cita el lunes"
+    }
+}
+
+test "lo público no acaba dentro de una colección que solo guarda cosas privadas sin que se pida" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let (publica, _, _, diario) = puesta_cu()?
+        for (nombre, args) in [("guardar_enlace", r#"{"url":"https://nuevo.es/1","coleccion":"Diario"}"#), ("cambiar_enlaces", "{\"accion\":\"mover\",\"ids\":[$publica],\"coleccion\":\"diario\"}"), ("cambiar_enlaces", "{\"accion\":\"anadir\",\"ids\":[$publica],\"coleccion\":\"Diario/Viajes\"}")] {
+            let r = apunta_cu(nombre, args)
+            std.test.assert_msg(tipo_del_resultado(r) == TIPO_NO_PERMITIDO && library.hushed_collection(diario)? && library.count(.All)? == 3, r)
+        }
+        assert apunta_cu("cambiar_enlaces", "{\"accion\":\"mover\",\"ids\":[$publica],\"coleccion\":\"Diario\",\"privado\":true}", true).contains("Movidos 1")
+    }
+}
+
+test "si no se cambia nada, no queda detrás una colección nueva y vacía" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = puesta_cu()?
+        let eran = library.collections()?.len()
+        let r = apunta_cu("guardar_enlace", r#"{"url":"https://publico.es/pan","coleccion":"Recetas de verano"}"#)
+        std.test.assert_msg(es_sin_cambios(r) && library.collections()?.len() == eran, r)
+        // Tampoco cuando lo que cambia es otra cosa: el enlace sigue donde estaba.
+        let otra = apunta_cu("guardar_enlace", r#"{"url":"https://publico.es/pan","coleccion":"Recetas de verano","etiquetas":["horno"]}"#)
+        std.test.assert_msg(otra.contains("en «Cocina»") && library.collections()?.len() == eran, otra)
+        assert apunta_cu("guardar_enlace", r#"{"url":"https://nuevo.es/2","coleccion":"Recetas de verano"}"#).contains("Guardado") && library.collections()?.len() == eran + 1
+    }
+}
+
+test "guardar otra vez lo que estaba en la papelera se puede deshacer" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory } {
+        let publica = puesta_cu()?.0
+        library.trash(publica, AHORA_CU + 5)?
+        ajustar("tanda", "8")?
+        let (d, _) = usa_cu([("guardar_enlace", r#"{"url":"https://publico.es/pan","etiquetas":["nueva"]}"#)])
+        assert library.get(publica)? is .Some(a) && a.deleted_ms == 0 && library.tags_of(publica)? == ["nueva"]
+        let (e, _) = usa_cu([("deshacer", "{}")])
+        std.test.assert_msg(library.get(publica)? is .Some(b) && b.deleted_ms != 0 && library.tags_of(publica)?.is_empty(), "${d[0]} // ${e[0]}")
+    }
+}
+
+/// Lo mismo que `usa_cu`, con un navegador que contesta siempre que se tiene delante esa página.
+priv fn usa_con_pagina_cu(args: str, url: str, titulo: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup, std.tasks.Tasks } {
+    let (trabajos, canal, mandos) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Resultado>(), std.sync.Channel.unbounded<str>())
+    let r = scope {
+        let va = fork { for _ in 0..1000u64 { if canal.try_recv() is .Ok(x) && x is .Web(_) { let _ = mandos.try_send("{\"url\":\"$url\",\"titulo\":\"$titulo\"}"); break }; std.sys.Clock.sleep(std.time.millis(5)) } }
+        let r = usar(por_dentro(q_cu("guardar_enlace", args)), true, trabajos, canal, mandos)
+        std.tasks.Task.join_ok(move va)
+        r
+    }
+    std.sync.Channel.release(move trabajos)
+    std.sync.Channel.release(move canal)
+    std.sync.Channel.release(move mandos)
+    r
+}
+
+test "guardar la página abierta respeta lo privado, no repite la nota, no deja colecciones vacías y se deshace" {
+    provide { Maquina, macos.Sys, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let (publica, _, oculta, _) = puesta_cu()?
+        let eran = library.collections()?.len()
+        ajustar("tanda", "8")?
+        let no = usa_con_pagina_cu(r#"{"pagina_abierta":true,"nota":"colada","coleccion":"Salud"}"#, "https://secreto.es/medico", "Médico")
+        std.test.assert_msg(tipo_del_resultado(no) == TIPO_NO_PERMITIDO && !no.contains("$oculta") && nota_cu(oculta).is_empty() && library.collections()?.len() == eran, no)
+        library.trash(publica, AHORA_CU + 5)?
+        let si = usa_con_pagina_cu(r#"{"pagina_abierta":true,"nota":"harina\nagua"}"#, "https://publico.es/pan", "Pan")
+        std.test.assert_msg(si.contains("con la nota puesta") && nota_cu(publica) == "harina\nagua", si)
+        let igual = usa_con_pagina_cu(r#"{"pagina_abierta":true,"nota":"harina\nagua","coleccion":"Otra"}"#, "https://publico.es/pan", "Pan")
+        std.test.assert_msg(es_sin_cambios(igual) && nota_cu(publica) == "harina\nagua" && library.collections()?.len() == eran, igual)
+        let _ = usa_cu([("deshacer", "{}")])
+        assert library.get(publica)? is .Some(b) && b.deleted_ms != 0 && b.note.is_empty()
+    }
+}

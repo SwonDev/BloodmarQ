@@ -11,10 +11,10 @@ priv const MAX_CAPITULOS: u64 = 1500
 /// Lo que cabe en un capítulo hecho a base de partir un texto seguido.
 priv const POR_PARTE: u64 = 250
 /// Topes del libro: una página, los metadatos y el total que se lee. Un EPUB de bolsillo no puede hincharse hasta llenar la memoria o el disco.
-priv const MAX_PAGINA_EPUB: u64 = 16_000_000
+priv const MAX_PAGINA_EPUB: u64 = 32_000_000
 priv const MAX_META_EPUB: u64 = 4_000_000
 priv const MAX_PORTADA_EPUB: u64 = 16_000_000
-priv const MAX_TEXTO_EPUB: u64 = 32_000_000
+priv const MAX_TEXTO_EPUB: u64 = 128_000_000
 priv const MAX_BLOQUES_EPUB: u64 = 200_000
 
 priv struct Pieza { id: str, ruta: str, tipo: str, propiedades: str }
@@ -60,6 +60,32 @@ priv fn contenido(doc: str, nombre: str) -> str {
         return sin_etiquetas(doc[desde..hasta])
     }
     ""
+}
+
+/// Todos los valores de una etiqueta que puede repetirse, como `dc:creator`.
+priv fn contenidos(doc: str, nombre: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (try doc.find_from("<$nombre", i)) is .Ok(a) {
+        let tras = a + 1 + nombre.len()
+        if tras >= doc.len() || (!es_blanco(doc.byte(tras)) && doc.byte(tras) != '>') { i = a + 1; continue }
+        let abre = doc.find_from(">", tras) ?? break
+        let cierra = doc.find_from("</$nombre>", abre) ?? break
+        let t = sin_etiquetas(doc[abre + 1..cierra])
+        if !t.is_empty() { out.push(t) }
+        i = cierra + 1
+    }
+    out
+}
+
+/// Si alguna nota guardada cae dentro de este texto. Las importadas pueden llevar saltos de línea.
+priv fn alguna_nota_dentro(mantener: [str], texto: str) -> bool {
+    for h in mantener {
+        let limpia = h.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        if limpia.is_empty() { continue }
+        if texto.contains(limpia) || texto.contains(without_notes(limpia)) { return true }
+    }
+    false
 }
 
 /// La descripción de un libro suele ser HTML escrito dentro de XML: se deshace dos veces.
@@ -148,11 +174,12 @@ priv fn leer_parte(z: zip.Archive, ruta: str, maximo: u64) -> (Vec<u8>, bool) {
     }
 }
 
-/// Se lee en memoria y nada se escribe con el nombre que traiga: uno raro no tumba el libro entero. En total, el libro no declara más de lo que cabe
-/// descomprimido con holgura para un tomo de láminas (el tope antiguo, 8.000 millones, dejaba pasar una bomba de ZIP).
-priv fn topes() -> zip.Options { zip.Options { validate_paths: false, max_archive_bytes: 400_000_000, max_inflated_bytes: 256_000_000, ..zip.Options.default() } }
+/// Se lee en memoria y nada se escribe con el nombre que traiga: uno raro no tumba el libro entero. Lo que el libro dice que mide no es lo que se lee: un tomo de
+/// láminas pasa de largo los cientos de megas y solo se abren su portada y sus páginas, cada una con su tope (`leer_parte`).
+priv fn topes() -> zip.Options { zip.Options { validate_paths: false, max_archive_bytes: 400_000_000, max_entry_bytes: 1_000_000_000, max_inflated_bytes: 4_000_000_000, ..zip.Options.default() } }
 
-pub fn read_epub(datos: [u8]) -> Option<Book> {
+/// `mantener` lleva los textos de las notas guardadas: un capítulo auxiliar que las contenga se queda en el libro.
+pub fn read_epub(datos: [u8], mantener: [str] = []) -> Option<Book> {
     let z = zip.Archive.from_bytes_with(datos, topes()) ?? return .None
     let caja = etiquetas(a_texto(dentro_de(z, "META-INF/container.xml")), "rootfile")
     if caja.is_empty() { return .None }
@@ -160,7 +187,7 @@ pub fn read_epub(datos: [u8]) -> Option<Book> {
     let opf = a_texto(dentro_de(z, indice))
     if opf.is_empty() { return .None }
     let piezas: Vec<Pieza> = [Pieza { id: valor(e, "id"), ruta: junto_a(indice, valor(e, "href")), tipo: valor(e, "media-type"), propiedades: valor(e, "properties") } for e in etiquetas(opf, "item")]
-    let libro = Book { title: contenido(opf, "dc:title"), author: contenido(opf, "dc:creator"), description: contenido(opf, "dc:description") }
+    let libro = Book { title: contenido(opf, "dc:title"), author: std.text.join(contenidos(opf, "dc:creator"), ", "), description: contenido(opf, "dc:description") }
     // La portada, como la señala EPUB 3 o como la señalaba EPUB 2.
     let cubierta = ""
     for m in etiquetas(opf, "meta") { if valor(m, "name") == "cover" { cubierta = valor(m, "content") } }
@@ -171,6 +198,8 @@ pub fn read_epub(datos: [u8]) -> Option<Book> {
     let falta: LectorFalta = .Nada
     for r in etiquetas(opf, "itemref") {
         if libro.chapters.len() >= MAX_CAPITULOS || leido >= MAX_TEXTO_EPUB || bloques >= MAX_BLOQUES_EPUB { falta = .Recorte; break }
+        // Lo que el libro marca como auxiliar (notas, pop-ups) no va en la lectura seguida.
+        let no_lineal = std.text.lower(valor(r, "linear")) == "no"
         let id = valor(r, "idref")
         for x in piezas {
             if x.id != id || !x.tipo.contains("html") { continue }
@@ -185,6 +214,8 @@ pub fn read_epub(datos: [u8]) -> Option<Book> {
             let a = de_bloques(emitir("", bytes, desde, bytes.len()))
             // La página de la cubierta y las que están en blanco no son un capítulo.
             if a.words == 0 { break }
+            // El auxiliar se salta, salvo que una nota de la persona caiga dentro: esa tiene que poder abrirse.
+            if no_lineal && !alguna_nota_dentro(mantener, plain_text(a)) { break }
             if bloques + a.blocks.len() > MAX_BLOQUES_EPUB { falta = .Recorte; break }
             bloques += a.blocks.len()
             a.title = nombres.lookup(x.ruta) ?? titulo_de_bloques(a.blocks)

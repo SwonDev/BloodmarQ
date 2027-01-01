@@ -37,6 +37,9 @@ pub fn enlace_en_marcha(linea: str, cursor: u64 = 18_446_744_073_709_551_615) ->
     let i = antes.rfind("[[") ?? return .None
     let resto = antes[i + 2..fin].clone()
     if resto.contains("]") || resto.contains("\n") || resto.len() > 80 { return .None }
+    // Con el cursor dentro de uno ya puesto no se está escribiendo otro.
+    let detras = linea[fin..linea.len()].clone()
+    if (try detras.find("]]")) is .Ok(c) { if c < (detras.find("[[") ?? detras.len()) { return .None } }
     .Some(Enlace_marcha { desde: i, hasta: fin, consulta: resto })
 }
 
@@ -53,6 +56,78 @@ pub fn poner_enlace_nota(linea: str, desde: u64, hasta: u64, b: library.Bookmark
     let antes = if desde <= linea.len() { linea[0..desde].clone() } else { linea.clone() }
     let queda = if hasta <= linea.len() && hasta >= desde { linea[hasta..linea.len()].clone() } else { "" }
     "$antes[${nombre_de_enlace(b)}]($va)$queda"
+}
+
+/// Cómo se escribe una línea guardada: cada enlace a otro guardado se ve «[[Nombre]]», y aparte queda a dónde lleva. Su código no le dice nada a nadie.
+pub fn linea_para_escribir(linea: str) -> (str, Vec<(str, str)>) {
+    let pares: Vec<(str, str)> = []
+    // Si ya lleva dobles corchetes escritos a mano, se deja tal cual: no se sabría cuál es cuál.
+    if linea.contains("[[") || !linea.contains("](bmq:") { return (linea.clone(), pares) }
+    let out = ""
+    let resto = linea.clone()
+    while (try resto.find("](bmq:")) is .Ok(m) {
+        let fin = resto.find_from(")", m + 6) ?? break
+        let abre = resto[0..m].rfind("[") ?? { out = "$out${resto[0..fin + 1]}"; resto = resto[fin + 1..resto.len()].clone(); continue }
+        let nombre = resto[abre + 1..m].clone()
+        if nombre.is_empty() || nombre.contains("]") { out = "$out${resto[0..fin + 1]}" } else {
+            out = "$out${resto[0..abre]}[[$nombre]]"
+            pares.push((nombre, resto[m + 2..fin].clone()))
+        }
+        resto = resto[fin + 1..resto.len()].clone()
+    }
+    ("$out$resto", pares)
+}
+
+/// Lo que se guarda de lo escrito: cada «[[Nombre]]» que se puso vuelve a ser su enlace. Si a uno solo se le ha cambiado el nombre, sigue llevando a donde iba.
+pub fn linea_para_guardar(escrito: str, pares: [(str, str)]) -> str {
+    if pares.is_empty() || !escrito.contains("[[") { return escrito.clone() }
+    let trozos: Vec<(str, str)> = []
+    let resto = escrito.clone()
+    while (try resto.find("[[")) is .Ok(a) {
+        let c = resto.find_from("]]", a + 2) ?? break
+        // «[[a [[Nombre]]»: cuenta el que se abre más cerca del cierre.
+        let abre = resto[0..c].rfind("[[") ?? a
+        trozos.push((resto[0..abre].clone(), resto[abre + 2..c].clone()))
+        resto = resto[c + 2..resto.len()].clone()
+    }
+    let usados: Vec<bool> = [false for _ in pares]
+    let van: Vec<str> = []
+    for (_, nombre) in trozos {
+        let va = ""
+        for i in 0..pares.len() { if !usados[i] && pares[i].0 == nombre { usados[i] = true; va = pares[i].1.clone(); break } }
+        van.push(va)
+    }
+    let sueltos = [k for k in 0..van.len() if van[k].is_empty() && !trozos[k].1.trim().is_empty() && !trozos[k].1.contains("[")]
+    let libres = [i for i in 0..usados.len() if !usados[i]]
+    if sueltos.len() == 1 && libres.len() == 1 { van[sueltos[0]] = pares[libres[0]].1.clone() }
+    let out = ""
+    for k in 0..trozos.len() { let (antes, nombre) = trozos[k].clone(); out = if van[k].is_empty() { "$out$antes[[$nombre]]" } else { "$out$antes[$nombre](${van[k]})" } }
+    "$out$resto"
+}
+
+/// Enseña una línea guardada en el campo de la nota.
+pub fn poner_en_el_campo(mut s: Estado, linea: str) {
+    let (escrito, pares) = linea_para_escribir(linea)
+    s.enlaces_linea = pares
+    s.campo_nota.set(escrito)
+}
+
+/// La línea que se está escribiendo, como se guarda.
+pub fn linea_del_campo(s: Estado) -> str { linea_para_guardar(s.campo_nota.value, s.enlaces_linea) }
+
+/// Pone el enlace elegido donde se escribía «[[»: cómo queda escrito y dónde sigue el cursor.
+pub fn tomar_enlace(mut s: Estado, desde: u64, hasta: u64, b: library.Bookmark) -> (str, u64) needs { sql.Db } {
+    let escrito = s.campo_nota.value.clone()
+    let va = library.bmq_de_id(b.id) ?? .None
+    let (destino, nombre) = (va ?? "", nombre_de_enlace(b))
+    if destino.is_empty() || desde > hasta || hasta > escrito.len() { return (escrito, s.campo_nota.selection.caret) }
+    // En su sitio entre los demás, que dos pueden llamarse igual.
+    let antes = escrito[0..desde].clone()
+    let puesto: u64 = 0
+    for p in antes.split("]]") { if p.contains("[[") { puesto += 1 } }
+    s.enlaces_linea.insert(std.num.min<u64>(puesto, s.enlaces_linea.len()), (nombre.clone(), destino)) ?? ()
+    let dicho = "[[$nombre]]"
+    ("$antes$dicho${escrito[hasta..escrito.len()]}", desde + dicho.len())
 }
 
 /// Cuál queda elegido al subir o bajar en la lista, dando la vuelta por arriba y por abajo. Sin nada elegido, baja al primero o sube al último.
@@ -199,11 +274,14 @@ pub fn ver_enlace_nota(s: Estado, t: Tema, p: Pulso, e: Enlace_nota, mut v: ui.V
         for k in 0..e.filas.len() {
             let b = e.filas[k].clone()
             let elegida = e.cual is .Some(y) && y == k
-            v.row_ix(k, ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(t.control(elegida)) }) { mut v =>
+            v.row_ix(k, ui.Box { h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(t.control(elegida)) }) { mut v =>
                 let vivo = v.spring("vivo", if encima(mut v) || elegida { 1.0 } else { 0.0 }, motion.POP)
                 icono(mut v, p, "icono", .Eslabon, 16.0 + 2.0 * vivo, ui.clamp01(vivo))
-                v.text_box("titulo", titulo_corto(b.clone()), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, if elegida { ui.FACE_SEMIBOLD } else { 0u8 }, t.tinta)))
-                if !b.site.is_empty() { v.text("sitio", recortar(b.site, 22), v.style(t.texto(11.5, 0u8, t.suave))) }
+                // El sitio va debajo: al lado, en la ficha no dejaba leer el título.
+                v.col("textos", ui.Box { gap: 0.0 }) { mut v =>
+                    v.text_box("titulo", titulo_corto(b.clone()), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(13.0, if elegida { ui.FACE_SEMIBOLD } else { 0u8 }, t.tinta)))
+                    if !b.site.is_empty() { v.text_box("sitio", recortar(b.site, 48), .Fill, .Fixed { pt: 14.0 }, v.style(t.texto(11.0, 0u8, t.suave))) }
+                }
             }
             v.on_click(.TomarEnlaceNota(k))
             nombrar_elegido(mut v, t.idioma, titulo_corto(b), elegida)

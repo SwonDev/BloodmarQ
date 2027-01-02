@@ -1,0 +1,124 @@
+/// De qué lista de YouTube viene una colección y por dónde iba cada vídeo, para seguir en otro Mac donde se dejó.
+///
+///   vídeo   «va»: cuál, por dónde iba, cuánto dura y cuándo fue
+///   lista   «lista»: cuál, el nombre de su colección en todos los Mac, cómo se llama y de quién es
+/// El nombre de cada uno sale del suyo en YouTube: en todos los Mac es el mismo desde el principio, y de dos que se cuentan gana el último. Vacío, ya no está.
+/// Una lista deshecha (`a_medias` 2 o 3) deja de serlo para los demás: si no, el otro Mac la volvería a traer.
+/// Son de nivel 6: a un Mac con una versión que no las entiende no se le mandan, y al ponerse al día se le cuentan. De lo que solo está guardado en privado no se
+/// dice nada. Las tablas son de la app (`videoteca.blood`, `listas_yt.blood`); sin ellas, nada de esto existe.
+namespace library
+
+/// `sale` cambia al cerrar un vídeo o cada rato, no cada vez que se apunta por dónde va: mientras se ve uno no se está hablando todo el tiempo con el otro Mac.
+priv const DE_VIDEOS: [(str, str); 6] = [
+    ("v_alta", "AFTER INSERT ON yt_vistos BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('v', 0, NEW.video); END")
+    ("v_cambio", "AFTER UPDATE OF sale ON yt_vistos WHEN OLD.sale <> NEW.sale BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('v', 0, NEW.video); END")
+    ("v_baja", "AFTER DELETE ON yt_vistos BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('v', 0, OLD.video); END")
+    ("y_alta", "AFTER INSERT ON yt_listas BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('y', 0, NEW.lista); END")
+    ("y_cambio", "AFTER UPDATE OF coleccion, titulo, a_medias ON yt_listas WHEN OLD.coleccion <> NEW.coleccion OR OLD.titulo <> NEW.titulo OR (OLD.a_medias > 1) <> (NEW.a_medias > 1) BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('y', 0, NEW.lista); END")
+    ("y_baja", "AFTER DELETE ON yt_listas BEGIN INSERT INTO sinc_sucios(tipo, id, campo) VALUES('y', 0, OLD.lista); END")
+]
+
+priv fn es_de_videos(uid: str) -> bool { uid.starts_with("v") || uid.starts_with("y") }
+priv fn hay_videos(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('yt_vistos', 'yt_listas')")? == 2 }
+
+priv fn poner_disparadores_v(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, que) in DE_VIDEOS { let _ = tx.exec(sql.frag("CREATE TRIGGER IF NOT EXISTS sinc_$nombre $que"))? } }
+fn atender_videos(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !hay_videos(mut tx)? { return }
+    // En un Mac que ya estaba emparejado, lo que hubiera de antes también se cuenta.
+    if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'sinc_v_alta'")? == 0 { apuntar_videos(mut tx)? }
+    poner_disparadores_v(mut tx)?
+}
+fn desatender_videos(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } { for (nombre, _) in DE_VIDEOS { let _ = tx.exec(sql.frag("DROP TRIGGER IF EXISTS sinc_$nombre"))? } }
+fn apuntar_videos(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !hay_videos(mut tx)? { return }
+    let _ = tx.exec(sql"INSERT INTO sinc_sucios(tipo, id, campo) SELECT 'v', 0, video FROM yt_vistos UNION ALL SELECT 'y', 0, lista FROM yt_listas WHERE coleccion <> 0")?
+}
+/// La app acaba de crear sus tablas: si esta biblioteca ya se cuenta a otros Mac, se empiezan a contar.
+pub fn videos_attend() needs { sql.Db } fails { sql.Error } {
+    if !sync_on() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () { if !tx.query_one<Me>(sql.frag(YO))?.pausa { atender_videos(mut tx)? } })?
+}
+
+priv fn es_de_yt(s: str, menos: u64, mas: u64) -> bool { s.len() >= menos && s.len() <= mas && std.bytes.of_str(s).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }) }
+priv fn nombre_de_video(video: str) -> str { "v${sena_larga("v $video")}" }
+priv fn nombre_de_lista(lista: str) -> str { "y${sena_larga("y $lista")}" }
+
+@derive(std.Json, Eq)
+priv struct Visto_en_viaje { video: str, va: i64, dura: i64, cuando: i64 }
+@derive(std.Json, Eq)
+priv struct Lista_en_viaje { lista: str, coleccion: str, titulo: str, de: str }
+
+fn vale_videos(c: Cell) -> bool {
+    if !c.b.is_empty() || c.v.len() > 4000 { return false }
+    if c.c == "va" {
+        if !es_uid(c.u, "v") { return false }
+        if c.v.is_empty() { return true }
+        let x = std.json.decode<Visto_en_viaje>(c.v) ?? return false
+        return es_de_yt(x.video, 11, 11) && nombre_de_video(x.video) == c.u && [x.va, x.dura, x.cuando].all({ n => n >= 0 && n < TOPE_HORA })
+    }
+    if !es_uid(c.u, "y") { return false }
+    if c.v.is_empty() { return true }
+    let x = std.json.decode<Lista_en_viaje>(c.v) ?? return false
+    es_de_yt(x.lista, 12, 64) && nombre_de_lista(x.lista) == c.u && es_uid(x.coleccion, "c") && es_llano(x.titulo, 2000) && es_llano(x.de, 2000)
+}
+
+@derive(sql.Row)
+priv struct Fila_visto { pub video: str, pub va_ms: i64, pub dura_ms: i64, pub cuando: i64 }
+@derive(sql.Row)
+priv struct Fila_lista { pub lista: str, pub coleccion: i64, pub titulo: str, pub de: str }
+
+/// Si alguien lo tiene guardado a la vista. De uno que solo está en privado, o que se vio sin guardarlo, no se cuenta nada.
+priv fn video_a_la_vista(mut tx: sql.Tx, video: str) -> bool needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT EXISTS(SELECT 1 FROM bookmarks WHERE clave = ${"youtube.com/watch?v=$video"} AND source <> 'tor' AND deleted_ms >= 0)")? != 0 }
+
+fn sellar_videos(mut tx: sql.Tx, mut o: Obra, f: Sucio) needs { sql.Db } fails { sql.Error } {
+    if !hay_videos(mut tx)? { return }
+    let (uid, campo) = if f.tipo == "v" { (nombre_de_video(f.campo), "va") } else { (nombre_de_lista(f.campo), "lista") }
+    let dice = if f.tipo == "v" {
+        if tx.query_opt<Fila_visto>(sql"SELECT video, va_ms, dura_ms, cuando FROM yt_vistos WHERE video = ${f.campo}")? is .Some(x) { if !video_a_la_vista(mut tx, x.video)? { return }; std.json.encode(Visto_en_viaje { video: x.video.clone(), va: x.va_ms, dura: x.dura_ms, cuando: x.cuando }) } else { "" }
+    } else if tx.query_opt<Fila_lista>(sql"SELECT lista, coleccion, titulo, de FROM yt_listas WHERE lista = ${f.campo} AND coleccion <> 0 AND a_medias < 2")? is .Some(x) {
+        // La colección que se calla no se nombra.
+        let c = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'c' AND id = ${x.coleccion} AND muerto = 0")? ?? return
+        if solo_privada(mut tx, x.coleccion)? || !viva_en(celdas_de(mut tx, c.uid)?) { return }
+        std.json.encode(Lista_en_viaje { lista: x.lista.clone(), coleccion: c.uid.clone(), titulo: x.titulo.clone(), de: x.de.clone() })
+    } else { "" }
+    let antes = celdas_de(mut tx, uid)?.lookup(campo)
+    if (if antes is .Some(a) { a.valor.clone() } else { "" }) == dice { return }
+    o.turno += 1
+    escribir(mut tx, mut o, uid, Celda { campo: campo.clone(), valor: dice, hora: o.turno, autor: o.autor.clone(), base: "" })?
+}
+
+fn mudo_de_videos(mut tx: sql.Tx, uid: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let m = celdas_de(mut tx, uid)?
+    if m.lookup("va") is .Some(c) && !c.valor.is_empty() { return if (try std.json.decode<Visto_en_viaje>(c.valor)) is .Ok(x) { !video_a_la_vista(mut tx, x.video)? } else { true } }
+    if m.lookup("lista") is .Some(c) && !c.valor.is_empty() { return if (try std.json.decode<Lista_en_viaje>(c.valor)) is .Ok(x) { let id = id_de(mut tx, nombre_final(mut tx, x.coleccion)?)?; id != 0 && solo_privada(mut tx, id)? } else { true } }
+    false
+}
+
+/// Lo que llega, con las colecciones y los enlaces ya puestos.
+fn recibir_videos(mut tx: sql.Tx, mut o: Obra, llegan: [Cell]) needs { sql.Db } fails { sql.Error } {
+    let hay = hay_videos(mut tx)?
+    for x in llegan {
+        o.turno = std.num.max<i64>(o.turno, x.h)
+        let antes = celdas_de(mut tx, x.u)?.lookup(x.c)
+        let c = elegir(antes, Celda { campo: x.c.clone(), valor: x.v.clone(), hora: x.h, autor: x.a.clone(), base: "" }) ?? continue
+        escribir(mut tx, mut o, x.u, c)?
+        o.cambios += 1
+        if !hay { continue }
+        if x.c == "va" {
+            if (try std.json.decode<Visto_en_viaje>(x.v)) is .Ok(y) { let _ = tx.exec(sql"INSERT INTO yt_vistos(video, va_ms, dura_ms, cuando, sale) VALUES(${y.video}, ${y.va}, ${y.dura}, ${y.cuando}, ${y.cuando}) ON CONFLICT(video) DO UPDATE SET va_ms = excluded.va_ms, dura_ms = excluded.dura_ms, cuando = excluded.cuando, sale = excluded.sale")? }
+            else if antes is .Some(a) && (try std.json.decode<Visto_en_viaje>(a.valor)) is .Ok(y) { let _ = tx.exec(sql"DELETE FROM yt_vistos WHERE video = ${y.video}")? }
+        } else if x.v.is_empty() && antes is .Some(a) && (try std.json.decode<Lista_en_viaje>(a.valor)) is .Ok(y) { let _ = tx.exec(sql"UPDATE yt_listas SET coleccion = 0 WHERE lista = ${y.lista}")? }
+    }
+    if hay { poner_listas(mut tx)? }
+}
+
+/// Ata cada lista a su colección en cuanto las dos están: pueden llegar en trozos distintos.
+priv fn poner_listas(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    for c in tx.query_as<Nombre>(sql"SELECT valor AS name FROM sinc_celdas WHERE uid >= 'y' AND uid < 'z' AND campo = 'lista' AND valor <> ''")? {
+        let x = std.json.decode<Lista_en_viaje>(c.name) ?? continue
+        let id = id_de(mut tx, nombre_final(mut tx, x.coleccion)?)?
+        if id == 0 { continue }
+        // `de_otro`: la primera vez que se mire aquí solo se apunta qué hay en ella, y lo que la persona quitó de la colección no vuelve.
+        let _ = tx.exec(sql"INSERT INTO yt_listas(lista, coleccion, titulo, de, de_otro) VALUES(${x.lista}, $id, ${x.titulo}, ${x.de}, 1) ON CONFLICT(lista) DO UPDATE SET coleccion = excluded.coleccion, titulo = excluded.titulo, de = excluded.de WHERE coleccion <> excluded.coleccion OR titulo <> excluded.titulo")?
+    }
+}

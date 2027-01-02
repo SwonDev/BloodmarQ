@@ -258,11 +258,11 @@ pub fn Almacen.hacer(a: Almacen, datos: str, ms: i64) -> Copia_fuera needs { std
     let base = std.path.join(taller, "base.sqlite")
     defer for cola in ["", "-wal", "-shm", "-journal", ".tmp"] { std.sys.Fs.remove("$base$cola") ?? () }
     backup.snapshot(datos, base) catch { e => fail if e is .NoSpace { Mal_fuera.NoCabe(0) } else { Mal_fuera.Rota } }
-    let (enlaces, tirados, borrados, nombres) = preparar_base(base, !a.llave.is_empty()) catch { _ => fail .Rota }
+    let (enlaces, tirados, borrados, nombres, sueltos) = preparar_base(base, !a.llave.is_empty()) catch { _ => fail .Rota }
     // Si un paquete de antes está dañado, se escribe otra vez lo que llevaba.
     let malos: Vec<str> = []
     for _ in 0..3u64 {
-        let c = a.escribir_copia(datos, base, ms, (enlaces, tirados, borrados), nombres, malos)?
+        let c = a.escribir_copia(datos, base, ms, (enlaces, tirados, borrados), nombres, sueltos, malos)?
         let rotos = a.repasar_base(c.i)
         if rotos.is_empty() { a.dejar_suelta(base); return c }
         std.sys.Fs.remove(c.ruta) ?? ()
@@ -322,19 +322,26 @@ priv fn nombra_alguno(t: str, suyos: [Nombre_privado], claves: [str]) -> bool {
 
 /// Las conversaciones en las que sale algo guardado en privado se quedan en este Mac: el asistente dice cómo se llama y qué pone.
 priv fn quitar_charlas_privadas() needs { sql.Db } fails { sql.Error } {
+    // Ni aquellas en las que se ha enseñado la imagen de algo privado, aunque no lo nombren.
+    for t in sql"SELECT conversacion AS id, imagenes AS titulo, '' AS url FROM turnos WHERE imagenes <> ''".query_as<Nombre_privado>()? {
+        if !imagenes_apuntadas(t.titulo).any({ im => im.privada }) { continue }
+        for borra in ["turnos WHERE conversacion", "letras_de_charla WHERE charla", "conversaciones WHERE id"] { let _ = sql"DELETE FROM ${sql.frag(borra)} = ${t.id}".exec()? }
+    }
+    let _ = sql"DELETE FROM history WHERE instr(changes, '\"c\":\"v|') > 0 AND changes LIKE '%privada%true%'".exec()?
     let suyos = sql"SELECT id, url, title AS titulo FROM bookmarks WHERE source = $DE_TOR UNION SELECT b.id AS id, '' AS url, e.title AS titulo FROM bookmarks b JOIN enrichments e ON e.bookmark = b.id WHERE b.source = $DE_TOR UNION SELECT b.id AS id, u.url AS url, '' AS titulo FROM bookmarks b JOIN bookmark_urls u ON u.bookmark = b.id WHERE b.source = $DE_TOR".query_as<Nombre_privado>()?
     if suyos.is_empty() { return }
     let claves: Vec<str> = [if x.url.is_empty() { "" } else { clave_de(x.url) } for x in suyos]
     for t in sql"SELECT DISTINCT conversacion AS id, texto AS titulo, '' AS url FROM turnos".query_as<Nombre_privado>()? {
         if !nombra_alguno(t.titulo, suyos, claves) { continue }
         let _ = sql"DELETE FROM turnos WHERE conversacion = ${t.id}".exec()?
+        let _ = sql"DELETE FROM letras_de_charla WHERE charla = ${t.id}".exec()?
         let _ = sql"DELETE FROM conversaciones WHERE id = ${t.id}".exec()?
     }
     for t in sql"SELECT id, texto AS titulo, '' AS url FROM por_recordar".query_as<Nombre_privado>()? { if nombra_alguno(t.titulo, suyos, claves) { let _ = sql"DELETE FROM por_recordar WHERE id = ${t.id}".exec()? } }
 }
 
-/// Deja lista la base que va a salir y dice cuántos enlaces lleva y qué archivos son suyos.
-priv fn preparar_base(base: str, cifrada: bool) -> (i64, i64, i64, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+/// Deja lista la base que va a salir y dice cuántos enlaces lleva, qué archivos son suyos y cuáles lo eran hasta que se liberaron en este Mac.
+priv fn preparar_base(base: str, cifrada: bool) -> (i64, i64, i64, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(base, .{}) } {
         // Es un ejemplar de usar y tirar: con el diario de siempre, lo que se quita no se escribe dos veces.
         sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?
@@ -349,12 +356,21 @@ priv fn preparar_base(base: str, cifrada: bool) -> (i64, i64, i64, Vec<str>) nee
         library.blank_holes()?
         let nombres: Vec<str> = []
         let (archivos, paginas) = library.kept_files()?
-        for (dir, l) in [("portadas", library.kept_covers()?), ("paginas", paginas), ("archivos", archivos), ("videos", nombres_de_videos()?)] { for n in l.items_view() { nombres.push("$dir/$n") } }
-        (sql"SELECT count(*) FROM bookmarks WHERE deleted_ms = 0".scalar<i64>()?, sql"SELECT count(*) FROM bookmarks WHERE deleted_ms > 0".scalar<i64>()?, std.num.parse_i64(ajuste(backup.ERASED)?) ?? 0, nombres)
+        for (dir, l) in [("portadas", library.kept_covers()?), ("paginas", paginas), ("archivos", archivos), ("videos", nombres_de_videos()?), ("charla", nombres_de_charla()?)] { for n in l.items_view() { nombres.push("$dir/$n") } }
+        (sql"SELECT count(*) FROM bookmarks WHERE deleted_ms = 0".scalar<i64>()?, sql"SELECT count(*) FROM bookmarks WHERE deleted_ms > 0".scalar<i64>()?, std.num.parse_i64(ajuste(backup.ERASED)?) ?? 0, nombres, soltados()?)
     }
 }
 
-priv fn Almacen.escribir_copia(a: Almacen, datos: str, base: str, ms: i64, cuenta: (i64, i64, i64), nombres: [str], malos: Vec<str>) -> Copia_fuera needs { std.sys.Fs, std.sys.Clock, macos.Sys, macos.Cofre, Ritmo } fails { Mal_fuera } {
+/// Las páginas y los vídeos que se liberaron para ganar sitio aquí, que es donde faltaba. Si la copia de fuera ya los tiene, los conserva: puede ser la única.
+priv fn soltados() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = ["paginas/$n" for n in library.freed_files()?]
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'liberado'".scalar<i64>()? == 0 { return out }
+    let suyos = nombres_de_videos()?
+    for x in sql"SELECT CAST(nombre AS INTEGER) AS id FROM liberado WHERE clase = 'video'".query_as<Un_numero>()? { for p in publicaciones_de(x.id)? { for m in p.videos() { let n = nombre_video(m.url); if !suyos.contains(n) { out.push("videos/$n") } } } }
+    out
+}
+
+priv fn Almacen.escribir_copia(a: Almacen, datos: str, base: str, ms: i64, cuenta: (i64, i64, i64), nombres: [str], soltados_: [str], malos: Vec<str>) -> Copia_fuera needs { std.sys.Fs, std.sys.Clock, macos.Sys, macos.Cofre, Ritmo } fails { Mal_fuera } {
     let o = Obra_fuera { tengo: Map.new(), paquetes: Map.new(), ms }
     let conocidos: Map<str, (i64, Vec<str>)> = Map.new()
     a.mirar_lo_que_hay(malos, mut o, mut conocidos)
@@ -370,6 +386,7 @@ priv fn Almacen.escribir_copia(a: Almacen, datos: str, base: str, ms: i64, cuent
         for de in ["$datos/copias/$n", "$datos/$n"] { if (try std.sys.Fs.stat(de)) is .Ok(d) { suyos.push((n.clone(), d.len.to_i64())); total += d.len.to_i64(); esta = true; break } }
         if !esta { no_estan.push(n.clone()) }
     }
+    for n in soltados_ { if conocidos.lookup(n) is .Some((m, _)) && !suyos.any({ x => x.0 == n }) { suyos.push((n.clone(), m)) } }
     suyos.sort_by { x, y => if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { std.text.cmp(x.0, y.0) } }
     let lista: Vec<(str, i64, Vec<str>)> = []
     let faltan: i64 = 0
@@ -714,10 +731,22 @@ priv const PRIMEROS_ARCHIVOS: u64 = 3
 /// Cómo se llama un archivo guardado para poder decirlo: solo su último trozo, sin las carpetas ni la suma.
 pub fn nombre_de_fuera_para_decir(n: str) -> str { recortar(std.path.file_name(n) ?? n.clone(), 48) }
 
+/// Si un paquete está y su índice nombra todos sus trozos: uno cortado o que ya no es un ZIP se nota aquí, sin leerlo entero. En una nube basta con que conste:
+/// abrirlo podría ser bajarlo.
+priv fn Almacen.esta_bien(a: Almacen, p: Paquete) -> bool needs { std.sys.Fs } {
+    let ruta = "${a.dir}/trozos/${p.n}"
+    if a.nube { return std.sys.Fs.exists(ruta) ?? false }
+    let fd = std.sys.Fs.open(ruta, .Read) ?? return false
+    defer std.sys.Fs.close(move fd) ?? ()
+    let d = indice_zip(fd) ?? return false
+    p.t.all({ n => d.contains(n) })
+}
+
 /// Cuántos archivos que nombra esta copia no se pueden sacar de ella: los que no se guardaron en ella y los que tienen algún trozo que ya no está.
-pub fn Almacen.faltan_en(a: Almacen, i: Indice) -> i64 needs { std.sys.Fs } {
-    let hay: Map<str, bool> = Map.new()
-    for p in i.paquetes { if !hay.contains(p.n) { hay.insert(p.n.clone(), std.sys.Fs.exists("${a.dir}/trozos/${p.n}") ?? false) } }
+pub fn Almacen.faltan_en(a: Almacen, i: Indice) -> i64 needs { std.sys.Fs } { let hay: Map<str, bool> = Map.new(); a.faltan_con(i, mut hay) }
+/// Lo mismo para varias seguidas: casi todas comparten sus paquetes, y cada uno se abre una vez.
+pub fn Almacen.faltan_con(a: Almacen, i: Indice, mut hay: Map<str, bool>) -> i64 needs { std.sys.Fs } {
+    for p in i.paquetes { if !hay.contains(p.n) { hay.insert(p.n.clone(), a.esta_bien(p)) } }
     let puestos: Vec<str> = []
     for p in i.paquetes { for _ in p.t { puestos.push(p.n.clone()) } }
     let n = std.num.max<i64>(0, i.faltan)
@@ -749,7 +778,7 @@ pub fn Almacen.traer_archivos(a: Almacen, i: Indice, datos: str) -> Faltan_archi
     r
 }
 
-/// «archivos/<suma>/<nombre>», «paginas/<enlace>-<hora>.html», «portadas/…» o «videos/<número>.mp4».
+/// «archivos/<suma>/<nombre>», «paginas/<enlace>-<hora>.html», «portadas/…», «videos/<número>.mp4» o «charla/<hora>-<número>.jpg».
 pub fn es_nombre_guardado(n: str) -> bool {
     let k = n.find("/") ?? return false
     let (dir, x) = (n[0..k].clone(), n[k + 1..n.len()].clone())
@@ -757,6 +786,7 @@ pub fn es_nombre_guardado(n: str) -> bool {
     match dir {
         "archivos" => nombre_de_archivo(x)
         "videos" => es_nombre_video(x)
+        "charla" => es_de_charla(x)
         "portadas" => id > 0 && (nombre_de_portada(id, x) ?? "") == x
         "paginas" => id > 0 && (nombre_de_copia(id, std.num.parse_i64(x[(x.find("-") ?? 0) + 1..x.find(".") ?? x.len()]) ?? 0, x) ?? "") == x
         _ => false

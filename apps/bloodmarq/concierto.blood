@@ -5,6 +5,12 @@ namespace bloodmarq
 
 /// Con menos etiquetas que estas no hay nada que ordenar.
 priv const POCAS_ETIQUETAS: u64 = 40
+/// Hasta estas solo se juntan las que dicen lo mismo. Con más, las que casi no se usan estorban y se reparten; con cincuenta, «css» y «react» con dos enlaces cada
+/// una son la biblioteca de alguien que empieza, no un desorden.
+priv const DEMASIADAS: u64 = 120
+
+/// Con cuántos enlaces una etiqueta ya no cuenta como poco usada. En una biblioteca grande, una con cuatro no lleva a ningún sitio.
+pub fn uso_que_basta(etiquetas: u64, enlaces: i64) -> i64 { if etiquetas <= DEMASIADAS { 0 } else { std.num.max<i64>(3, enlaces / 400) } }
 /// Cada cuánto se repasa, si desde entonces han nacido unas cuantas.
 priv const CADA_CONCIERTO: i64 = 259_200_000
 priv const NACIDAS: i64 = 25
@@ -124,7 +130,7 @@ fn etiquetas_calladas() -> Set<str> needs { sql.Db } {
     for t in sql"WITH p AS MATERIALIZED (SELECT id FROM bookmarks WHERE source = $DE_TOR) SELECT DISTINCT t.name AS texto FROM p JOIN bookmark_tags bt ON bt.bookmark_id = p.id JOIN tags t ON t.id = bt.tag_id WHERE NOT EXISTS (SELECT 1 FROM bookmark_tags o WHERE o.tag_id = bt.tag_id AND o.bookmark_id NOT IN (SELECT id FROM p))".query_as<Texto_suelto>() ?? [] { out.insert(t.texto.clone()) }
     out
 }
-/// Lo mismo, de las colecciones: las que ese modelo puede conocer.
+/// Lo mismo, de las colecciones: las que ese modelo puede conocer. Solo de ellas se le hace caso: un número que no ha visto se lo ha inventado.
 fn colecciones_dichas_a(cs: [library.Collection]) -> Vec<library.Collection> needs { sql.Db } {
     if hace_falta() { return [c.clone() for c in cs] }
     let calladas = library.hushed_collections() ?? return []
@@ -139,12 +145,14 @@ priv fn pensar_etiquetas(cfg: agent.Config) -> Option<(Vec<Cambio_etiqueta>, boo
     for c in juntar_iguales(todas) { va.insert(c.era.clone(), c.va.clone()) }
     let usos: Map<str, i64> = Map.new()
     for t in todas { let q = va.lookup(t.name) ?? t.name; usos.insert(q.clone(), (usos.lookup(q) ?? 0) + t.count) }
+    // Lo que se le cuenta al modelo: a uno de otro programa, sin los guardados en privado, que el número también los contaría. Lo que se quita se decide con todos.
+    let a_la_vista: Map<str, i64> = Map.new()
+    for t in (if hace_falta() { todas.clone() } else { library.all_tags(false) ?? return .None }) { let q = va.lookup(t.name) ?? t.name; a_la_vista.insert(q.clone(), (a_la_vista.lookup(q) ?? 0) + t.count) }
     let enlaces = library.count(.All) ?? 0
-    // En una biblioteca grande, una etiqueta con cuatro enlaces no lleva a ningún sitio.
-    let corte = std.num.max<i64>(3, enlaces / 400)
+    let corte = uso_que_basta(usos.len(), enlaces)
     let (quedan, raras): (Vec<(str, i64)>, Vec<(str, i64)>) = ([], [])
     let callan = etiquetas_calladas()
-    for (n, k) in usos.entries() { if callan.contains(n) { continue }; if k >= corte { quedan.push((n.clone(), k)) } else { raras.push((n.clone(), k)) } }
+    for (n, k) in a_la_vista.entries() { if callan.contains(n) { continue }; if k >= corte { quedan.push((n.clone(), k)) } else { raras.push((n.clone(), k)) } }
     quedan.sort_by { a, b => b.1.cmp(a.1) }
     raras.sort_by { a, b => a.0.cmp(b.0) }
     if quedan.len() < 5 { return .Some((cambios_de(va), true)) }
@@ -180,8 +188,8 @@ priv fn pensar_etiquetas(cfg: agent.Config) -> Option<(Vec<Cambio_etiqueta>, boo
     let hechos = cambios_de(va)
     let destino: Map<str, str> = Map.new()
     for c in hechos { destino.insert(c.era.clone(), c.va.clone()) }
-    for t in todas { let q = destino.lookup(t.name) ?? t.name; if !q.is_empty() { al_final.insert(q.clone(), (al_final.lookup(q) ?? 0) + t.count) } }
-    let siguen: Vec<(str, i64)> = [(n.clone(), k) for (n, k) in al_final.entries() if k >= 3 && !callan.contains(n)]
+    for (era, k) in a_la_vista.entries() { let q = destino.lookup(era) ?? era; if !q.is_empty() { al_final.insert(q.clone(), (al_final.lookup(q) ?? 0) + k) } }
+    let siguen: Vec<(str, i64)> = [(n.clone(), k) for (n, k) in al_final.entries() if k >= std.num.min<i64>(3, corte) && !callan.contains(n)]
     siguen.sort_by { a, b => b.1.cmp(a.1) }
     if consultar(cfg, encargo_repaso(nombre_idioma(idioma_en_uso())), std.text.join(["${q.0} (${q.1})" for q in siguen], "\n")) is .Some(t) { for c in leer_uniones(t, [q.0.clone() for q in siguen]) { va.insert(c.era.clone(), c.va.clone()) } } else { entero = false }
     .Some((cambios_de(va), entero))
@@ -210,10 +218,49 @@ priv const EN_ORDEN: str = "Poner en orden etiquetas y colecciones"
 pub fn aplicar_etiquetas(cs: [Cambio_etiqueta], tanda: i64, ahora_ms: i64) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
     let habia = sql"SELECT count(*) FROM tags".scalar<i64>()?
     if cs.is_empty() { return (habia, habia) }
-    let foto = library.photo(library.ids_with_tags([c.era.clone() for c in cs])?)?
-    library.recast_tags([(c.era.clone(), c.va.clone()) for c in cs])?
-    let _ = library.record(EN_ORDEN, foto, tanda, "", ahora_ms)?
+    let pares: Vec<(str, str)> = [(c.era.clone(), c.va.clone()) for c in cs]
+    let _ = ordenar_por_partes(library.ids_with_tags([c.era.clone() for c in cs])?, library.RECAST_PART, .Etiquetas(pares.clone()), tanda, ahora_ms)?
+    let _ = apuntando([], .Etiquetas_al_final(pares.clone()), tanda, ahora_ms)?
     (habia, sql"SELECT count(*) FROM tags".scalar<i64>()?)
+}
+
+/// Cada cosa que se hace al poner en orden.
+priv enum Orden_de { Etiquetas(Vec<(str, str)>), Etiquetas_al_final(Vec<(str, str)>), Sacar { cajon: i64, a: i64 }, Quitar(i64), Juntar { una: i64, en: i64 }, Juntar_al_final { una: i64, en: i64 } }
+
+/// Hace una parte y la apunta sin soltar la biblioteca entre medias: lo que la persona cambie mientras tanto, como un favorito, va antes o después, y deshacer
+/// el orden no se lo lleva. Devuelve cuántos enlaces ha tocado.
+priv fn apuntando(ids: [i64], que: Orden_de, tanda: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 { provide { sql.InTx(tx.id()) } { ordenar_parte(ids, que, tanda, ahora_ms)? } })?
+}
+priv fn ordenar_parte(ids: [i64], que: Orden_de, tanda: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    // El remate toca a quien alguien haya etiquetado entre medias: se mira con la biblioteca ya cogida, y así también se deshace.
+    let foto = library.photo(if que is .Etiquetas_al_final(pares) { library.ids_with_tags([p.0.clone() for p in pares])? } else { ids.to_vec() })?
+    let n = ids.len().to_i64()
+    match que {
+        .Etiquetas(pares) => library.recast_tags_of(ids, pares)?
+        .Etiquetas_al_final(pares) => library.recast_rest(pares)?
+        .Sacar { cajon, a } => {
+            // Decidirlo lleva minutos: el que la persona haya sacado del cajón entretanto se queda donde lo puso.
+            let siguen: Vec<i64> = [b for b in ids if library.get(b)? is .Some(x) && x.collection == cajon && x.deleted_ms == 0]
+            library.move_many(siguen, a, ahora_ms, cajon)?
+            n = siguen.len().to_i64()
+        }
+        .Quitar(cajon) => library.delete_collection(cajon)?
+        .Juntar { una, en } => aplicar_lote(ids, .Fusionar(una, en), ahora_ms)?
+        .Juntar_al_final { una, en } => library.merge_collections([una], en, ahora_ms)?
+    }
+    let _ = library.record(EN_ORDEN, foto, tanda, "", ahora_ms)?
+    n
+}
+/// Todos, por partes.
+priv fn ordenar_por_partes(ids: [i64], parte: u64, que: Orden_de, tanda: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (i, n): (u64, i64) = (0, 0)
+    while i < ids.len() {
+        let hasta = std.num.min<u64>(i + parte, ids.len())
+        n += apuntando(ids[i..hasta], que, tanda, ahora_ms)?
+        i = hasta
+    }
+    n
 }
 
 // Las colecciones
@@ -244,22 +291,25 @@ pub fn leer_colecciones(t: str, hay: [i64]) -> (Vec<(i64, i64)>, Vec<i64>) {
 @derive(sql.Row)
 priv struct Ejemplo_de { pub titulo: str }
 
-/// Lo mira tres veces y solo cuenta lo que dice dos: una colección no se toca por un capricho.
+/// Lo mira tres veces. Para juntar dos basta con que lo diga dos; para deshacer una que alguien nombró, las tres: una colección no se toca por un capricho.
 priv fn pensar_colecciones(cfg: agent.Config, cs: [library.Collection]) -> (Vec<(i64, i64)>, Vec<i64>) needs { sql.Db, http.Client } {
     let ls: Vec<str> = []
+    let hay: Vec<i64> = []
+    let sin_lo_privado: Map<i64, i64> = Map.new()
+    if !hace_falta() { for c in library.collections(false) ?? return ([], []) { sin_lo_privado.insert(c.id, c.count) } }
     for c in colecciones_dichas_a(cs) {
         if c.name == "X" { continue }
         let es = sql"SELECT coalesce((SELECT nullif(e.title, '') FROM enrichments e WHERE e.bookmark = b.id ORDER BY e.made_ms DESC LIMIT 1), b.title) AS titulo FROM bookmarks b WHERE b.collection = ${c.id} AND b.deleted_ms = 0 AND (b.source <> $DE_TOR OR ${hace_falta()}) ORDER BY random() LIMIT 9".query_as<Ejemplo_de>() ?? []
+        hay.push(c.id)
         let que = (sql"SELECT que FROM temas WHERE coleccion = ${c.id}".scalar_opt<str>() ?? .None) ?? ""
-        ls.push("${c.id} | ${std.text.join(camino(cs, c.id), " › ")} | ${c.count} enlaces | $que | por ejemplo: ${std.text.join([recortar(e.titulo, 70) for e in es], "; ")}")
+        ls.push("${c.id} | ${std.text.join(camino(cs, c.id), " › ")} | ${sin_lo_privado.lookup(c.id) ?? c.count} enlaces | $que | por ejemplo: ${std.text.join([recortar(e.titulo, 70) for e in es], "; ")}")
     }
     if ls.len() < 3 { return ([], []) }
-    let hay: Vec<i64> = [c.id for c in cs]
     let (unes, sueltas): (Vec<(i64, i64)>, Vec<i64>) = ([], [])
     for _ in 0..3u64 { let (u, x) = leer_colecciones(consultar(cfg, ENCARGO_COLECCIONES, std.text.join(ls, "\n")) ?? return ([], []), hay); for y in u { unes.push(y) }; for y in x { sueltas.push(y) } }
     let (u2, s2): (Vec<(i64, i64)>, Vec<i64>) = ([], [])
     for y in unes { let n: u64 = 0; for z in unes { if z == y { n += 1 } }; if n >= 2 && !u2.contains(y) { u2.push(y) } }
-    for y in sueltas { let n: u64 = 0; for z in sueltas { if z == y { n += 1 } }; if n >= 2 && !s2.contains(y) && !u2.any({ k => k.0 == y || k.1 == y }) { s2.push(y) } }
+    for y in sueltas { let n: u64 = 0; for z in sueltas { if z == y { n += 1 } }; if n >= 3 && !s2.contains(y) && !u2.any({ k => k.0 == y || k.1 == y }) { s2.push(y) } }
     (u2, s2)
 }
 
@@ -273,14 +323,24 @@ priv fn repartir_cajon(cfg: agent.Config, cajon: i64, cs: [library.Collection], 
         let trozo: Vec<SinOrden> = [todos[k].clone() for k in i..std.num.min<u64>(i + 16, todos.len())]
         i += 16
         let t = pedir_reparto(cfg, trozo, demas) ?? continue
-        for (id, destino) in destinos_dichos(t.0, trozo, demas) { let l = (van.lookup(destino) ?? []).clone(); l.push(id); van.insert(destino, l) }
+        for (id, destino) in destinos_dichos(t.0, trozo, colecciones_dichas_a(demas)) { let l = (van.lookup(destino) ?? []).clone(); l.push(id); van.insert(destino, l) }
     }
-    let foto = library.photo([q.id for q in todos]) ?? return 0
+    sacar_del_cajon(van, todos.len(), cajon, tanda, ahora())
+}
+
+/// Mete una colección en otra y, ya vacía, la quita.
+pub fn juntar_en_orden(una: i64, en: i64, tanda: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = ordenar_por_partes(library.ids_directly_in(una)?, PARTE, .Juntar { una, en }, tanda, ahora_ms)?
+    // Lo que haya entrado en ella entretanto va con las demás.
+    let _ = apuntando(library.ids_directly_in(una)?, .Juntar_al_final { una, en }, tanda, ahora_ms)?
+}
+
+/// Lleva cada uno a su sitio. Dice cuántos ha movido.
+pub fn sacar_del_cajon(van: Map<i64, Vec<i64>>, habia: u64, cajon: i64, tanda: i64, ahora_ms: i64) -> i64 needs { sql.Db } {
     let n: i64 = 0
-    for (destino, ids) in van.entries() { if (try library.move_many(ids, destino, ahora(), cajon)) is .Ok(_) { n += ids.len().to_i64() } }
-    // Un cajón que se ha quedado vacío sobra.
-    if n == todos.len().to_i64() && (library.ids_in_collection(cajon) ?? [0]).is_empty() { library.delete_collection(cajon) ?? () }
-    if n > 0 { let _ = library.record(EN_ORDEN, foto, tanda, "", ahora()) ?? false }
+    for (a, ids) in van.entries() { n += ordenar_por_partes(ids, PARTE, .Sacar { cajon, a }, tanda, ahora_ms) ?? 0 }
+    // Un cajón que se ha quedado vacío sobra. El que ya lo estaba lo dejó así la persona.
+    if habia > 0 && n == habia.to_i64() && (library.ids_in_collection(cajon) ?? [0]).is_empty() { let _ = apuntando([], .Quitar(cajon), tanda, ahora_ms) ?? 0 }
     n
 }
 
@@ -297,13 +357,9 @@ pub fn poner_concierto(cfg: agent.Config, datos: str) -> str needs { sql.Db, htt
     let hechos: Vec<str> = []
     let l = Idioma.de(idioma_en_uso())
     let (habia, quedan) = aplicar_etiquetas(cambios, tanda, ahora()) ?? return ""
-    if quedan < habia { hechos.push("las etiquetas repetidas, de ${cifra(habia, l)} a ${cifra(quedan, l)}") }
+    if quedan < habia { hechos.push(if cambios.any({ c => c.va.is_empty() }) { "las etiquetas repetidas o casi sin usar, de ${cifra(habia, l)} a ${cifra(quedan, l)}" } else { "las etiquetas repetidas, de ${cifra(habia, l)} a ${cifra(quedan, l)}" }) }
     if !unes.is_empty() {
-        let suyos: Vec<i64> = []
-        for u in unes { for id in library.ids_in_collection(u.0) ?? [] { suyos.push(id) } }
-        let foto = library.photo(suyos) ?? return ""
-        for u in unes { library.merge_collections([u.0], u.1, ahora()) ?? () }
-        let _ = library.record(EN_ORDEN, foto, tanda, "", ahora()) ?? false
+        for u in unes { juntar_en_orden(u.0, u.1, tanda, ahora()) ?? () }
         hechos.push(if unes.len() == 1 { "1 colección repetida" } else { "${unes.len()} colecciones repetidas" })
     }
     let movidos: i64 = 0

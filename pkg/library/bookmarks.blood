@@ -154,7 +154,11 @@ pub fn unpack(id: i64, kind: str, own_title: i64, description: str, position: i6
 
 /// El texto de la página, que no viaja con el enlace porque puede ser largo.
 pub fn body_of(id: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT body FROM bookmarks WHERE id = $id".scalar_opt<str>()? ?? "" }
-pub fn set_health(id: i64, health: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET health = $health WHERE id = $id".exec()? }
+/// De una página que ya no existe, lo que se liberó aquí solo puede volver de otro Mac que lo guarde: se le pide.
+pub fn set_health(id: i64, health: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE bookmarks SET health = $health WHERE id = $id".exec()?
+    if health == "rota" { sync_ask_freed(id)? }
+}
 pub fn set_archive(id: i64, state: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET archive = $state WHERE id = $id".exec()? }
 
 /// Avisa en `at_ms`; 0 lo quita, y si esperaba otro, queda ese. Cambiar la hora vuelve a avisar.
@@ -269,7 +273,7 @@ priv fn borrar_en(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } 
     borrar_guardado(mut tx, id)?
     let _ = tx.exec(sql"DELETE FROM lecturas WHERE id = $id")?
     for t in ["vectores", "partidos", "partes"] { if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE name = $t")? > 0 { let _ = tx.exec(sql.frag("DELETE FROM $t WHERE id = ${id}"))? } }
-    let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?
+    desindexar(mut tx, id)?
     let _ = tx.exec(sql"DELETE FROM bookmarks WHERE id = $id")?
 }
 
@@ -282,7 +286,7 @@ priv fn quitar_ocultos(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.
 
 /// Lo que se quitó al deshacer una importación hace más de treinta días. Lo que aún se puede rehacer se queda.
 pub fn forget_undone(now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT id FROM history WHERE undone = 1 LIMIT 1".query_opt<Id>()? is .Some(_) { return 0 }
+    if sql"SELECT id FROM history WHERE undone = 1 AND merge_key <> $DE_LA_APP LIMIT 1".query_opt<Id>()? is .Some(_) { return 0 }
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let viejos: Vec<i64> = [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE deleted_ms < 0 AND deleted_ms > ${2_592_000_000 - now_ms}")?]
         quitar_ocultos(mut tx, viejos)?
@@ -310,9 +314,29 @@ pub fn empty_trash() -> i64 needs { sql.Db } fails { sql.Error } {
     })?
 }
 
-/// Guardado hace más de un año y sin abrir en todo ese tiempo, que se sepa. Lo que la persona ha marcado de algún modo no está olvidado, y un archivo no se
+/// Los que hay que visitar para vaciar la papelera: los tirados y los que se quedan pero tienen dentro alguna publicación tirada suelta.
+pub fn in_trash() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [r.id for r in sql"SELECT id FROM bookmarks WHERE deleted_ms > 0 UNION SELECT p.bookmark FROM posts p JOIN tossed t ON t.post = p.post WHERE t.at_ms > 0".query_as<Id>()?]
+}
+
+/// Borra para siempre, de esos, lo que siga en la papelera. Es una parte de vaciarla: quien la vacía entera ha olvidado antes lo que se apuntó de ellos
+/// (`forget_changes_of`), y dice en `since` desde dónde es nuevo lo apuntado: quien saca un enlace y lo vuelve a tirar lo deja otra vez en el historial.
+pub fn empty_part(ids: [i64], since: i64 = std.i64.MAX) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let van: Vec<i64> = []
+        for id in ids { if tx.query_opt<Id>(sql"SELECT id FROM bookmarks WHERE id = $id AND deleted_ms > 0")? is .Some(_) { van.push(id) } else { let _ = vaciar_suyas(mut tx, id, .None)? } }
+        // Antes de borrarlos: para saber quién iba detrás de cada uno en el orden manual tienen que seguir ahí.
+        if since < std.i64.MAX && !van.is_empty() { let _ = olvidar_desde(mut tx, van, since, std.i64.MAX, std.i64.MAX)? }
+        for id in van { borrar_con_ellas(mut tx, id)? }
+    })?
+}
+
+/// Cuánto hay en la papelera: enlaces y publicaciones sueltas.
+pub fn trash_size() -> i64 needs { sql.Db } fails { sql.Error } { en_la_papelera()? }
+
+/// Guardado hace más de un año y sin abrir en todo ese tiempo, que se sepa. Las etiquetas que puso sola la app, apuntadas en `puestos_solos`, no cuentan; las demás son de ella. Lo que la persona ha marcado de algún modo no está olvidado, y un archivo no se
 /// guarda para abrirlo a menudo.
-priv const OLVIDADO: str = "created_ms < (strftime('%s', 'now') - 31536000) * 1000 AND favorite = 0 AND note = '' AND reminder_ms = 0 AND file = '' AND CASE WHEN read = 0 THEN id NOT IN (SELECT bookmark FROM openings WHERE ms >= (strftime('%s', 'now') - 31536000) * 1000) ELSE id IN (SELECT bookmark FROM openings WHERE ms < (strftime('%s', 'now') - 31536000) * 1000) END AND id NOT IN (SELECT bookmark FROM highlights)"
+priv const OLVIDADO: str = "created_ms < (strftime('%s', 'now') - 31536000) * 1000 AND favorite = 0 AND note = '' AND reminder_ms = 0 AND file = '' AND CASE WHEN read = 0 THEN id NOT IN (SELECT bookmark FROM openings WHERE ms >= (strftime('%s', 'now') - 31536000) * 1000) ELSE id IN (SELECT bookmark FROM openings WHERE ms < (strftime('%s', 'now') - 31536000) * 1000) END AND id NOT IN (SELECT bookmark FROM highlights) AND id NOT IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id LEFT JOIN puestos_solos p ON p.id = bt.bookmark_id WHERE p.id IS NULL OR instr(char(10) || p.etiquetas || char(10), char(10) || t.name || char(10)) = 0)"
 
 /// Apunta cuándo se abrió por última vez, en el navegador o dentro de la app.
 pub fn mark_opened(ids: [i64], now_ms: i64) needs { sql.Db } fails { sql.Error } { for id in ids { let _ = sql"INSERT INTO openings(bookmark, ms) VALUES($id, $now_ms) ON CONFLICT(bookmark) DO UPDATE SET ms = excluded.ms".exec()? } }
@@ -401,13 +425,17 @@ pub fn set_note(id: i64, note: str, now_ms: i64) needs { sql.Db } fails { sql.Er
 pub fn edit_note(id: i64, before: str, note: str, now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> str {
         let hay = tx.query_opt<Nombre>(sql"SELECT note AS name FROM bookmarks WHERE id = $id")?.map({ move x => x.name.clone() }) ?? before.clone()
-        let queda = if hay == before || hay == note || note.contains(hay) { note.clone() } else { fundir(before, hay, note) }
+        let queda = blend_note(before, hay, note)
         let nueva = arreglar_nota_bmq(mut tx, id, queda)?
         let _ = tx.exec(sql"UPDATE bookmarks SET note = $nueva, updated_ms = $now_ms WHERE id = $id")?
-        reindexar(mut tx, id)?
+        // Esto pasa a cada letra, y rehacer su fila lleva la página entera: se hace al dejar de escribir, o antes si alguien busca.
+        queue_reindex(mut tx, [id], [])?
         nueva
     })?
 }
+
+/// Cómo quedaría, sin guardarla: `hay` es la que hay y `note`, la que se ha escrito sobre `before`.
+pub fn blend_note(before: str, hay: str, note: str) -> str { if hay == before || hay == note || note.contains(hay) { note.clone() } else { fundir(before, hay, note) } }
 
 /// Las líneas de una nota; una nota vacía no tiene ninguna.
 priv fn lineas(n: str) -> Vec<str> { if n.is_empty() { [] } else { [l.clone() for l in n.split("\n")] } }
@@ -455,12 +483,26 @@ pub fn set_tags(id: i64, tags: [str], now_ms: i64) needs { sql.Db } fails { sql.
 
 @derive(sql.Row)
 priv struct Etiquetado { pub id: i64, pub name: str }
+@derive(sql.Row, Copy)
+priv struct Lleva { pub id: i64, pub tag: i64 }
 
 /// Las etiquetas de cada uno de estos enlaces; los que no tienen no salen.
 pub fn tags_by_id(ids: [i64]) -> Map<i64, Vec<str>> needs { sql.Db } fails { sql.Error } {
     let out: Map<i64, Vec<str>> = Map.new()
+    if ids.is_empty() { return out }
     if ids.len() <= DE_UNA_EN_UNA {
-        for i in ids { let suyas = tags_of(i)?; if !suyas.is_empty() { out.insert(i, suyas) } }
+        // Por separado cuáles lleva cada uno y cómo se llaman: preguntarlo junto, enlace a enlace, era la cuarta parte de lo que tarda en salir una lista.
+        let llevan = sql"SELECT bookmark_id AS id, tag_id AS tag FROM bookmark_tags WHERE bookmark_id IN (${lista_ids(ids)})".query_as<Lleva>()?
+        if llevan.is_empty() { return out }
+        let cuales: Set<i64> = Set.new()
+        for x in llevan { cuales.insert(x.tag) }
+        let nombres: Vec<Etiquetado> = sql"SELECT id, name FROM tags WHERE id IN (${lista_ids(cuales.items_view())}) ORDER BY name".query_as<Etiquetado>()?
+        let orden = en_orden([TagCount { name: n.name.clone(), count: n.id } for n in nombres])
+        let puesto: Map<i64, u64> = Map.with_capacity(orden.len())
+        for k in 0..orden.len() { puesto.insert(orden[k].count, k) }
+        let suyas: Map<i64, Vec<u64>> = Map.with_capacity(ids.len())
+        for x in llevan { if puesto.lookup(x.tag) is .Some(k) { let l = suyas.remove(x.id) ?? []; l.push(k); suyas.insert(x.id, l) } }
+        for i in ids { if suyas.lookup(i) is .Some(l) { let ks = l.clone(); ks.sort(); out.insert(i, [orden[k].name.clone() for k in ks]) } }
         return out
     }
     // Con miles de identificadores en un IN, SQLite recorre la tabla por cada uno: se leen todas las etiquetas y se filtra.
@@ -518,6 +560,7 @@ pub fn tag_many(ids: [i64], add: [str], remove: [str], now_ms: i64) needs { sql.
     sql.tx_write(|mut tx: sql.Tx| -> () {
         // Cambiar «musica» por «música» es escribirla de otra manera.
         for t in suma { if hay_etiqueta(quita, t) { llamar_etiqueta(mut tx, t)? } }
+        let tocados: Vec<i64> = []
         for id in ids {
             if !hay_enlace(mut tx, id)? { continue }
             let tenia = etiquetas_en(mut tx, id)?
@@ -527,8 +570,9 @@ pub fn tag_many(ids: [i64], add: [str], remove: [str], now_ms: i64) needs { sql.
             if quedan == tenia { continue }
             poner_etiquetas(mut tx, id, quedan)?
             let _ = tx.exec(sql"UPDATE bookmarks SET updated_ms = $now_ms WHERE id = $id")?
-            reindexar(mut tx, id)?
+            tocados.push(id)
         }
+        reindexar_varios(mut tx, tocados)?
     })?
 }
 

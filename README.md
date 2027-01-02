@@ -88,7 +88,8 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 | Adónde | Cuándo |
 |---|---|
 | Los sitios que guardas o abres | Al guardarlos o abrirlos, y una vez al mes para saber si siguen ahí. Lo guardado en una pestaña privada no se visita |
-| YouTube, arXiv y las portadas de GitHub | Al guardar algo de esos sitios, para traer subtítulos y portada |
+| YouTube, de Google | Sin que abras nada: la ficha, la portada y los subtítulos de cada vídeo que guardas o que ya tenías, una vez, y las listas que hayas traído, una vez al día. Al copiar el enlace de una lista, cuántos vídeos tiene. Y cuando ves un vídeo. Va sin cuenta y con un número de visitante que cambia cada día; para lo que ves se usa otro, que cambia cada semana. Google sí ve desde qué conexión se pregunta. Por lo guardado en privado no se pregunta |
+| arXiv y las portadas de GitHub | Al guardar algo de esos sitios |
 | X | Si entras en tu cuenta desde la app, y para ver si lo que guardaste sigue publicado |
 | DuckDuckGo, o el buscador que elijas | Cuando buscas en el navegador o se lo pides al asistente |
 | GitHub | Una vez al día, por si hay versión nueva; si falta el motor; y cuando pides buscar repositorios |

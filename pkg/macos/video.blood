@@ -4,13 +4,29 @@ namespace macos
 
 @derive(Copy) pub struct Video { priv vista: Obj, priv jugador: Obj, priv vuelta: Option<Obj> }
 
+priv fn pieza_de(donde: str) -> Option<Obj> needs { Sys } {
+    let u = if donde.starts_with("https://") { Sys.url(Sys.url_clase(), texto(donde) ?? return .None) ?? return .None } else { url_de(donde) ?? return .None }
+    Sys.video_pieza(Sys.clase(c"AVPlayerItem") ?? return .None, u)
+}
+
+/// Otro vídeo, o el mismo en otra dirección, sin quitar el reproductor: quien lo tenga a pantalla completa o en la ventanita lo sigue teniendo ahí.
+pub fn Video.cambiar(v: Video, donde: str, desde_ms: i64, toca: bool) -> bool needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    Sys.video_poner_pieza(v.jugador, .Some(pieza_de(donde) ?? return false))
+    if desde_ms > 0 { Sys.video_ir(v.jugador, en_ms(desde_ms), en_ms(500), en_ms(500)) }
+    if toca { Sys.video_tocar(v.jugador) }
+    true
+}
+
 /// `donde` es una ruta de este Mac o una dirección https. Con `sin_fin` vuelve a empezar al acabar y va sin mandos, como los GIF.
 pub fn Video.nuevo(donde: str, sin_fin: bool) -> Option<Video> needs { Sys } {
     if !cargar(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation") || !cargar(c"/System/Library/Frameworks/AVKit.framework/AVKit") { return .None }
+    // «vp09»: macOS lo descodifica con su chip, pero solo a quien lo pide. Sin esto, lo que pasa de 1080p en muchos sitios ni se ofrece. Pedirlo otra vez no hace nada.
+    Sys.video_sabe(0x7670_3039)
     let r = Sys.reserva_abrir()
     defer Reserva.cerrar(move r)
-    let u = if donde.starts_with("https://") { Sys.url(Sys.url_clase(), texto(donde) ?? return .None) ?? return .None } else { url_de(donde) ?? return .None }
-    let pieza = Sys.video_pieza(Sys.clase(c"AVPlayerItem") ?? return .None, u) ?? return .None
+    let pieza = pieza_de(donde) ?? return .None
     // El de la cola suelta la pieza al acabar; el otro se queda en su último fotograma.
     let jugador = Sys.nuevo(Sys.clase(if sin_fin { c"AVQueuePlayer" } else { c"AVPlayer" }) ?? return .None)
     let vuelta: Option<Obj> = if sin_fin { .Some(Sys.retener(Sys.video_vuelta(Sys.clase(c"AVPlayerLooper") ?? return .None, jugador, pieza))) } else { Sys.video_poner_pieza(jugador, .Some(pieza)); .None }
@@ -31,6 +47,8 @@ pub fn Video.colocar(v: Video, m: Marco, delante: bool, alto_ventana: f64) needs
 }
 
 pub fn Video.tocar(v: Video) needs { Sys } { Sys.video_tocar(v.jugador) }
+/// Si está parado: porque lo ha parado la persona, o porque ha acabado. Mientras espera datos, no.
+pub fn Video.parado(v: Video) -> bool needs { Sys } { Sys.video_marcha(v.jugador) == 0 }
 /// Si ya está en marcha; mientras espera datos, no.
 pub fn Video.suena(v: Video) -> bool needs { Sys } { Sys.video_marcha(v.jugador) == 2 }
 
@@ -41,13 +59,157 @@ pub fn Video.falla(v: Video) -> bool needs { Sys } {
     if Sys.video_pieza_de(v.jugador) is .Some(p) { Sys.inicio_estado(p) == 2 } else { false }
 }
 
+/// Si está en pausa y el sitio ya no le da más. Con la dirección caducada, macOS lo para él mismo, como si lo hubiera parado la persona, y solo lo cuenta en su
+/// registro. Se sabe porque además se ha quedado sin bastante por delante.
+pub fn Video.cortado(v: Video) -> bool needs { Sys } {
+    if !v.parado() { return false }
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let p = Sys.video_pieza_de(v.jugador) ?? return false
+    if Sys.numero_valor(Sys.valor_de(p, texto("playbackLikelyToKeepUp") ?? return false) ?? return false) != 0 { return false }
+    let fallos = Sys.valor_de(Sys.valor_de(p, texto("errorLog") ?? return false) ?? return false, texto("events") ?? return false) ?? return false
+    let n = Sys.cuantos(fallos)
+    if n == 0 { return false }
+    let x = Sys.numero_valor(Sys.valor_de(Sys.en(fallos, n - 1), texto("errorStatusCode") ?? return false) ?? return false)
+    no_le_deja(x)
+}
+/// Los números con que macOS cuenta un 401, un 403 o un 410: unas veces el suyo y otras el de la web.
+pub fn no_le_deja(n: i64) -> bool { for x in [401i64, 403, 410, -12660, -12937, -12939, -16840] { if x == n { return true } }; false }
+
+/// Un `CMTime` en milisegundos: el valor, la escala con la señal de que vale, y la época.
+priv fn en_ms(ms: i64) -> Vec<u64> { [std.num.max<i64>(0, ms).to_u64(), 1000 | 1 << 32, 0] }
+
+/// Uno de los tiempos de un objeto de AVFoundation, en milisegundos. Viaja envuelto, como un objeto. Cero si aún no se sabe.
+priv fn tiempo_de(o: Obj, cual: str) -> i64 needs { Sys } {
+    let v = Sys.valor_de(o, texto(cual) ?? return 0) ?? return 0
+    let t: Vec<u64> = [0, 0, 0]
+    Sys.valor_sacar(v, mut t.items.slice_mut(0, 3), 24)
+    let escala = (t[1] & 0xffff_ffff).to_i64()
+    // Sin la primera señal no es un tiempo, y con las siguientes es «sin fin» o «no se sabe».
+    if escala <= 0 || (t[1] >> 32) & 1 == 0 || (t[1] >> 32) & 0b11100 != 0 || t[0] > 1u64 << 50 { 0 } else { (t[0].to_f64() * 1000.0 / escala.to_f64()).to_i64() }
+}
+
+/// Por dónde va y cuánto dura, en milisegundos. Lo que se emite en directo dura 0.
+pub fn Video.va_por(v: Video) -> i64 needs { Sys } { let r = Sys.reserva_abrir(); defer Reserva.cerrar(move r); tiempo_de(v.jugador, "currentTime") }
+pub fn Video.dura(v: Video) -> i64 needs { Sys } { let r = Sys.reserva_abrir(); defer Reserva.cerrar(move r); if Sys.video_pieza_de(v.jugador) is .Some(p) { tiempo_de(p, "duration") } else { 0 } }
+/// Salta a ese momento, con medio segundo de margen: al fotograma justo tardaría más, y nadie lo nota.
+pub fn Video.ir(v: Video, ms: i64) needs { Sys } { let r = Sys.reserva_abrir(); defer Reserva.cerrar(move r); Sys.video_ir(v.jugador, en_ms(ms), en_ms(500), en_ms(500)) }
+pub fn Video.parar(v: Video) needs { Sys } { Sys.video_parar(v.jugador) }
+/// Los mandos en una barra a todo lo ancho: caben todos, y ninguno se queda detrás de «»».
+pub fn Video.a_lo_ancho(v: Video) needs { Sys } { Sys.video_mandos(v.vista, 1) }
+/// El tamaño de lo que se está viendo ahora mismo.
+pub fn Video.mide(v: Video) -> (i64, i64) needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let x = Sys.valor_de(Sys.video_pieza_de(v.jugador) ?? return (0, 0), texto("presentationSize") ?? return (0, 0)) ?? return (0, 0)
+    let t: Vec<u64> = [0, 0]
+    Sys.valor_sacar(x, mut t.items.slice_mut(0, 2), 16)
+    (std.f64.from_bits(t[0]).to_i64(), std.f64.from_bits(t[1]).to_i64())
+}
+pub fn Video.callar(v: Video) needs { Sys } { Sys.video_callar(v.jugador, true) }
+/// Lo más grande que puede elegir macOS de lo que ofrece el sitio. Con ceros elige él, según la red y la pantalla. Cuánto trae por delante se le deja a él: con el
+/// tope de veinte segundos que llegó a haber aquí se quedaba en 144p (1-1-2027).
+pub fn Video.tope(v: Video, w: f64, h: f64) needs { Sys } { let r = Sys.reserva_abrir(); defer Reserva.cerrar(move r); if Sys.video_pieza_de(v.jugador) is .Some(p) { Sys.ventana_medida(p, Sys.selector(c"setPreferredMaximumResolution:"), w, h) } }
+/// Lo deja puesto, pero sin verse: así sigue en su ventanita.
+pub fn Video.esconder(v: Video, si: bool) needs { Sys } { Sys.vista_esconder(v.vista, si) }
+
+/// Dónde se está viendo: en su sitio, aparte en una ventanita, de vuelta porque lo pide la persona, o que ha cerrado la ventanita.
+@derive(Copy, Eq, Show)
+pub enum Aparte { En_su_sitio, Fuera, Vuelve, Cerrado }
+
+priv fn clave_aparte() -> Selector needs { Sys } { Sys.selector(c"bloodmarqAparte") }
+priv fn apuntar_aparte(vista: Obj, n: i64) needs { Sys } { Sys.asociar(vista, clave_aparte(), .Some(Sys.numero(Sys.numero_clase(), n)), RETENER) }
+priv fn apuntado_aparte(vista: Obj) -> i64 needs { Sys } { if Sys.asociado(vista, clave_aparte()) is .Some(n) { Sys.numero_valor(n) } else { 0 } }
+
+@export("bloodmarq_video_aparta") pub fn video_aparta(_yo: Obj, _s: Selector, vista: Obj) needs { Sys } { apuntar_aparte(vista, 1); despertar() }
+/// Llega siempre al acabar; si antes ha pedido volver, no es que la haya cerrado.
+@export("bloodmarq_video_junta") pub fn video_junta(_yo: Obj, _s: Selector, vista: Obj) needs { Sys } { if apuntado_aparte(vista) == 1 { apuntar_aparte(vista, 3) }; despertar() }
+@export("bloodmarq_video_vuelve") pub fn video_vuelve(_yo: Obj, _s: Selector, vista: Obj, bloque: u64) {
+    provide { std.Unsafe } { provide { Bloque, Sys } {
+        apuntar_aparte(vista, 2)
+        despertar()
+        Bloque.llamar(std.ffi.Ptr.from_raw<u64>(bloque + 16).read(), bloque, 1)
+    } }
+}
+
+priv fn clave_entera() -> Selector needs { Sys } { Sys.selector(c"bloodmarqEntera") }
+@export("bloodmarq_video_entera") pub fn video_se_agranda(_yo: Obj, _s: Selector, vista: Obj) needs { Sys } { Sys.asociar(vista, clave_entera(), .Some(Sys.numero(Sys.numero_clase(), 1)), RETENER); despertar() }
+/// Al volver de la pantalla completa, lo que se teclee es para la app.
+@export("bloodmarq_video_encoge") pub fn video_se_encoge(_yo: Obj, _s: Selector, vista: Obj) needs { Sys } {
+    Sys.asociar(vista, clave_entera(), .None, RETENER)
+    devolver_teclado(vista)
+    despertar()
+}
+/// Si se está viendo a pantalla completa. Entonces la ventana de la app está debajo, y no se ve.
+pub fn Video.a_pantalla(v: Video) -> bool needs { Sys } { Sys.asociado(v.vista, clave_entera()) is .Some(_) }
+
+priv fn clave_letrero() -> Selector needs { Sys } { Sys.selector(c"bloodmarqLetrero") }
+/// Unas palabras sobre la imagen, para cuando no hay otro sitio donde decirlas. Vacío las quita.
+pub fn Video.letrero(v: Video, dice: str) needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let t = Sys.asociado(v.vista, clave_letrero()) ?? {
+        if dice.is_empty() { return }
+        let encima = Sys.video_encima(v.vista) ?? return
+        let t = Sys.letrero_nuevo(Sys.clase(c"NSTextField") ?? return, texto("") ?? return)
+        let color = Sys.clase(c"NSColor") ?? return
+        let m = Sys.pantalla_marco(encima)
+        Sys.letrero_color(t, Sys.tinte(color, 1.0, 1.0, 1.0, 1.0))
+        Sys.letrero_fondo(t, Sys.tinte(color, 0.0, 0.0, 0.0, 0.62))
+        Sys.letrero_con_fondo(t, true)
+        Sys.letrero_letra(t, Sys.letra_de(Sys.clase(c"NSFont") ?? return, 17.0))
+        Sys.letrero_centro(t, 1)
+        // Por encima de los mandos.
+        Sys.vista_marco(t, Sys.selector(c"setFrame:"), 0.0, 124.0, m.w, 26.0)
+        Sys.vista_estira(t, 2 | 32)
+        Sys.vista_poner(encima, t, 1, .None)
+        Sys.asociar(v.vista, clave_letrero(), .Some(t), RETENER)
+        t
+    }
+    if texto(dice) is .Some(x) { Sys.letrero_dice(t, x) }
+    Sys.vista_esconder(t, dice.is_empty())
+}
+
+priv fn clase_aparte() -> Clase needs { Sys } {
+    if Sys.clase(c"BloodmarqAparte") is .Some(c) { return c }
+    let c = Sys.clase_nueva(Sys.objeto_clase(), c"BloodmarqAparte", 0) ?? { return Sys.clase(c"BloodmarqAparte") ?? Sys.objeto_clase() }
+    let _ = Sys.metodo(c, Sys.selector(c"playerViewWillStartPictureInPicture:"), Sys.video_aparta_code().raw(), c"v@:@")
+    let _ = Sys.metodo(c, Sys.selector(c"playerViewDidStopPictureInPicture:"), Sys.video_junta_code().raw(), c"v@:@")
+    let _ = Sys.metodo(c, Sys.selector(c"playerView:restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:"), Sys.video_vuelve_code().raw(), c"v@:@@?")
+    let _ = Sys.metodo(c, Sys.selector(c"playerViewWillEnterFullScreen:"), Sys.video_entera_code().raw(), c"v@:@")
+    let _ = Sys.metodo(c, Sys.selector(c"playerViewDidExitFullScreen:"), Sys.video_encoge_code().raw(), c"v@:@")
+    Sys.registrar(c)
+    c
+}
+
+/// Con el vídeo parado, macOS pone encima una vista para elegir lo que está escrito en la imagen, y al pulsarla se queda con el teclado. Al quitar el vídeo, o al
+/// salir de la pantalla completa, se quedaría en ninguna parte y no se podría ni escribir en el buscador: vuelve a la app.
+priv fn devolver_teclado(vista: Obj) needs { Sys } { if Sys.nav_vista_ventana(vista) is .Some(w) { let _ = Sys.ventana_foco(w, if ventana_mayor() == .Some(w) && lienzo_de_la_ventana() is .Some(l) { .Some(l) } else { Sys.ventana_contenido(w) }) } }
+
+priv fn clave_guardian() -> Selector needs { Sys } { Sys.selector(c"bloodmarqGuardian") }
+/// Para saber cuándo se lo lleva a la ventanita y cuándo vuelve. El guardián vive lo que la vista, que no lo retiene.
+pub fn Video.vigilar(v: Video) needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let g = Sys.autorelease(Sys.nuevo(clase_aparte()))
+    Sys.asociar(v.vista, clave_guardian(), .Some(g), RETENER)
+    Sys.video_vigila(v.vista, .Some(g))
+    Sys.video_delegado(v.vista, .Some(g))
+}
+pub fn Video.aparte(v: Video) -> Aparte needs { Sys } { match apuntado_aparte(v.vista) { 1 => .Fuera, 2 => .Vuelve, 3 => .Cerrado, _ => .En_su_sitio } }
+/// Ya se ha vuelto a poner donde estaba.
+pub fn Video.en_su_sitio(v: Video) needs { Sys } { let r = Sys.reserva_abrir(); defer Reserva.cerrar(move r); apuntar_aparte(v.vista, 0); devolver_teclado(v.vista) }
+
 /// Lo quita y suelta su memoria. No se puede usar después.
 pub fn Video.cerrar(v: Video) needs { Sys } {
     let r = Sys.reserva_abrir()
     defer Reserva.cerrar(move r)
+    Sys.video_vigila(v.vista, .None)
+    Sys.video_delegado(v.vista, .None)
     Sys.video_parar(v.jugador)
     Sys.video_jugador(v.vista, .None)
     Sys.video_poner_pieza(v.jugador, .None)
+    devolver_teclado(v.vista)
     Sys.vista_quitar(v.vista)
     if v.vuelta is .Some(x) { Sys.soltar(x) }
     Sys.soltar(v.vista)

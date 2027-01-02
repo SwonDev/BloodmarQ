@@ -73,16 +73,17 @@ priv fn abrir_biblioteca_de_uno(datos: str) -> Puesta needs { sql.Db, std.sys.Fs
     let hacen_falta: i64 = 0
     for _ in 0..2u64 {
         if !con_copia && pide != .Nada {
-            hacen_falta = if pide == .Entera { mide * 2 + macos.APURO } else { macos.APURO }
+            // Aunque no se reescriba de una vez, la búsqueda se muda después poco a poco, y hasta que se compacta está dos veces.
+            hacen_falta = if pide == .Entera { mide * 2 + macos.APURO } else { mide / 2 + macos.APURO }
             if macos.libre(datos) is .Some(hay) { if hay < hacen_falta { return .SinSitio(hacen_falta, hay) } }
             match try backup.make_upgrade(datos, ahora()) {
-                .Ok(_) => con_copia = true
+                .Ok(_) => { con_copia = true; if !(library.ever_split() ?? true) { backup.keep_first(datos) } }
                 // En un disco que no sabe clonar, la copia ocupa lo que la biblioteca.
                 .Err(e) => return if e is .NoSpace { .SinSitio(hacen_falta + mide, macos.libre(datos) ?? 0) } else { que_pasa(datos, hacen_falta, .Some(sql.Error.Busy)) }
             }
         }
         match try poner_biblioteca_al_dia(con_copia, estrena) {
-            .Ok(hecho) => { if hecho { library.shrink(); return .Bien }; pide = .Ligera }
+            .Ok(hecho) => { if hecho { if pide != .Nada && !estrena { apuntar_al_dia(ahora()) }; library.shrink(); return .Bien }; pide = .Ligera }
             .Err(e) => { std.sys.Stdio.eprintln("Al poner al día la biblioteca: $e"); return que_pasa(datos, hacen_falta, .Some(e)) }
         }
     }
@@ -147,7 +148,7 @@ pub fn contar_averia(datos: str, como: Puesta, fallo: str, calientes: std.sync.C
     let mirado = ahora()
     let s = Previo { que: .Some(como), l: Idioma.de(idioma_de("", macos.idiomas())), tema: tema_apuntado(datos), fallo: fallo.clone() }
     let con_copia = como == .Danada || como == .Perdida
-    if con_copia { s.copia = mejor_copia(datos) }
+    if con_copia { s.copia = mejor_copia(datos) } else if como == .Nueva { s.copia = copia_de_antes(datos) }
     let r = ui.app.Runner.open<ui.app.Main, Averia>()
     defer r.close()
     nacer_previa(mut s, mut r, calientes)
@@ -177,7 +178,7 @@ pub fn mejor_copia(datos: str) -> Option<backup.Copy> needs { std.sys.Fs, std.sy
     for c in backup.list_before(datos) { todas.push(c.clone()) }
     for c in backup.list_pairings(datos) { todas.push(c.clone()) }
     for c in backup.list_upgrades(datos) { todas.push(c.clone()) }
-    for c in backup.list_asked(datos) { todas.push(c.clone()) }
+    for l in [backup.list_asked(datos), backup.list_first(datos)] { for c in l { todas.push(c.clone()) } }
     todas.sort_by { a, b => if a.made_ms > b.made_ms { .Less } else if a.made_ms < b.made_ms { .Greater } else { .Equal } }
     for c in todas {
         if !backup.verify(c.path) || es_mas_nueva(c.path) { continue }
@@ -185,6 +186,30 @@ pub fn mejor_copia(datos: str) -> Option<backup.Copy> needs { std.sys.Fs, std.sy
         if vacia is .None { vacia = .Some(c.clone()) }
     }
     vacia
+}
+
+/// La que se guardó antes de que una versión nueva pusiera al día la biblioteca; si no está, la última buena.
+pub fn copia_de_antes(datos: str) -> Option<backup.Copy> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for l in [backup.list_upgrades(datos), backup.list_first(datos)] { for c in l { if !c.empty() && backup.verify(c.path) && !es_mas_nueva(c.path) { return .Some(c.clone()) } } }
+    mejor_copia(datos)
+}
+
+/// Si la biblioteca dice lo mismo que esa copia: entonces volver a ella no le quita nada a nadie. Se pregunta con lo que entienden todas las versiones y, ante la
+/// duda, que no.
+pub fn sin_cambios_desde(datos: str, copia: backup.Copy) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let suma: Option<str> = lo_que_suma(std.path.join(datos, "biblioteca.sqlite"))
+    suma is .Some(_) && suma == lo_que_suma(copia.path)
+}
+priv fn lo_que_suma(base: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(base) ?? false) { return .None }
+    (try { provide { sql.sqlite.Open(base, .{}) } {
+        let out = sql"SELECT (SELECT count(*) || ' ' || coalesce(sum(updated_ms % 1000000007 + id * 31 + favorite * 3 + read * 5 + collection * 7 + deleted_ms % 1000003), 0) || ' ' || coalesce(sum(length(url) + length(title) + length(note)), 0) FROM bookmarks)".scalar<str>()?
+        for (t, c) in [("collections", "id * 31 + parent * 7 + length(name)"), ("tags", "id * 31 + length(name)"), ("bookmark_tags", "bookmark_id * 31 + tag_id"), ("highlights", "id * 31 + length(text) + length(note)"), ("history", "id * 3 + undone"), ("turnos", "length(texto)")] {
+            if library.columns_of(t)?.is_empty() { continue }
+            out = "$out|$t ${sql.frag("SELECT count(*) || ' ' || coalesce(sum($c), 0) FROM $t").scalar<str>()?}"
+        }
+        out
+    } }).ok()
 }
 
 /// Pone en su sitio la última copia buena. La dañada se guarda antes aparte, y no se toca hasta que la otra está lista: si falla, sigue donde estaba.
@@ -253,8 +278,11 @@ priv fn ver_previo(s: Previo, mut v: ui.View<Averia>) {
                     icono(mut v, p, "datos", .Datos, 92.0, 0.9)
                     v.text("titulo", di(t, titulo), v.style(t.texto(20.0, ui.FACE_BOLD, t.tinta)))
                     v.text_box("detalle", di(t, detalle), .Fill, .Hug, v.style(t.centrado()))
+                    if s.que is .Some(.Nueva) && s.copia is .Some(c) && !c.empty() { v.text_box("vuelta", di(t, "Si prefieres seguir con esta versión, puedes volver a la copia del ${di(t, dia_dicho(c.day))}, con ${c.bookmarks} enlaces. Lo que hayas cambiado después no estará en ella: se guarda aparte."), .Fill, .Hug, v.style(t.centrado())) }
+                    if !s.fallo.is_empty() { v.text_box("fallo", di(t, s.fallo), .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..t.parrafo(13.0, t.acento_texto) })) }
                     v.row("botones", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v =>
                         if s.que is .Some(.Nueva) || s.que is .Some(.NoSePone) { boton(mut v, t, p, "buscar", .Mundo, di(t, "Buscar la última versión"), .Buscar) }
+                        if s.que is .Some(.Nueva) && s.copia is .Some(c) && !c.empty() { boton(mut v, t, p, "volver", .Restaurar, di(t, "Volver a esa copia"), .Restaurar) }
                         if !(s.que is .Some(.Nueva)) { boton(mut v, t, p, "reintentar", .Restaurar, di(t, "Reintentar"), .Reintentar) }
                         if s.que is .Some(.Cerrada) { boton(mut v, t, p, "carpeta", .Coleccion, di(t, "Enseñar la carpeta"), .Ensenar) }
                     }

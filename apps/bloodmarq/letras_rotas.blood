@@ -1,0 +1,145 @@
+/// Las páginas que una versión anterior guardó ilegibles, por leer letra a letra lo que estaba en otro alfabeto, se vuelven a leer de su sitio: la página dice en cuál está y aquí no se
+/// adivina. Lo guardado solo cambia si es, letra por letra, lo que aquella versión sacaba de esa misma página; así nada escrito por la persona puede caer. Se va una sola vez a cada una:
+/// si ya no está, o sale igual, se queda como estaba.
+namespace bloodmarq
+
+priv const ILEGIBLES: str = "letras_reparadas"
+priv const TANDA_LETRAS: i64 = 100
+/// Cuántos días se prueba con un sitio que no contesta: no contestar hoy no es haber desaparecido.
+priv const DIAS_SIN_CONTESTAR: i64 = 3
+/// Con menos letras altas que estas, un texto corto hecho solo de ellas puede ser justo lo que se quiso escribir.
+priv const MUCHAS_ALTAS: u64 = 40
+
+/// Por dónde va la vuelta. La primera mira toda la biblioteca; las siguientes, una al día, solo lo que ha cambiado: otro Mac sin actualizar sigue guardándolas mal.
+@derive(std.Json)
+priv struct Vuelta_letras { por: i64 = 0, desde: i64 = 0, empezo: i64 = 0, hecha: i64 = 0 }
+
+@derive(sql.Row)
+priv struct Escrito_en { id: i64, titulo: str, descripcion: str, cuerpo: str, propio: i64 }
+
+/// Si un texto se guardó leyendo mal sus letras, con toda seguridad: lleva mandos que nadie escribe, o varias letras UTF-8 enteras tomadas de una en una.
+pub fn ilegible(s: str) -> bool { for l in s.split("\n") { if tijera.mal_leida(l) { return true } }; en_tiras(s) }
+
+/// Un texto largo en que la mayoría de las letras altas van de cuatro en cuatro o más: no hay lengua latina que se escriba así. Es chino, coreano o ruso leído letra a letra.
+priv fn en_tiras(s: str) -> bool {
+    let (altas, tiras, van) = (0u64, 0u64, 0u64)
+    for c in s.chars() {
+        if c >= 0xa0 && c <= 0xff && c != 0xa0 { altas += 1; van += 1; if van == 4 { tiras += 4 } else if van > 4 { tiras += 1 } } else { van = 0 }
+    }
+    altas >= MUCHAS_ALTAS && tiras * 2 > altas
+}
+
+/// Lo que se repasa una vez con el Mac a solas: páginas que releer y libros que volver a mirar.
+pub fn letras_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS por_releer(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0, despues INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS libros_por_mirar(id INTEGER PRIMARY KEY);")? }
+
+/// Apunta las que hay que volver a leer, de tanda en tanda. Solo mira: no cambia nada de la biblioteca. Dice si quedan más por mirar.
+pub fn buscar_ilegibles(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let v = std.json.decode<Vuelta_letras>(ajuste(ILEGIBLES)?) ?? Vuelta_letras {}
+    if v.hecha != 0 { if ahora_ms - v.hecha < CADA_REPASO && ahora_ms >= v.hecha { return false }; v = Vuelta_letras { desde: v.empezo } }
+    if v.empezo == 0 { v.empezo = ahora_ms }
+    let unos = sql"SELECT id, title AS titulo, description AS descripcion, body AS cuerpo, own_title AS propio FROM bookmarks WHERE id > ${v.por} AND updated_ms >= ${v.desde} AND deleted_ms = 0 AND file = '' AND source <> $DE_TOR AND id NOT IN (SELECT id FROM repasados WHERE parte = 'letras') ORDER BY id LIMIT $TANDA_LETRAS".query_as<Escrito_en>()?
+    for e in unos {
+        v.por = e.id
+        if (e.propio < 2 && ilegible(e.titulo)) || ilegible(e.descripcion) || ilegible(e.cuerpo) { let _ = sql"INSERT INTO por_releer(id) VALUES(${e.id}) ON CONFLICT(id) DO NOTHING".exec()? }
+    }
+    let acaba = unos.len().to_i64() < TANDA_LETRAS
+    if acaba { v.hecha = ahora_ms; v.por = 0 }
+    ajustar(ILEGIBLES, std.json.encode(v))?
+    !acaba
+}
+
+/// Ya se ha leído, o ya no se puede: no se vuelve a ir.
+priv fn releida(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    repasado(id, "letras", ahora_ms)?
+    let _ = sql"DELETE FROM por_releer WHERE id = $id".exec()?
+}
+
+/// Vuelve a leer la siguiente. Dice si ha habido alguna a la que ir; sin conexión, ninguna.
+pub fn releer_una(imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys, http.HostLookup } fails { sql.Error } {
+    let t = ahora()
+    let id = sql"SELECT id FROM por_releer WHERE despues <= $t ORDER BY id LIMIT 1".scalar_opt<i64>()? ?? return false
+    let b = library.get(id)? ?? { releida(id, t)?; return true }
+    if b.deleted_ms != 0 || !b.file.is_empty() || b.source == DE_TOR || es_tuit(b.url) || un_solo_uso(b.url) { releida(id, t)?; return true }
+    match try traer(b.url, MAX_BYTES, 15_000, true) {
+        .Ok((donde, r)) => { if poner_releida(imagenes, b, donde, r, ahora())? { let _ = canal.try_send(.Biblioteca); let _ = canal.try_send(.Visitado(id)); macos.despertar() }; releida(id, t)? }
+        .Err(.SinConexion) => return false
+        // Que no conteste hoy no quiere decir que no exista; que diga que no está, sí.
+        .Err(f) => {
+            let calla = match f { .Red(_) => true, .Estado(n) => n >= 500 || n == 429, _ => false }
+            let _ = sql"UPDATE por_releer SET intentos = intentos + 1, despues = ${t + CADA_REPASO} WHERE id = $id".exec()?
+            if !calla || sql"SELECT intentos FROM por_releer WHERE id = $id".scalar<i64>()? >= DIAS_SIN_CONTESTAR { releida(id, t)? }
+        }
+    }
+    true
+}
+
+/// Pone lo que dice la página en el sitio de lo que se leyó mal, parte a parte. Cada una tiene que ser lo que salía de leerla así. Dice si ha cambiado algo.
+pub fn poner_releida(imagenes: str, b: library.Bookmark, donde: str, r: macos.Respuesta, ahora_ms: i64) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } fails { sql.Error } {
+    if (!r.tipo.contains("html") && !r.tipo.contains("xml")) || es_otra_cosa(b.url, donde, r) { return false }
+    let (bien, mal) = (a_texto(r), tijera.letra_a_letra(r.cuerpo))
+    if bien == mal { return false }
+    let (p, q) = (leer_pagina(donde, bien), leer_pagina(donde, mal))
+    p.tipo = r.tipo.clone()
+    p.fuente = move bien
+    q.tipo = r.tipo.clone()
+    q.fuente = move mal
+    let (lp, lq) = (leer_articulo(p), leer_articulo(q))
+    let (dice, decia) = (if lp.texto.is_empty() { p.texto.clone() } else { lp.texto.clone() }, if lq.texto.is_empty() { q.texto.clone() } else { lq.texto.clone() })
+    if ilegible(dice) { return false }
+    let guardado = library.body_of(b.id)?
+    let titulo = if b.own_title < 2 && b.title == q.titulo && !p.titulo.is_empty() { p.titulo.clone() } else { b.title.clone() }
+    let descripcion = if !b.description.is_empty() && b.description == q.descripcion && !p.descripcion.is_empty() { p.descripcion.clone() } else { b.description.clone() }
+    // El texto de la página no lo escribe nadie a mano, pero la de hoy tiene que ser la de entonces y no decir menos: se comparan las dos leídas igual de mal.
+    // Con el mismo título puede haber otra, como en la portada de un diario: ante la duda se queda la guardada.
+    let cambia = ilegible(guardado) && dice_lo_mismo(guardado, decia) && !dice.trim().is_empty() && falta_de(p, b.kind, cuantas_palabras(dice)).is_empty() && !dice_menos(guardado, decia, q)
+    let cuerpo = if cambia { cuerpo_con_x(b.id, b.url, dice)? } else { guardado.clone() }
+    // Un título que venía de la página y no coincide porque la página lo ha cambiado: si el texto sí es el suyo, el título también.
+    if cambia && b.own_title == 0 && titulo == b.title && !p.titulo.is_empty() && tiene_altas(b.title) { titulo = p.titulo.clone() }
+    if titulo == b.title && descripcion == b.description && cuerpo == guardado { return false }
+    let cual = macos.que_letras(r.cuerpo, r.tipo)
+    let puesto = sql.tx_write(|mut tx: sql.Tx| -> bool { provide { sql.InTx(tx.id()) } {
+        // La persona puede haberlo cambiado mientras tanto: manda ella.
+        let hoy = library.get(b.id)? ?? return false
+        if hoy.url != b.url || hoy.title != b.title || hoy.own_title != b.own_title || hoy.description != b.description || library.body_of(b.id)? != guardado { return false }
+        library.set_details(b.id, titulo, descripcion, hoy.cover, cuerpo, ahora_ms)?
+        // Lo subrayado es un trozo de la página: el que lo es, letra por letra, se lee con ella, y si no su marca se quedaría sin sitio. Lo que dice de él la persona no se toca.
+        if cambia {
+            for h in library.highlights_of(b.id)? {
+                if h.text.is_empty() || !decia.contains(h.text) { continue }
+                let suyo = macos.con_letras(tijera.bytes_de_latin(h.text) ?? continue, cual)
+                if suyo != h.text && !suyo.is_empty() && dice.contains(suyo) { let _ = sql"UPDATE highlights SET text = $suyo WHERE id = ${h.id}".exec()? }
+            }
+            library.reindex(b.id)?
+        }
+        library.explain_again(b.id, ahora_ms)?
+        let _ = sql"DELETE FROM vectores WHERE id = ${b.id}".exec()?
+        // La copia que hay no se toca: se hace otra, y quedan las dos. Quien borró la suya no quiere ninguna.
+        if library.copies_of(b.id)?.any({ c => c.file.ends_with(".html") }) { encargar_copia(b.id, true, true)? }
+        true
+    } })?
+    if puesto && cambia { if lp.articulo is .Some(a) { escribir_lectura(imagenes, b.id, a) } }
+    puesto
+}
+
+/// Si esta página es la de un texto guardado que parece ilegible y no dice menos que entonces. Se leen las dos igual de mal: un artículo sano que hable de letras rotas también lo parece, y
+/// comparado así se ve que lo es.
+pub fn sigue_diciendo(guardado: str, p: Pagina) -> bool {
+    let mal = if p.bytes.is_empty() { tijera.letra_a_letra(std.bytes.of_str(p.fuente)) } else { tijera.letra_a_letra(p.bytes) }
+    let q = leer_pagina(p.url, mal)
+    q.tipo = p.tipo.clone()
+    q.fuente = move mal
+    let a = leer_articulo(q)
+    let decia = if a.texto.is_empty() { q.texto.clone() } else { a.texto.clone() }
+    dice_lo_mismo(guardado, decia) && !dice_menos(guardado, decia, q)
+}
+
+priv fn tiene_altas(s: str) -> bool { for c in s.chars() { if c >= 0x80 { return true } }; false }
+
+priv fn a_solas_de_verdad() -> bool needs { sql.Db, std.sys.Clock, macos.Sys } { macos.sin_tocar_ms() > SIN_NADIE_MS && !conversando() && !macos.sin_fuelle() }
+
+/// Con el Mac a solas: los libros, de uno en uno; y las páginas, se busca y se va a las que haya. Entre cosa y cosa se mira si la persona ha vuelto.
+pub fn releer_en_calma(datos: str, imagenes: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, macos.Sys, http.HostLookup } {
+    while a_solas_de_verdad() && (mirar_un_libro(datos) ?? false) { std.sys.Clock.sleep(std.time.seconds(1)) }
+    while a_solas_de_verdad() && (buscar_ilegibles(ahora()) ?? false) { std.sys.Clock.sleep(std.time.millis(200)) }
+    while a_solas_de_verdad() && (releer_una(imagenes, canal) ?? false) { std.sys.Clock.sleep(std.time.seconds(5)) }
+}

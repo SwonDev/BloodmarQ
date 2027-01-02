@@ -74,36 +74,49 @@ priv fn es_de_entrar(url: str) -> bool {
 
 // En el proceso aparte
 
-/// `falta` es por qué no se ha podido; `volver`, si tiene sentido probar más tarde.
+/// `falta` es por qué no se ha podido; `volver`, si tiene sentido probar más tarde; `ida`, si el sitio dice que esa página no existe; `calma`, si pide que se espere.
 @derive(std.Json)
-pub struct Copiada { pub tipo: str = "", pub bytes: i64 = 0, pub partida: bool = false, pub texto: str = "", pub falta: str = "", pub volver: bool = false, pub sin_red: bool = false }
+pub struct Copiada { pub tipo: str = "", pub bytes: i64 = 0, pub partida: bool = false, pub texto: str = "", pub falta: str = "", pub volver: bool = false, pub sin_red: bool = false, pub ida: bool = false, pub calma: bool = false }
+
+/// Lo que da una dirección cuando se puede guardar: un archivo suelto o una página con lo que dice.
+priv enum Pedida { Suelto { cuerpo: Vec<u8>, ext: str }, Pagina { donde: str, fuente: str, leido: str }, No(Copiada) }
 
 /// Trae la página de `url` y la deja congelada en `destino`, sin la extensión.
 pub fn copiar_pagina(url: str, destino: str) -> Copiada needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
-    let (donde, r) = traer(url, MAX_SUELTO, 30_000) catch { f => return match f {
+    match pedir_pagina(url) {
+        .Suelto { cuerpo, ext } => dejar_suelto(cuerpo, destino, ext)
+        .Pagina { donde, fuente, leido } => guardar_congelada(donde, fuente, leido, destino)
+        .No(c) => c
+    }
+}
+
+priv fn pedir_pagina(url: str) -> Pedida needs { macos.Sys, std.sys.Clock, http.HostLookup } {
+    let (donde, r) = traer(url, MAX_SUELTO, 30_000) catch { f => return .No(match f {
         .SinConexion => Copiada { sin_red: true }
-        .Estado(n) => Copiada { falta: if n == 401 || n == 403 { COPIA_NO_DEJA.clone() } else { "El sitio ha respondido con un error $n" }, volver: n >= 500 || n == 429 }
+        .Estado(n) => Copiada { falta: if n == 401 || n == 403 { COPIA_NO_DEJA.clone() } else { "El sitio ha respondido con un error $n" }, volver: n >= 500 || n == 429, ida: n == 404 || n == 410, calma: n == 429 || n == 503 }
         .Muro => Copiada { falta: COPIA_NO_DEJA.clone() }
         .Privada => Copiada { falta: "Es de una red privada" }
+        .Dicho(q) => Copiada { falta: q.clone() }
         .Red(_) => Copiada { falta: NO_RESPONDE.clone(), volver: true }
-    } }
-    if es_de_entrar(donde) && !es_de_entrar(url) { return Copiada { falta: HAY_QUE_ENTRAR.clone() } }
-    if es_pdf(r.cuerpo) { return dejar_suelto(r.cuerpo, destino, "pdf") }
+        .Se_gasta => Copiada { falta: "Es un enlace privado o de un solo uso: no se copia" }
+    }) }
+    if es_de_entrar(donde) && !es_de_entrar(url) { return .No(Copiada { falta: HAY_QUE_ENTRAR.clone() }) }
+    if es_pdf(r.cuerpo) { return .Suelto { cuerpo: r.cuerpo, ext: "pdf" } }
     if !r.tipo.contains("html") && !r.tipo.contains("xml") {
-        let ext = match tipo_de_imagen(r.cuerpo) { "image/jpeg" => "jpg", "image/png" => "png", "image/gif" => "gif", "image/webp" => "webp", "image/avif" => "avif", _ => return Copiada { falta: NO_ES_PAGINA.clone() } }
-        return dejar_suelto(r.cuerpo, destino, ext)
+        let ext = match tipo_de_imagen(r.cuerpo) { "image/jpeg" => "jpg", "image/png" => "png", "image/gif" => "gif", "image/webp" => "webp", "image/avif" => "avif", _ => return .No(Copiada { falta: NO_ES_PAGINA.clone() }) }
+        return .Suelto { cuerpo: r.cuerpo, ext }
     }
-    if r.cuerpo.len() > MAX_BYTES { return Copiada { falta: "La página es demasiado grande" } }
-    let fuente = a_texto(r.cuerpo)
+    if r.cuerpo.len() > MAX_BYTES { return .No(Copiada { falta: "La página es demasiado grande" }) }
+    let fuente = a_texto(r)
     let p = leer_pagina(donde, fuente)
-    if es_muro(p, url) { return Copiada { falta: COPIA_NO_DEJA.clone() } }
+    if es_muro(p, url) { return .No(Copiada { falta: COPIA_NO_DEJA.clone() }) }
     // Una copia de lo que se ve sin cuenta sigue valiendo: lo de pago no impide hacerla.
     p.fuente = fuente.clone()
     let falta = falta_de(p, "", 0)
-    if !falta.is_empty() && falta != DE_PAGO { return Copiada { falta } }
+    if !falta.is_empty() && falta != DE_PAGO { return .No(Copiada { falta }) }
     let leido = reader.plain_text(reader.extract(donde, fuente))
     if leido.len() < 400 { leido = p.texto.clone() }
-    guardar_congelada(donde, fuente, leido, destino)
+    .Pagina { donde, fuente, leido }
 }
 
 /// Lo mismo con una página que ya ha dibujado el navegador: solo falta meterle dentro sus imágenes. `parcial` si la página no había acabado de cargar.
@@ -184,12 +197,13 @@ pub fn turno_de_copia(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     let q = sql"SELECT c.despues > CAST(strftime('%s', 'now') AS INTEGER) * 1000 AS luego, c.calma AS calma, b.source = 'importado' AS importado FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.id = $id AND c.motivo = ''".query_opt<En_cola>()? ?? return ""
     if (ajuste("copiando") ?? "") == "$id" { return "Se está copiando" }
     if (ajuste("copiar_paginas") ?? "") == "no" || (q.importado && q.calma && (ajuste("copiar_importado") ?? "") == "no") { return "" }
-    if q.calma && !cabe_en_calma() { return "No cabe en lo que dejas ocupar. Lo que ya tienes sigue aquí" }
+    if q.calma && !cabe_en_calma() { return "No cabe en el límite que has puesto. Lo que ya tienes sigue aquí" }
     if q.luego { "Se volverá a intentar más tarde" } else if q.calma { "Se copiará en un rato libre" } else { "Se copiará enseguida" }
 }
 
 pub fn copia_hecha(id: i64, archivo: str, r: Copiada, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let copias = library.copies_of(id)?
+    // De las liberadas queda el texto, pero no hay archivo: una a medias es más que nada.
+    let copias = [c.clone() for c in library.copies_of(id)? if c.bytes > 0]
     let tenia_entera = copias.any({ c => !c.partial })
     let ya_parcial = !copias.is_empty() && copias[0].partial
     // Una copia que llegó a medias no cambia a una que estaba entera.
@@ -216,6 +230,8 @@ pub fn copia_fallida(id: i64, r: Copiada, ahora_ms: i64) needs { sql.Db } fails 
     if intentos > 13 { intentos = 13 }
     let motivo = if r.volver && intentos < 3 { "" } else { r.falta.clone() }
     let _ = sql"UPDATE por_copiar SET intentos = $intentos, despues = ${ahora_ms + 3_600_000 * intentos * intentos}, motivo = $motivo WHERE id = $id".exec()?
+    // Si el sitio ya no la da, lo que se liberó de ella puede seguir en otro Mac.
+    if !motivo.is_empty() { library.sync_ask_freed(id)? }
     senalar_fallidas()?
 }
 
@@ -248,7 +264,7 @@ fn cabe_en_calma() -> bool needs { sql.Db } { cabe_guardar(limite_guardado() * 1
 priv const PAGINA_MEDIA: i64 = 2_500_000
 
 pub fn marcha_copias() -> MarchaCopias needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source = 'importado') AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies) AS cada, (SELECT count(*) FROM bookmarks WHERE archive = 'failed' AND deleted_ms = 0 AND id NOT IN (SELECT bookmark FROM page_copies)) AS fallidas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source <> 'importado') AS atrasadas".query_one<MarchaCopias>()?
+    sql"SELECT (SELECT count(DISTINCT c.bookmark) FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE b.source = 'importado' AND b.deleted_ms = 0) AS hechas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source = 'importado') AS faltan, (SELECT CASE WHEN count(*) < 20 THEN $PAGINA_MEDIA ELSE sum(bytes) / count(*) END FROM page_copies WHERE bytes > 0) AS cada, (SELECT count(*) FROM bookmarks WHERE archive = 'failed' AND deleted_ms = 0 AND id NOT IN (SELECT bookmark FROM page_copies)) AS fallidas, (SELECT count(*) FROM por_copiar c JOIN bookmarks b ON b.id = c.id WHERE c.calma = 1 AND c.motivo = '' AND b.deleted_ms = 0 AND b.source <> 'importado') AS atrasadas".query_one<MarchaCopias>()?
 }
 
 /// Lo importado deja libre una décima parte del límite, para que lo que se guarde a partir de ahora siga teniendo su copia.

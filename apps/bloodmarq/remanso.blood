@@ -44,26 +44,65 @@ pub fn Estado.se_ve_correr_web(s: Estado) -> bool { s.iman.en_ventana() && s.web
 /// Si se ve en alguna de las dos: mientras sea así el reloj de la sangre no se frena, y la app se despierta a su compás.
 pub fn Estado.corre_en_alguna(s: Estado) -> bool { s.se_ve_correr() || s.se_ve_correr_web() }
 
+/// La última vez que se pintó entera una ventana: la hora de la sangre con que salió y la de verdad. Las dos las apunta quien la pinta, porque el bucle duerme
+/// justo después y se entera al despertar: contando desde entonces, cada vez que se repintaba algo la sangre se saltaba dos refrescos.
+pub struct Pintada { priv fluido: std.sync.Atomic<u64>, priv en: std.sync.Atomic<u64> }
+pub fn Pintada.nueva() -> Pintada { Pintada { fluido: std.sync.Atomic<u64>.new(0), en: std.sync.Atomic<u64>.new(0) } }
+pub fn Pintada.apunta(p: Pintada, fluido_ns: u64, ahora_ns: u64) { p.fluido.store(fluido_ns, .Relaxed); p.en.store(ahora_ns, .Relaxed) }
+pub fn Pintada.cuando(p: Pintada) -> (u64, u64) { (p.fluido.load(.Relaxed), p.en.load(.Relaxed)) }
+
 /// Por qué hora va la sangre pintada en una ventana. Cada una lleva su cuenta, porque se repintan por separado: con una para todas, la que se
 /// repinta sola se adelantaría o se quedaría atrás.
 @derive(Copy)
-pub struct Hora_pintada { priv va_ns: u64 = 0 }
+pub struct Hora_pintada {
+    priv va_ns: u64 = 0
+    priv cuando_ns: u64 = 0
+    /// Lo que se viene retrasando en despertar, que es lo que se adelanta. La pantalla solo enseña en sus refrescos: llegar un pelo tarde al que tocaba es
+    /// esperar otro entero. Se aprende en lugar de fijarse porque depende de lo ocupado que esté el Mac: uno fijo o se queda corto con él cargado, o pinta
+    /// de más con él libre.
+    priv tarde_ns: u64 = 2_000_000
+}
 
-/// Los segundos que hay que adelantarla ya, si le toca. `pintada_ns` es la hora con que se pintó entera por última vez. La que no se ve no se mueve,
-/// y al volver se pone en hora de una vez.
-pub fn Hora_pintada.toca(mut h: Hora_pintada, se_ve: bool, pintada_ns: u64, fluido_ns: u64, paso_ms: i64) -> Option<f32> {
-    h.va_ns = std.num.max<u64>(h.va_ns, pintada_ns)
+/// Más que esto no es despertar tarde, es que la app estaba en otra cosa: adelantarse no lo arregla.
+priv const TARDE_MAX_NS: u64 = 4_000_000
+
+/// Los segundos que hay que adelantarla ya, si le toca. `pintada` es cuándo se pintó entera por última vez, en el reloj de la sangre y en el de verdad. La que no se ve no se mueve,
+/// y al volver se pone en hora de una vez. El paso se cuenta con el reloj de verdad, `ahora_ns`: el de la sangre va a la prisa que se le haya pedido, y espesa
+/// se pintaba menos veces en lugar de correr más despacio.
+pub fn Hora_pintada.toca(mut h: Hora_pintada, se_ve: bool, pintada: (u64, u64), fluido_ns: u64, paso_ms: i64, ahora_ns: u64) -> Option<f32> {
+    if pintada.0 > h.va_ns { h.va_ns = pintada.0 }
+    h.cuando_ns = std.num.max<u64>(h.cuando_ns, pintada.1)
     let va = fluido_ns.saturating_sub(h.va_ns)
-    if !se_ve || va < paso_ms.to_u64() * 900_000 { return .None }
+    if !se_ve || va == 0 || h.falta(paso_ms, ahora_ns) > 0 { return .None }
+    let tarde = ahora_ns.saturating_sub(h.le_toca_en(paso_ms))
+    // Sube de golpe y baja poco a poco: cuenta el peor despertar del último segundo.
+    if tarde <= 2 * TARDE_MAX_NS { h.tarde_ns = std.num.max<u64>(std.num.min<u64>(tarde, TARDE_MAX_NS), h.tarde_ns - h.tarde_ns / 32) }
     h.va_ns = fluido_ns
+    h.cuando_ns = ahora_ns
     .Some(va.to_f32() / 1_000_000_000.0)
 }
 
+/// Cuándo le toca otra vez. Dieciséis milisegundos y no los 16,67 de un sesentavo de segundo: apurando hasta ahí, volvían los saltos.
+priv fn Hora_pintada.le_toca_en(h: Hora_pintada, paso_ms: i64) -> u64 { h.cuando_ns + paso_ms.to_u64() * 1_000_000 - h.tarde_ns }
+
+/// Lo que queda para que le toque otra vez.
+priv fn Hora_pintada.falta(h: Hora_pintada, paso_ms: i64, ahora_ns: u64) -> u64 { h.le_toca_en(paso_ms).saturating_sub(ahora_ns) }
+
+/// Lo mismo, para quien espera por su cuenta.
+fn Hora_pintada.descansa_ns(h: Hora_pintada, paso_ms: i64, ahora_ns: u64) -> u64 { h.falta(paso_ms, ahora_ns) }
+
+/// Cuántos milisegundos puede descansar el bucle sin llegar tarde a la siguiente. Contados desde la última imagen y no desde la última vuelta: lo que tarda la
+/// vuelta se iba sumando a la espera.
+pub fn Hora_pintada.descansa_ms(h: Hora_pintada, paso_ms: i64, ahora_ns: u64) -> u64 { std.num.max<u64>(1, (h.falta(paso_ms, ahora_ns) + 999_999) / 1_000_000) }
+
 /// Cuánto hace, para el reloj de la materia, que nadie la mira. Donde hay ambiente manda el aire: si no corre, se para, y al volver sigue por donde iba.
-pub fn Estado.ocio_de_la_materia(s: Estado, ocioso_ms: i64) -> i64 { if s.ambienta() { if s.brisa.sopla { 0 } else { CALMA_MS } } else if s.quieto || !s.corre_en_alguna() { CALMA_MS } else if s.corre_la_materia() || s.corre_la_materia_web() { 0 } else { ocioso_ms } }
+pub fn Estado.ocio_de_la_materia(s: Estado, ocioso_ms: i64) -> i64 { if s.ambienta() { if s.brisa.sopla || s.espera_algo() { 0 } else { CALMA_MS } } else if s.quieto || !s.corre_en_alguna() { CALMA_MS } else if s.corre_la_materia() || s.corre_la_materia_web() { 0 } else { ocioso_ms } }
+
+/// Si hay algo en marcha que la persona espera: el asistente, la voz o una carga.
+fn Estado.espera_algo(s: Estado) -> bool { s.pensando || s.cargando || s.voz.d.fase != .Nada }
 
 /// Si la materia se mueve sola. Una familia quieta solo corre mientras se espera algo: así, en reposo, no pinta nada.
-pub fn Estado.materia_viva(s: Estado) -> bool { if Familia.del_tema(s.tema) is .Some((f, _)) && f.ambiente { s.brisa.sopla || !s.remanso.dormido() } else if Familia.del_tema(s.tema) is .Some((f, _)) && !f.corre { s.pensando || s.cargando || s.voz.d.fase != .Nada } else { true } }
+pub fn Estado.materia_viva(s: Estado) -> bool { if Familia.del_tema(s.tema) is .Some((f, _)) && f.ambiente { s.brisa.sopla || s.espera_algo() || !s.remanso.dormido() } else if Familia.del_tema(s.tema) is .Some((f, _)) && !f.corre { s.espera_algo() } else { true } }
 pub fn Estado.corre_la_materia(s: Estado) -> bool { s.se_ve_correr() && s.materia_viva() }
 pub fn Estado.corre_la_materia_web(s: Estado) -> bool { s.se_ve_correr_web() && (s.web.cargando || s.materia_viva()) }
 
@@ -76,8 +115,11 @@ pub fn Estado.en_portada(s: Estado) -> bool {
 /// Si lo que se ve es la bienvenida a una biblioteca vacía.
 pub fn Estado.estrena_biblioteca(s: Estado) -> bool { s.alcance is .All && s.cuenta_todos == 0 && s.filas.is_empty() && s.consulta.is_empty() }
 
-/// Cada cuánto avanza la sangre cuando es lo único que se mueve; lo grande que cae en una portada, a sesenta por segundo.
-pub fn Estado.paso_ms(s: Estado) -> i64 { if s.en_portada() || s.brisa.cuantos > 0 { 16 } else { 33 } }
+/// Cada cuánto avanza la sangre cuando es lo único que se mueve: a sesenta por segundo con quien la mira delante. A la mitad solo cuando la ventana está
+/// detrás de otra, o con batería si nadie toca nada: moverla más no se vería y gastaría.
+pub fn Estado.paso_ms(s: Estado) -> i64 { if s.en_portada() || s.brisa.cuantos > 0 || s.a_sesenta { 16 } else { 33 } }
+/// Si toca ir a sesenta: delante, y con corriente o con la persona haciendo algo. Con el Mac caliente o en bajo consumo, no.
+pub fn va_a_sesenta(delante: bool, con_corriente: bool, apurado: bool, ocioso_ms: i64) -> bool { delante && !apurado && (con_corriente || ocioso_ms < 5_000) }
 
 /// Adelanta el reloj de la sangre en lo que ya está pintado: cada caja conserva su desfase. Es lo que hace que moverse siempre salga barato: no se
 /// vuelve a montar la interfaz, solo cambian dos números por caja y la gráfica repite el resto. Las venas llevan otra cuenta y no se tocan.
@@ -99,12 +141,13 @@ pub fn adelantar(mut quads: [ui.engine.QuadInst], segundos: f32) -> u64 {
 }
 
 /// Mueve la sangre de una ventana sin repintarla, y los pétalos que caen por ella. Dice si había alguna.
-fn mover_sangre<W: std.Eq, M>(mut r: ui.app.Runner<W, M>, cual: W, segundos: f32, caen: [En_el_aire] = []) -> bool needs { ui.WindowHost } {
+fn mover_sangre<W: std.Eq, M>(mut r: ui.app.Runner<W, M>, cual: W, segundos: f32, mut calca: Calca, caen: [En_el_aire] = [], vena: Option<(f32, f32, f32)> = .None) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Calco, macos.Sys } {
     let ix = r.find_slot(cual) ?? return false
     let w = r.take_slot(ix) ?? return false
     let hay = adelantar(mut w.sh.core.fb.quads, segundos) > 0
+    if vena is .Some((corre, uno, otro)) { if mover_vena(mut w.sh.core.fb.quads, corre, [uno, otro]) { hay = true } }
     if !caen.is_empty() { let _ = mover_petalos(mut w.sh.core.fb.quads, caen) }
-    if hay { let _ = w.sh.present(mut w.session.scene, .Paint, false) }
+    if hay { calca.presentar(mut w.sh, mut w.session.scene, ui.WindowHost.now_ns()) }
     r.restore_slot(ix, move w)
     hay
 }

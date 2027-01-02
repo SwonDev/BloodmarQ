@@ -1,0 +1,377 @@
+/// El índice de búsqueda: qué palabras hay en cada enlace.
+///
+/// El motor guarda cada escritura en un trozo y, cada dieciséis, los junta en uno; cada dieciséis de esos, en otro mayor. Lo hace de golpe y dentro de la
+/// escritura a la que le toca: con textos de verdad, a las cuatro mil son segundos con todos esperando. Por eso:
+///   - está repartido en varias tablas, y ninguna llega a esa cuenta con un cambio que toque la biblioteca entera;
+///   - se rehace de enlace en enlace, cada uno en su escritura, y nunca dentro de un cambio sobre muchos: el cambio deja apuntado, con él, a cuáles les toca;
+///   - lo que falte por juntar se junta cuando nadie toca el Mac (`settle_index`).
+/// Lo apuntado sigue apuntado aunque la app se cierre. Mientras dura, `stale_index` dice cuántos faltan, para que quien busca lo sepa.
+namespace library
+
+/// No guarda copia de los textos: ya están en `bookmarks`, y de aquí solo se leen identificadores.
+priv const INDICE: str = "CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, starts, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2')"
+/// Con qué versión se queda la biblioteca cuando su índice está repartido: la 2, que para la 0.4.3 y las de antes es una con la búsqueda por rehacer. Así quien
+/// vuelve a ellas la abre con todo lo que haya guardado entretanto: hacen su copia, rehacen su tabla y la dejan en la 3. Y al volver a esta, la 3 dice que
+/// las suyas ya no valen. Mientras tanto, sus ayudantes ven que hay que abrir la app y no escriben.
+priv const REPARTIDO: i64 = 2
+
+/// Las tablas hacen falta además de la versión: una de las de antes que de verdad estuviera en la 2 no las tiene. Y la de antes solo puede estar con su marca.
+priv fn con_el_indice_repartido() -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"PRAGMA user_version".scalar<i64>()? != REPARTIDO { return false }
+    // Un punto por la última de las nuevas, otro por la cuenta, y dos menos por la de antes si está.
+    sql"SELECT coalesce(sum(CASE name WHEN $LA_DE_ANTES THEN -1 ELSE 1 END), 0) FROM sqlite_schema WHERE name IN (${"bookmarks_fts_${TABLAS_DEL_INDICE - 1}"}, $LA_DE_ANTES, $CUENTA_DE_ANTES)".scalar<i64>()? > 0
+}
+priv fn hay_tabla(t: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sqlite_schema WHERE name = $t".scalar<i64>()? > 0 }
+/// Cuántas tablas hay y cuántos enlaces seguidos van a cada una. Una biblioteca pequeña cabe en la primera, y ahí la relevancia es la del motor tal cual.
+priv const TABLAS_DEL_INDICE: i64 = 8
+priv const SEGUIDOS: i64 = 1024
+/// La de antes de repartirlo. Mientras se llenan las demás sigue entera y al día, y es a la que se pregunta: a un programa de la 0.4.3 que siguiera abierto, que
+/// solo conoce esta, tampoco le falta nada. Cuando las otras están, se quita de una vez. Desde entonces ese programa falla y lo dice; vacía, diría que no hay nada.
+priv const LA_DE_ANTES: str = "bookmarks_fts"
+/// Por dónde iba la cuenta de escrituras de la de antes la última vez que se miró: lo que pase de ahí lo ha escrito alguien después.
+priv const CUENTA_DE_ANTES: str = "de_antes_fts"
+
+priv fn indice_de(id: i64) -> str { "bookmarks_fts_${(std.num.max<i64>(id, 0) / SEGUIDOS) % TABLAS_DEL_INDICE}" }
+priv fn tablas_del_indice() -> Vec<str> { ["bookmarks_fts_$i" for i in 0..TABLAS_DEL_INDICE] }
+/// Si su búsqueda está como la deja esta versión.
+pub fn is_split() -> bool needs { sql.Db } fails { sql.Error } { con_el_indice_repartido()? }
+/// Si esta biblioteca la ha abierto alguna vez una versión que lo reparte. La 0.4.3 deja las tablas donde están.
+pub fn ever_split() -> bool needs { sql.Db } fails { sql.Error } { hay_tabla("bookmarks_fts_0")? }
+/// Si aún no se ha acabado de repartir.
+pub fn moving() -> bool needs { sql.Db } fails { sql.Error } { hay_tabla(LA_DE_ANTES)? }
+/// A qué tablas se pregunta ahora.
+priv fn donde_buscar() -> Vec<str> needs { sql.Db } fails { sql.Error } { if moving()? { [LA_DE_ANTES.clone()] } else { tablas_del_indice() } }
+priv fn crear_indice(mut tx: sql.Tx, t: str) needs { sql.Db } fails { sql.Error } { let _ = tx.exec(sql.frag(INDICE.replace("VIRTUAL TABLE bookmarks_fts ", "VIRTUAL TABLE $t ")))? }
+
+/// Los enlaces donde casa `v`, en todo lo suyo o solo en `columna`. `en` lo dice `donde_buscar`. Va escrito dentro y no como parámetro: son ocho tablas, y una
+/// regla larga no cabría.
+priv fn casan(v: str, en: [str], columna: str = "") -> sql.Query {
+    let suyo = "'${v.replace("'", "''").replace("\0", "")}'"
+    sql.unsafe_raw(std.text.join(["SELECT rowid AS id FROM $t WHERE ${if columna.is_empty() { t } else { columna }} MATCH $suyo" for t in en], " UNION ALL "))
+}
+/// Cuántos enlaces a la vista y no privados llevan esa palabra.
+pub fn public_with_word(v: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM bookmarks WHERE id IN (${casan(v, donde_buscar()?)}) AND deleted_ms = 0 AND source <> 'tor'".scalar<i64>()? }
+
+@derive(sql.Row, Copy)
+priv struct Casa { pub id: i64, pub p: f64 }
+@derive(sql.Row)
+priv struct Octetos { pub id: i64, pub hex: str }
+@derive(Copy)
+priv struct Nota_de { pub p: f64, pub cuantas: u64 }
+/// Una tabla del índice con algo dentro: cuántos enlaces y cuántas palabras suman.
+priv struct Tabla_con { pub nombre: str, pub n: i64, pub palabras: i64 }
+
+priv fn octetos(hex: str) -> Vec<u8> { let b: Vec<u8> = [0u8 for _ in 0..hex.len() / 2]; let _ = std.enc.hex_decode(hex, mut b) ?? return []; b }
+priv fn suma_de(b: [u8], desde: u64) -> i64 { let (i, n) = (desde, 0i64); while i < b.len() { n += numero_largo(b, mut i).to_i64() }; n }
+
+priv fn tablas_con_algo() -> Vec<Tabla_con> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Tabla_con> = []
+    for t in donde_buscar()? {
+        // La fila 1 de sus datos: cuántos hay y, por columna, cuántas palabras.
+        let .Some(x) = sql.frag("SELECT id, hex(block) AS hex FROM ${t}_data WHERE id = 1").query_opt<Octetos>()? else { continue }
+        let (b, i) = (octetos(x.hex), 0u64)
+        let n = numero_largo(b, mut i).to_i64()
+        if n > 0 { out.push(Tabla_con { nombre: t.clone(), n, palabras: suma_de(b, i) }) }
+    }
+    out
+}
+
+/// Con qué puntúa el motor: cuánto pesa repetir una palabra y cuánto resta un texto largo.
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+
+/// Los que casan con todas, el que más dice de ellas primero. Cada tabla puntúa con lo corriente que es una palabra, y lo largo que es un texto, entre los suyos:
+/// se deshace la cuenta y se hace otra vez con los de todas, o irían delante los de una tabla y no los que más dicen.
+priv fn mas_dicen(palabras: [str]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let con = tablas_con_algo()?
+    if con.is_empty() { return [] }
+    if con.len() == 1 {
+        let (t, texto) = (con[0].nombre.clone(), std.text.join([x.clone() for x in palabras], " "))
+        return [r.id for r in sql"SELECT rowid AS id FROM ${sql.frag(t)} WHERE ${sql.frag(t)} MATCH $texto ORDER BY bm25(${sql.frag(t)})".query_as<Id>()?]
+    }
+    let (total, todas) = (0i64, 0i64)
+    for t in con { total += t.n; todas += t.palabras }
+    let media = todas.to_f64() / total.to_f64()
+    let largos: Map<i64, f64> = Map.new()
+    let notas: Map<i64, Nota_de> = Map.new()
+    for k in 0..palabras.len() {
+        let suyos: Vec<Vec<Casa>> = []
+        let casan_: i64 = 0
+        for t in con {
+            let n = sql.frag(t.nombre)
+            let cs = sql"SELECT rowid AS id, bm25($n) AS p FROM $n WHERE $n MATCH ${palabras[k]}".query_as<Casa>()?
+            casan_ += cs.len().to_i64()
+            if k == 0 && !cs.is_empty() { for d in sql.frag("SELECT id, hex(sz) AS hex FROM ${t.nombre}_docsize").query_as<Octetos>()? { largos.insert(d.id, suma_de(octetos(d.hex), 0).to_f64()) } }
+            suyos.push(cs)
+        }
+        let de_todos = rareza(total, casan_)
+        for j in 0..con.len() {
+            let aqui = rareza(con[j].n, suyos[j].len().to_i64())
+            let su_media = con[j].palabras.to_f64() / con[j].n.to_f64()
+            for c in suyos[j] {
+                let largo = largos.lookup(c.id) ?? media
+                let r = (0.0 - c.p) / aqui
+                // Cuántas veces sale: un número entero.
+                let veces = std.f64.round(r * K1 * (1.0 - B + B * largo / su_media) / (K1 + 1.0 - r))
+                let p = de_todos * veces * (K1 + 1.0) / (veces + K1 * (1.0 - B + B * largo / media))
+                if k == 0 { notas.insert(c.id, Nota_de { p, cuantas: 1 }) } else if notas.lookup(c.id) is .Some(x) && x.cuantas == k { notas.insert(c.id, Nota_de { p: x.p + p, cuantas: k + 1 }) }
+            }
+        }
+    }
+    let van: Vec<Casa> = []
+    for (id, x) in notas.entries() { if x.cuantas == palabras.len() { van.push(Casa { id, p: x.p }) } }
+    van.sort_by { a, b => if a.p > b.p || (a.p == b.p && a.id < b.id) { .Less } else if a.p == b.p && a.id == b.id { .Equal } else { .Greater } }
+    [c.id for c in van]
+}
+/// Cuánto dice una palabra que llevan `n` de `total`, con la cuenta del motor.
+priv fn rareza(total: i64, n: i64) -> f64 { let x = std.f64.ln(((total - n).to_f64() + 0.5) / (n.to_f64() + 0.5)); if x <= 0.0 { 0.000001 } else { x } }
+
+/// Pasa el índice a sus tablas. El de una sola sigue sirviendo mientras se llenan, despacio. Uno más viejo no sirve, y se hace de nuevo. Abrir la app no espera a
+/// ninguna de las dos cosas.
+priv fn repartir_indice() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Otro proceso puede haberlo hecho mientras se esperaba el turno de escribir.
+        if provide { sql.InTx(tx.id()) } { con_el_indice_repartido()? } { return }
+        let era = tx.scalar<i64>(sql"PRAGMA user_version")?
+        for t in tablas_del_indice() { let _ = tx.exec(sql.frag("DROP TABLE IF EXISTS $t"))?; crear_indice(mut tx, t)? }
+        let _ = tx.exec(sql.frag("DROP TABLE IF EXISTS $CUENTA_DE_ANTES"))?
+        let _ = tx.exec(sql"DELETE FROM por_indexar")?
+        let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS por_indexar_id ON por_indexar(id)")?
+        if era < VERSION || !provide { sql.InTx(tx.id()) } { moving()? } {
+            let _ = tx.exec(sql.frag("DROP TABLE IF EXISTS $LA_DE_ANTES"))?
+            vaciar_frases(mut tx)?
+            queue_reindex(mut tx, [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks ORDER BY id")?], [])?
+        } else {
+            let _ = tx.exec(sql.frag("CREATE TABLE $CUENTA_DE_ANTES(origen INTEGER NOT NULL)"))?
+            let _ = tx.exec(sql.frag("INSERT INTO $CUENTA_DE_ANTES(origen) SELECT coalesce(max(origin), 0) FROM bookmarks_fts_docsize"))?
+            let _ = tx.exec(sql"INSERT INTO por_indexar(id) SELECT id FROM bookmarks WHERE id IN (SELECT id FROM bookmarks_fts_docsize) ORDER BY id DESC")?
+            // Los que no estén en la de antes no se encontrarían hasta su turno: van los primeros, y mientras falten se dice.
+            queue_reindex(mut tx, [r.id for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks WHERE id NOT IN (SELECT id FROM bookmarks_fts_docsize)")?], [])?
+        }
+        let _ = tx.exec(sql"PRAGMA user_version = 2")?
+    })?
+}
+
+@derive(sql.Row)
+priv struct Textos { pub otras: str, pub url: str, pub source: str, pub own_title: i64, pub file: str, pub titulos: str, pub title: str, pub description: str, pub site: str, pub note: str, pub body: str, pub fichas: str, pub media: str }
+
+/// El título con que se le encuentra es el que se ve: el suyo y, si no lo ha escrito nadie, también el que le ha puesto la app en cada idioma; sin
+/// ninguno, el que sale de su dirección.
+priv fn titulo_indexado(t: Textos) -> str {
+    // Sin título, de lo que uno se acuerda puede ser cualquier trozo de su dirección.
+    let suyo = if t.title.is_empty() { "${name_without_title(t.url, t.site, t.source, t.note)} ${std.text.from_utf8_slice(std.enc.percent_decode_bytes(std.bytes.of_str(t.url)) ?? []) ?? t.url}" } else { t.title.clone() }
+    if t.own_title == 0 && t.file.is_empty() && !t.titulos.is_empty() { "$suyo\n${t.titulos}" } else { suyo }
+}
+
+/// Cuántos esperan a que se rehaga su fila del índice.
+pub fn to_reindex() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM por_indexar".scalar<i64>()? }
+
+@derive(sql.Row, Copy)
+priv struct Pendiente { pub puesto: i64, pub id: i64 }
+
+/// Rehace la fila del índice de unos cuantos de los apuntados. Dice si quedan más.
+pub fn reindex_some(howmany: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT puesto, id FROM por_indexar LIMIT 1".query_opt<Pendiente>()? is .None { return false }
+    for _ in 0..howmany {
+        let quedaba = sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let p = tx.query_opt<Pendiente>(sql"SELECT puesto, id FROM por_indexar ORDER BY puesto LIMIT 1")? ?? return false
+            if p.id < 0 { rehacer_frases(mut tx, 0 - p.id - 1)? } else if p.puesto < 0 { reindexar(mut tx, p.id)? } else { mudar(mut tx, p.id)? }
+            let _ = tx.exec(sql"DELETE FROM por_indexar WHERE puesto = ${p.puesto}")?
+            true
+        })?
+        if !quedaba { return false }
+    }
+    true
+}
+
+/// Apunta, delante de los que hubiera, lo que el índice ya no dice bien: los enlaces y, de lo dicho en un vídeo, los tramos donde caen esas frases. Va en la
+/// transacción que los cambia.
+pub fn queue_reindex(mut tx: sql.Tx, ids: [i64], lines: [i64]) needs { sql.Db } fails { sql.Error } {
+    let puesto = tx.scalar<i64>(sql"SELECT min(0, coalesce(min(puesto), 0)) FROM por_indexar")?
+    let tramos: Set<i64> = Set.new()
+    for l in lines { tramos.insert(l / FRASES_DE_UNA) }
+    let van: Vec<i64> = [0 - t - 1 for t in tramos.items_view()]
+    for i in ids { van.push(i) }
+    for i in van { puesto -= 1; let _ = tx.exec(sql"INSERT INTO por_indexar(puesto, id) SELECT $puesto, $i WHERE NOT EXISTS (SELECT 1 FROM por_indexar WHERE id = $i AND puesto < 0)")? }
+}
+
+/// Uno se rehace en el momento, que son unas milésimas; varios se apuntan.
+priv fn reindexar_varios(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } { if ids.len() == 1 { reindexar(mut tx, ids[0])? } else if !ids.is_empty() { queue_reindex(mut tx, ids, [])? } }
+
+/// Cuántos de los apuntados hacen que una búsqueda pueda no encontrar lo que hay, o encontrar lo que ya no está.
+pub fn stale_index() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM por_indexar WHERE puesto < 0".scalar<i64>()? }
+
+/// A cuántos enlaces les falta, para decirlo. Lo dicho en un vídeo va por tramos, y cada vídeo cuenta una vez.
+pub fn stale_links() -> i64 needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(DISTINCT id) FROM por_indexar WHERE puesto < 0 AND id > 0".scalar<i64>()?
+    n + sql"SELECT count(DISTINCT l.bookmark) FROM por_indexar p JOIN transcript_lines l ON l.id >= (0 - p.id - 1) * $FRASES_DE_UNA AND l.id < (0 - p.id) * $FRASES_DE_UNA WHERE p.puesto < 0 AND p.id < 0 AND l.bookmark NOT IN (SELECT id FROM por_indexar WHERE puesto < 0)".scalar<i64>()?
+}
+
+/// Hasta estos se rehacen en un momento, y pueden esperar a que se deje de escribir.
+pub const POCOS_ATRASADOS: i64 = 12
+
+/// Rehace lo que el índice ya no dice bien. Acaba antes si la biblioteca falla o si `sigue` dice que no: lo que falte sigue apuntado. Entre uno y otro la suelta un
+/// instante, para los de este programa, y cada `SEGUIDO_NS`, el tiempo de `hueco`: otro programa prueba cada cierto rato, y si no lo hay no acierta nunca.
+pub fn refresh_stale(sigue: || -> bool, hueco: u64 = 2_000_000) needs { sql.Db } {
+    let desde = std.perf.now_ns()
+    while (stale_index() ?? 0) > 0 && sigue() {
+        let _ = reindex_some(1) ?? { return }
+        if std.perf.now_ns() - desde < SEGUIDO_NS { soltar(1_000_000) } else { soltar(hueco); desde = std.perf.now_ns() }
+    }
+}
+priv const SEGUIDO_NS: u64 = 50_000_000
+
+/// Las frases de un vídeo se rehacen por tramos de su número.
+priv const FRASES_DE_UNA: i64 = 200
+priv fn rehacer_frases(mut tx: sql.Tx, tramo: i64) needs { sql.Db } fails { sql.Error } {
+    let (desde, hasta) = (tramo * FRASES_DE_UNA, (tramo + 1) * FRASES_DE_UNA)
+    let _ = tx.exec(sql"DELETE FROM transcript_fts WHERE rowid >= $desde AND rowid < $hasta")?
+    for l in tx.query_as<Frase>(sql"SELECT id, text FROM transcript_lines WHERE id >= $desde AND id < $hasta")? { let _ = tx.exec(sql"INSERT INTO transcript_fts(rowid, text) VALUES(${l.id}, ${separar(l.text)})")? }
+}
+/// El de las frases, vacío y con todas apuntadas.
+priv fn vaciar_frases(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = tx.query_opt<Hecha_con>(sql"SELECT sql FROM sqlite_schema WHERE name = 'transcript_fts'")? else { return }
+    let _ = tx.exec(sql"DROP TABLE transcript_fts")?
+    let _ = tx.exec(sql.frag(x.sql))?
+    queue_reindex(mut tx, [], [r.id * FRASES_DE_UNA for r in tx.query_as<Id>(sql"SELECT DISTINCT id / $FRASES_DE_UNA AS id FROM transcript_lines")?])?
+}
+@derive(sql.Row)
+priv struct Hecha_con { pub sql: str }
+
+/// Hace de nuevo los índices de búsqueda y después el archivo entero. Un índice guarda las palabras de lo borrado, y dónde iba cada una, hasta que se junta con
+/// otros. Los índices, de enlace en enlace; el archivo, de una vez, y mientras nadie más escribe. Falso si ahora no se puede, o si `sigue` dice que se deje: lo
+/// que falte por rehacer sigue apuntado.
+pub fn forget_erased(sigue: || -> bool) -> bool needs { sql.Db } {
+    if !sigue() { return false }
+    // La de antes de repartirlo no se hace otra vez: lo que solo estuviera en ella se apunta.
+    if (try { sql.tx_write(|mut tx: sql.Tx| -> () { dejar_la_de_antes(mut tx)? })? }) is .Err(_) { return false }
+    for t in tablas_del_indice() {
+        if (try { sql.tx_write(|mut tx: sql.Tx| -> () {
+            let suyos = [r.id for r in tx.query_as<Id>(sql.frag("SELECT id FROM ${t}_docsize"))?]
+            let _ = tx.exec(sql.frag("DROP TABLE $t"))?
+            crear_indice(mut tx, t)?
+            queue_reindex(mut tx, suyos, [])?
+        })? }) is .Err(_) { return false }
+    }
+    if (try { sql.tx_write(|mut tx: sql.Tx| -> () { vaciar_frases(mut tx)? })? }) is .Err(_) { return false }
+    refresh_stale(sigue)
+    (stale_index() ?? 1) == 0 && sigue() && compact()
+}
+
+/// Un ayudante o una barra de la 0.4.3 que ya estuvieran abiertos siguen escribiendo en la tabla de antes, y lo que borran del todo no lo quitan de las nuevas.
+/// Lo suyo se apunta para pasarlo también. Dice cuántos eran.
+pub fn adopt_strays() -> i64 needs { sql.Db } fails { sql.Error } {
+    if !moving()? { return 0 }
+    // Una barra de la 0.4.3 que arranque con esta app abierta rehace su tabla entera y deja la biblioteca en la 3: se reparte otra vez.
+    if !con_el_indice_repartido()? { repartir_indice()?; return to_reindex()? }
+    if los_de_otro()?.is_empty() { return 0 }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 { apuntar_lo_de_otro(mut tx)? })?
+}
+/// Los que alguien ha escrito en la de antes desde la última vez, y los que siguen en las nuevas y ya no existen.
+priv fn los_de_otro() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = [r.id for r in sql.frag("SELECT id FROM ${LA_DE_ANTES}_docsize WHERE origin > (SELECT max(origen) FROM $CUENTA_DE_ANTES)").query_as<Id>()?]
+    for t in tablas_del_indice() { for r in sql.frag("SELECT id FROM ${t}_docsize WHERE id NOT IN (SELECT id FROM breves) AND id NOT IN (SELECT id FROM por_indexar)").query_as<Id>()? { out.push(r.id) } }
+    out
+}
+priv fn apuntar_lo_de_otro(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    let van = provide { sql.InTx(tx.id()) } { los_de_otro()? }
+    // En la de antes ya están bien: les toca con los que se mudan, no con los que la búsqueda no dice bien.
+    let puesto = tx.scalar<i64>(sql"SELECT max(0, coalesce(max(puesto), 0)) FROM por_indexar")?
+    for i in van { puesto += 1; let _ = tx.exec(sql"INSERT INTO por_indexar(puesto, id) SELECT $puesto, $i WHERE NOT EXISTS (SELECT 1 FROM por_indexar WHERE id = $i)")? }
+    let _ = tx.exec(sql.frag("UPDATE $CUENTA_DE_ANTES SET origen = (SELECT coalesce(max(origin), 0) FROM ${LA_DE_ANTES}_docsize)"))?
+    van.len().to_i64()
+}
+
+/// Con todo ya en las nuevas, quita la de antes. Se mira y se hace de una vez: lo que alguien escribiera entre lo uno y lo otro se quedaría sin índice. Dice si la
+/// ha quitado.
+pub fn retire_old_index() -> bool needs { sql.Db } fails { sql.Error } {
+    if !moving()? || to_reindex()? > 0 { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if provide { sql.InTx(tx.id()) } { !moving()? || !con_el_indice_repartido()? || to_reindex()? > 0 } { return false }
+        if apuntar_lo_de_otro(mut tx)? > 0 { return false }
+        dejar_la_de_antes(mut tx)?
+        true
+    })?
+}
+
+/// Quita la de antes aunque las nuevas no estén llenas. Lo que les falte se apunta como atrasado: desde ahora la búsqueda no lo encuentra, y lo dice.
+priv fn dejar_la_de_antes(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if provide { sql.InTx(tx.id()) } { moving()? } {
+        let faltan = [r.id for r in tx.query_as<Id>(sql"SELECT DISTINCT id FROM por_indexar WHERE puesto > 0 AND id > 0")?]
+        let _ = tx.exec(sql"DELETE FROM por_indexar WHERE puesto > 0 AND id > 0")?
+        queue_reindex(mut tx, faltan, [])?
+        let _ = tx.exec(sql.frag("DROP TABLE $LA_DE_ANTES"))?
+    }
+    let _ = tx.exec(sql.frag("DROP TABLE IF EXISTS $CUENTA_DE_ANTES"))?
+}
+/// Si al escribir otra vez en la de antes el motor juntaría de golpe miles de enlaces, con todos esperando. Le pasa a una de cada cuatro mil.
+priv fn le_toca_juntar() -> bool needs { sql.Db } fails { sql.Error } { let n = trozos_de(LA_DE_ANTES)?; n.len() > 2 && n[0..3].all({ x => x >= TROZOS_JUNTOS - 1 }) }
+
+/// Rehace la fila del índice de un enlace a partir de lo que hay guardado. Si el enlace ya no está, la suya sobra.
+priv fn reindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    desindexar(mut tx, id)?
+    indexar(mut tx, id)?
+}
+/// Deja en las nuevas un enlace que en la de antes ya está bien.
+priv fn mudar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM ${sql.frag(indice_de(id))} WHERE rowid = $id")?
+    indexar_en(mut tx, id, [indice_de(id)])?
+}
+priv fn desindexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } { for t in donde_escribir(mut tx, id)? { let _ = tx.exec(sql"DELETE FROM ${sql.frag(t)} WHERE rowid = $id")? } }
+priv fn indexar(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    if provide { sql.InTx(tx.id()) } { moving()? && le_toca_juntar()? } { dejar_la_de_antes(mut tx)? }
+    indexar_en(mut tx, id, donde_escribir(mut tx, id)?)?
+}
+priv fn donde_escribir(mut tx: sql.Tx, id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { if provide { sql.InTx(tx.id()) } { moving()? } { [LA_DE_ANTES.clone(), indice_de(id)] } else { [indice_de(id)] } }
+priv fn indexar_en(mut tx: sql.Tx, id: i64, en: [str]) needs { sql.Db } fails { sql.Error } {
+    let t = tx.query_opt<Textos>(sql"SELECT coalesce((SELECT group_concat(u.site || ' ' || u.name, ' ') FROM bookmark_urls u WHERE u.bookmark = bookmarks.id), '') AS otras, url, source, own_title, file, coalesce((SELECT group_concat(e.title, char(10)) FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS titulos, title, description, site, note, body || coalesce((SELECT char(10) || group_concat(text, ' ') FROM transcript_lines l WHERE l.bookmark = bookmarks.id), '') AS body, coalesce((SELECT group_concat(' ' || e.title || ' ' || e.summary || ' ' || e.uses, ' ') FROM enrichments e WHERE e.bookmark = bookmarks.id), '') AS fichas, coalesce((SELECT group_concat(m.text, ' ') FROM media_text m WHERE m.bookmark = bookmarks.id), '') AS media FROM bookmarks WHERE id = $id")? ?? return
+    let subrayados: Vec<str> = []
+    for h in tx.query_as<Highlight>(sql"SELECT id, bookmark, text, note, color, created_ms FROM highlights WHERE bookmark = $id ORDER BY id")? {
+        subrayados.push("${h.text} ${h.note}".clone())
+    }
+    let v: Vec<str> = [separar(x) for x in [titulo_indexado(t), "${t.description}${t.fichas}", if t.otras.is_empty() { t.site.clone() } else { "${t.site} ${t.otras}" }, t.note.clone(), std.text.join(etiquetas_en(mut tx, id)?, " "), "${t.body} ${t.media}", std.text.join(subrayados, " ")]]
+    for t_ in en { let _ = tx.exec(sql"INSERT INTO ${sql.frag(t_)}(rowid, title, description, site, note, tags, body, highlights, starts) VALUES($id, ${v[0]}, ${v[1]}, ${v[2]}, ${v[3]}, ${v[4]}, ${v[5]}, ${v[6]}, ${comienzos(v)})")? }
+}
+
+/// Cuántos trozos hay en cada nivel de una tabla del índice, del menor al mayor. Lo dice la fila 10 de sus datos, con el formato del motor.
+priv fn trozos_de(t: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let .Some(f) = sql.frag("SELECT id, hex(block) AS hex FROM ${t}_data WHERE id = 10").query_opt<Octetos>()? else { return [] }
+    let b = octetos(f.hex)
+    // Cuatro octetos de cuenta y, en los que admiten borrar, una marca de otros cuatro.
+    let (i, con_origen) = if b.len() > 8 && b[4] == 0xff { (8u64, true) } else { (4u64, false) }
+    let (niveles, _, _) = (numero_largo(b, mut i), numero_largo(b, mut i), numero_largo(b, mut i))
+    let out: Vec<u64> = []
+    for _ in 0..std.num.min<u64>(niveles, 64) {
+        let _ = numero_largo(b, mut i)
+        let n = numero_largo(b, mut i)
+        for _ in 0..std.num.min<u64>(n, 2000) * (if con_origen { 8 } else { 3 }) { let _ = numero_largo(b, mut i) }
+        out.push(n)
+    }
+    out
+}
+priv fn numero_largo(b: [u8], mut i: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..9u64 {
+        if i >= b.len() { return n }
+        let x = b[i].to_u64()
+        i += 1
+        if k == 8 { return (n << 8) | x }
+        n = (n << 7) | (x & 127)
+        if x < 128 { return n }
+    }
+    n
+}
+
+/// Junta ya lo que el motor juntaría dentro de unas cuantas escrituras, para que no le toque a nadie. No sabe hacerlo si se le pide: se le dan escrituras de
+/// nada hasta que llega a su cuenta. Coge la biblioteca unos segundos: solo sin nadie delante. Lo deja si `sigue` dice que no.
+pub fn settle_index(sigue: || -> bool) needs { sql.Db } fails { sql.Error } {
+    for t in tablas_del_indice() {
+        loop {
+            let n = trozos_de(t)?
+            // Medio camino andado: antes no corre prisa.
+            if !(n.len() > 1 && n[1..n.len()].any({ x => x >= TROZOS_JUNTOS / 2 })) { break }
+            for _ in 0..TROZOS_JUNTOS { if !sigue() { return }; sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql.frag("INSERT INTO $t(rowid, title) VALUES(-1, 'x')"))? })?; sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql.frag("DELETE FROM $t WHERE rowid = -1"))? })? }
+        }
+    }
+}
+priv const TROZOS_JUNTOS: u64 = 16

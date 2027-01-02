@@ -1,0 +1,534 @@
+/// Lo quieto, en una calca. Mover la sangre es cambiar unas pocas cajas, pero presentarla obligaba a dar forma otra vez a todo el texto, a desenfocar lo que
+/// hay tras la barra y a pintar la ventana entera, sesenta veces por segundo. Cuando la ventana lleva un rato sin cambiar, lo que no se mueve se dibuja una vez
+/// en una textura aparte; desde entonces cada imagen es esa textura y, encima, la sangre con lo que la pisa.
+///
+/// Sale lo mismo, punto por punto: la textura entra la primera de la misma pasada y el resto va detrás en su orden de siempre, así que cada mezcla se hace con
+/// los mismos números. Lo que no encaja en este reparto no se reparte: se presenta entero, como antes.
+namespace bloodmarq
+
+/// Lo que tiene que llevar quieta la ventana para que compense dibujar la calca.
+pub const CALCA_MS: u64 = 300
+/// Los huecos de texturas ajenas que usa. La app no usa ninguno más.
+priv const HUECO_CALCA: u32 = 16
+priv const HUECO_PREVIA: u32 = 17
+
+/// Un rectángulo por sus cantos: izquierda, arriba, derecha y abajo.
+@derive(Copy, Eq)
+pub struct Trozo_de { x0: f32, y0: f32, x1: f32, y1: f32 }
+priv const TODO_ENTERO: Trozo_de = Trozo_de { x0: -1.0e6, y0: -1.0e6, x1: 1.0e6, y1: 1.0e6 }
+fn Trozo_de.vacio(a: Trozo_de) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+fn Trozo_de.pisa(a: Trozo_de, b: Trozo_de) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+fn Trozo_de.dentro(a: Trozo_de, b: Trozo_de) -> bool { a.x0 >= b.x0 && a.x1 <= b.x1 && a.y0 >= b.y0 && a.y1 <= b.y1 }
+fn Trozo_de.comun(a: Trozo_de, b: Trozo_de) -> Trozo_de { Trozo_de { x0: std.num.max<f32>(a.x0, b.x0), y0: std.num.max<f32>(a.y0, b.y0), x1: std.num.min<f32>(a.x1, b.x1), y1: std.num.min<f32>(a.y1, b.y1) } }
+fn Trozo_de.con(a: Trozo_de, b: Trozo_de) -> Trozo_de { Trozo_de { x0: std.num.min<f32>(a.x0, b.x0), y0: std.num.min<f32>(a.y0, b.y0), x1: std.num.max<f32>(a.x1, b.x1), y1: std.num.max<f32>(a.y1, b.y1) } }
+/// Hasta el punto entero de fuera: así ningún corte cae a mitad de un píxel y cada uno es de un lado o del otro.
+fn Trozo_de.a_punto(a: Trozo_de) -> Trozo_de { Trozo_de { x0: std.f32.floor(a.x0), y0: std.f32.floor(a.y0), x1: std.f32.ceil(a.x1), y1: std.f32.ceil(a.y1) } }
+/// Lo que queda de `a` al quitarle `b`: hasta cuatro tiras que no se pisan.
+fn Trozo_de.menos(a: Trozo_de, b: Trozo_de) -> Vec<Trozo_de> {
+    if !a.pisa(b) { return [a] }
+    let c = a.comun(b)
+    [t for t in [
+        // De arriba abajo primero: un corte a lo ancho cruzaría las esquinas redondas del otro lado.
+        Trozo_de { x0: a.x0, y0: a.y0, x1: c.x0, y1: a.y1 }, Trozo_de { x0: c.x1, y0: a.y0, x1: a.x1, y1: a.y1 },
+        Trozo_de { x0: c.x0, y0: a.y0, x1: c.x1, y1: c.y0 }, Trozo_de { x0: c.x0, y0: c.y1, x1: c.x1, y1: a.y1 }
+    ] if !t.vacio()]
+}
+priv fn trozo_en(r: simd<f32, 4>) -> Trozo_de { let q = r.to_array(); Trozo_de { x0: q[0], y0: q[1], x1: q[0] + q[2], y1: q[1] + q[3] } }
+
+/// De qué clase es una pieza. El motor pinta, dentro de cada banda, en este orden.
+@derive(Copy, Eq)
+enum Clase { Caja, Triangulo, Imagen, Trazo, Icono, Letra }
+fn Clase.turno(c: Clase) -> u32 { match c { .Caja => 0, .Triangulo => 1, .Imagen => 2, .Trazo => 3, .Icono => 4, .Letra => 5 } }
+
+/// Una pieza de lo pintado: cuándo le toca y qué ocupa.
+@derive(Copy)
+struct Pintada_suelta { clase: Clase, i: u64, orden: u32, caja: Trozo_de, sangre: bool = false, suelta: bool = false, esmerila: bool = false }
+
+/// Cómo queda repartido lo pintado. `viva` es lo que se presenta cada vez, encima de la calca; `quieta`, lo que va en ella. `zonas` son los sitios de vidrio: lo que
+/// se ve borroso detrás incluye la sangre que tienen al lado, y en la calca no está. Esos sitios se copian de `previa`, que es la ventana entera menos lo vivo
+/// que va encima de ellos.
+pub struct Reparto { pub quieta: Pintura, pub viva: Pintura, pub de: Vec<Option<u64>>, pub previa: Pintura = Pintura {}, pub zonas: Vec<Trozo_de> = [] }
+
+/// Las listas que pide el motor. `letras` conserva el largo de la original, con las que no tocan vacías: el motor compara cada una con la que fue.
+pub struct Pintura {
+    pub cajas: Vec<ui.engine.QuadInst> = [], pub triangulos: Vec<ui.engine.TriInst> = [], pub imagenes: Vec<ui.engine.ImageInst> = [], pub trazos: Vec<ui.engine.StrokeInst> = []
+    pub iconos: Vec<ui.engine.IconRun> = [], pub letras: Vec<ui.engine.TextRun> = [], pub recortes: Vec<ui.engine.ClipRect> = []
+    /// Lo que se dibuja fuera de la pantalla no se compara con nada: ahí la lista puede alargarse.
+    priv alarga: bool = false
+}
+
+priv fn es_petalo(q: ui.engine.QuadInst) -> bool {
+    let c = q.fill.to_array()
+    ui.engine.is_material_kind(q.kind) && c[3].to_f32() > 0.0 && (c[2].to_f32() / c[3].to_f32()).round() == (P_AMBIENTE + 3).to_f32() && q.rect.to_array()[2] < 60.0
+}
+/// Una caja sin color, sin borde y sin sombra: el fondo de una fila que no está elegida, por ejemplo.
+priv fn no_pinta(q: ui.engine.QuadInst) -> bool { q.kind == ui.engine.QUAD_RECT && (q.flags & ui.engine.QUAD_FROST) == 0u32 && q.fill.to_array()[3].to_f32() == 0.0 && q.second_ink.to_array()[3].to_f32() == 0.0 && q.shadow.to_array()[3].to_f32() == 0.0 }
+/// Si es de las que se mueven sin volver a montar la ventana. Una vena parada también cuenta: puede echar a correr.
+priv fn se_adelanta(q: ui.engine.QuadInst) -> bool { ui.engine.is_material_kind(q.kind) && q.fill.to_array()[3].to_f32() > 0.0 }
+
+/// Lo que llega a pintar una caja: el mismo margen que le da el sombreador del motor (`quad_vs`).
+priv fn abarca(q: ui.engine.QuadInst) -> Trozo_de {
+    let (r, s) = (trozo_en(q.rect), q.shadow.to_array())
+    let (borrosa, baja) = (s[0].to_f32(), s[1].to_f32())
+    let m = if q.kind == ui.engine.QUAD_RECT && borrosa > 0.01 && s[3].to_f32() > 0.001 { borrosa * 2.4 + std.f32.abs(baja) + 2.0 } else { 1.5 }
+    Trozo_de { x0: r.x0 - m, y0: r.y0 - m, x1: r.x1 + m, y1: r.y1 + m }
+}
+/// El recorte que lleva puesto, con sus esquinas. Sin recorte, todo.
+priv fn recorte(indice: Option<u64>, suyo: simd<f32, 4>, recortes: [ui.engine.ClipRect]) -> (Trozo_de, simd<f32, 4>) {
+    let recto = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let (r, esquinas) = if indice is .Some(k) { if k < recortes.len { (recortes[k].rect, recortes[k].radii) } else { (suyo, recto) } } else { (suyo, recto) }
+    let q = r.to_array()
+    (if q[0] == 0.0 && q[1] == 0.0 && q[2] == 0.0 && q[3] == 0.0 { TODO_ENTERO } else { trozo_en(r) }, esquinas)
+}
+priv fn de_caja(q: ui.engine.QuadInst) -> Option<u64> { if (q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32 { .Some((q.flags >> 16u32).to_u64()) } else { .None } }
+priv fn de_indice(k: u32) -> Option<u64> { if k == ui.engine.NO_CLIP { .None } else { .Some(k.to_u64()) } }
+
+priv fn turno_de(encima: bool, banda: u32, clase: Clase) -> u32 { (if encima { 4096u32 } else { 0u32 }) + banda * 8u32 + clase.turno() }
+priv fn banda_de(f: u32) -> u32 { (f >> 8u32) & 255u32 }
+
+/// Todas las piezas, en el orden en que se pintan.
+priv fn pintado_de(f: ui.engine.FrameBuffers) -> Vec<Pintada_suelta> {
+    let out: Vec<Pintada_suelta> = []
+    let nada = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let clips = f.clips.view_of()
+    for i in 0..f.quads.len() {
+        let q = f.quads[i]
+        if no_pinta(q) { continue }
+        out.push(Pintada_suelta {
+            clase: .Caja, i, orden: turno_de((q.flags & ui.engine.QUAD_OVERLAY) != 0u32, banda_de(q.flags), .Caja), caja: abarca(q).comun(recorte(de_caja(q), q.clip, clips).0)
+            sangre: se_adelanta(q), suelta: es_petalo(q), esmerila: (q.flags & ui.engine.QUAD_FROST) != 0u32 || (q.kind >= 1u32 && q.kind <= 3u32)
+        })
+    }
+    for i in 0..f.tris.len() {
+        let t = f.tris[i]
+        let (a, b, c, m) = (t.a.to_array(), t.b.to_array(), t.c.to_array(), t.meta.to_array())
+        let caja = Trozo_de { x0: std.num.min<f32>(a[0], std.num.min<f32>(b[0], c[0])) - 1.0, y0: std.num.min<f32>(a[1], std.num.min<f32>(b[1], c[1])) - 1.0, x1: std.num.max<f32>(a[0], std.num.max<f32>(b[0], c[0])) + 1.0, y1: std.num.max<f32>(a[1], std.num.max<f32>(b[1], c[1])) + 1.0 }
+        out.push(Pintada_suelta { clase: .Triangulo, i, orden: turno_de((m[1] & ui.engine.QUAD_OVERLAY) != 0u32, banda_de(m[1]), .Triangulo), caja: caja.comun(recorte(de_indice(m[0]), nada, clips).0) })
+    }
+    for i in 0..f.images.len() {
+        let q = f.images[i]
+        let k: Option<u64> = if (q.flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32 { .Some((q.flags >> 16u32).to_u64()) } else { .None }
+        out.push(Pintada_suelta { clase: .Imagen, i, orden: turno_de((q.flags & ui.engine.QUAD_OVERLAY) != 0u32, banda_de(q.flags), .Imagen), caja: trozo_en(q.rect).comun(recorte(k, q.clip, clips).0) })
+    }
+    for i in 0..f.strokes.len() {
+        let q = f.strokes[i]
+        let (c, e, m) = (q.ctrl.to_array(), q.end_w.to_array(), q.meta.to_array())
+        // El arco se sale de sus puntos: se cuenta un cuadrado de su largo.
+        let g = std.f32.abs(e[2]) + 2.0 + std.f32.abs(e[3])
+        let caja = Trozo_de { x0: std.num.min<f32>(c[0], std.num.min<f32>(c[2], e[0])) - g, y0: std.num.min<f32>(c[1], std.num.min<f32>(c[3], e[1])) - g, x1: std.num.max<f32>(c[0], std.num.max<f32>(c[2], e[0])) + g, y1: std.num.max<f32>(c[1], std.num.max<f32>(c[3], e[1])) + g }
+        out.push(Pintada_suelta { clase: .Trazo, i, orden: turno_de((m[2] & ui.engine.QUAD_OVERLAY) != 0u32, banda_de(m[2]), .Trazo), caja: caja.comun(recorte(de_indice(m[0]), nada, clips).0) })
+    }
+    for i in 0..f.icons.len() {
+        let q = f.icons[i]
+        let con_indice = (q.kind & ui.engine.ICON_CLIP_INDEX) != 0u8
+        let k: Option<u64> = if con_indice { de_indice(q.clip.to_array()[0].to_bits()) } else { .None }
+        let banda = (q.weight & ui.engine.ICON_BAND_HI_MASK).to_u32() | ((q.kind & ui.engine.ICON_BAND_LO_MASK) >> ui.engine.ICON_BAND_LO_SHIFT).to_u32()
+        out.push(Pintada_suelta { clase: .Icono, i, orden: turno_de((q.kind & 128u8) != 0u8, banda, .Icono), caja: trozo_en(q.rect).comun(recorte(k, if con_indice { nada } else { q.clip }, clips).0) })
+    }
+    for i in 0..f.runs.len() {
+        let q = f.runs[i]
+        if q.byte_len == 0u32 { continue }
+        let (con_indice, r, s, pt) = ((q.align & ui.engine.RUN_CLIP_INDEX) != 0u8, trozo_en(q.rect), q.shift.to_array(), q.size_milli.to_f32() / ui.engine.RUN_SIZE_UNITS_PER_PT)
+        let k: Option<u64> = if con_indice { de_indice(q.clip.to_array()[0].to_bits()) } else { .None }
+        let banda = if con_indice && (q.align & ui.engine.RUN_BANDED) != 0u8 { q.clip.to_array()[1].to_bits() & 255u32 } else { 0u32 }
+        // Una letra se sale algo de su renglón, por arriba y por los lados.
+        let caja = Trozo_de { x0: r.x0 + s[0] - pt * 0.2, y0: r.y0 + s[1] - pt * 0.5, x1: r.x1 + s[0] + pt * 0.2, y1: r.y1 + s[1] + pt * 0.5 }
+        out.push(Pintada_suelta { clase: .Letra, i, orden: turno_de((q.align & ui.engine.RUN_OVERLAY) != 0u8, banda, .Letra), caja: caja.comun(recorte(k, if con_indice { nada } else { q.clip }, clips).0) })
+    }
+    // Dentro del mismo turno manda el sitio que ocupaba en su lista.
+    out.sort_by { a, b => if a.orden != b.orden { a.orden.cmp(b.orden) } else { a.i.cmp(b.i) } }
+    out
+}
+
+fn Pintada_suelta.se_parte(p: Pintada_suelta) -> bool { p.clase == .Caja || p.clase == .Imagen || p.clase == .Letra }
+/// El recorte que lleva puesto una pieza de las que se parten.
+priv fn recorte_de(f: ui.engine.FrameBuffers, p: Pintada_suelta) -> (Trozo_de, simd<f32, 4>) {
+    let clips = f.clips.view_of()
+    match p.clase {
+        .Caja => recorte(de_caja(f.quads[p.i]), f.quads[p.i].clip, clips)
+        .Imagen => { let q = f.images[p.i]; recorte(if (q.flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32 { .Some((q.flags >> 16u32).to_u64()) } else { .None }, q.clip, clips) }
+        .Letra => { let q = f.runs[p.i]; if (q.align & ui.engine.RUN_CLIP_INDEX) != 0u8 { recorte(de_indice(q.clip.to_array()[0].to_bits()), std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), clips) } else { recorte(.None, q.clip, clips) } }
+        _ => (TODO_ENTERO, std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]))
+    }
+}
+/// Los cuadros donde ese recorte es redondo y la pieza llega.
+priv fn esquinas_de(f: ui.engine.FrameBuffers, p: Pintada_suelta) -> Vec<Trozo_de> {
+    let (c, radios) = recorte_de(f, p)
+    let r = radios.to_array()
+    [t for t in [
+        Trozo_de { x0: c.x0, y0: c.y0, x1: c.x0 + r[0], y1: c.y0 + r[0] }, Trozo_de { x0: c.x1 - r[1], y0: c.y0, x1: c.x1, y1: c.y0 + r[1] }
+        Trozo_de { x0: c.x1 - r[2], y0: c.y1 - r[2], x1: c.x1, y1: c.y1 }, Trozo_de { x0: c.x0, y0: c.y1 - r[3], x1: c.x0 + r[3], y1: c.y1 }
+    ] if !t.vacio() && t.pisa(p.caja)]
+}
+
+/// Si esta caja tapa del todo lo que tiene debajo, y qué.
+priv fn tapa(q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]) -> Option<Trozo_de> {
+    if q.kind != ui.engine.QUAD_RECT || q.fill.to_array()[3].to_f32() < 1.0 { return .None }
+    let suyo = q.radii.to_array()
+    if std.num.max<f32>(std.num.max<f32>(suyo[0].to_f32(), suyo[1].to_f32()), std.num.max<f32>(suyo[2].to_f32(), suyo[3].to_f32())) > 0.0 { return .None }
+    let (c, esquinas) = recorte(de_caja(q), q.clip, clips)
+    // Donde el recorte es redondo no tapa: se le quita una banda a cada lado.
+    let e = esquinas.to_array()
+    let m = std.num.max<f32>(std.num.max<f32>(e[0], e[1]), std.num.max<f32>(e[2], e[3]))
+    let t = trozo_en(q.rect).comun(Trozo_de { x0: c.x0 + m, y0: c.y0, x1: c.x1 - m, y1: c.y1 })
+    // Medio punto por lado: el canto de una caja va suavizado.
+    let t = Trozo_de { x0: t.x0 + 0.5, y0: t.y0 + 0.5, x1: t.x1 - 0.5, y1: t.y1 - 0.5 }
+    if t.vacio() { .None } else { .Some(t) }
+}
+
+/// Una región de la pantalla donde hay sangre: todo lo que cae en ella desde la pieza `desde` se pinta cada vez.
+@derive(Copy)
+struct Region { en: Trozo_de, desde: u64 }
+
+/// Reparte lo pintado. Si hay algo que no se puede partir sin que cambie un punto, nada.
+pub fn repartir_lo_pintado(f: ui.engine.FrameBuffers, ancho: f32, alto: f32) -> Option<Reparto> {
+    let todas = pintado_de(f)
+    let clips = f.clips.view_of()
+    let ventana = Trozo_de { x0: 0.0, y0: 0.0, x1: ancho, y1: alto }
+    let n = todas.len()
+    // Desde el primer pétalo, que va por toda la ventana, todo es de encima.
+    let sueltos = n
+    for k in 0..n { if todas[k].suelta { sueltos = k; break } }
+    let regiones: Vec<Region> = []
+    let libres = Vec.filled<bool>(n, false)
+    for k in 0..sueltos {
+        if !todas[k].sangre { continue }
+        let ve = todas[k].caja.comun(ventana)
+        if ve.vacio() { continue }
+        let en = ve.a_punto()
+        // Sin nada encima que no sea otra sangre va detrás de todo, entera, y no hace falta hacerle sitio. Así la cascada de arriba no arrastra lo que cuelga sobre ella.
+        let pisada = for j in k + 1..n { if !todas[j].sangre && todas[j].caja.pisa(en) { break true } } else { false }
+        if !pisada { libres[k] = true; continue }
+        // Lo que otra caja tapa después no hay que moverlo.
+        for j in k + 1..n {
+            if todas[j].clase != .Caja { continue }
+            let t = tapa(f.quads[todas[j].i], clips) ?? continue
+            if !t.pisa(en) { continue }
+            if en.x0 >= t.x0 && en.x1 <= t.x1 {
+                if en.y0 >= t.y0 { en = Trozo_de { y0: std.num.min<f32>(en.y1, std.f32.floor(t.y1)), ..en } }
+                if en.y1 <= t.y1 { en = Trozo_de { y1: std.num.max<f32>(en.y0, std.f32.ceil(t.y0)), ..en } }
+            }
+        }
+        if !en.vacio() { regiones.push(Region { en, desde: k }) }
+    }
+    // Las que se pisan son una. Y la que corta algo que no se sabe cortar, crece hasta que le cabe.
+    let cambia = true
+    let vueltas = 0u64
+    while cambia {
+        cambia = false
+        vueltas += 1
+        if vueltas > 64 { return .None }
+        // Se recorre contando: al fundir dos, la lista se acorta.
+        let i = 0u64
+        while i < regiones.len() {
+            let j = i + 1
+            while j < regiones.len() {
+                if regiones[i].en.pisa(regiones[j].en) { regiones[i] = Region { en: regiones[i].en.con(regiones[j].en), desde: std.num.min<u64>(regiones[i].desde, regiones[j].desde) }; let _ = regiones.swap_remove(j) ?? return .None; cambia = true } else { j += 1 }
+            }
+            for k in regiones[i].desde..sueltos {
+                let p = todas[k]
+                if libres[k] { continue }
+                let suya = p.caja.comun(ventana)
+                if suya.vacio() || !suya.pisa(regiones[i].en) || suya.dentro(regiones[i].en) { continue }
+                if p.esmerila { return .None }
+                // Cajas, imágenes y letras se pueden partir; lo demás, no. Y lo que una sangre saca fuera de su región es lo que tiene tapado.
+                if p.se_parte() {
+                    // Menos por una esquina redonda: la que se toca, entera.
+                    for e in esquinas_de(f, p) { let e = e.comun(ventana); if !e.vacio() && e.pisa(regiones[i].en) && !e.dentro(regiones[i].en) { regiones[i].en = regiones[i].en.con(e.a_punto()); cambia = true } }
+                    continue
+                }
+                regiones[i].en = regiones[i].en.con(suya.a_punto())
+                cambia = true
+            }
+            i += 1
+        }
+    }
+    let (quieta, viva) = (Pintura { recortes: f.clips.clone(), letras: f.runs.clone(), alarga: true }, Pintura { recortes: f.clips.clone(), letras: f.runs.clone() })
+    let de: Vec<Option<u64>> = []
+    for i in 0..f.runs.len() { viva.letras[i].byte_len = 0u32 }
+    for k in 0..n {
+        let p = todas[k]
+        if k >= sueltos || libres[k] {
+            if p.esmerila { return .None }
+            if !viva.poner(f, p, .None) { return .None }
+            if p.clase == .Caja { de.push(.Some(p.i)) }
+            if p.clase == .Letra { quieta.letras[p.i].byte_len = 0u32 }
+            continue
+        }
+        let suya = p.caja.comun(ventana)
+        if suya.vacio() { continue }
+        let suyas = [r.en for r in regiones if k >= r.desde && suya.pisa(r.en)]
+        if suyas.is_empty() {
+            // Una sangre sin región es que está tapada: no se ve, y se queda donde está.
+            let _ = quieta.poner(f, p, .None)
+            continue
+        }
+        if suyas.len() == 1 && suya.dentro(suyas[0]) {
+            if !viva.poner(f, p, .None) { return .None }
+            if p.clase == .Caja { de.push(.Some(p.i)) }
+            if p.clase == .Letra { quieta.letras[p.i].byte_len = 0u32 }
+            continue
+        }
+        if !p.se_parte() || p.esmerila { return .None }
+        if p.clase == .Letra { quieta.letras[p.i].byte_len = 0u32 }
+        let quedan: Vec<Trozo_de> = [suya.a_punto()]
+        for r in suyas {
+            if !viva.poner(f, p, .Some(r)) { return .None }
+            if p.clase == .Caja { de.push(.Some(p.i)) }
+            let otra: Vec<Trozo_de> = []
+            for t in quedan { for x in t.menos(r) { otra.push(x) } }
+            quedan = move otra
+        }
+        // Lo que sobra de una sangre recortada está tapado.
+        if !p.sangre { for t in quedan { if !quieta.poner(f, p, .Some(t)) { return .None } } }
+    }
+    if viva.cajas.is_empty() || !viva.subir() { return .None }
+    // Una por cada vidrio, hasta el punto entero de fuera, con el turno en que se pone.
+    let vidrios: Vec<(u64, Trozo_de)> = []
+    for k in 0..n { let p = todas[k]; if p.clase == .Caja && (f.quads[p.i].flags & ui.engine.QUAD_FROST) != 0u32 { vidrios.push((k, trozo_en(f.quads[p.i].rect).comun(ventana).a_punto())) } }
+    let zonas = [v.1 for v in vidrios]
+    let previa = Pintura {}
+    if !zonas.is_empty() {
+        previa = Pintura { recortes: f.clips.clone(), letras: f.runs.clone() }
+        for k in 0..n {
+            let p = todas[k]
+            // Falta solo la sangre que va encima de un vidrio: la de debajo es parte de lo que se ve borroso.
+            let encima = (p.sangre || p.suelta) && vidrios.any({ v => k > v.0 && v.1.pisa(p.caja) })
+            if !encima { let _ = previa.poner(f, p, .None) }
+        }
+        // El vidrio ya viene hecho de la previa.
+        quieta.cajas = [q for q in quieta.cajas if (q.flags & ui.engine.QUAD_FROST) == 0u32]
+        for z in zonas { quieta.tapar_con_la_previa(z, ancho, alto) }
+    }
+    .Some(Reparto { quieta: move quieta, viva: move viva, de: move de, previa: move previa, zonas: move zonas })
+}
+
+/// Vacía un sitio, encima de todo, y pone en él lo mismo que tenía la previa.
+fn Pintura.tapar_con_la_previa(mut a: Pintura, z: Trozo_de, ancho: f32, alto: f32) {
+    let r = std.simd.f32x4.from_array([z.x0, z.y0, z.x1 - z.x0, z.y1 - z.y0])
+    let (nada, banda) = (std.simd.f16x4.from_array([0.0f32.to_f16(), 0.0f32.to_f16(), 0.0f32.to_f16(), 0.0f32.to_f16()]), ui.engine.QUAD_OVERLAY | (ui.engine.MAX_DRAW_BAND << 8u32))
+    a.cajas.push(ui.engine.QuadInst { rect: r, clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), kind: ui.engine.QUAD_VIBRANCY, flags: banda, radii: nada, border: nada, fill: nada, second_ink: nada, shadow: nada })
+    a.imagenes.push(ui.engine.ImageInst { clip: r, image: ui.IMAGE_EXTERNAL | HUECO_PREVIA, flags: banda, ..calca_de(ancho, alto) })
+}
+
+/// Si un corte que se queda a `hx` y `hy` de la esquina pasa por dentro de su redondeo.
+priv fn corta_esquina(radio: f32, a_lo_ancho: bool, a_lo_alto: bool, hx: f32, hy: f32) -> bool { radio > 0.0 && !(a_lo_ancho && a_lo_alto) && hx < radio && hy < radio }
+
+/// El primer hueco vacío de las letras desde `i`, dando la vuelta; si no queda ninguno, el largo de la lista.
+priv fn Pintura.hueco_para_letra(a: Pintura, i: u64) -> u64 {
+    let n = a.letras.len()
+    for k in 0..n { let j = (i + k) % n; if a.letras[j].byte_len == 0u32 { return j } }
+    n
+}
+
+/// Añade una pieza, entera o solo lo que cae en `en`. Las letras ya están en su sitio, y un trozo de una va en uno que haya quedado vacío. Dice si ha podido.
+fn Pintura.poner(mut a: Pintura, f: ui.engine.FrameBuffers, p: Pintada_suelta, en: Option<Trozo_de>) -> bool {
+    let corte: Option<(u32, simd<f32, 4>)> = .None
+    if en is .Some(t) {
+        let (c, esquinas) = recorte_de(f, p)
+        let x = c.comun(t)
+        if x.vacio() { return true }
+        let e = esquinas.to_array()
+        // Cada esquina redonda lo sigue siendo solo si no se ha cortado por ahí. Cortar por dentro de una no se sabe hacer.
+        let (iz, ar, de_, ab) = (x.x0 == c.x0, x.y0 == c.y0, x.x1 == c.x1, x.y1 == c.y1)
+        if corta_esquina(e[0], iz, ar, x.x0 - c.x0, x.y0 - c.y0) || corta_esquina(e[1], de_, ar, c.x1 - x.x1, x.y0 - c.y0) || corta_esquina(e[2], de_, ab, c.x1 - x.x1, c.y1 - x.y1) || corta_esquina(e[3], iz, ab, x.x0 - c.x0, c.y1 - x.y1) { return false }
+        if a.recortes.len() >= 4000 { return false }
+        let r = std.simd.f32x4.from_array([x.x0, x.y0, x.x1 - x.x0, x.y1 - x.y0])
+        corte = .Some((a.recortes.len().to_u32(), r))
+        a.recortes.push(ui.engine.ClipRect { rect: r, radii: std.simd.f32x4.from_array([if iz && ar { e[0] } else { 0.0 }, if de_ && ar { e[1] } else { 0.0 }, if de_ && ab { e[2] } else { 0.0 }, if iz && ab { e[3] } else { 0.0 }]) })
+    }
+    match p.clase {
+        .Caja => { let q = f.quads[p.i]; if corte is .Some((k, r)) { a.cajas.push(ui.engine.QuadInst { clip: r, ..q }.with_clip_ix(k)) } else { a.cajas.push(q) } }
+        .Imagen => { let q = f.images[p.i]; if corte is .Some((k, r)) { a.imagenes.push(ui.engine.ImageInst { clip: r, ..q }.with_clip_ix(k)) } else { a.imagenes.push(q) } }
+        .Letra => {
+            let q = f.runs[p.i]
+            if corte is .Some((k, _)) {
+                let c = if (q.align & ui.engine.RUN_CLIP_INDEX) != 0u8 { q.clip.to_array() } else { [0.0f32, 0.0, 0.0, 0.0] }
+                let sitio = a.hueco_para_letra(p.i)
+                if sitio >= a.letras.len() { if a.alarga { a.letras.push(q) } else { return false } }
+                a.letras[sitio] = ui.engine.TextRun { align: q.align | ui.engine.RUN_CLIP_INDEX, clip: std.simd.f32x4.from_array([std.f32.from_bits(k), c[1], c[2], c[3]]), ..q }
+            } else {
+                // Aquí puede haber caído antes el trozo de otra, que buscaba un hueco vacío: se le da otro, que si no desaparece.
+                let ajena = a.letras[p.i]
+                if ajena.byte_len != 0u32 && (ajena.align & ui.engine.RUN_CLIP_INDEX) != 0u8 && ajena.clip.to_array()[0].to_bits() != ui.engine.NO_CLIP && ajena.clip.to_array()[0].to_bits().to_u64() >= f.clips.len() {
+                    let sitio = a.hueco_para_letra(p.i)
+                    if sitio < a.letras.len() { a.letras[sitio] = ajena } else if a.alarga { a.letras.push(ajena) } else { return false }
+                }
+                a.letras[p.i] = q
+            }
+        }
+        .Triangulo => a.triangulos.push(f.tris[p.i])
+        .Trazo => a.trazos.push(f.strokes[p.i])
+        .Icono => a.iconos.push(f.icons[p.i])
+    }
+    true
+}
+
+/// La calca entra como imagen, y dentro de una banda las cajas van antes que las imágenes: todo lo vivo sube una banda para quedar encima.
+fn Pintura.subir(mut a: Pintura) -> bool {
+    let tope = ui.engine.MAX_DRAW_BAND
+    for i in 0..a.cajas.len() { let q = a.cajas[i]; if banda_de(q.flags) >= tope { return false }; a.cajas[i].flags = q.flags + 256u32 }
+    for i in 0..a.imagenes.len() { let q = a.imagenes[i]; if banda_de(q.flags) >= tope { return false }; a.imagenes[i].flags = q.flags + 256u32 }
+    for i in 0..a.triangulos.len() { let m = a.triangulos[i].meta.to_array(); if banda_de(m[1]) >= tope { return false }; a.triangulos[i].meta = std.simd.u32x4.from_array([m[0], m[1] + 256u32, m[2], m[3]]) }
+    for i in 0..a.trazos.len() { let m = a.trazos[i].meta.to_array(); if banda_de(m[2]) >= tope { return false }; a.trazos[i].meta = std.simd.u32x4.from_array([m[0], m[1], m[2] + 256u32, m[3]]) }
+    for i in 0..a.iconos.len() {
+        let q = a.iconos[i]
+        let b = ((q.weight & ui.engine.ICON_BAND_HI_MASK) | ((q.kind & ui.engine.ICON_BAND_LO_MASK) >> ui.engine.ICON_BAND_LO_SHIFT)).to_u32() + 1u32
+        if b > tope { return false }
+        a.iconos[i].kind = (q.kind & 0xc3u8) | (((b & 15u32) << 2u32).to_u8())
+        a.iconos[i].weight = (q.weight & 15u8) | ((b & 0xf0u32).to_u8())
+    }
+    for i in 0..a.letras.len() {
+        let q = a.letras[i]
+        if q.byte_len == 0u32 { continue }
+        let c = q.clip.to_array()
+        if (q.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+            let banda = if (q.align & ui.engine.RUN_BANDED) != 0u8 { c[1].to_bits() } else { 0u32 }
+            if (banda & 255u32) >= tope { return false }
+            let (w, h) = if (q.align & ui.engine.RUN_BANDED) != 0u8 { (c[2], c[3]) } else { (0.0f32, 0.0f32) }
+            a.letras[i].clip = std.simd.f32x4.from_array([c[0], std.f32.from_bits(banda + 1u32), w, h])
+        } else {
+            // Una letra sin banda lleva el recorte suelto: para darle una hay que apuntarlo en la tabla.
+            let k = if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { ui.engine.NO_CLIP } else { a.recortes.push(ui.engine.ClipRect { rect: q.clip, radii: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]) }); (a.recortes.len() - 1).to_u32() }
+            a.letras[i].clip = std.simd.f32x4.from_array([std.f32.from_bits(k), std.f32.from_bits(1u32), 0.0, 0.0])
+        }
+        a.letras[i].align = q.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+    }
+    true
+}
+
+/// Pone estas piezas donde el motor mira, y se queda con las que había. Otra vez, y todo vuelve a su sitio.
+fn Pintura.cambiar(mut a: Pintura, mut f: ui.engine.FrameBuffers) {
+    std.mem.swap(mut a.cajas, mut f.quads)
+    std.mem.swap(mut a.triangulos, mut f.tris)
+    std.mem.swap(mut a.imagenes, mut f.images)
+    std.mem.swap(mut a.trazos, mut f.strokes)
+    std.mem.swap(mut a.iconos, mut f.icons)
+    std.mem.swap(mut a.letras, mut f.runs)
+    std.mem.swap(mut a.recortes, mut f.clips)
+}
+
+/// El gancho que el motor llama al acabar de pintar, con la textura en la que ha pintado. Está puesto solo mientras se dibuja la calca, y lo que hace es
+/// quedarse con ella: el motor la suelta en la imagen siguiente, así que no se copia nada.
+pub extern service Calco {
+    priv fn gancho(ventana: u64, codigo: Option<std.ffi.CFn<fn(u64, u64, u64, u64, u32, u32, f32)>>, dato: u64) = "blood_mac_set_post_pass"
+    @c_symbol("bloodmarq_calco") priv fn calcar_code() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u32, f32)>
+    @c_symbol("bloodmarq_calco_previo") priv fn calcar_previo_code() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u32, f32)>
+}
+@export("bloodmarq_calco_previo") pub fn calcar_previo(ventana: u64, _aparato: u64, _orden: u64, textura: u64, _ancho: u32, _alto: u32, _escala: f32) needs { ui.MacUnsafeHost } {
+    let _ = ui.MacUnsafeHost.set_external_texture(ventana, HUECO_PREVIA.to_u64(), 0, textura, 1)
+}
+@export("bloodmarq_calco") pub fn calcar(ventana: u64, _aparato: u64, _orden: u64, textura: u64, _ancho: u32, _alto: u32, _escala: f32) needs { ui.MacUnsafeHost } {
+    let _ = ui.MacUnsafeHost.set_external_texture(ventana, HUECO_CALCA.to_u64(), 0, textura, 1)
+}
+
+/// La calca de una ventana. `sirve` a falso la deja como si no hubiera: la del navegador y las pequeñas lo son.
+pub struct Calca { pub sirve: bool = true, priv desde_ns: u64 = 0, priv encaja: bool = true, priv a_medias: Option<Reparto> = .None, priv hecha: Option<Reparto> = .None }
+
+/// Lo que se deja al final de los recortes para saber si lo pintado sigue siendo lo mismo: el motor los rehace enteros cada vez que monta la ventana.
+priv const MARCA_CALCA: f32 = -40404.0
+priv fn marcada_calca(f: ui.engine.FrameBuffers) -> bool { let n = f.clips.len(); n > 0 && f.clips[n - 1].rect.to_array()[0] == MARCA_CALCA }
+priv fn marca_calca() -> ui.engine.ClipRect { ui.engine.ClipRect { rect: std.simd.f32x4.from_array([MARCA_CALCA, 0.0, 1.0, 1.0]), radii: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]) } }
+
+/// Si la ventana está ahora pintándose con ella.
+pub fn Calca.puesta(l: Calca) -> bool { l.hecha is .Some(_) }
+
+fn Calca.soltar(mut l: Calca, ventana: u64) needs { ui.WindowHost } {
+    if std.mem.take(mut l.hecha) is .Some(_) { let _ = ui.WindowHost.clear_external(ventana, HUECO_CALCA.to_u64()) }
+    if std.mem.take(mut l.a_medias) is .Some(_) { let _ = ui.WindowHost.clear_external(ventana, HUECO_PREVIA.to_u64()) }
+}
+
+/// Devuelve la textura en cuanto la ventana pinta otra cosa: rodando o escribiendo no sirve, y ocupa lo que una imagen entera.
+fn vigilar_la_calca<W: std.Eq, M>(mut l: Calca, mut r: ui.app.Runner<W, M>, cual: W) needs { ui.WindowHost } {
+    if l.hecha is .None && l.a_medias is .None { return }
+    let ix = r.find_slot(cual) ?? return
+    let w = r.take_slot(ix) ?? return
+    if !marcada_calca(w.sh.core.fb) { l.soltar(w.sh.host_handle()) }
+    r.restore_slot(ix, move w)
+}
+
+/// Presenta una ventana cuya sangre se acaba de adelantar. La primera vez que lo ve todo quieto un rato, dibuja la calca; después, solo lo vivo.
+fn Calca.presentar<M>(mut l: Calca, mut sh: ui.Window, mut escena: ui.Scene<M>, ahora_ns: u64) needs { ui.WindowHost, ui.MacUnsafeHost, Calco, macos.Sys } {
+    if !l.sirve { let _ = sh.present(mut escena, .Paint, false); return }
+    let ventana = sh.host_handle()
+    if !marcada_calca(sh.core.fb) { l.soltar(ventana); sh.core.fb.clips.push(marca_calca()); l.desde_ns = ahora_ns; l.encaja = true }
+    // Con algo de macOS encima, una página o un vídeo, el motor reparte en dos capas: esto no va con eso.
+    if macos.algo_encima(ventana) { l.soltar(ventana); l.desde_ns = ahora_ns }
+    if move std.mem.take(mut l.a_medias) is .Some(r) { l.encaja = r.acabar(mut sh, mut escena); if l.encaja { l.hecha = .Some(move r) } else { let _ = ui.WindowHost.clear_external(ventana, HUECO_CALCA.to_u64()) } }
+    else if l.encaja && l.hecha is .None && ahora_ns.saturating_sub(l.desde_ns) >= CALCA_MS * 1_000_000 { l.a_medias = empezar_la_calca(mut sh, mut escena); l.encaja = l.a_medias is .Some(_) }
+    if move std.mem.take(mut l.hecha) is .Some(r) {
+        r.presentar(mut sh, mut escena)
+        l.hecha = .Some(move r)
+    } else { let _ = sh.present(mut escena, .Paint, false) }
+}
+
+/// Lo vivo, con la sangre por donde va en lo pintado, encima de la calca.
+fn Reparto.presentar<M>(mut r: Reparto, mut sh: ui.Window, mut escena: ui.Scene<M>) needs { ui.WindowHost } {
+    for k in 0..r.de.len() { if r.de[k] is .Some(i) { let q = sh.core.fb.quads[i]; r.viva.cajas[k].fill = q.fill; r.viva.cajas[k].rect = q.rect; r.viva.cajas[k].second_ink = q.second_ink } }
+    r.viva.cambiar(mut sh.core.fb)
+    let _ = sh.present(mut escena, .Paint, false)
+    r.viva.cambiar(mut sh.core.fb)
+}
+
+/// Dibuja unas piezas fuera de la pantalla y se queda con la textura en uno de los dos huecos. El motor contesta cero si no ha podido, por falta de memoria o
+/// porque la gráfica no acaba: con media calca la ventana saldría vacía, así que entonces no hay calca.
+priv fn Pintura.calcar<M>(mut a: Pintura, mut sh: ui.Window, mut escena: ui.Scene<M>, previa: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Calco } {
+    let ventana = sh.host_handle()
+    Calco.gancho(ventana, .Some(if previa { Calco.calcar_previo_code() } else { Calco.calcar_code() }), ventana)
+    a.cambiar(mut sh.core.fb)
+    let tarda = sh.present_offscreen(mut escena, .Paint, false)
+    a.cambiar(mut sh.core.fb)
+    Calco.gancho(ventana, .None, 0)
+    tarda > 0
+}
+
+/// El primer paso: reparte y, si hay vidrio, dibuja la previa. El segundo va en otra imagen, porque el motor reutiliza la textura hasta que presenta una.
+fn empezar_la_calca<M>(mut sh: ui.Window, mut escena: ui.Scene<M>) -> Option<Reparto> needs { ui.WindowHost, ui.MacUnsafeHost, Calco } {
+    let r = repartir_lo_pintado(sh.core.fb, escena.draft.vw, escena.draft.vh) ?? return .None
+    if !r.zonas.is_empty() { if !r.previa.calcar(mut sh, mut escena, true) { return .None }; r.previa = Pintura {} }
+    .Some(move r)
+}
+/// El segundo: la calca. Lo quieto queda dibujado, y sus piezas no hace falta guardarlas. Dice si ha salido.
+fn Reparto.acabar<M>(mut r: Reparto, mut sh: ui.Window, mut escena: ui.Scene<M>) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Calco } {
+    let bien = r.quieta.calcar(mut sh, mut escena, false)
+    r.quieta = Pintura {}
+    if !r.zonas.is_empty() { let _ = ui.WindowHost.clear_external(sh.host_handle(), HUECO_PREVIA.to_u64()) }
+    // Entra la primera: lo vivo ya va una banda por encima.
+    r.viva.imagenes.push(calca_de(escena.draft.vw, escena.draft.vh))
+    bien
+}
+priv fn calca_de(ancho: f32, alto: f32) -> ui.engine.ImageInst {
+    let uno = 1.0f32.to_f16()
+    ui.engine.ImageInst {
+        rect: std.simd.f32x4.from_array([0.0, 0.0, ancho, alto]), clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0])
+        tint: std.simd.f16x4.from_array([uno, uno, uno, uno]), image: ui.IMAGE_EXTERNAL | HUECO_CALCA, flags: 0u32
+    }
+}
+
+/// Lo más que se descansa de una vez: lo que se mira sin que nadie avise, como si la ventana ha quedado tapada, se mira cuatro veces por segundo.
+priv const DESCANSO_NS: u64 = 250_000_000
+
+/// Cuándo tiene el motor algo que hacer en una ventana: cero, ya.
+priv fn lo_que_apremia<W: std.Eq, M>(mut r: ui.app.Runner<W, M>, cual: W) -> u64 {
+    let ix = r.find_slot(cual) ?? return 0
+    let w = r.take_slot(ix) ?? return 0
+    let t = if w.session.has_work() { 0u64 } else { w.session.scene.next_deadline_ns() ?? 0xffff_ffff_ffff_ffff }
+    r.restore_slot(ix, move w)
+    t
+}
+
+/// La vuelta corta. En reposo lo único que pasa es que la sangre avanza, y dar la vuelta entera por cada imagen costaba tanto como pintarla. Aquí solo se espera
+/// y se presenta; en cuanto macOS trae algo, lo que sea, se vuelve a la larga, que lo atiende como siempre.
+fn descansar_con_la_calca<M>(mut r: ui.app.Runner<ui.app.Main, M>, mut s: Estado, mut calca: Calca, mut hora: Hora_pintada, pintada: Pintada, paso: i64, ocioso: i64) needs { ui.WindowHost, ui.MacUnsafeHost, Calco, macos.Sys } {
+    // Lo que el motor tenga apuntado para dentro de un momento no espera.
+    let fin = std.num.min<u64>(ui.WindowHost.now_ns() + DESCANSO_NS, lo_que_apremia(mut r, ui.app.MAIN))
+    while calca.puesta() {
+        let ya = ui.WindowHost.now_ns()
+        if ya >= fin || macos.hay_suceso(hora.descansa_ns(paso, ya)) { return }
+        let ya = ui.WindowHost.now_ns()
+        // Con el mismo ocio que en la larga: hay familias que se duermen cuando no sopla el aire, y desde aquí también.
+        let _ = s.remanso.avanzar(ya, s.ocio_de_la_materia(ocioso))
+        if !s.corre_la_materia() { return }
+        if hora.toca(true, pintada.cuando(), s.remanso.fluido_ns, paso, ya) is .Some(va) { let _ = mover_sangre(mut r, ui.app.MAIN, va, mut calca) }
+    }
+}

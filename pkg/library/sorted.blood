@@ -88,6 +88,7 @@ pub fn atar_regla(query: str, previas: [SavedRef]) -> Vec<SavedRef> needs { sql.
 /// Los enlaces de un alcance que cumplen una consulta, como condición de SQL.
 priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool, secrets: bool = true) -> sql.Query needs { sql.Db } fails { sql.Error } {
     if !secrets { return sql"id NOT IN (SELECT id FROM bookmarks WHERE source = 'tor') AND (${seleccion(scope, q, nested)?})" }
+    let en = donde_buscar()?
     let base = match scope {
         .Collection(c) => {
             if nested {
@@ -102,15 +103,15 @@ priv fn seleccion(scope: Scope, q: ParsedQuery, nested: bool, secrets: bool = tr
             let qs = parse_query(b.query)
             let refs = saved_search_refs(id)?
             let r = ParsedQuery { exige: con_colecciones_con(qs.exige, refs)?, excluye: con_colecciones_con(qs.excluye, refs)?, alternativas: [con_colecciones_con(g, refs)? for g in qs.alternativas], ..qs.clone() }
-            sql"deleted_ms = 0 AND (${filtro(r)})"
+            sql"deleted_ms = 0 AND (${filtro(r, en)})"
         }
         .Duplicates => sql"id IN (${sql.frag(COPIAS)})"
         _ => donde(scope)
     }
     let r = ParsedQuery { exige: con_colecciones(q.exige)?, excluye: con_colecciones(q.excluye)?, alternativas: [con_colecciones(g)? for g in q.alternativas], ..q.clone() }
     // Entre publicaciones, todo lo que se pide de una lo tiene que cumplir la misma.
-    if scope is .Posts { let (suyo, resto) = de_publicacion(r); return sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM ${sql.frag(VIVAS)} AND $suyo) AND (${filtro(resto)})" }
-    sql"(${base}) AND (${filtro(r)})"
+    if scope is .Posts { let (suyo, resto) = de_publicacion(r); return sql"deleted_ms = 0 AND id IN (SELECT bookmark FROM ${sql.frag(VIVAS)} AND $suyo) AND (${filtro(resto, en)})" }
+    sql"(${base}) AND (${filtro(r, en)})"
 }
 
 @derive(sql.Row)
@@ -286,29 +287,25 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
         let solo_el_indice = scope is .All && secrets && !alguna && !cortas && otras.is_empty() && q.exige.is_empty() && q.excluye.is_empty() && q.dudas.is_empty() && !q.palabras.is_empty()
         if solo_el_indice {
             // Se lee ya ordenado y solo se quita lo que está en la papelera, sin repetir la búsqueda para saber qué cumple.
-            let texto = std.text.join([atajo(t) for t in q.palabras], " ")
             let tirados: Set<i64> = Set.new()
             for r in sql"SELECT id FROM breves WHERE deleted_ms <> 0".query_as<Id>()? { tirados.insert(r.id) }
-            for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()? {
-                if !tirados.contains(r.id) { ids.push(r.id) }
-            }
+            for id in mas_dicen([atajo(t) for t in q.palabras])? { if !tirados.contains(id) { ids.push(id) } }
         } else {
-            let cumplen = if sobran { sql"SELECT id FROM bookmarks WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM bookmarks WHERE $cual".query_as<Id>()? }
+            let de_donde = sql.frag(if cabe_en_breves(q) && basta_lo_corto(scope)? { "breves" } else { "bookmarks" })
+            let cumplen = if sobran { sql"SELECT id FROM $de_donde WHERE $cual ORDER BY created_ms DESC, id DESC".query_as<Id>()? } else { sql"SELECT id FROM $de_donde WHERE $cual".query_as<Id>()? }
             let valen: Set<i64> = Set.new()
             for r in cumplen { valen.insert(r.id) }
             // Con una o dos letras casi todo casa y la relevancia no dice nada: primero quien tiene esa palabra tal cual.
             let tal_cual: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } for t in q.palabras]
-            let textos: Vec<str> = if alguna { tal_cual }
-                else if cortas { [std.text.join(tal_cual, " ")] }
-                else { [std.text.join([atajo(t) for t in q.palabras], " ")] }
-            if q.palabras.len() == 1 { for x in otras { textos.push(x.clone()) } }
+            let textos: Vec<Vec<str>> = if alguna { [[x.clone()] for x in tal_cual] } else if cortas { [tal_cual] } else { [[atajo(t) for t in q.palabras]] }
+            if q.palabras.len() == 1 { for x in otras { textos.push([x.clone()]) } }
             // Si vale cualquiera de las palabras, delante quien tenga más de ellas, y pesan más las menos corrientes. El índice no sabe ordenar por varias a la vez.
             let puntos: Map<i64, f64> = Map.new()
             for texto in textos {
                 if valen.is_empty() { break }
-                let suyos = sql"SELECT rowid AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH $texto ORDER BY bm25(bookmarks_fts)".query_as<Id>()?
+                let suyos = mas_dicen(texto)?
                 for i in 0..suyos.len() {
-                    let id = suyos[i].id
+                    let id = suyos[i]
                     if !alguna { if valen.remove(id) { ids.push(id) } }
                     else if valen.contains(id) { puntos.insert(id, (puntos.lookup(id) ?? 0.0) + (1.0 + 1.0 / (i.to_f64() + 1.0)) / std.f64.log10(suyos.len().to_f64() + 9.0)) }
                 }
@@ -327,25 +324,43 @@ pub fn list_counted(scope: Scope, query: str, sort: Sort, nested: bool, limit: u
     let hasta = std.num.min<u64>(ids.len(), offset + limit)
     let out: Vec<Bookmark> = []
     if offset >= hasta { return (out, total) }
+    // Con miles, de una pasada y puestos después en su orden.
+    if hasta - offset > DE_UNA_EN_UNA {
+        let suyos: Map<i64, u64> = Map.with_capacity(ids.len())
+        for i in offset..hasta { suyos.insert(ids[i], i - offset) }
+        let filas: Vec<Option<Bookmark>> = [.None for _ in offset..hasta]
+        for b in sql"SELECT ${sql.frag(COLUMNAS)} FROM bookmarks WHERE $cual".query_as<Bookmark>()? { if suyos.lookup(b.id) is .Some(i) { filas[i] = .Some(b.clone()) } }
+        for x in filas { if x is .Some(b) { out.push(b.clone()) } }
+        return (out, total)
+    }
     // Uno a uno por su clave: con una lista de identificadores SQLite recorrería la tabla entera.
     for i in offset..hasta { if get(ids[i])? is .Some(b) { out.push(b.clone()) } }
     (out, total)
 }
+
+/// Con una o dos letras, solo la palabra entera: como principio las llevan casi todos.
+priv fn de_titulo(t: str) -> str { if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() } }
 
 /// Los que tienen en el título que se ve todas las palabras de una consulta, cada una también en singular o en plural.
 pub fn found_by_title(query: str) -> Set<i64> needs { sql.Db } fails { sql.Error } {
     let quedan: Set<i64> = Set.new()
     let q = parse_query(query)
     if q.or_mode || !q.alternativas.is_empty() { return quedan }
-    for k in 0..q.palabras.len() {
-        let t = q.palabras[k]
-        // Con una o dos letras, solo la palabra entera: como principio las llevan casi todos.
-        let formas: Vec<str> = [if es_corto(t) { "\"${palabra_de(t)}\"" } else { t.clone() }]
-        for x in variantes(t) { formas.push(x.clone()) }
+    // Las que no tienen otras formas van en una sola pregunta: las corrientes, como «the», las llevan miles, y traerlos para cruzarlos aquí costaba más que
+    // buscar. El índice no sabe de alternativas: las demás, una a una.
+    let juntas = std.text.join([de_titulo(t) for t in q.palabras if variantes(t).is_empty()], " ")
+    let empieza = true
+    let en = donde_buscar()?
+    if !juntas.is_empty() { for r in casan(juntas, en, "title").query_as<Id>()? { quedan.insert(r.id) }; empieza = false }
+    for t in q.palabras {
+        let formas = variantes(t)
+        if formas.is_empty() { continue }
+        if !empieza && quedan.is_empty() { break }
+        formas.push(de_titulo(t))
         let suyos: Set<i64> = Set.new()
-        for f in formas { for r in sql"SELECT rowid AS id FROM bookmarks_fts WHERE title MATCH $f".query_as<Id>()? { if k == 0 || quedan.contains(r.id) { suyos.insert(r.id) } } }
+        for f in formas { for r in casan(f, en, "title").query_as<Id>()? { if empieza || quedan.contains(r.id) { suyos.insert(r.id) } } }
         quedan = move suyos
-        if quedan.is_empty() { break }
+        empieza = false
     }
     quedan
 }

@@ -1,34 +1,59 @@
 /// La conversación con el asistente: lo que se le pregunta, lo que sabe de lo que hay en pantalla y cómo se para. Cómo se ve está en `charla_vista`.
 namespace bloodmarq
 
-priv fn decir(mut s: Estado, voz: Voz, dicho: str) needs { sql.Db, std.sys.Clock } {
+priv fn decir(mut s: Estado, voz: Voz, dicho: str, imagenes: [Ensenada] = []) needs { sql.Db, std.sys.Clock } {
     let (texto, ideas): (str, Vec<str>) = if voz == .Asistente { apartar_propuestas(dicho) } else { (dicho.clone(), []) }
     if !ideas.is_empty() { s.propuestas = ideas }
-    if texto.trim().is_empty() { return }
+    if texto.trim().is_empty() && imagenes.is_empty() { return }
     // Leer un artículo largo por partes es una sola cosa para quien mira.
     if voz == .Accion && !texto.starts_with("Ha ejecutado") && !s.turnos.is_empty() && s.turnos[s.turnos.len() - 1].texto == texto { return }
-    let t = Turno { voz, texto: texto.clone() }
-    // La conversación sigue en pantalla aunque no se haya podido guardar.
-    if !s.aparte { guardar_turno(t, s.charla, ahora()) ?? () }
-    s.turnos.push(t)
+    let t = Turno { voz, texto: texto.clone(), imagenes: [i.clone() for i in imagenes] }
+    s.turnos.push(t.clone())
+    if s.aparte { return }
+    // Sigue en pantalla aunque no se haya podido guardar. Se dice una vez, y en cuanto se pueda entra todo en su orden.
+    let esta = s.charla
+    let avisado = s.sin_escribir.any({ q => q.0 == esta })
+    s.sin_escribir.push((esta, t))
+    quitar_lo_apartado(mut s)
+    while !s.sin_escribir.is_empty() {
+        if (try guardar_turno(s.sin_escribir[0].1, s.sin_escribir[0].0, ahora())) is .Err(_) { if !avisado { s.turnos.push(Turno { voz: .Accion, texto: "No se ha podido guardar lo último de esta conversación. Sigue aquí, y lo vuelvo a intentar con lo siguiente" }) }; return }
+        s.sin_escribir.drop_front(1)
+    }
 }
+
+/// Quita de lo guardado lo que se habló de una pestaña privada. Si ahora no se puede, se vuelve a intentar antes de escribir nada más.
+priv fn quitar_lo_apartado(mut s: Estado) needs { sql.Db } {
+    let (c, desde) = s.por_apartar ?? return
+    if (try sql"DELETE FROM turnos WHERE conversacion = $c AND id >= $desde".exec()) is .Ok(_) { s.por_apartar = .None }
+}
+
+/// Lo de una conversación que aún no se ha escrito, fuera: se ha borrado.
+fn olvidar_sin_escribir(mut s: Estado, charla: i64) { s.sin_escribir.retain({ q => q.0 != charla }) }
 
 priv const NO_SE_GUARDA: str = "Esto no se guarda: se borra al salir de la pestaña privada"
 
 /// La última pregunta era sobre la privada: se quita de lo guardado y se repite en la conversación que no se guarda. Devuelve cuál era.
-pub fn llevar_aparte(mut s: Estado) -> str needs { sql.Db, std.sys.Clock } {
+/// `ims`, lo que se enseñaba con ella, ya sin su archivo.
+pub fn llevar_aparte(mut s: Estado, ims: [Ensenada] = []) -> str needs { sql.Db, std.sys.Clock } {
     let k = s.turnos.len()
     while k > 0 && s.turnos[k - 1].voz != .Persona { k -= 1 }
     if k == 0 { return "" }
     let t = s.turnos[k - 1].texto.clone()
+    if !ims.is_empty() { let _ = sql"DELETE FROM letras_de_charla WHERE charla = ${s.charla}".exec() ?? 0 }
     s.turnos.truncate(k - 1)
-    let _ = sql"DELETE FROM turnos WHERE conversacion = ${s.charla} AND id >= (SELECT max(id) FROM turnos WHERE conversacion = ${s.charla} AND voz = 'persona')".exec() ?? 0
+    // Si no llegó a guardarse, está en la cola con lo que vino detrás, y en lo guardado solo queda lo de antes.
+    let (esta, cola) = (s.charla, s.sin_escribir.len())
+    while cola > 0 && !(s.sin_escribir[cola - 1].0 == esta && s.sin_escribir[cola - 1].1.voz == .Persona) { cola -= 1 }
+    if cola > 0 { s.sin_escribir = [s.sin_escribir[i].clone() for i in 0..s.sin_escribir.len() if i < cola - 1 || s.sin_escribir[i].0 != esta] }
+    else if (sql"SELECT max(id) FROM turnos WHERE conversacion = $esta AND voz = 'persona'".scalar_opt<i64>() ?? .None) is .Some(desde) { s.por_apartar = .Some((esta, desde)); quitar_lo_apartado(mut s) }
     let _ = sql"DELETE FROM conversaciones WHERE id = ${s.charla} AND NOT EXISTS (SELECT 1 FROM turnos WHERE conversacion = ${s.charla})".exec() ?? 0
+    // Ni se queda en lo que recuerda el modelo de esa conversación: se corta cuando la suelte.
+    ajustar("sesion_recortar", ajuste("sesion") ?? "") ?? ()
     // Tampoco se aprende de ello.
     let _ = sql"DELETE FROM por_recordar WHERE id = (SELECT max(id) FROM por_recordar) AND texto = ${lo_suyo(t)}".exec() ?? 0
     entrar_aparte(mut s, true)
     decir(mut s, .Accion, NO_SE_GUARDA)
-    decir(mut s, .Persona, t)
+    decir(mut s, .Persona, t, ims)
     t
 }
 
@@ -36,18 +61,50 @@ pub fn llevar_aparte(mut s: Estado) -> str needs { sql.Db, std.sys.Clock } {
 pub fn entrar_aparte(mut s: Estado, si: bool) {
     if s.aparte == si { return }
     s.aparte = si
+    s.aparte_por_imagen = false
     if si { s.antes_de_aparte = s.turnos.len() } else { s.turnos.truncate(std.num.min<u64>(s.antes_de_aparte, s.turnos.len())) }
     s.hablando = ""
     s.cortada = ""
     s.propuestas = []
 }
 
+/// Si lo que se pregunte ahora va en la conversación que no se guarda. Con el navegador en su ventana se ven las dos cosas: es de la biblioteca mientras no se diga
+/// otra cosa (`pasar_aparte`).
+pub fn Estado.se_hablaria_aparte(s: Estado) -> bool { if s.pensando { s.aparte } else { s.web.privada() && (s.web.viendo || (s.aparte && (s.aparte_por_imagen || s.iman.en_ventana()))) } }
+
+/// Si se está viendo una pestaña privada, esté el navegador dentro o en su ventana.
+pub fn Estado.privada_delante(s: Estado) -> bool { s.web.privada() && (s.web.viendo || s.iman.en_ventana()) }
+
+/// Lo de la privada no se le dice a un encargo de la biblioteca que aún trabaja: lo apuntaría. Sale en cuanto acabe.
+fn Estado.hay_que_esperar_para_enviar(s: Estado) -> bool { s.pensando && !s.aparte && s.ensena.hay.any({ a => a.aparte }) }
+/// Cerrada o dejada la privada, lo puesto desde ella se va sin enviarse. Devuelve si había algo.
+fn Estado.soltar_lo_privado(mut s: Estado) -> bool {
+    if s.web.privada() || !s.ensena.hay.any({ a => a.aparte }) { return false }
+    let quedan: Vec<Adjunta> = []
+    for a in move std.mem.take(mut s.ensena.hay) { if a.aparte { s.ensena.pide.push(.Olvida(a.n)) } else { quedan.push(move a) } }
+    s.ensena.hay = quedan
+    s.ensena.envia = false
+    true
+}
+/// Envía lo escrito con las imágenes que esperan.
+fn enviar_lo_puesto(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) needs { sql.Db, std.sys.Clock } {
+    let de_la_privada = s.ensena.hay.any({ a => a.aparte })
+    if !de_la_privada { s.apartar(texto) }
+    let ims = s.ensena.listas()
+    s.ensena.hay = []
+    s.ensena.justo = false
+    s.ensena.envia = false
+    preguntar_con(mut s, texto, ims, ordenes, de_la_privada)
+}
+
 /// Lo que ha escrito ella, y no una propuesta ni una rutina, se aparta por si dice algo que recordar. Con una pestaña privada delante, no.
 fn Estado.apartar(s: Estado, texto: str) needs { sql.Db, std.sys.Clock } { if !s.aparte && !(s.web.viendo && s.web.privada()) { apartar_dicho(texto, ahora()) ?? () } }
 
-priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) needs { sql.Db, std.sys.Clock } {
+/// `ensena`, las imágenes que van con ello: entonces puede no haber escrito nada. `quedan`, las mismas como se quedan en la conversación: en su archivo, o en la
+/// memoria si no se guarda.
+priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>, ensena: Vec<Ensenada> = [], quedan: [Ensenada] = [], de_la_privada: bool = false) needs { sql.Db, std.sys.Clock } {
     let t = texto.trim()
-    if t.is_empty() || s.pendiente is .Some(_) { return }
+    if (t.is_empty() && ensena.is_empty()) || s.pendiente is .Some(_) { return }
     s.lateral = .Agente
     s.viendo_charlas = false
     s.viendo_modelos = false
@@ -61,12 +118,12 @@ priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) n
         ajustar("tanda", "${ahora()}") ?? ()
         s.encargo += 1
         ajustar("en_curso", "${s.encargo}") ?? ()
-        // Con el navegador en su ventana se ven las dos cosas: lo que se pregunta es de la biblioteca mientras no se diga otra cosa (`pasar_aparte`).
-        let aqui = s.web.privada() && (s.web.viendo || (s.aparte && s.iman.en_ventana()))
+        let aqui = de_la_privada || s.se_hablaria_aparte()
         if aqui && !s.aparte { entrar_aparte(mut s, true); decir(mut s, .Accion, NO_SE_GUARDA) } else if !aqui { entrar_aparte(mut s, false) }
+        if de_la_privada { s.aparte_por_imagen = true }
     }
-    decir(mut s, .Persona, t)
-    if !s.aparte { tocar_conversacion(s.charla, recortar(t, 80), ahora()) ?? () }
+    decir(mut s, .Persona, t, quedan)
+    if !s.aparte { tocar_conversacion(s.charla, if t.is_empty() { una_linea("${decir_en(Idioma.de(s.idioma), "Imagen")}${if ensena[0].nombre.is_empty() { "" } else { ": ${ensena[0].nombre}" }}", 80) } else { recortar(t, 80) }, ahora()) ?? (); for x in ensena { apuntar_letras(s.charla, x.texto) } }
     s.ultimo_uso = ahora()
     if !s.pensando { s.espera_ms = ahora() }
     s.pensando = true
@@ -75,7 +132,7 @@ priv fn preguntar(mut s: Estado, texto: str, ordenes: std.sync.Channel<Orden>) n
     if (s.web.viendo || s.iman.en_ventana()) && !s.equis.viendo { let van: Vec<i64> = [p.id for p in s.web.pestanas if s.aparte || !p.privada]; van.truncate(EN_PANTALLA); s.web.ensenadas = van }
     s.aparte_tor = s.aparte && s.web.por_tor()
     apuntar_abierto(s)
-    let _ = ordenes.try_send(.Decir { texto: t.clone(), contexto: en_pantalla_para_modelo(s), aparte: s.aparte, encargo: s.encargo })
+    let _ = ordenes.try_send(.Decir { texto: if t.is_empty() { SIN_PALABRAS.clone() } else { t.clone() }, contexto: en_pantalla_para_modelo(s), aparte: s.aparte, encargo: s.encargo, imagenes: ensena.clone() })
 }
 
 /// Para ya para quien mira, aunque quien trabaja tarde un momento en soltar lo que tenga entre manos. Lo que llevaba dicho se queda.
@@ -121,12 +178,22 @@ pub fn en_pantalla_para_modelo(s: Estado) -> str needs { sql.Db } {
     "${lo_de_delante(s, lo_que_mira_sin_lo_privado(s) ?? "Ámbito: su biblioteca")}${colecciones_dichas(cs)}"
 }
 
+/// Lo que lleva el renglón de un enlace abierto que se guardó en privado.
+pub const DE_PRIVADO: str = " (guardado en privado)"
+/// Lo mismo para un modelo que está en otro equipo: sabe que hay algo abierto y que es privado, y nada más. Con preguntar cualquier cosa saldría de este Mac.
+pub fn sin_titulo_privado(contexto: str) -> str {
+    if !contexto.contains(DE_PRIVADO) { return contexto.clone() }
+    let out: Vec<str> = []
+    for l in contexto.split("\n") { out.push(if l.starts_with("Enlace abierto$DE_PRIVADO: id ") || l.starts_with("Leyendo$DE_PRIVADO: id ") { "${l[0..(l.find(DE_PRIVADO) ?? 0) + DE_PRIVADO.len()]}: desde aquí no se sabe nada de él" } else { l.clone() }) }
+    std.text.join(out, "\n")
+}
+
 /// La parte de la biblioteca que tiene delante. De las marcas se dicen los números de `marcados`, y `mas`, si hay otras de las que no se dice ninguno.
 priv fn lo_que_mira(s: Estado, callados: [i64], mas: bool, donde: str = "", total: i64 = -1, busca: str = "") -> str {
     let l: Vec<str> = [if donde.is_empty() { "Ámbito: ${s.titulo_alcance()} (${if total < 0 { s.total } else { total }} enlaces)" } else { "Ámbito: $donde" }]
     if !s.consulta.is_empty() { l.push("Búsqueda: ${if busca.is_empty() { recortar(s.consulta, 120) } else { busca }}") }
     let abierto = if s.leyendo != 0 { s.leyendo } else { s.elegido }
-    if s.fila(abierto) is .Some(b) { l.push("${if s.leyendo != 0 { "Leyendo" } else { "Enlace abierto" }}: id ${b.id}, «${recortar(titulo_de(b), 120)}», ${b.site}") }
+    if s.fila(abierto) is .Some(b) { l.push("${if s.leyendo != 0 { "Leyendo" } else { "Enlace abierto" }}${if b.source == DE_TOR { DE_PRIVADO.clone() } else { "" }}: id ${b.id}, «${recortar(titulo_de(b), 120)}», ${b.site}") }
     let marcados: Vec<i64> = [x for x in enlaces_de(s.marcados) if !callados.any({ c => c == x })]
     if !marcados.is_empty() { l.push("Enlaces marcados (${marcados.len()}): ids ${std.text.join(["$x" for x in marcados[0..std.num.min<u64>(200, marcados.len())]], ", ")}${if mas { ", y algo más guardado en privado" } else { "" }}") }
     else if mas { l.push("Enlaces marcados: algo guardado en privado") }
@@ -180,8 +247,10 @@ priv fn cambiar_charla(mut s: Estado, id: i64, ordenes: std.sync.Channel<Orden>)
     dejar_encargo(mut s)
     let sesion = ""
     for c in conversaciones() ?? [] { if c.id == id { sesion = c.sesion.clone() } }
+    s.charla_mayor = std.num.max<i64>(s.charla_mayor, std.num.max<i64>(s.charla, id))
     s.charla = id
     s.turnos = turnos_recientes(id, 80) ?? []
+    for q in s.sin_escribir { if q.0 == id { s.turnos.push(q.1.clone()) } }
     s.viendo_charlas = false
     s.viendo_modelos = false
     s.charla_subida = 0.0
@@ -199,8 +268,14 @@ fn completar(mut s: Estado, entero: str) -> bool needs { sql.Db } {
     for k in 0..std.num.min<u64>(n, 4) {
         let i = n - 1 - k
         if s.turnos[i].voz != .Asistente || s.turnos[i].texto.trim() != cortada { continue }
-        if !s.aparte { completar_turno(s.charla, s.turnos[i].texto, entero) ?? () }
+        if !s.aparte {
+            let j = s.sin_escribir.len()
+            while j > 0 && !(s.sin_escribir[j - 1].0 == s.charla && s.sin_escribir[j - 1].1.voz == .Asistente && s.sin_escribir[j - 1].1.texto == s.turnos[i].texto) { j -= 1 }
+            // La que espera a escribirse no está aún en lo guardado: se completa en la cola.
+            if j > 0 { s.sin_escribir[j - 1].1.texto = entero.clone() } else { completar_turno(s.charla, s.turnos[i].texto, entero) ?? () }
+        }
         s.turnos[i].texto = entero.clone()
+        s.altos.olvidar(i)
         return true
     }
     false

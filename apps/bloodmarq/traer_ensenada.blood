@@ -1,0 +1,166 @@
+/// Traer lo que se le enseña al asistente sin que nada espere por ello: un archivo que aún está en iCloud, un disco que no contesta o lo que otra app prometió
+/// copiar pueden tardar lo que quieran. Cada uno lo lee un proceso aparte, con su plazo, y se corta en cuanto la persona lo quita.
+///
+/// El mismo proceso lo deja preparado, mira los códigos QR y, cuando la miniatura ya se ve, lee las letras del original, que se leen mejor que en la copia que se
+/// guarda. Todo va por su salida: nada pasa por el disco, que puede ser de una pestaña privada.
+namespace bloodmarq
+
+/// Lo que se tarda en decir que se está esperando, y en darlo por perdido.
+priv const SE_DICE_MS: i64 = 2_000
+priv const NO_LLEGA_MS: i64 = 30_000
+/// Lo que se le deja para leer las letras, que no corre prisa.
+priv const LETRAS_MS: i64 = 90_000
+
+pub const ESPERA_ARCHIVO: str = "Esperando a que llegue el archivo…"
+pub const NO_ACABA_DE_LLEGAR: str = "Ese archivo no acaba de llegar. Prueba otra vez cuando esté en este Mac"
+priv const ESPERA_COPIADO: str = "Esperando a que llegue lo copiado"
+
+@derive(std.Json)
+pub struct Hoja_traida { pub nombre: str = "", pub nota: str = "", pub w: u64 = 0, pub h: u64 = 0, pub codigos: Vec<str> = [], pub b64: str = "" }
+/// `rutas`, si lo copiado eran archivos; `dice`, lo que conviene contarle a la persona.
+@derive(std.Json)
+pub struct Traida_entera { pub por_que: str = "", pub dice: str = "", pub rutas: Vec<str> = [], pub hay: Vec<Hoja_traida> = [] }
+@derive(std.Json)
+pub struct Letras_traidas { pub texto: str = "", pub pudo: bool = false }
+
+/// Lo que se le dice a quien espera: si se sabe por qué tarda, también.
+pub fn espera_de(de: De_donde) -> str {
+    match de {
+        .Copiado => ESPERA_COPIADO.clone()
+        .Ruta(r) => if r.contains("/Library/Mobile Documents/") { "Bajando de iCloud…" } else if r.contains("/Library/CloudStorage/") { "Bajando de la nube…" } else { "Esperando a que llegue el archivo…" }
+        _ => "Esperando a que llegue el archivo…"
+    }
+}
+
+/// Lo que hace el proceso. Dos renglones: lo preparado y, después, lo que pone en cada una.
+pub fn traer_y_decir() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, macos.Sys } {
+    macos.caducar(((NO_LLEGA_MS + LETRAS_MS) / 1000).to_u32() + 10)
+    let (lleva, detras) = lo_encargado_con()
+    if lleva.len() < 4 { return }
+    let (clase, valor, lector) = (lleva[0].clone(), lleva[1].clone(), lleva[2].clone())
+    let (bytes, nombre) = match clase {
+        "copiado" => {
+            if !valor.is_empty() { macos.usar_otra_pizarra(valor) }
+            let c = macos.imagen_copiada()
+            if !c.rutas.is_empty() { std.sys.Stdio.write_out("${std.json.encode(Traida_entera { rutas: c.rutas.clone() })}\n") ?? (); return }
+            (c.imagen.clone(), "")
+        }
+        "bytes" => (detras, valor.clone())
+        _ => {
+            let b = match leer_entero(valor) { .Ok(b) => b.clone(), .Err(x) => { std.sys.Stdio.write_out("${std.json.encode(Traida_entera { por_que: x.clone() })}\n") ?? (); return } }
+            (b, std.path.file_name(valor) ?? "")
+        }
+    }
+    if clase == "copiado" && bytes.is_empty() { std.sys.Stdio.write_out("${std.json.encode(Traida_entera { por_que: "No hay ninguna imagen copiada" })}\n") ?? (); return }
+    let pdf = if clase == "ruta" && es_pdf(bytes) { valor.clone() } else { "" }
+    let hechas = preparar_ensenada(bytes, nombre, pdf, lector)
+    let (ims, dice) = match hechas { .Ok((a, b)) => ([x.clone() for x in a], b.clone()), .Err(x) => { std.sys.Stdio.write_out("${std.json.encode(Traida_entera { por_que: x.clone() })}\n") ?? (); return } }
+    std.sys.Stdio.write_out("${std.json.encode(Traida_entera { dice, hay: [Hoja_traida { nombre: x.nombre.clone(), nota: x.nota.clone(), w: x.w, h: x.h, codigos: macos.codigos_de_imagen(x.bytes), b64: std.enc.base64_str(x.bytes, .Standard) } for x in ims] })}\n") ?? ()
+    // De una hoja o de una animación, lo que se enseña; de lo demás, el original, que puede ser más grande.
+    let letras: Vec<Letras_traidas> = []
+    for x in ims { let t = macos.texto_de_la_grande(if ims.len() == 1 && x.nota.is_empty() && pdf.is_empty() && !macos.es_svg(bytes) { bytes } else { x.bytes }); letras.push(Letras_traidas { texto: recortar(t ?? "", MAX_LETRAS_ENSENADAS), pudo: t is .Some(_) }) }
+    std.sys.Stdio.write_out("${std.json.encode<Vec<Letras_traidas>>(letras)}\n") ?? ()
+}
+
+/// Donde otra app escribe lo que promete al arrastrar. Es de paso: se quita en cuanto se ha leído.
+pub fn carpeta_de_prometidas() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "bloodmarq-prometidas") }
+/// La deja hecha, sin lo que quedara de otra vez. Lo reciente se respeta: puede ser de otra ventana de la app.
+pub fn limpiar_prometidas(dir: str, ahora_ms: i64) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    for x in std.sys.Fs.list(dir) ?? [] {
+        let ruta = std.path.join(dir, x.name)
+        if (std.sys.Fs.stat(ruta) ?? continue).modified.ns / 1_000_000 < ahora_ms - 3_600_000 { std.sys.Fs.remove_tree(ruta) ?? () }
+    }
+}
+fn quitar_si_era_prometida(de: De_donde, dir: str) needs { std.sys.Fs } { if de is .Ruta(r) && r.contains("/bloodmarq-prometidas/") { std.sys.Fs.remove(std.path.join(dir, std.path.file_name(r) ?? return)) ?? () } }
+
+priv fn leer_entero(ruta: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let mide = std.sys.Fs.stat(ruta) ?? return .Err("Ese archivo no está en su sitio")
+    if mide.kind is .Dir { return .Err(NO_ES) }
+    // De un PDF basta con saber que lo es: quien lo dibuja lo abre por su cuenta.
+    let cabeza = cabeza_de(ruta)
+    if es_pdf(cabeza) { return .Ok(cabeza) }
+    if mide.len > macos.MAX_PESO_IMAGEN { return .Err(PESA_MUCHO) }
+    .Ok(std.sys.Fs.read(ruta) ?? return .Err("No se ha podido leer ese archivo"))
+}
+
+/// Las que la persona ha quitado mientras llegaban.
+/// Al cerrar la app, todas: nadie las espera ya.
+pub struct Retiradas { priv son: std.sync.Mutex<Vec<i64>> }
+const RETIRADAS_TODAS: i64 = -1
+pub fn Retiradas.todas(r: Retiradas) { r.quitar(RETIRADAS_TODAS) }
+pub fn Retiradas.new() -> Retiradas { Retiradas { son: std.sync.Mutex.new(Vec.new<i64>()) } }
+pub fn Retiradas.soltar(move r: Retiradas) { let Retiradas { son } = move r; let _ = std.sync.Mutex.into_inner<Vec<i64>>(move son) }
+pub fn Retiradas.quitar(r: Retiradas, n: i64) { r.son.with { mut v => if v.len() > 64 { v.drop_front(32) }; v.push(n) } }
+pub fn Retiradas.esta(r: Retiradas, n: i64) -> bool { r.son.with { mut v => v.any({ x => x == n || x == RETIRADAS_TODAS }) } }
+
+/// Trae una y va contando cómo va. `guion` es lo que se lanza: en las pruebas, otro que no acaba nunca.
+pub fn traer_una(n: i64, de: De_donde, fuera: Retiradas, lector: str, pizarra: str, guion: [str], canal: std.sync.Channel<Resultado>) needs { std.sys.Process, std.sys.Clock, macos.Sys } {
+    let nada: Vec<u8> = []
+    let (lleva, detras): ([str; 4], [u8]) = match de {
+        .Ruta(r) | .De_enlace { ruta: r, .. } => (["ruta", r.clone(), lector.clone(), ""], nada)
+        .Suelta(b, x) => (["bytes", x.clone(), lector.clone(), ""], b)
+        .Copiado => (["copiado", pizarra.clone(), lector.clone(), ""], nada)
+    }
+    if guion.is_empty() || fuera.esta(n) { return }
+    let cmd = std.sys.command(guion[0])
+    for a in guion[1..guion.len()] { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let hijo = std.sys.spawn_stdin(cmd) ?? { decir_de(canal, .No_sirve(n, "No se ha podido leer ese archivo")); return }
+    std.sys.PipeChild.write_all(mut hijo, std.bytes.of_str("${std.json.encode<Vec<str>>([x.clone() for x in lleva])}\n")) ?? ()
+    std.sys.PipeChild.write_all(mut hijo, detras) ?? ()
+    std.sys.PipeChild.close_stdin(mut hijo)
+    let sale = std.bytes.Bytes.new()
+    let desde = ahora()
+    let (dicho, listas): (bool, u64) = (false, 0)
+    while true {
+        let k = std.sys.PipeChild.read_within(mut hijo, mut sale, 150_000_000) catch { e => if e.kind is .TimedOut { 1u64 } else { 0u64 } }
+        let va = ahora() - desde
+        if fuera.esta(n) { break }
+        let v = sale.view_of()
+        let fin = std.bytes.find_byte(v, 0, v.len(), 10)
+        if listas == 0 && fin < v.len() {
+            let t = std.json.decode<Traida_entera>(std.text.from_utf8_lossy(v[0..fin])) ?? Traida_entera { por_que: "No se ha podido leer ese archivo" }
+            if !t.rutas.is_empty() { decir_de(canal, .Son_archivos(n, t.rutas)); break }
+            if t.hay.is_empty() { decir_de(canal, .No_sirve(n, if t.por_que.is_empty() { NO_ES.clone() } else { t.por_que })); break }
+            listas = t.hay.len()
+            decir_de(canal, .Lista(n, de_lo_traido(n, t.hay, de), t.dice))
+            let resto = v[fin + 1..v.len()].to_vec()
+            sale.clear()
+            sale.push_bytes(resto)
+            desde = ahora()
+            continue
+        }
+        if listas > 0 && fin < v.len() {
+            let ls = std.json.decode<Vec<Letras_traidas>>(std.text.from_utf8_lossy(v[0..fin])) ?? []
+            for i in 0..listas { let l = if i < ls.len() { ls[i].clone() } else { Letras_traidas {} }; decir_de(canal, .Leida(n * 100 + i.to_i64(), l.texto, l.pudo)) }
+            break
+        }
+        // Se ha ido sin decir nada, o no se va a acabar.
+        if k == 0 || va > (if listas == 0 { NO_LLEGA_MS } else { LETRAS_MS }) {
+            if listas == 0 { decir_de(canal, .No_sirve(n, if k == 0 { "No se ha podido leer ese archivo" } else { NO_ACABA_DE_LLEGAR.clone() })) } else { for i in 0..listas { decir_de(canal, .Leida(n * 100 + i.to_i64(), "", false)) } }
+            break
+        }
+        if listas == 0 && !dicho && va > SE_DICE_MS { dicho = true; decir_de(canal, .Tarda(n, espera_de(de))) }
+    }
+    std.sys.PipeChild.abort(move hijo)
+}
+priv fn decir_de(canal: std.sync.Channel<Resultado>, move x: Que_adjunta) needs { macos.Sys } { let _ = canal.try_send(.Haz([.DeEnsenar(move x)])); macos.despertar() }
+
+priv fn de_lo_traido(n: i64, hay: [Hoja_traida], de: De_donde) -> Vec<Ensenada> {
+    let out: Vec<Ensenada> = []
+    for k in 0..hay.len() {
+        let x = hay[k]
+        let im = Ensenada { nombre: x.nombre.clone(), nota: x.nota.clone(), w: x.w, h: x.h, codigos: x.codigos.clone(), bytes: std.enc.base64_decode_vec(x.b64, .Standard) ?? [], numero: n * 100 + k.to_i64() }
+        if de is .De_enlace { id, titulo, privada, .. } { im.marcador = id; im.privada = privada; im.nombre = titulo.clone() }
+        out.push(im)
+    }
+    out
+}
+
+/// Lo que se lanza para traer una: esta misma app, sin ventana.
+pub fn guion_de_traer(imagenes: str, n: i64, encargo: str = "traer") -> Vec<str> needs { std.sys.Process } {
+    let yo = std.sys.Process.self_path() ?? return []
+    ["/bin/sh", "-c", APARTE.replace("exec /usr/sbin/taskpolicy -b", "exec"), "sh", yo, std.path.join(imagenes, "lector-charla${if n == 8 { n } else { n % 8 }}"), encargo.clone()]
+}

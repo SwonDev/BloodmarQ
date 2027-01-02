@@ -1,0 +1,522 @@
+/// Los vídeos y las listas de YouTube por dentro, sin salir a la red: qué se guarda, qué no se repite y por dónde se iba.
+namespace bloodmarq
+
+priv fn vd(id: str, titulo: str, falta: youtube.Falta = .Nada) -> youtube.De_lista { youtube.De_lista { id: id.clone(), titulo: titulo.clone(), canal: "Canal", dura_ms: 61_000, falta } }
+priv fn abrir_videoteca() needs { sql.Db } fails { sql.Error } { library.migrate()?; memoria_migrar()? }
+
+test "una lista entra entera en su colección, sin repetir lo que ya se tenía" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        // Uno ya estaba, con otra forma de su dirección y dentro de otra colección; otro, en la papelera.
+        let otra = library.ensure_collection("Redes", 0)?
+        let (ya, _) = library.add(library.NewBookmark { url: "https://youtu.be/aaaaaaaaaaa?t=30", title: "Ya", collection: otra }, t)?
+        let (tirado, _) = library.add(library.NewBookmark { url: "https://www.youtube.com/watch?v=bbbbbbbbbbb" }, t)?
+        library.trash(tirado, t)?
+        let c = coleccion_para_lista("PLx", "Redes neuronales", "3Blue1Brown", 0)?
+        let q = Trayendo { lista: "PLx", coleccion: c, empezo: t }
+        let _ = meter_hoja(mut q, [vd("aaaaaaaaaaa", "Ya"), vd("bbbbbbbbbbb", "Tirado"), vd("ccccccccccc", "Uno"), vd("ddddddddddd", "Dos"), vd("ccccccccccc", "Uno"), vd("eeeeeeeeeee", "[Vídeo privado]", .Privado), vd("fffffffffff", "[Deleted video]", .Borrado), vd("ggggggggggg", "?", .NoSeVe)])?
+        assert q.cuenta == (Cuenta_lista { nuevos: 2, estaban: 1, tirados: 1, privados: 1, borrados: 1, no_se_ven: 1 })
+        assert library.collections_of(ya)?.contains(c) && library.collections_of(ya)?.contains(otra)
+        let filas = library.list_sorted(.Collection(c), "", .Newest, true, 50, 0)?
+        // En el orden de la lista.
+        assert filas.len() == 3 && filas.any({ b => b.id == ya })
+        assert [b.title.clone() for b in filas if b.id != ya] == ["Uno", "Dos"] && filas.all({ b => b.id == ya || b.kind == "video" })
+        let uno = library.id_of("https://youtube.com/watch?v=ccccccccccc&list=PLx&index=1")? ?? 0
+        assert interiores()?.lookup(uno) == .Some(Interior { id: uno, autor: "Canal", dura_ms: 61_000, onda: "" })
+        assert vino_en_lista(uno) && siguientes_visitas(t, 50)?.is_empty() && siguientes_visitas(t, 50, true)?.len() == 2
+        // Otra vez, pedida por la persona: nada nuevo.
+        let otra_vez = Trayendo { lista: "PLx", coleccion: c, empezo: t + 1 }
+        let _ = meter_hoja(mut otra_vez, [vd("ccccccccccc", "Uno"), vd("ddddddddddd", "Dos")])?
+        assert otra_vez.cuenta == (Cuenta_lista { estaban: 2 })
+    }
+}
+
+test "al mirar si hay algo nuevo no vuelve lo que la persona quitó" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let c = coleccion_para_lista("PLx", "Charlas", "Canal", 0)?
+        let _ = sql"INSERT INTO yt_listas(lista, coleccion, titulo, mirada) VALUES('PLx', $c, 'Charlas', $t)".exec()?
+        let q = Trayendo { lista: "PLx", coleccion: c, empezo: t }
+        let _ = meter_hoja(mut q, [vd("aaaaaaaaaaa", "A"), vd("bbbbbbbbbbb", "B")])?
+        let a = library.id_of(youtube.direccion_video("aaaaaaaaaaa"))? ?? 0
+        library.remove_from_collection([a], c, t)?
+        let n = Trayendo { lista: "PLx", coleccion: c, empezo: t, todo: false }
+        let _ = meter_hoja(mut n, [vd("ccccccccccc", "C"), vd("aaaaaaaaaaa", "A"), vd("bbbbbbbbbbb", "B")])?
+        assert n.cuenta == (Cuenta_lista { nuevos: 1 }) && !library.collections_of(a)?.contains(c)
+        assert lista_de_coleccion(c) is .Some(x) && x.lista == "PLx" && colecciones_de_lista()?.contains(c)
+        // Hoy ya se ha mirado; mañana toca.
+        assert lista_que_toca(t + 1000) is .None && lista_que_toca(t + 90_000_000) is .Some(_)
+        // Sin su colección, la lista no es de nadie: una nueva con el mismo número no la hereda.
+        library.delete_collection(c)?
+        assert lista_de_coleccion(c) is .None && lista_que_toca(t + 90_000_000) is .None
+    }
+}
+
+test "dos listas que se llaman igual no se mezclan, y cada una vuelve a la suya" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let a = coleccion_para_lista("PLa", "Tutoriales", "Ana", 0)?
+        let _ = sql"INSERT INTO yt_listas(lista, coleccion, titulo) VALUES('PLa', $a, 'Tutoriales')".exec()?
+        let q = Trayendo { lista: "PLa", coleccion: a, empezo: 1000 }
+        let _ = meter_hoja(mut q, [vd("aaaaaaaaaaa", "A")])?
+        let b = coleccion_para_lista("PLb", "Tutoriales", "Luis", 0)?
+        assert a != b && library.collections()?.any({ c => c.id == b && c.name == "Tutoriales · Luis" })
+        assert coleccion_para_lista("PLa", "Otro nombre", "Ana", 0)? == a
+    }
+}
+
+test "lo que se cuenta de una lista" {
+    assert dicho_lista("IA", Cuenta_lista { nuevos: 10, estaban: 2, privados: 1, borrados: 2 }, false) == "12 vídeos en «IA». Ya tenías: 2. Privados: 1. Borrados: 2"
+    assert dicho_lista("IA", Cuenta_lista { nuevos: 1 }, false) == "1 vídeo en «IA»" && dicho_lista("IA", Cuenta_lista {}, true) == "«IA» no tiene nada nuevo"
+    assert dicho_lista("IA", Cuenta_lista { nuevos: 2300, no_se_ven: 3, tirados: 1 }, false) == "${cifra(2300)} vídeos en «IA». En la papelera: 1. No disponibles: 3"
+    assert dicho_lista("IA", Cuenta_lista { nuevos: 2 }, true) == "2 vídeos nuevos en «IA»"
+    // Y en los otros dos, con lo que lleve detrás y sin tocar el nombre de la lista.
+    let todo = dicho_lista("Cosas. Privados: 3", Cuenta_lista { nuevos: 10, estaban: 2, tirados: 1, privados: 1, borrados: 2, no_se_ven: 4 }, false)
+    assert decir_en(.En, todo) == "12 videos in “Cosas. Privados: 3”. Already saved: 2. In the trash: 1. Private: 1. Deleted: 2. Unavailable: 4"
+    assert decir_en(.Zh, todo) == "“Cosas. Privados: 3”中有 12 个视频。已有：2。在废纸篓中：1。私享：1。已删除：2。无法观看：4"
+}
+
+test "por dónde se iba: ni lo primero, ni los títulos de crédito" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        assert !queda_a_medias(4_000, 600_000) && queda_a_medias(60_000, 600_000) && !queda_a_medias(590_000, 600_000) && queda_a_medias(3_000_000, 7_200_000) && !queda_a_medias(7_150_000, 7_200_000)
+        apuntar_por_donde("aaaaaaaaaaa", 60_000, 600_000, 1)?
+        assert por_donde_iba("aaaaaaaaaaa") == 60_000
+        let (id, _) = library.add(library.NewBookmark { url: "https://youtu.be/aaaaaaaaaaa" }, 1)?
+        let f = youtube.Ficha { id: "aaaaaaaaaaa", titulo: "T", canal: "3Blue1Brown", dura_ms: 600_000, descripcion: "Hola\n0:00 Uno\n1:00 Dos\n2:00 Tres" }
+        let caps = youtube.capitulos_escritos(f.descripcion)
+        apuntar_video_yt(id, "aaaaaaaaaaa", f, caps)?
+        let x = video_yt_de(library.get(id)? ?? { assert false; return }) ?? { assert false; return }
+        assert x.va_ms == 60_000 && x.capitulos.len() == 3 && capitulo_en(x.capitulos, 60_000) == 1 && capitulo_en(x.capitulos, 0) == 0 && capitulo_en([], 5) == -1
+        // Una ficha más pobre, como la que da una lista, no borra los capítulos que ya se sabían.
+        apuntar_video_yt(id, "aaaaaaaaaaa", youtube.Ficha { canal: "3Blue1Brown" }, [])?
+        assert (video_yt_de(library.get(id)? ?? { assert false; return }) ?? Video_yt { id: 0, video: "" }).capitulos.len() == 3
+        apuntar_por_donde("aaaaaaaaaaa", 599_000, 600_000, 2)?
+        assert por_donde_iba("aaaaaaaaaaa") == 0
+        // En la papelera aún se sabe por dónde iba; borrado para siempre, ni que se vio.
+        library.trash(id, 3)?
+        limpiar_restos()?
+        assert sql"SELECT count(*) FROM yt_vistos".scalar<i64>()? == 1
+        let _ = vaciar_papelera()?
+        assert sql"SELECT count(*) FROM yt_vistos".scalar<i64>()? + sql"SELECT count(*) FROM yt_videos".scalar<i64>()? == 0
+        let dice = texto_de_video(f, caps)
+        assert dice.starts_with("Canal: 3Blue1Brown\nDura: 10:00\nCapítulos:\n0:00 Uno\n") && dice.ends_with("2:00 Tres")
+    }
+}
+
+test "pegar una lista la pide entera; un vídeo de una lista se guarda él, y lo privado no sale" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let s = Estado {}
+        let cmds = ui.Cmds.new<Msg>()
+        let l = "PLZHQObOWTQDNU6R1_67000Dx_ZCJB-3pi"
+        assert guardar(mut s, "https://www.youtube.com/playlist?list=$l&si=x", "manual", trabajos, mut cmds)
+        assert s.pide_videos.len() == 1 && s.pide_videos[0] is .Lista(.Traer { lista, en }) && lista == l && en == 0
+        assert library.count(.All)? == 0
+        // Arrastrada con otra cosa: la lista se pide y lo otro se guarda.
+        guardar_varios(mut s, [("https://www.youtube.com/playlist?list=$l", ""), ("https://a.es/uno", "")], .Inbox, trabajos, mut cmds)
+        assert s.pide_videos.len() == 2 && library.count(.All)? == 1
+        let _ = s.pide_videos.pop()?
+        library.trash(library.id_of("https://a.es/uno")? ?? 0, 9)?
+        // La que solo ve su dueño se explica, y no se pide.
+        assert guardar(mut s, "https://www.youtube.com/playlist?list=WL", "manual", trabajos, mut cmds) && s.pide_videos.len() == 1
+        // Copiada de paso, es un enlace más.
+        assert guardar(mut s, "https://www.youtube.com/playlist?list=$l", "captura", trabajos, mut cmds) && library.count(.All)? == 1
+        assert guardar(mut s, "https://www.youtube.com/watch?v=aircAruvnKk&list=$l&index=2", "manual", trabajos, mut cmds)
+        assert library.count(.All)? == 2 && s.pide_videos.len() == 1 && s.aviso is .Some(a) && a.hacer is .Some(h) && h.1 is .DeYoutube(.Traer { lista, .. }) && lista == l
+        let (suyo, _) = library.add(library.NewBookmark { url: "https://www.youtube.com/watch?v=bbbbbbbbbbb", source: DE_TOR }, 5)?
+        let privado = library.get(suyo)? ?? { assert false; return }
+        assert !s.se_ve_aqui(privado) && s.se_ve_aqui(library.Bookmark { source: "manual", ..privado.clone() })
+        atender_youtube(mut s, .Ver { id: suyo, ms: -1 }, mut cmds)
+        assert s.cine is .None && s.pide_videos.len() == 1
+    }
+}
+
+test "los vídeos de antes se completan una vez; lo privado y lo que no es un vídeo, no" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://youtu.be/aaaaaaaaaaa", title: "Mío", own_title: 2 }, 1)?
+        let _ = library.add(library.NewBookmark { url: "https://www.youtube.com/@canal" }, 1)?
+        let _ = library.add(library.NewBookmark { url: "https://www.youtube.com/watch?v=bbbbbbbbbbb", source: DE_TOR }, 1)?
+        assert apuntar_videos_sin_ficha()? == 1 && [v.id for v in siguientes_visitas(10, 9, true)?] == [a]
+        apuntar_video_yt(a, "aaaaaaaaaaa", youtube.Ficha { canal: "Canal" }, [])?
+        visita_hecha(a)?
+        assert apuntar_videos_sin_ficha()? == 0
+    }
+}
+
+test "de la descripción se queda lo que cuenta de qué va" {
+    assert resumen_de_video("What are the neurons, why are there layers?\nHelp fund future projects: https://www.patreon.com/x\n\nMás") == "What are the neurons, why are there layers?"
+    assert resumen_de_video("https://tienda.com\n#ia #redes\n\nCómo aprende una red neuronal, paso a paso y sin dar nada por sabido.\n\nSígueme") == "Cómo aprende una red neuronal, paso a paso y sin dar nada por sabido."
+    assert resumen_de_video("0:00 Intro\n1:00 Otra").is_empty() && resumen_de_video("").is_empty()
+}
+
+test "de un vídeo se dice su canal y lo que dura, y lo que dura no se corta" {
+    let s = Estado {}
+    let b = library.Bookmark { id: 7, url: "https://www.youtube.com/watch?v=aaaaaaaaaaa", site: "youtube.com", file: "", ..con_enlaces(1, .Lista).filas[0].clone() }
+    assert s.de_donde(b, 20) == "youtube.com"
+    s.interiores.insert(7, Interior { id: 7, autor: "3Blue1Brown", dura_ms: 1_120_000, onda: "" })
+    assert s.de_donde(b, 20) == "3Blue1Brown · 18:40" && s.senas(b) == "3Blue1Brown · 18:40"
+    s.interiores.insert(7, Interior { id: 7, autor: "freeCodeCamp.org", dura_ms: 11_083_000, onda: "" })
+    assert s.de_donde(b, 20) == "freeCodeC… · 3:04:43" && s.de_donde(b, 48) == "freeCodeCamp.org · 3:04:43"
+}
+
+test "el tamaño elegido vale para todos los vídeos, y nadie se queda sin el suyo" {
+    let ancho = [youtube.Calidad { nombre: "2160p", w: 3840, h: 2160 }, youtube.Calidad { nombre: "1080p", w: 1920, h: 1080 }, youtube.Calidad { nombre: "720p", w: 1280, h: 720 }]
+    // De pie y de cine, «720p» no mide 720 de alto.
+    let de_pie = [youtube.Calidad { nombre: "1080p", w: 1080, h: 1920 }, youtube.Calidad { nombre: "720p", w: 720, h: 1280 }]
+    let de_cine = [youtube.Calidad { nombre: "1080p", w: 1920, h: 800 }, youtube.Calidad { nombre: "720p", w: 1280, h: 534 }]
+    assert tope_de_tamano(ancho, "720p") == (1280.0, 720.0) && tope_de_tamano(de_pie, "720p") == (720.0, 1280.0) && tope_de_tamano(de_cine, "720p") == (1280.0, 534.0)
+    // El que no está: el mayor que no lo pasa, o el más pequeño que haya. Automática, sin límite.
+    assert tope_de_tamano(de_pie, "1440p") == (1080.0, 1920.0) && tope_de_tamano(de_pie, "360p") == (720.0, 1280.0) && tope_de_tamano(ancho, "") == (0.0, 0.0) && tope_de_tamano([], "720p") == (0.0, 0.0)
+    // Lo que se guardaba antes, por su alto, no es un nombre.
+    assert tope_de_tamano(ancho, "1080") == (0.0, 0.0)
+    for n in [youtube.Negativa.Privado, .NoEsta, .Edad, .DePago, .Pais, .SinEmpezar, .SinGrabar, .Entrar, .Robot, .Mucho, .Otra, .Cambio] { assert !dicho_negativa(n).is_empty() }
+}
+
+// Una lista que se corta, se para o se retoma
+
+priv fn cv(k: i64) -> youtube.De_lista { let n = "$k"; let id = "v"; while id.len() + n.len() < 11 { id.push("0") }; vd("$id$n", "T$k") }
+priv fn hoja_yt(de: i64, a: i64) -> Vec<youtube.De_lista> { [cv(k) for k in de..a] }
+/// Una lista pedida en `t`, con su colección, como la deja la primera página.
+priv fn lista_pedida(t: i64) -> Trayendo needs { sql.Db } fails { sql.Error } {
+    let c = coleccion_para_lista("PLx", "Curso", "Canal", 0)?
+    let _ = sql"INSERT INTO yt_listas(lista, coleccion, titulo, mirada, a_medias, empezo) VALUES('PLx', $c, 'Curso', $t, 1, $t) ON CONFLICT(lista) DO UPDATE SET coleccion = excluded.coleccion, empezo = excluded.empezo, a_medias = 1".exec()?
+    Trayendo { lista: "PLx", coleccion: c, empezo: t }
+}
+
+test "una lista que se corta y se retoma sale en su orden, y lo que entró antes cuenta como nuevo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        let _ = meter_hoja(mut x, hoja_yt(0, 3))?
+        // Se cierra la app. Entre medias la persona saca uno de la colección.
+        library.remove_from_collection([library.id_of(youtube.direccion_video(cv(1).id))? ?? 0], x.coleccion, t + 9)?
+        let toca = lista_que_toca(t + 600_000) ?? { assert false; return }
+        assert toca.a_medias && toca.coleccion == x.coleccion && empezo_lista("PLx", true, t + 600_000) == t && empezo_lista("PLx", false, t + 600_000) == t + 600_000
+        let y = Trayendo { lista: "PLx", coleccion: toca.coleccion, empezo: empezo_lista("PLx", true, t + 600_000), sigue: true }
+        let _ = meter_hoja(mut y, hoja_yt(0, 3))?
+        let _ = meter_hoja(mut y, hoja_yt(3, 6))?
+        assert [b.title.clone() for b in library.list_sorted(.Collection(y.coleccion), "", .Newest, true, 50, 0)?] == ["T0", "T2", "T3", "T4", "T5"]
+        assert y.cuenta == (Cuenta_lista { nuevos: 5 })
+    }
+}
+
+test "deshacer a mitad para la lista, y no vuelve sola; rehacerla la sigue" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        assert meter_hoja(mut x, hoja_yt(0, 100))?
+        let _ = library.undo(t + 500)?
+        assert !meter_hoja(mut x, hoja_yt(100, 200))? && library.count(.Collection(x.coleccion))? == 0 && library.count(.All)? == 0
+        assert lista_que_toca(t + 600_000) is .None && lista_que_toca(t + 90_000_000) is .None
+        let _ = library.redo(t + 700)?
+        assert library.count(.Collection(x.coleccion))? == 100 && lista_que_toca(t + 800) is .Some(y) && y.a_medias
+    }
+}
+
+test "deshecha entera, se va entera; pegada otra vez, vuelve" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        for h in 0..3i64 { let _ = meter_hoja(mut x, hoja_yt(h * 100, h * 100 + 100))? }
+        let _ = sql"UPDATE yt_listas SET a_medias = 0".exec()?
+        assert library.count(.Collection(x.coleccion))? == 300
+        let _ = library.undo(t + 5000)?
+        // Ya había acabado: deshecha, tampoco se mira a diario.
+        assert library.count(.Collection(x.coleccion))? == 0 && lista_que_toca(t + 90_000_000) is .None
+        let y = lista_pedida(t + 9000)?
+        assert meter_hoja(mut y, hoja_yt(0, 100))? && y.cuenta.nuevos + y.cuenta.estaban == 100 && library.count(.Collection(y.coleccion))? == 100
+    }
+}
+
+test "borrada la colección a mitad, lo que falta no entra en ningún sitio" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let x = lista_pedida(1_800_000_000_000)?
+        let _ = meter_hoja(mut x, hoja_yt(0, 10))?
+        library.delete_collection(x.coleccion)?
+        assert !meter_hoja(mut x, hoja_yt(10, 20))? && library.id_of(youtube.direccion_video(cv(12).id))? is .None && lista_que_toca(1_800_090_000_000) is .None
+    }
+}
+
+test "un vídeo repetido en dos páginas se cuenta una vez, y lo que escribió la persona no cambia" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let (id, _) = library.add(library.NewBookmark { url: "https://youtu.be/${cv(1).id}?t=30", title: "Mi título", tags: ["mio"] }, t)?
+        library.set_note(id, "Mi nota", t)?
+        let x = lista_pedida(t)?
+        let _ = meter_hoja(mut x, [cv(1), cv(2)])?
+        let _ = meter_hoja(mut x, [cv(1), cv(3)])?
+        assert x.cuenta == (Cuenta_lista { nuevos: 2, estaban: 1 }) && library.count(.Collection(x.coleccion))? == 3
+        let b = library.get(id)? ?? { assert false; return }
+        assert b.title == "Mi título" && b.note == "Mi nota" && b.url.contains("t=30") && library.tags_of(id)?.len() == 1
+    }
+}
+
+test "una que se corta siempre se deja, y las demás se siguen mirando" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let _ = lista_pedida(t)?
+        let _ = sql"UPDATE yt_listas SET cortes = 1".exec()?
+        assert lista_que_toca(t + 60_000) is .None && lista_que_toca(t + 400_000) is .Some(_)
+        let _ = sql"UPDATE yt_listas SET cortes = 6".exec()?
+        assert lista_que_toca(t + 400_000_000) is .None
+    }
+}
+
+test "por qué se ha cortado una lista, y que nunca lleve la marca de que ha ido bien" {
+    for c in [Corte.SinRed, .Basta, .Otro("El sitio ha respondido con un error 500")] { for e in [false, true] { assert es_tropiezo(dicho_corte(c, e)) && decir_en(.En, dicho_corte(c, e)) != dicho_corte(c, e) && decir_en(.Zh, dicho_corte(c, e)) != dicho_corte(c, e) } }
+    for m in [youtube.Mal_lista.NoEsta, .Privada, .Cambio] { assert es_tropiezo(dicho_mal_lista(m)) }
+    // Sin una sola página no hay nada que siga solo.
+    assert !dicho_corte(.Basta, false).contains("sola") && !dicho_corte(.SinRed, false).contains("sola")
+}
+
+// Lo que se pregunta
+
+test "cada cosa se pregunta con su número, y una duda no lo cambia" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        ajustar("yt_visitante_fondo", "$t|aaa")?
+        ajustar("yt_visitante_ver", "$t|bbb")?
+        yt_duda(t)
+        assert yt_descansa(t + 1000) && !yt_descansa(t + 3_000_000)
+        assert visitante_guardado(.Fondo, t + 1000) == .Some("aaa") && visitante_guardado(.Ver, t + 1000) == .Some("bbb")
+        // El de fondo cambia cada día.
+        assert visitante_guardado(.Fondo, t + 86_400_001) is .None && visitante_guardado(.Ver, t + 86_400_001) is .Some(_) && visitante_guardado(.Ver, t + 604_800_001) is .None
+    }
+}
+
+test "un no suelto no para nada; dos seguidos, sí" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        yt_rechazo(1000)
+        assert !yt_descansa(1001)
+        yt_bien()
+        yt_rechazo(2000)
+        assert !yt_descansa(2001)
+        yt_rechazo(3000)
+        assert yt_descansa(3001)
+        assert sin_emision(.Estado(429)) is .No(n) && n == .Mucho && sin_emision(.SinConexion) is .SinRed
+    }
+}
+
+test "uno que ya no está no se llama «Watch», y su nombre de verdad puede volver" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let (a, _) = library.add(library.NewBookmark { url: youtube.direccion_video("aaaaaaaaaaa") }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: youtube.direccion_video("bbbbbbbbbbb"), title: "El suyo" }, 1)?
+        llamar_sin_ver(a, "es")?
+        llamar_sin_ver(b, "es")?
+        assert library.get(a)? is .Some(x) && x.title == SIN_VER && titulo_de_muro(x.title, x.url) && library.get(b)? is .Some(y) && y.title == "El suyo"
+    }
+}
+
+test "una lista que trajo otro Mac se apunta aquí sin devolver lo que se quitó; después, lo nuevo entra" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let x = lista_pedida(1_800_000_000_000)?
+        let y = Trayendo { lista: "PLx", coleccion: x.coleccion, empezo: 5, todo: false, solo_apunta: true }
+        assert meter_hoja(mut y, hoja_yt(0, 5))? && y.cuenta == Cuenta_lista {} && library.count(.All)? == 0
+        let z = Trayendo { lista: "PLx", coleccion: x.coleccion, empezo: 6, todo: false }
+        assert meter_hoja(mut z, hoja_yt(0, 7))? && z.cuenta == (Cuenta_lista { nuevos: 2 })
+    }
+}
+
+test "una página que entra mientras se deshace la lista también se va, y vuelve al rehacerla" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        for h in 0..3i64 { let _ = meter_hoja(mut x, hoja_yt(h * 10, h * 10 + 10))? }
+        // Como queda si solo se contaron las dos primeras.
+        let ultima = sql"SELECT max(id) FROM history".scalar<i64>()?
+        let _ = sql"UPDATE history SET batch = 7 WHERE id = $ultima".exec()?
+        let _ = library.cross_batch(0 - t, true, t + 1)?
+        let _ = sql"UPDATE history SET batch = ${0 - t} WHERE id = $ultima".exec()?
+        assert library.count(.Collection(x.coleccion))? == 10 && !x.viva()?
+        rematar_deshecha(t, t + 2)?
+        assert library.count(.Collection(x.coleccion))? == 0
+        // Una que nadie ha deshecho no se toca.
+        let y = lista_pedida(t + 9000)?
+        let _ = meter_hoja(mut y, hoja_yt(50, 60))?
+        rematar_deshecha(t + 9000, t + 9001)?
+        assert library.count(.Collection(y.coleccion))? == 10
+    }
+}
+
+/// Cualquier otra cosa que se pueda deshacer: apuntarla borra lo que se había deshecho antes.
+priv fn hacer_otra_cosa(k: i64, t: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$k", title: "Otra $k" }, t)?; let _ = library.record_added("Guardar un enlace", id, 0, t)? }
+
+test "deshecha, no vuelve aunque después se haga otra cosa: ni a los dos minutos ni al día siguiente" {
+    for acabada in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+            abrir_videoteca()?
+            let t: i64 = 1_800_000_000_000
+            let x = lista_pedida(t)?
+            for h in 0..3i64 { assert meter_hoja(mut x, hoja_yt(h * 100, h * 100 + 100))? }
+            if acabada { let _ = sql"UPDATE yt_listas SET a_medias = 0".exec()? }
+            let _ = library.undo(t + 500)?
+            hacer_otra_cosa(1, t + 900)?
+            assert !x.viva()? && !meter_hoja(mut x, hoja_yt(300, 400))?
+            assert lista_que_toca(t + 120_000) is .None && lista_que_toca(t + 90_000_000) is .None && library.count(.Collection(x.coleccion))? == 0
+            // Pegarla otra vez es pedirla otra vez.
+            let y = lista_pedida(t + 1_000_000)?
+            assert meter_hoja(mut y, hoja_yt(0, 100))? && library.count(.Collection(y.coleccion))? == 100 && lista_que_toca(t + 1_200_000) is .Some(_)
+        }
+    }
+}
+
+test "la página que se cuela al deshacer se va aunque entre medias se haga otra cosa" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        for h in 0..3i64 { let _ = meter_hoja(mut x, hoja_yt(h * 10, h * 10 + 10))? }
+        let ultima = sql"SELECT max(id) FROM history".scalar<i64>()?
+        let _ = sql"UPDATE history SET batch = 7 WHERE id = $ultima".exec()?
+        let _ = library.cross_batch(0 - t, true, t + 1)?
+        let _ = sql"UPDATE history SET batch = ${0 - t} WHERE id = $ultima".exec()?
+        hacer_otra_cosa(1, t + 2)?
+        assert lista_que_toca(t + 120_000) is .None && library.count(.Collection(x.coleccion))? == 10
+        rematar_deshecha(t, t + 3)?
+        assert library.count(.Collection(x.coleccion))? == 0 && library.count(.All)? == 1
+    }
+}
+
+test "cerrada la app mientras se deshacía, al abrirla se acaba de deshacer; si lo que se dejó a medias era rehacerla, no" {
+    for atras in [true, false] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+            abrir_videoteca()?
+            let t: i64 = 1_800_000_000_000
+            let x = lista_pedida(t)?
+            for h in 0..3i64 { let _ = meter_hoja(mut x, hoja_yt(h * 10, h * 10 + 10))? }
+            if !atras { let _ = library.undo(t + 1)? }
+            let p = library.pending(atras)? ?? { assert false; return }
+            let r = library.Undone { title: p.title.clone(), steps: 1 }
+            library.undo_step(p, atras, t + 2, mut r)?
+            // Se cierra, y se vuelve a abrir.
+            abrir_videoteca()?
+            rematar_deshechas(t + 3)?
+            assert library.count(.Collection(x.coleccion))? == (if atras { 0 } else { 10 }) && (lista_que_toca(t + 120_000) is .None) == atras
+        }
+    }
+}
+
+test "lo que se quitó mientras la lista estaba cortada no vuelve: ni de la papelera, ni borrado para siempre" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        // Una vida anterior, deshecha: lo que constaba de entonces sí tiene que entrar ahora.
+        let antes = lista_pedida(t - 9_000_000)?
+        let _ = meter_hoja(mut antes, hoja_yt(0, 20))?
+        let _ = library.undo(t - 8_000_000)?
+        let x = lista_pedida(t)?
+        let _ = meter_hoja(mut x, hoja_yt(0, 10))?
+        library.trash(library.id_of(youtube.direccion_video(cv(1).id))? ?? 0, t + 1)?
+        let _ = library.empty_trash()?
+        library.trash(library.id_of(youtube.direccion_video(cv(2).id))? ?? 0, t + 2)?
+        let y = Trayendo { lista: "PLx", coleccion: x.coleccion, empezo: empezo_lista("PLx", true, t + 600_000), sigue: true }
+        let _ = meter_hoja(mut y, hoja_yt(0, 10))?
+        let _ = meter_hoja(mut y, hoja_yt(10, 20))?
+        assert library.count(.Collection(x.coleccion))? == 18 && library.id_of(youtube.direccion_video(cv(1).id))? is .None && library.count(.Trash)? == 1
+        assert y.cuenta == (Cuenta_lista { nuevos: 18, tirados: 1 })
+    }
+}
+
+test "quitar la colección a mitad para la lista; deshacerlo la devuelve y sigue" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let x = lista_pedida(t)?
+        let _ = meter_hoja(mut x, hoja_yt(0, 10))?
+        let foto = library.photo(library.ids_in_collection(x.coleccion)?)?
+        library.delete_collection(x.coleccion)?
+        let _ = library.record("Quitar una colección", foto, 0, "", t + 1)?
+        assert lista_que_toca(t + 120_000) is .None && !meter_hoja(mut x, hoja_yt(10, 20))?
+        let _ = library.undo(t + 2)?
+        assert library.count(.Collection(x.coleccion))? == 10 && lista_que_toca(t + 120_000) is .Some(y) && y.coleccion == x.coleccion && y.a_medias
+        let _ = library.redo(t + 3)?
+        assert lista_que_toca(t + 120_000) is .None
+        // Otra que se cree después puede llevar su número, y no es la suya.
+        let _ = sql"INSERT INTO collections(id, name) VALUES(${x.coleccion}, 'Curso')".exec()?
+        let otra = x.coleccion
+        assert lista_de_coleccion(otra) is .None && lista_que_toca(t + 120_000) is .None
+        let antes = library.photo([])?
+        library.rename_collection(otra, "Otro curso")?
+        let _ = library.record("Cambiar el nombre de una colección", antes, 0, "", t + 4)?
+        let _ = library.undo(t + 5)?
+        assert lista_de_coleccion(otra) is .None
+    }
+}
+
+test "deshecha justo cuando se iba a retomar o a mirar, se queda deshecha; si la pide la persona, no" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        for (todo, sigue) in [(true, true), (false, false)] {
+            let x = lista_pedida(t)?
+            let _ = meter_hoja(mut x, hoja_yt(0, 10))?
+            let _ = library.undo(t + 1)?
+            hacer_otra_cosa(if todo { 1 } else { 2 }, t + 2)?
+            let y = Trayendo { lista: "PLx", coleccion: x.coleccion, empezo: if sigue { t } else { t + 9 }, todo, sigue }
+            y.apuntar("Curso", "Canal", false, t + 9)?
+            assert !y.viva()? && lista_que_toca(t + 90_000_000) is .None
+            y.acabar()?
+            assert lista_que_toca(t + 90_000_000) is .None
+            let z = Trayendo { lista: "PLx", coleccion: x.coleccion, empezo: t + 20 }
+            z.apuntar("Curso", "Canal", true, t + 20)?
+            assert z.viva()? && lista_que_toca(t + 120_000) is .Some(_)
+            let _ = sql"DELETE FROM history".exec()?
+        }
+    }
+}
+
+test "una página que solo dice «- YouTube» no es el nombre de un vídeo" {
+    let u = "https://www.youtube.com/watch?v=aircAruvnKk"
+    for t in ["- YouTube", "YouTube", " – YouTube", "- youtube "] { assert titulo_de_muro(t, u) }
+    for t in ["But what is a neural network? - YouTube", "- YouTube y yo", "YouTube por dentro", "- Uno"] { assert !titulo_de_muro(t, u) }
+    assert !titulo_de_muro("- YouTube", "https://a.es/articulo")
+    // Aunque traiga mucho escrito: la portada lo trae.
+    let larga = Pagina { titulo: "- YouTube", texto: "Disfruta de los vídeos y la música que te gustan. ".repeat(60) }
+    assert es_muro(Pagina { titulo: "- YouTube" }, u) && !es_muro(larga, u) && pagina_sin_nombre(larga, u) && !pagina_sin_nombre(Pagina { titulo: "Redes" }, u)
+}
+
+test "deshacer una lista deja a la persona donde estaba, y no delante de una papelera vacía" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        abrir_videoteca()?
+        let x = lista_pedida(1_800_000_000_000)?
+        let _ = meter_hoja(mut x, hoja_yt(0, 10))?
+        let (trabajos, ordenes, resultados) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+        defer { std.sync.Channel.release(move trabajos); std.sync.Channel.release(move ordenes); std.sync.Channel.release(move resultados) }
+        let (s, cmds) = (Estado { alcance: .Collection(x.coleccion) }, ui.Cmds.new<Msg>())
+        recargar(mut s)
+        actualizar(mut s, .Deshacer, mut cmds, trabajos, ordenes, resultados)
+        assert library.count(.Collection(x.coleccion))? == 0 && s.alcance is .Collection(c) && c == x.coleccion
+    }
+}
+
+test "traer una lista no toca un vídeo que se guardó en privado: el de la lista es otro" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        abrir_videoteca()?
+        let t: i64 = 1_800_000_000_000
+        let (secreto, _) = library.add(library.NewBookmark { url: "https://www.youtube.com/watch?v=aaaaaaaaaaa", title: "Mío", source: "tor" }, t)?
+        let c = coleccion_para_lista("PLx", "Redes", "Canal", 0)?
+        let q = Trayendo { lista: "PLx", coleccion: c, empezo: t }
+        let _ = meter_hoja(mut q, [vd("aaaaaaaaaaa", "De la lista")])?
+        assert q.cuenta == (Cuenta_lista { nuevos: 1 })
+        let el = library.get(secreto)? ?? { assert false; return }
+        assert el.title == "Mío" && el.source == "tor" && el.collection != c
+        assert library.id_of("https://www.youtube.com/watch?v=aaaaaaaaaaa", false)? != .Some(secreto)
+    }
+}

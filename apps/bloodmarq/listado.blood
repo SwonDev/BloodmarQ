@@ -2,14 +2,35 @@
 namespace bloodmarq
 
 const PAGINA: u64 = 200
+/// Lo que se añade cada vez que se llega cerca del final.
+priv const MAS_ABAJO: u64 = 60
 
 priv const NO_SE_LEE: str = "Tus enlaces siguen en el disco. Puede que otra copia de BloodmarQ los tenga ocupados."
 
-/// Vuelve a leer la biblioteca entera: la lista, las cuentas y los filtros.
+/// Mientras la búsqueda se pone al día, cuántos faltan; al acabar, se busca otra vez.
+fn mirar_atrasados(mut s: Estado) -> bool needs { sql.Db } {
+    if s.atrasados == 0 { return false }
+    let n = library.stale_links() ?? return false
+    if n == 0 { relistar(mut s) } else { s.atrasados = n }
+    true
+}
+
+/// Vuelve a leer la biblioteca entera, aquí y ahora: la lista, las cuentas y los filtros. Es para lo que acaba de hacer la persona; lo que llega solo se lee aparte
+/// (`relectura.blood`).
 pub fn recargar(mut s: Estado) needs { sql.Db } {
-    let escribia: Option<str> = if s.linea_nota >= 0 && s.fila(s.elegido) is .Some(b) { .Some(b.note.clone()) } else { .None }
+    let escribia = s.nota_abierta()
     leer_todo(mut s)
+    tras_leer(mut s, escribia)
+}
+
+/// La nota que se está escribiendo, tal como estaba antes de leer.
+fn Estado.nota_abierta(s: Estado) -> Option<str> { if s.linea_nota >= 0 && s.fila(s.elegido) is .Some(b) { .Some(b.note.clone()) } else { .None } }
+
+/// Lo que se estaba haciendo sigue donde estaba, con lo que se acaba de leer.
+fn tras_leer(mut s: Estado, escribia: Option<str>) needs { sql.Db } {
     callar_si_no_esta(mut s)
+    reponer_pendientes(mut s)
+    atar_cine(mut s)
     if escribia is .Some(antes) && s.fila(s.elegido) is .Some(b) {
         let (n, k) = seguir_linea(antes, b.note, s.linea_nota.to_u64())
         if n != b.note { s.ver_nota_como(n) }
@@ -26,10 +47,19 @@ pub fn elegir_iconos(mut s: Estado) {
     for c in s.colecciones { s.iconos_colecciones.insert(c.id, icono_coleccion(c)) }
 }
 
-priv fn leer_todo(mut s: Estado) needs { sql.Db } {
+/// Con la ventana abierta, lo que dé tiempo sin que se note; lo demás, en la lectura siguiente. Dice si quedan.
+priv fn fichar_deprisa(con_prisa: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if !con_prisa { return fichar(400)? }
+    let hasta = std.perf.now_ns() + 2_500_000
+    while fichar(50)? { if std.perf.now_ns() >= hasta { return true } }
+    false
+}
+
+/// Lo que no es la lista: las colecciones, las búsquedas guardadas, las portadas y lo subrayado. Falso si no se deja leer.
+fn leer_lo_de_alrededor(mut s: Estado) -> bool needs { sql.Db } {
     let leido: Option<()> = try {
         // Lo que haya llegado de X se ficha antes de contarlo.
-        if fichar(400)? { s.novedades = true }
+        if fichar_deprisa(s.app_abierta)? { s.novedades = true }
         s.colecciones = library.collections()?
         elegir_iconos(mut s)
         s.buscadas = library.saved_searches()?
@@ -46,10 +76,15 @@ priv fn leer_todo(mut s: Estado) needs { sql.Db } {
         // Lo que ya se ha leído o tirado no se ofrece para volver.
         if s.vuelve is .Some(x) { if !(library.get(x.id)? is .Some(b) && !b.read && b.deleted_ms == 0) { s.vuelve = .None } }
         s.subrayadas = sql"SELECT count(*) FROM highlights WHERE bookmark IN (SELECT id FROM breves WHERE deleted_ms = 0)".scalar<i64>()?
-        if s.app_abierta { s.pide_recuento = true; s.recontando = true } else { let _ = s.poner_recuento(recontar(s.idioma)?) }
         s.error = .None
     }
-    if leido is .None { s.error = .Some(NO_SE_LEE.clone()); return }
+    if leido is .None { s.error = .Some(NO_SE_LEE.clone()) }
+    leido is .Some(_)
+}
+
+priv fn leer_todo(mut s: Estado) needs { sql.Db } {
+    if !leer_lo_de_alrededor(mut s) { return }
+    if s.app_abierta { s.pide_recuento = true; s.recontando = true } else if (try recontar(s.idioma)) is .Ok(r) { let _ = s.poner_recuento(r) } else { s.error = .Some(NO_SE_LEE.clone()); return }
     relistar(mut s)
 }
 
@@ -62,24 +97,26 @@ pub fn vestir_alcance(mut s: Estado) {
     if s.alcance is .Collection(id) { for c in s.colecciones { if c.id == id { s.campos = if c.hide.is_empty() { s.campos_comun.clone() } else { c.hide.clone() }; if !c.view.is_empty() { s.vista = Vista.de(c.view) }; if !c.sort.is_empty() { s.orden = orden_de(c.sort) } } } }
 }
 
-/// Cambia la vista o el orden donde se está. En una colección se queda en ella; fuera, vale para todo lo demás.
+/// Cambia la vista o el orden donde se está. En una colección se queda en ella; fuera, vale para todo lo demás. Si no se puede guardar, se queda como estaba.
 priv fn recordar_aspecto(mut s: Estado, vista: Vista, orden: library.Sort) needs { sql.Db } {
     if s.alcance is .Collection(id) {
         for i in 0..s.colecciones.len() {
             if s.colecciones[i].id != id { continue }
-            if vista != s.vista { s.colecciones[i].view = vista.clave() }
-            if orden != s.orden { s.colecciones[i].sort = clave_orden(orden) }
             let c = s.colecciones[i].clone()
-            library.set_collection_look(id, c.icon, c.view, c.sort, c.hide) ?? ()
+            if vista != s.vista { c.view = vista.clave() }
+            if orden != s.orden { c.sort = clave_orden(orden) }
+            library.set_collection_look(id, c.icon, c.view, c.sort, c.hide) ?? { return }
+            s.colecciones[i] = c
         }
     } else if s.alcance is .Posts && vista != s.vista {
+        ajustar("vista_x", vista.clave()) ?? { return }
         s.vista_x = vista
-        ajustar("vista_x", vista.clave()) ?? ()
     } else {
-        if !(s.alcance is .Posts) { s.vista_comun = vista }
+        let comun = if s.alcance is .Posts { s.vista_comun } else { vista }
+        ajustar("vista", comun.clave()) ?? { return }
+        ajustar("orden", clave_orden(orden)) ?? { return }
+        s.vista_comun = comun
         s.orden_comun = orden
-        ajustar("vista", s.vista_comun.clave()) ?? ()
-        ajustar("orden", clave_orden(orden)) ?? ()
     }
     s.vista = vista
     s.orden = orden
@@ -87,15 +124,16 @@ priv fn recordar_aspecto(mut s: Estado, vista: Vista, orden: library.Sort) needs
 
 /// Enseña o esconde un campo en la vista de ahora, y lo recuerda donde se recuerda la vista.
 priv fn cambiar_campo(mut s: Estado, c: Campo) needs { sql.Db } {
-    s.campos = con_campo(s.campos, s.vista, c)
+    let van = con_campo(s.campos, s.vista, c)
     if s.alcance is .Collection(id) {
         for i in 0..s.colecciones.len() {
             if s.colecciones[i].id != id { continue }
-            s.colecciones[i].hide = s.campos.clone()
-            let x = s.colecciones[i].clone()
-            library.set_collection_look(id, x.icon, x.view, x.sort, x.hide) ?? ()
+            let x = library.Collection { hide: van.clone(), ..s.colecciones[i].clone() }
+            library.set_collection_look(id, x.icon, x.view, x.sort, x.hide) ?? { return }
+            s.colecciones[i] = x
         }
-    } else { s.campos_comun = s.campos.clone(); ajustar("campos", s.campos) ?? () }
+    } else { ajustar("campos", van) ?? { return }; s.campos_comun = van.clone() }
+    s.campos = van
     relistar(mut s)
 }
 
@@ -125,17 +163,41 @@ pub fn repetidos_en(cs: [library.Collection]) -> Map<i64, i64> needs { sql.Db } 
     out
 }
 
-/// Los que se ven sin bajar, también en una pantalla grande: buscar su trozo en los demás haría más pesada cada tecla.
+/// Los que se ven sin bajar, como mucho: buscar su trozo en los demás haría más pesada cada tecla.
 priv const PRIMEROS: u64 = 60
+/// En esta ventana, los que caben: en una pantalla grande, todos esos. En las tarjetas se cuenta con las más bajas que puede haber.
+priv fn los_que_caben(s: Estado) -> u64 {
+    if !s.app_abierta { return PRIMEROS }
+    let alto = match s.vista { .Lista => s.alto_fila(), .Titulares => s.alto_titular(), _ => 130.0 }
+    std.num.min<u64>(PRIMEROS, s.columnas().0 * ((s.area().1 / alto).to_u64() + 2))
+}
 
-/// Busca el trozo de los que aún no lo tienen, hasta el `hasta`.
+/// Busca lo que dice cada uno de los que aún no lo tienen, hasta el `hasta`: en qué página de su PDF o de su imagen sale y, si no, el trozo de su texto.
 priv fn traer_trozos(mut s: Estado, hasta: u64) needs { sql.Db } fails { sql.Error } {
     let fin = std.num.min<u64>(hasta, s.filas.len())
     if s.trozos_de.is_empty() || s.con_trozo >= fin { return }
-    let suyos = library.passages([s.filas[i].clone() for i in s.con_trozo..fin if s.literales.contains(s.filas[i].id)], s.trozos_de)?
-    for (id, x) in suyos.entries() { s.trozos.insert(id, x.clone()) }
+    let estas = [s.filas[i].clone() for i in s.con_trozo..fin if s.literales.contains(s.filas[i].id)]
+    // Lo que decían antes se va al llegar lo de ahora, y no antes: al releer, lo que se ve no parpadea.
+    for b in estas { let _ = s.en_media.remove(b.id); let _ = s.trozos.remove(b.id) }
+    for (id, x) in library.media_matches(estas, s.trozos_de)?.entries() { s.en_media.insert(id, x.clone()) }
+    for (id, x) in library.passages(estas, s.trozos_de)?.entries() { s.trozos.insert(id, x.clone()) }
     s.con_trozo = fin
     s.reparto += 1
+}
+
+/// Lo que dicen los que no se ven se busca enseguida, en huecos que no se notan: leer el texto de cien páginas de una vez era un tirón al empezar a bajar.
+pub fn traer_mas_trozos(mut s: Estado) -> bool needs { sql.Db, ui.WindowHost } {
+    if s.trozos_de.is_empty() || s.con_trozo >= s.filas.len() || s.busca_en > 0 { return false }
+    let t = ui.WindowHost.now_ns()
+    let p = plano(s, t)
+    while s.con_trozo < s.filas.len() {
+        traer_trozos(mut s, s.con_trozo + 8) ?? { s.con_trozo = s.filas.len() }
+        if ui.WindowHost.now_ns() > t + 3_000_000 { break }
+    }
+    medir_titulos(mut s)
+    renombrar(mut p, s)
+    mudar(mut s, p, t)
+    true
 }
 
 /// Una página de lo que se ve desde ese sitio: enlaces y, en X y en la papelera, también publicaciones, cada una en su fila.
@@ -150,12 +212,62 @@ priv fn pagina_de(alcance: library.Scope, consulta: str, orden: library.Sort, cu
     Pagina_lista { filas: if alcance is .Trash { library.trash_rows(filas)? } else { filas }, sigue, mas, total }
 }
 
+/// Lo primero de una búsqueda, leído antes de enseñarla: la página y, de una frase larga, los enlaces que llevan sus palabras sueltas por el texto. `van` son los que ya se
+/// han mirado.
+priv struct Adelanto { de: str, pagina: Pagina_lista, sueltas: Vec<i64> = [], van: u64 = 0 }
+
+/// La vista y el orden de donde se está, y cuánto se lee. Quien bajó hasta el final de otra lista no tiene por qué leer entera esta.
+priv fn preparar_lista(mut s: Estado) {
+    vestir_alcance(mut s)
+    let esta = "${clave_alcance(s.alcance)}|${clave_orden(s.orden)}|${s.consulta}"
+    if s.lista_de != esta { if !s.lista_de.is_empty() && s.desplazado < 1.0 { s.tope = PAGINA }; s.lista_de = esta }
+}
+
+/// Si hay que mirar qué enlaces llevan las palabras de la frase sueltas: mientras se busca por el sentido no se enseña lo que quizá haya que quitar en un instante.
+priv fn Estado.mira_sueltas(s: Estado, busca: str, hay_mas: bool, n: u64) -> bool { s.buscando && s.afines_de != s.consulta && es_frase_larga(busca) && !hay_mas && n > 0 }
+
+/// Lee de la búsqueda lo que da tiempo sin que se note. Dice si queda algo por leer. Mientras, se sigue viendo lo de antes.
+priv fn adelantar_busqueda(mut s: Estado) -> bool needs { sql.Db } {
+    preparar_lista(mut s)
+    let t = std.perf.now_ns()
+    let a = std.mem.take(mut s.adelanto) ?? Adelanto { de: "", pagina: Pagina_lista { filas: [], sigue: 0, mas: false, total: .None } }
+    if a.de != s.lista_de {
+        let p = pagina_de(s.alcance, s.consulta, s.orden, s.tope, 0) ?? return false
+        s.adelanto = .Some(Adelanto { de: s.lista_de.clone(), pagina: move p })
+        return true
+    }
+    let quedan = false
+    if s.mira_sueltas(s.consulta, a.pagina.mas, a.pagina.filas.len()) {
+        while a.van < a.pagina.filas.len() && std.perf.now_ns() < t + 4_000_000 {
+            let hasta = std.num.min<u64>(a.van + 20, a.pagina.filas.len())
+            for i in library.words_scattered(s.consulta, a.pagina.filas[a.van..hasta]) ?? { return false } { a.sueltas.push(i) }
+            a.van = hasta
+        }
+        quedan = a.van < a.pagina.filas.len()
+    }
+    s.adelanto = .Some(move a)
+    quedan
+}
+
 /// Solo la lista, al cambiar de sitio, de orden o de búsqueda.
 fn relistar(mut s: Estado) needs { sql.Db } {
-    vestir_alcance(mut s)
+    preparar_lista(mut s)
+    // Lo que se estuviera leyendo aparte ya no vale: esto es más nuevo.
+    s.mano += 1
+    s.trozos_hasta = los_que_caben(s)
+    let eran = s.senaladas()
+    if leer_lista(mut s) { acabar_lista(mut s, eran) }
+}
+
+/// Lee la lista y todo lo que se enseña de sus filas. No mira lo que la persona tiene abierto, marcado o a medio escribir, así que puede hacerse en otro hilo. Falso si
+/// no se deja leer.
+fn leer_lista(mut s: Estado) -> bool needs { sql.Db } {
+    // Lo leído por adelantado vale para lo que lo pidió; para cualquier otra cosa puede haber cambiado.
+    let leido = std.mem.take(mut s.adelanto)
+    if !std.mem.take(mut s.con_adelanto) || (if leido is .Some(a) { a.de != s.lista_de } else { true }) { leido = .None }
     let leida: Option<()> = try {
         let busca = s.consulta.clone()
-        let p = pagina_de(s.alcance, busca, s.orden, s.tope, 0)?
+        let p = if leido is .Some(a) { Pagina_lista { filas: a.pagina.filas.clone(), ..a.pagina } } else { pagina_de(s.alcance, busca, s.orden, s.tope, 0)? }
         // Lo que entra por delante mientras se lee más abajo echaría por el final lo que se ve: se piden otras tantas.
         // Y lo marcado del final se caería de la lista sin que nadie lo haya desmarcado.
         if (s.desplazado >= 1.0 || !s.marcados.is_empty()) && p.mas {
@@ -179,6 +291,7 @@ fn relistar(mut s: Estado) needs { sql.Db } {
         }
         s.fuera = 0
         s.hay_mas = p.mas
+        s.atrasados = if s.consulta.is_empty() { 0 } else { library.stale_links()? }
         s.sigue_en = p.sigue
         s.total = if !s.hay_mas { p.filas.len().to_i64() } else if p.total is .Some(n) { n } else if s.alcance is .Posts { library.count_posts(busca)? } else { library.count_matching(s.alcance, busca, true)? }
         s.filas = p.filas
@@ -188,30 +301,23 @@ fn relistar(mut s: Estado) needs { sql.Db } {
             s.filas = [b.clone() for b in s.filas if !s.sobran.contains(b.id)]
             s.total -= (antes - s.filas.len()).to_i64()
         }
-        // Mientras se busca por el sentido no se enseña lo que quizá haya que quitar en un instante.
-        if s.buscando && s.afines_de != s.consulta && es_frase_larga(busca) && !s.hay_mas && !s.filas.is_empty() {
-            let sueltas = library.words_scattered(busca, s.filas)?
+        if s.mira_sueltas(busca, s.hay_mas, s.filas.len()) {
+            let sueltas = if leido is .Some(a) && busca == s.consulta && a.van >= a.pagina.filas.len() { a.sueltas.clone() } else { library.words_scattered(busca, s.filas)? }
             let antes = s.filas.len()
             s.filas = [b.clone() for b in s.filas if !sueltas.contains(b.id)]
             s.total -= (antes - s.filas.len()).to_i64()
         }
         en_su_idioma(mut s.filas, s.idioma, s.alcance is .Posts)?
-        s.en_media = library.media_matches(s.filas, busca)?
         s.literales = Set.new()
         for b in s.filas { s.literales.insert(b.id) }
-        s.trozos = Map.new()
-        s.trozos_de = if s.consulta.is_empty() { "" } else { busca.clone() }
+        let de = if s.consulta.is_empty() { "" } else { busca.clone() }
+        if s.trozos_de != de { s.trozos = Map.new(); s.en_media = Map.new(); s.trozos_de = de }
         s.con_trozo = 0
         s.etiquetas_de = if s.ve(.Etiquetas) || s.vista == .Seguida { library.tags_by_id([b.id for b in s.filas])? } else { Map.new() }
         for b in s.filas { if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) } }
         s.por_sentido = 0
         if !s.consulta.is_empty() && s.afines_de == s.consulta && !s.hay_mas {
-            for id in s.afines {
-                if s.filas.any({ b => b.id == id }) { continue }
-                let b = library.get_localized(id, s.idioma)? ?? continue
-                let cabe = match s.alcance { .All => true, .Inbox => b.collection == 0, .Collection(c) => library.collections_of(b.id)?.contains(c), .Favorites => b.favorite, .Unread => !b.read, .Kind(k) => b.kind == k, _ => false }
-                if cabe && b.deleted_ms == 0 { s.filas.push(b.clone()); s.por_sentido += 1 }
-            }
+            sumar_parecidos(mut s)?
             if mezcla {
                 let puesto: Map<i64, u64> = Map.new()
                 let literales: Vec<i64> = [s.filas[i].id for i in 0..s.filas.len() - s.por_sentido]
@@ -226,28 +332,45 @@ fn relistar(mut s: Estado) needs { sql.Db } {
                 s.total += (habia - s.por_sentido).to_i64()
             }
         }
-        traer_trozos(mut s, PRIMEROS)?
+        traer_trozos(mut s, s.trozos_hasta)?
         if s.filas.is_empty() && !s.consulta.is_empty() && !(s.alcance is .All) {
             s.fuera = library.count_matching(.All, s.consulta, true)?
             if s.fuera == 0 && s.afines_de == s.consulta { s.fuera = s.afines.len().to_i64() }
         }
-        if s.dichos_de != s.consulta { s.dichos = Map.new() }
-        // El porqué era de aquella búsqueda.
-        if s.consulta.is_empty() || s.afines_de != s.consulta { s.motivos = Map.new() }
         if s.alcance is .Incomplete { s.faltas = motivos_de_captura(s.filas)? }
-        if s.alcance is .Incomplete || s.reintento.va == .Va || ajuste("reintento")? == "va" { mirar_reintento(mut s)? }
         if s.alcance is .Duplicates { s.herencias = herencias_de(s.filas, s.colecciones, s.desfase, Idioma.de(s.idioma))? }
-        s.pasajes = if s.alcance is .WithHighlights { [library.highlights_of(b.id)? for b in s.filas] } else { [] }
+        let subrayados = if s.alcance is .WithHighlights { library.highlights_in([b.id for b in s.filas])? } else { Map.new() }
+        s.pasajes = if s.alcance is .WithHighlights { [subrayados.lookup(b.id) ?? [] for b in s.filas] } else { [] }
         if s.alcance is .WithHighlights {
             s.frases = 0
             if s.hay_mas && s.consulta.is_empty() { s.frases = s.subrayadas } else { for hs in s.pasajes { s.frases += hs.len().to_i64() } }
         }
-        s.fuentes = library.sources_of([b.id for b in s.filas])?
+        // Y de lo que se tiene abierto, aunque no esté en la lista.
+        let de: Vec<i64> = [b.id for b in s.filas]
+        if s.elegido != 0 && !de.contains(s.elegido) { de.push(s.elegido) }
+        s.fuentes = library.sources_of(de)?
         s.adelantar_fuentes()
         if !(s.alcance is .Posts) { s.firmas = firmas([b.id for b in s.filas])?; if s.alcance is .Trash { let suyas = s.filas.clone(); s.filas = vestir_tiradas(mut s, suyas)? } }
-        else { let eran = s.senaladas(); traer_publicadas(mut s, s.filas)?; volver_a_senalar(mut s, eran); s.contenidos_x = library.post_contents(busca)?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
+        else { traer_publicadas(mut s, s.filas)?; s.contenidos_x = library.post_contents(busca)?; s.hay_carpetas_x = !library.post_folders("")?.is_empty() }
+        s.de_lista = colecciones_de_lista()?
+        s.hay_reintento = ajuste("reintento")? == "va"
+        s.error = .None
+    }
+    if leida is .None { s.error = .Some(NO_SE_LEE.clone()) }
+    leida is .Some(_)
+}
+
+/// Con la lista ya leída, lo que la persona tiene abierto o marcado. `eran` es qué publicación era cada fila marcada.
+fn acabar_lista(mut s: Estado, eran: [(i64, str)]) needs { sql.Db } {
+    let leida: Option<()> = try {
+        if s.alcance is .Posts { volver_a_senalar(mut s, eran) }
+        if s.dichos_de != s.consulta { s.dichos = Map.new() }
+        // El porqué era de aquella búsqueda.
+        if s.consulta.is_empty() || s.afines_de != s.consulta { s.motivos = Map.new() }
+        if s.alcance is .Incomplete || s.reintento.va == .Va || s.hay_reintento { mirar_reintento(mut s)? }
         traer_publicacion(mut s)
         if s.elegido != 0 { s.etiquetas_elegido = library.tags_of(s.elegido)?; s.colecciones_elegido = library.collections_of(s.elegido)?; s.habla = habla_de(s.elegido)?; s.motivo = motivo_de(s.elegido)? }
+        traer_video_yt(mut s)
         // Lo que se lee puede no ser lo elegido: sus partes y cómo quedó guardado son los del que se tiene delante.
         if s.leyendo != 0 || s.elegido != 0 {
             let abierto = if s.leyendo != 0 { s.leyendo } else { s.elegido }
@@ -270,37 +393,105 @@ fn relistar(mut s: Estado) needs { sql.Db } {
     if leida is .None { s.error = .Some(NO_SE_LEE.clone()) }
 }
 
+/// Los que se parecen por el sentido y no han salido por sus palabras, al final.
+priv fn sumar_parecidos(mut s: Estado) needs { sql.Db } fails { sql.Error } {
+    for id in s.afines {
+        if s.filas.any({ b => b.id == id }) { continue }
+        let b = library.get_localized(id, s.idioma)? ?? continue
+        let cabe = match s.alcance { .All => true, .Inbox => b.collection == 0, .Collection(c) => library.collections_of(b.id)?.contains(c), .Favorites => b.favorite, .Unread => !b.read, .Kind(k) => b.kind == k, _ => false }
+        if cabe && b.deleted_ms == 0 { s.filas.push(b.clone()); s.por_sentido += 1 }
+    }
+}
+
 /// Añade a la lista la página siguiente, sin volver a leer lo que ya está.
 priv fn alargar(mut s: Estado) needs { sql.Db } {
-    // Una publicación se lee y se compone entera: de pocas en pocas, para que bajar deprisa no dé un tirón.
-    let pide: u64 = if s.vista == .Seguida { 60 } else { PAGINA }
-    s.tope += pide
-    if s.corregida || s.sin_relleno || s.alcance is .WithHighlights { relistar(mut s); return }
+    if s.corregida || s.sin_relleno { s.tope += MAS_ABAJO; relistar(mut s); return }
+    let n = s.para_seguir()
+    leer_mas(mut n)
+    if n.bien_leida { sumar_pagina(mut s, move n) } else { s.error = .Some(NO_SE_LEE.clone()); s.recogida = false }
+}
+
+/// Lee la página que sigue y lo que se enseña de ella; puede hacerse en otro hilo. `n` trae en `filas` la última que hay, y se queda con las nuevas.
+pub fn leer_mas(mut n: Estado) needs { sql.Db } {
     let leida: Option<()> = try {
-        let p = pagina_de(s.alcance, s.consulta, s.orden, pide, s.sigue_en)?
+        // De pocas en pocas, para que bajar deprisa no dé un tirón: con doscientas se iban doce milésimas, más de lo que dura una imagen a ciento veinte.
+        let pide = MAS_ABAJO
+        // Se vuelve a pedir la última que hay: si no es la que sale, es que ha entrado o salido alguna por delante. En X y en la papelera las páginas no van por filas.
+        let repasa = !(n.alcance is .Posts | .Trash) && n.sigue_en > 0 && !n.filas.is_empty()
+        let p = if repasa { pagina_de(n.alcance, n.consulta, n.orden, pide + 1, n.sigue_en - 1)? } else { pagina_de(n.alcance, n.consulta, n.orden, pide, n.sigue_en)? }
         let nuevas = p.filas.clone()
-        let estaban: Set<i64> = Set.new()
-        for b in s.filas { estaban.insert(b.row()) }
-        // Si ha entrado o salido alguno, las páginas ya no casan: se lee todo otra vez.
-        if nuevas.is_empty() || nuevas.any({ b => estaban.contains(b.row()) }) { relistar(mut s); return }
-        s.hay_mas = p.mas
-        s.sigue_en = p.sigue
-        en_su_idioma(mut nuevas, s.idioma, s.alcance is .Posts)?
-        for (id, x) in library.media_matches(nuevas, s.consulta)?.entries() { s.en_media.insert(id, x.clone()) }
-        if s.alcance is .Posts { traer_publicadas(mut s, nuevas)? } else if s.alcance is .Trash { nuevas = vestir_tiradas(mut s, nuevas)? }
-        if s.ve(.Etiquetas) || s.vista == .Seguida { for (id, x) in library.tags_by_id([b.id for b in nuevas])?.entries() { s.etiquetas_de.insert(id, x.clone()) } }
-        for (id, x) in library.sources_of([b.id for b in nuevas])?.entries() { s.fuentes.insert(id, x.clone()) }
-        s.adelantar_fuentes()
-        if !(s.alcance is .Posts) { for (id, x) in firmas([b.id for b in nuevas])?.entries() { s.firmas.insert(id, x.clone()) } }
-        for b in nuevas { s.literales.insert(b.id); if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) } }
-        s.filas.append_move(move nuevas)
-        s.reparto += 1
-        s.medir_falta = true
-        // Al llegar al final entra también lo que se parece por el sentido.
-        s.error = .None
-        if !s.hay_mas { if s.consulta.is_empty() { s.total = s.filas.len().to_i64() } else { relistar(mut s) } }
+        n.casa = !repasa || (!nuevas.is_empty() && nuevas[0].row() == n.filas[0].row())
+        if repasa && n.casa { nuevas = nuevas[1..nuevas.len()].to_vec() }
+        n.hay_mas = p.mas
+        n.sigue_en = p.sigue
+        en_su_idioma(mut nuevas, n.idioma, n.alcance is .Posts)?
+        let ids: Vec<i64> = [b.id for b in nuevas]
+        if n.alcance is .Posts { traer_publicadas(mut n, nuevas)? } else { n.firmas = firmas(ids)?; if n.alcance is .Trash { nuevas = vestir_tiradas(mut n, nuevas)? } }
+        if n.ve(.Etiquetas) || n.vista == .Seguida { n.etiquetas_de = library.tags_by_id(ids)? }
+        n.fuentes = library.sources_of(ids)?
+        if n.alcance is .WithHighlights { let suyos = library.highlights_in(ids)?; n.pasajes = [suyos.lookup(b.id) ?? [] for b in nuevas] }
+        n.filas = move nuevas
     }
-    if leida is .None { s.error = .Some(NO_SE_LEE.clone()); s.recogida = false }
+    n.bien_leida = leida is .Some(_)
+}
+
+/// Pone detrás de la lista la página leída.
+pub fn sumar_pagina(mut s: Estado, move n: Estado) needs { sql.Db } {
+    s.tope += MAS_ABAJO
+    s.mano += 1
+    let estaban: Set<i64> = Set.new()
+    for b in s.filas { estaban.insert(b.row()) }
+    // Si ha entrado o salido alguno, las páginas ya no casan: hay que leerlo todo otra vez. Con la ventana abierta se está bajando, y eso sería un tirón: se ponen las que no
+    // estaban y lo demás lo lee el otro hilo, que lo deja en su sitio al parar.
+    if !n.casa || n.filas.is_empty() || n.filas.any({ b => estaban.contains(b.row()) }) {
+        if !s.app_abierta { relistar(mut s); return }
+        s.novedades = true
+    }
+    s.hay_mas = n.hay_mas
+    s.sigue_en = n.sigue_en
+    for (id, x) in n.etiquetas_de.entries() { s.etiquetas_de.insert(id, x.clone()) }
+    for (id, x) in n.fuentes.entries() { s.fuentes.insert(id, x.clone()) }
+    for (fila, x) in n.firmas.entries() { s.firmas.insert(fila, x.clone()) }
+    for (fila, x) in n.publicadas.entries() { s.publicadas.insert(fila, x.clone()) }
+    for i in 0..n.filas.len() {
+        let b = n.filas[i].clone()
+        if estaban.contains(b.row()) { continue }
+        s.literales.insert(b.id)
+        if (s.portadas.lookup(b.id) ?? (0, 0)).0 == 0 { s.fijas.insert(b.id) }
+        if s.alcance is .WithHighlights { s.pasajes.push(if i < n.pasajes.len() { n.pasajes[i].clone() } else { [] }) }
+        s.filas.push(move b)
+    }
+    s.adelantar_fuentes()
+    if s.alcance is .WithHighlights { s.frases = 0; if s.consulta.is_empty() { s.frases = s.subrayadas } else { for hs in s.pasajes { s.frases += hs.len().to_i64() } } }
+    s.reparto += 1
+    s.medir_falta = true
+    s.error = .None
+    if s.hay_mas { return }
+    // Al llegar al final entra también lo que se parece por el sentido. En una frase se mezclan con los demás, y hay que volver a ponerlos en orden; si no, van detrás
+    // de lo que ya está.
+    if es_frase(s.consulta) && s.orden is .Relevance && s.afines_de == s.consulta { relistar(mut s); return }
+    s.total = s.filas.len().to_i64()
+    if s.consulta.is_empty() || s.afines_de != s.consulta { return }
+    let leida: Option<()> = try {
+        sumar_parecidos(mut s)?
+        let suyos: Vec<i64> = [s.filas[i].id for i in s.filas.len() - s.por_sentido..s.filas.len()]
+        for (id, x) in library.sources_of(suyos)?.entries() { s.fuentes.insert(id, x.clone()) }
+        if !(s.alcance is .Posts) { for (id, x) in firmas(suyos)?.entries() { s.firmas.insert(id, x.clone()) } }
+        s.reparto += 1
+    }
+    if leida is .None { s.error = .Some(NO_SE_LEE.clone()) }
+}
+
+/// Más filas: se le piden al hilo que lee, si lo hay. Una búsqueda que se ha corregido sola se lee entera.
+fn pedir_mas(mut s: Estado) needs { sql.Db } { if s.lee_otro && !s.corregida && !s.sin_relleno { s.pide_mas = true } else { alargar(mut s) } }
+
+/// Los subrayados ruedan por su cuenta: cerca del final se piden más, como en las demás listas.
+pub fn alargar_pasajes(mut s: Estado) -> bool needs { sql.Db } {
+    if !(s.alcance is .WithHighlights) || s.leyendo != 0 || !s.hay_mas || s.pasajes_fondo <= 0.0 || s.pasajes_va < s.pasajes_fondo - 4.0 * s.alto { return false }
+    // Hasta que se dibujen los nuevos no se sabe si hacen falta más.
+    s.pasajes_fondo = 0.0
+    pedir_mas(mut s)
+    !s.pide_mas
 }
 
 priv fn buscar_en(mut s: Estado, q: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
@@ -319,13 +510,16 @@ priv fn buscar_en(mut s: Estado, q: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db 
 /// de en medio.
 priv fn buscar_ahora(mut s: Estado) needs { sql.Db } {
     s.busca_en = 0
+    s.con_adelanto = true
     relistar(mut s)
     // Lo de la búsqueda de antes no responde a esta.
     if s.error is .Some(_) { s.filas = []; s.total = 0; s.hay_mas = false }
 }
 pub fn buscar_a_su_vez(mut s: Estado) -> bool needs { sql.Db, ui.WindowHost } {
     if s.busca_en == 0 { return false }
-    s.busca_en -= 1
-    if s.busca_en == 0 { buscar_ahora(mut s); medir_titulos(mut s) }
+    if s.busca_en > 1 { s.busca_en -= 1; return true }
+    if adelantar_busqueda(mut s) { return true }
+    buscar_ahora(mut s)
+    medir_titulos(mut s)
     true
 }

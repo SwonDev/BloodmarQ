@@ -1,0 +1,481 @@
+/// Qué promete la app cuando la biblioteca está ocupada: lo de la ventana entra, en orden y sin duplicar nada, y si no entra lo dice.
+namespace bloodmarq
+
+priv fn tarda(desde: u64) -> u64 { (std.perf.now_ns() - desde) / 1_000_000 }
+
+/// Otro hilo escribe y retiene la biblioteca `ms`. Avisa al tenerla.
+priv fn retener(ms: i64, ya: std.sync.Channel<bool>) needs { sql.Db, std.sys.Clock } {
+    let _: Option<()> = try { sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"INSERT INTO ajustes(clave, valor) VALUES('de_otro', '1') ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor")?; let _ = ya.try_send(true); std.sys.Clock.sleep(std.time.millis(ms)) })? }
+}
+/// Otro hilo escribe tandas cortas sin parar.
+priv fn escribir_tandas(ms: i64, hueco: i64, para: std.sync.Atomic<u64>) needs { sql.Db, std.sys.Clock } {
+    let ya = std.sync.Channel.unbounded<bool>()
+    while para.load(.Acquire) == 0 { retener(ms, ya); std.sys.Clock.sleep(std.time.millis(hueco)) }
+    std.sync.Channel.release(move ya)
+}
+/// Otro programa tiene el archivo cogido esos segundos.
+priv fn retener_fuera(base: str, s: i64) needs { std.sys.Process } {
+    let _ = correr("/bin/sh", ["-c", "printf '%s\n' 'BEGIN IMMEDIATE;' \"INSERT OR REPLACE INTO ajustes VALUES('de_fuera', '1');\" \".shell touch '$$1.cogida'; sleep $$2\" 'COMMIT;' | /usr/bin/sqlite3 \"$$1\"", "sh", base.clone(), "$s"], s.to_u64() + 10)
+}
+priv fn esperar_archivo(ruta: str) -> bool needs { std.sys.Fs, std.sys.Clock } { for _ in 0..400u64 { if std.sys.Fs.exists(ruta) ?? false { return true }; std.sys.Clock.sleep(std.time.millis(10)) }; false }
+
+/// La ventana, con lo que le llega de un mensaje.
+priv fn mensaje_a(p: Turnos, mut s: Estado, move m: Msg) -> str needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+    let c = ui.Cmds.new<Msg>()
+    s.aviso = .None
+    al_mensaje(p, mut s, move m, mut c, t, o, r)
+    std.sync.Channel.release(move t)
+    std.sync.Channel.release(move o)
+    std.sync.Channel.release(move r)
+    if s.aviso is .Some(a) { a.texto.clone() } else { "" }
+}
+priv fn nota_de(id: i64) -> str needs { sql.Db } { ((library.get(id) ?? .None) ?? return "?").note.clone() }
+
+// Entra todo, y en orden
+
+priv fn favoritos_ocupada(p: Turnos) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    for k in 0..40i64 { let _ = library.add(library.NewBookmark { url: "https://a.example/$k", title: "Uno $k" }, 1)? }
+    p.soy_la_ventana()
+    let s = Estado { alcance: .All }
+    recargar(mut s)
+    let (para, ya) = (std.sync.Atomic.new(0u64), std.sync.Channel.new<bool>(1))
+    defer std.sync.Channel.release(move ya)
+    let dichos: Vec<str> = []
+    scope {
+        let tandas = fork { escribir_tandas(40, 60, para) }
+        defer std.tasks.Task.join_ok(move tandas)
+        defer para.store(1, .Release)
+        // Un trabajo largo, y después muchos cambios seguidos: que uno haya esperado no perjudica a los de detrás.
+        let largo = fork { retener(1_500, ya) }
+        defer std.tasks.Task.join_ok(move largo)
+        let _ = ya.recv_timeout(5_000_000_000)
+        for k in 0..40i64 { let x = mensaje_a(p, mut s, .Favorito(k + 1)); if !x.is_empty() { dichos.push(x) } }
+    }
+    let n = sql"SELECT count(*) FROM bookmarks WHERE favorite = 1".scalar<i64>()?
+    std.test.assert_msg(n == 40 && dichos.is_empty(), "han entrado $n de 40: ${std.text.join(dichos, ", ")}")
+    // Y cada uno se puede deshacer.
+    for _ in 0..40u64 { let _ = library.undo(ahora())? }
+    assert sql"SELECT count(*) FROM bookmarks WHERE favorite = 1".scalar<i64>()? == 0
+}
+
+priv fn orden_con_otros(p: Turnos) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    p.soy_la_ventana()
+    let ya = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move ya)
+    for k in 0..4i64 {
+        scope {
+            let largo = fork { retener(300, ya) }
+            defer std.tasks.Task.join_ok(move largo)
+            let _ = ya.recv_timeout(5_000_000_000)
+            p.empieza("Enviar")
+            ajustar("prueba", "viejo")?
+            assert ajuste("prueba")? == "viejo"
+            let otro = fork { ajustar("prueba", "nuevo $k") ?? () }
+            defer std.tasks.Task.join_ok(move otro)
+        }
+        std.test.assert_msg(ajuste("prueba")? == "nuevo $k", ajuste("prueba")?)
+    }
+    // Un mensaje nuevo y la sesión con que el asistente lo contesta, desde otro hilo.
+    for id in 1..5i64 {
+        scope {
+            let largo = fork { retener(200, ya) }
+            defer std.tasks.Task.join_ok(move largo)
+            let _ = ya.recv_timeout(5_000_000_000)
+            p.empieza("Enviar")
+            guardar_turno(Turno { voz: .Persona, texto: "hola" }, id, 5)?
+            tocar_conversacion(id, "hola", 5)?
+            let agente = fork { guardar_sesion(id, "ses-$id") ?? () }
+            defer std.tasks.Task.join_ok(move agente)
+        }
+    }
+    assert sql"SELECT count(*) FROM conversaciones WHERE sesion = 'ses-' || id".scalar<i64>()? == 4
+}
+
+// Lo que no entra se dice, y no deja rastro
+
+priv const NO_ENTRA: str = "CREATE TRIGGER no_entra_u BEFORE UPDATE ON bookmarks BEGIN SELECT RAISE(FAIL, 'ocupada'); END;"
+
+test "si la nota no entra, lo que se escribe después no la duplica, y la última letra se guarda sola" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (s, a) = uno_suelto()?
+        library.set_note(a, "Comparar con el compilador", 4)?
+        recargar(mut s)
+        elegir(mut s, a)
+        let c = ui.Cmds.new<Msg>()
+        sql.exec_script(NO_ENTRA)?
+        poner_nota(mut s, "Comparar con el compilado", mut c)
+        assert s.aviso is .Some(v) && v.fallo && v.texto == "No se ha podido guardar la nota" && nota_de(a) == "Comparar con el compilador"
+        poner_nota(mut s, "Comparar con el compilad", mut c)
+        sql.exec_script("DROP TRIGGER no_entra_u;")?
+        poner_nota(mut s, "Comparar con el compila", mut c)
+        std.test.assert_msg(nota_de(a) == "Comparar con el compila" && s.notas_firmes.is_empty(), nota_de(a))
+        // Sin escribir nada más, la que no entró entra al poco.
+        sql.exec_script(NO_ENTRA)?
+        poner_nota(mut s, "Comparar con el comp", mut c)
+        sql.exec_script("DROP TRIGGER no_entra_u;")?
+        reintentar_notas(mut s, mut c)
+        assert nota_de(a) == "Comparar con el comp"
+        // Al irse a otro enlace, también: lo que se vea mientras es lo escrito.
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.example/2", title: "Dos" }, 5)?
+        sql.exec_script(NO_ENTRA)?
+        poner_nota(mut s, "Comparar con", mut c)
+        sql.exec_script("DROP TRIGGER no_entra_u;")?
+        elegir(mut s, b)
+        reintentar_notas(mut s, mut c)
+        assert nota_de(a) == "Comparar con" && s.notas_firmes.is_empty() && nota_de(b).is_empty()
+    }
+}
+
+test "una nota que no entró no va a otro enlace que haya heredado el número del suyo" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (s, a) = uno_suelto()?
+        let (b, _) = library.add(library.NewBookmark { url: "https://b.example/2", title: "Dos" }, 5)?
+        recargar(mut s)
+        let c = ui.Cmds.new<Msg>()
+        for otro in [true, false] {
+            elegir(mut s, a)
+            sql.exec_script(NO_ENTRA)?
+            poner_nota(mut s, "de $a y de nadie más", mut c)
+            sql.exec_script("DROP TRIGGER no_entra_u;")?
+            elegir(mut s, b)
+            let _ = sql"DELETE FROM bookmarks WHERE id = $a".exec()?
+            if otro { let _ = sql"INSERT INTO bookmarks(id, url, clave, title, created_ms, updated_ms) VALUES($a, 'https://otro.example', 'otro.example', 'Otro', 77, 77)".exec()? }
+            recargar(mut s)
+            assert !(s.fila(a) is .Some(x) && !x.note.is_empty())
+            reintentar_notas(mut s, mut c)
+            std.test.assert_msg(s.notas_firmes.is_empty() && (!otro || nota_de(a).is_empty()), nota_de(a))
+        }
+    }
+}
+
+test "si el archivo de notas sin guardar se estropea, entran las que se leen y lo demás se deja aparte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("notas-rotas")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp)
+        let s = Estado { datos: datos.clone() }
+        assert !recoger_pendientes(mut s) && s.notas_rotas.is_empty()
+        for i in 1..4i64 { s.notas_firmes.insert(i, Nota_firme { id: i, nota: "", escrita: "la $i\nen dos líneas", nacio: i }) }
+        apuntar_pendientes(s)
+        let f = donde_pendientes(datos)
+        let bien = Estado { datos: datos.clone() }
+        assert recoger_pendientes(mut bien) && bien.notas_firmes.len() == 3 && bien.notas_rotas.is_empty()
+        let dice = std.sys.Fs.read_text(f)?.replace("la 2", "la \"2")
+        std.sys.Fs.write(f, std.bytes.of_str(dice))?
+        let mal = Estado { datos: datos.clone() }
+        assert recoger_pendientes(mut mal) && mal.notas_firmes.len() == 2 && !mal.notas_firmes.contains(2)
+        // Lo estropeado sigue entero donde se dice, y lo demás sigue apuntado.
+        assert std.sys.Fs.read_text(mal.notas_rotas)? == dice && std.sys.Fs.read_text(f)?.split("\n").len() == 2
+        // Ni letras siquiera.
+        std.sys.Fs.write(f, [0xffu8, 0xfe, 0x00])?
+        let nada = Estado { datos: datos.clone() }
+        assert !recoger_pendientes(mut nada) && std.sys.Fs.read(nada.notas_rotas)?.len() == 3
+    }
+}
+
+test "lo que cambia otro Mac mientras la nota no entra se conserva" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (s, a) = uno_suelto()?
+        library.set_note(a, "uno\ndos", 4)?
+        recargar(mut s)
+        elegir(mut s, a)
+        let c = ui.Cmds.new<Msg>()
+        sql.exec_script(NO_ENTRA)?
+        poner_nota(mut s, "uno!\ndos", mut c)
+        sql.exec_script("DROP TRIGGER no_entra_u;")?
+        library.set_note(a, "uno\ndos del otro", 5)?
+        poner_nota(mut s, "uno!!\ndos", mut c)
+        std.test.assert_msg(nota_de(a) == "uno!!\ndos del otro", nota_de(a))
+    }
+}
+
+/// La biblioteca no admite nada durante un rato largo, se cambia de enlace, se cierra la app y se vuelve a abrir.
+priv fn notas_hasta_que_entren(p: Turnos, lleno: std.sync.Atomic<u64>, base: str) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost, std.test.Asserts } fails { sql.Error } {
+    let datos = (std.path.parent_view(base) ?? "").to_owned()
+    let (a, _) = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno", note: "uno\ndos" }, 1)?
+    let (b, _) = library.add(library.NewBookmark { url: "https://a.example/2", title: "Dos" }, 2)?
+    p.soy_la_ventana()
+    let s = Estado { alcance: .All, datos: datos.clone() }
+    recargar(mut s)
+    elegir(mut s, a)
+    lleno.store(1, .Release)
+    assert mensaje_a(p, mut s, .Nota("uno mío\ndos")).contains("No se ha podido guardar la nota")
+    // No basta con probar una vez más, y volver a probar no repite el aviso.
+    for _ in 0..3u64 { let x = mensaje_a(p, mut s, .ReintentaNotas); std.test.assert_msg(x.is_empty() && s.reintenta_notas, x) }
+    recargar(mut s)
+    std.test.assert_msg(s.fila(a) is .Some(x) && x.note == "uno mío\ndos", "al volver a leer la biblioteca se ve la de antes")
+    elegir(mut s, b)
+    let _ = mensaje_a(p, mut s, .Nota("la segunda"))
+    elegir(mut s, a)
+    recargar(mut s)
+    std.test.assert_msg(s.fila(a) is .Some(x) && x.note == "uno mío\ndos" && s.fila(b) is .Some(y) && y.note == "la segunda", "al cambiar de enlace se pierde lo escrito")
+    assert nota_de(a) == "uno\ndos" && nota_de(b).is_empty()
+    // Se cierra sin que haya entrado. Mientras tanto, otro Mac cambia la otra línea.
+    lleno.store(0, .Release)
+    library.set_note(a, "uno\ndos del otro", 5)?
+    let s2 = Estado { alcance: .All, datos: datos.clone() }
+    std.test.assert_msg(recoger_pendientes(mut s2), "al abrir no queda rastro de lo que no entró")
+    recargar(mut s2)
+    std.test.assert_msg(s2.fila(a) is .Some(x) && x.note == "uno mío\ndos del otro", if s2.fila(a) is .Some(x) { x.note } else { "?" })
+    let _ = mensaje_a(p, mut s2, .ReintentaNotas)
+    std.test.assert_msg(nota_de(a) == "uno mío\ndos del otro" && nota_de(b) == "la segunda", "${nota_de(a)} | ${nota_de(b)}")
+    assert s2.notas_firmes.is_empty() && !s2.reintenta_notas && !(std.sys.Fs.exists(donde_pendientes(datos)) ?? true)
+    // Y cada una se puede deshacer, como si hubiera entrado a la primera.
+    let _ = library.undo(ahora())?
+    let _ = library.undo(ahora())?
+    std.test.assert_msg(nota_de(a) == "uno\ndos del otro" && nota_de(b).is_empty(), "${nota_de(a)} | ${nota_de(b)}")
+}
+
+test "dos conversaciones nuevas no comparten número aunque la primera no se pudiera guardar" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let (s, _) = uno_suelto()?
+        let o = std.sync.Channel.unbounded<Orden>()
+        defer std.sync.Channel.release(move o)
+        preguntar(mut s, "la primera", o)
+        sql.exec_script("CREATE TRIGGER no_t BEFORE INSERT ON turnos BEGIN SELECT RAISE(FAIL, 'ocupada'); END; CREATE TRIGGER no_c BEFORE INSERT ON conversaciones BEGIN SELECT RAISE(FAIL, 'ocupada'); END;")?
+        cambiar_charla(mut s, s.charla_nueva(), o)
+        let a = s.charla
+        preguntar(mut s, "de la charla A", o)
+        cambiar_charla(mut s, 1, o)
+        cambiar_charla(mut s, s.charla_nueva(), o)
+        std.test.assert_msg(s.charla > a, "la segunda es la ${s.charla} y la primera, la $a")
+    }
+}
+
+/// Otro programa no suelta el archivo: la ventana espera una vez por mensaje, lo dice y vuelve a enseñar lo guardado.
+priv fn lo_que_no_entra(base: str, p: Turnos) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    let (id, _) = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno" }, 1)?
+    let col = library.ensure_collection("Dev", 0)?
+    library.move_to(id, col, 2)?
+    // Lo de una nota se repasa al dejar de escribirla.
+    let _ = library.edit_note(id, "", "a medias", 3)?
+    p.soy_la_ventana()
+    let s = Estado { alcance: .Collection(col) }
+    recargar(mut s)
+    let era = s.vista
+    scope {
+        let tiene = fork { retener_fuera(base, 7) }
+        defer std.tasks.Task.join_ok(move tiene)
+        assert esperar_archivo("$base.cogida")
+        // El aspecto de una colección, que antes fallaba callando.
+        let t = std.perf.now_ns()
+        let dice = mensaje_a(p, mut s, .CambiarVista(if era == .Mosaico { .Lista } else { .Mosaico }))
+        std.test.assert_msg(dice == "No se ha podido guardar el cambio" && tarda(t) > 4_500 && tarda(t) < 5_900, "«$dice» a los ${tarda(t)} ms")
+        assert s.vista == era
+        // Leer no espera a nadie.
+        t = std.perf.now_ns()
+        let _ = library.count(.All)?
+        assert tarda(t) < 200
+        // Ni buscar, aunque a la búsqueda le falten unos pocos por repasar: enseña lo que hay y dice cuántos faltan.
+        t = std.perf.now_ns()
+        let busca = mensaje_a(p, mut s, .Buscar("uno"))
+        relistar(mut s)
+        std.test.assert_msg(busca.is_empty() && tarda(t) < 500 && s.atrasados == 1, "«$busca» a los ${tarda(t)} ms, con ${s.atrasados} por repasar")
+        s.consulta = ""
+        // Lo siguiente vuelve a tener toda su espera, y entra en cuanto se suelta.
+        let otra = mensaje_a(p, mut s, .Favorito(id))
+        std.test.assert_msg(otra.is_empty() && tarda(t) < 4_000, "«$otra» a los ${tarda(t)} ms")
+    }
+    assert library.get(id)? is .Some(b) && b.favorite
+    // Desde otro hilo: la conexión se queda con su espera de siempre.
+    let queda = scope { let otro = fork { (sql"PRAGMA busy_timeout".returning_one<La_espera>() ?? La_espera { timeout: -1 }).timeout }; std.tasks.Task.join_ok(move otro) }
+    std.test.assert_msg(queda == ESPERA_ESCRIBIR, "la espera se ha quedado en $queda")
+}
+@derive(sql.Row, Copy)
+priv struct La_espera { pub timeout: i64 }
+
+/// Un disco que se llena y se vacía cuando se le dice.
+priv layer Con_disco(lleno: std.sync.Atomic<u64>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { if lleno.load(.Acquire) != 0 && kind is .Exec { fail .Internal }; sql.Db.run(tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+priv fn no_falla_callando(p: Turnos, lleno: std.sync.Atomic<u64>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost, std.test.Asserts } fails { sql.Error } {
+    p.soy_la_ventana()
+    let s = Estado { alcance: .All }
+    recargar(mut s)
+    lleno.store(1, .Release)
+    for m in [Msg.Velocidad(2), .CambiarVista(.Mosaico), .Escalar(1)] { let x = mensaje_a(p, mut s, m.clone()); std.test.assert_msg(x.contains("No se ha podido guardar"), "${m.name()}: «$x»") }
+    assert s.vista != .Mosaico
+    // Lo que se escribe entre mensaje y mensaje, como por dónde va la voz, se dice una vez y no en cada frase.
+    olvidar_escucha(1) ?? ()
+    assert p.fallo_suelto()
+    olvidar_escucha(1) ?? ()
+    assert !p.fallo_suelto()
+    lleno.store(0, .Release)
+    assert mensaje_a(p, mut s, .CambiarVista(.Mosaico)).is_empty() && s.vista == .Mosaico
+}
+
+// Leer y escribir a la vez
+
+/// Una lectura larga: ocupa a un lector cerca de un segundo.
+priv fn leer_largo() needs { sql.Db } { let _ = sql"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500000) SELECT max(i) FROM n".scalar<i64>() ?? 0 }
+
+priv fn con_muchos_leyendo(p: Turnos) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    p.soy_la_ventana()
+    scope {
+        let a = fork { leer_largo() }
+        defer std.tasks.Task.join_ok(move a)
+        let b = fork { leer_largo() }
+        defer std.tasks.Task.join_ok(move b)
+        let c = fork { leer_largo() }
+        defer std.tasks.Task.join_ok(move c)
+        std.sys.Clock.sleep(std.time.millis(60))
+        let t = std.perf.now_ns()
+        let _ = library.count(.All)?
+        std.test.assert_msg(tarda(t) < 150, "leer desde la ventana ha tardado ${tarda(t)} ms")
+    }
+    let t = std.perf.now_ns()
+    let fuera = sql.tx_write(|mut tx: sql.Tx| -> bool { let _ = tx.exec(sql"DELETE FROM ajustes WHERE clave = 'nada'")?; (try ajustar("por_fuera", "1")) is .Err(.Busy) })?
+    std.test.assert_msg(fuera && tarda(t) < 500, "una transacción se ha esperado a sí misma ${tarda(t)} ms")
+    // Lo que no espera a nadie se queda con el turno hasta que vuelve a poner la espera.
+    assert vaciar_diario() && library.compact()
+    ajustar("despues", "2")?
+}
+
+priv fn la_miniapp_lee(p: Turnos) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    p.soy_la_ventana()
+    let ya = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move ya)
+    scope {
+        let largo = fork { retener(1_500, ya) }
+        defer std.tasks.Task.join_ok(move largo)
+        let _ = ya.recv_timeout(5_000_000_000)
+        for _ in 0..5u64 { let t = std.perf.now_ns(); let _ = library.count(.All)?; std.test.assert_msg(tarda(t) < 150, "${tarda(t)} ms") }
+    }
+}
+
+/// Mientras otro hilo vacía una papelera grande, lo de la ventana entra entre parte y parte.
+priv fn vaciar_con_gente(p: Turnos) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for k in 0..600i64 { let _ = library.add(library.NewBookmark { url: "https://a.example/$k", title: "Uno $k" }, 1)? } } })?
+    library.trash_many(library.ids()?, 30)?
+    p.soy_la_ventana()
+    let (entran, a_medias) = (0u64, 0u64)
+    scope {
+        let n = std.sync.Atomic.new(0i64)
+        let vacia = fork { n.store(vaciar_papelera() ?? -1, .Release) }
+        defer std.tasks.Task.join_ok(move vacia)
+        for _ in 0..400u64 {
+            ajustar("prueba", "1")?
+            entran += 1
+            let quedan = library.trash_size()?
+            if quedan == 0 { break }
+            if quedan < 600 { a_medias += 1 }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        while n.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert n.load(.Acquire) == 600
+    }
+    std.test.assert_msg(a_medias > 3, "de $entran cambios, $a_medias han entrado a la mitad")
+}
+
+/// Una página de las de verdad: unas tres mil palabras distintas.
+priv fn pagina_de_verdad(j: i64) -> str {
+    let (out, x) = ("", j * 7919 + 13)
+    for _ in 0..3_000u64 { x = (x * 1_103_515 + 12_345) % 2_147_483_647; out.push("palabra${x % 9_000} ") }
+    out
+}
+priv fn pide_al_asistente(nombre: str, args: str, ms: i64) -> str needs { sql.Db } { ejecutar_apuntando(agent.ToolCall { id: "1", name: nombre.clone(), arguments_json: args.clone() }, std.json.decode<Argumentos>(args) ?? return "no se entiende", ms).0 }
+
+/// Los más que lleva una parte.
+priv const MAS_POR_PARTE: u64 = 50
+priv fn apuntes() -> u64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM history".scalar<i64>()?.to_u64() }
+
+/// Cuatrocientos enlaces con su página y una etiqueta que llevan todos: cambiarla de una vez era segundo y medio con la ventana esperando.
+priv fn el_asistente_no_retiene(p: Turnos) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for k in 0..400i64 { ids.push(library.add(library.NewBookmark { url: "https://a.example/$k", title: "Uno $k", body: pagina_de_verdad(k), tags: ["todos"] }, 1)?.0) }
+    let (una, otra) = (library.ensure_collection("Una", 0)?, library.ensure_collection("Otra", 0)?)
+    for i in ids { library.move_to(i, una, 2)? }
+    // Por partes, cada una con su apunte, y soltando el turno entre una y otra. Se cuentan, en vez de mirar el reloj: con el Mac cargado, una sola ya tarda.
+    for (nombre, args, ms) in [("renombrar_etiqueta", r#"{"etiqueta":"todos","nombre":"cambiada"}"#, 10i64), ("fusionar_coleccion", r#"{"coleccion":"Una","en":"Otra"}"#, 20), ("borrar_etiqueta", r#"{"etiqueta":"cambiada"}"#, 30)] {
+        let (era, habia) = (p.escritos(), apuntes()?)
+        let r = pide_al_asistente(nombre, args, ms)
+        let (suelta, partes) = (p.escritos() - era, apuntes()? - habia)
+        std.test.assert_msg(!r.contains("error") && partes >= 400 / MAS_POR_PARTE && suelta >= partes, "$nombre: $r; $partes partes, suelta el turno $suelta veces")
+    }
+    assert library.all_tags()?.is_empty() && library.ids_directly_in(otra)?.len() == 400 && !library.collections()?.any({ c => c.name == "Una" })
+    // Con tantos, la búsqueda lo sabe después, y mientras tanto lo dice.
+    assert library.stale_index()? > library.POCOS_ATRASADOS && pide_al_asistente("buscar_enlaces", r#"{"consulta":"cambiada"}"#, 40).contains("le faltan")
+    let (era, faltan) = (p.escritos(), library.stale_index()?.to_u64())
+    library.refresh_stale({ => true })
+    std.test.assert_msg(p.escritos() - era >= faltan && library.stale_index()? == 0 && library.list(.All, "cambiada", 9, 0)?.is_empty(), "para rehacer $faltan suelta el turno ${p.escritos() - era} veces")
+    // Cada cosa se deshace de una vez, por muchas partes que tuviera.
+    for dice in ["Ha borrado la etiqueta", "Ha juntado", "Ha cambiado la etiqueta"] { let d = library.undo(50)?; std.test.assert_msg(d is .Some(x) && x.title.starts_with(dice) && x.steps == 1, dice) }
+    library.refresh_stale({ => true })
+    assert library.ids_with_tag("todos")?.len() == 400 && library.ids_directly_in(una)?.len() == 400 && library.list(.All, "todos", 9, 0)?.len() == 9
+}
+
+/// El lector actualiza el título justo cuando la persona marca el enlace: deshacer lo suyo no se lleva lo otro.
+priv fn lo_del_lector_no_es_suyo(p: Turnos) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for k in 0..30i64 { ids.push(library.add(library.NewBookmark { url: "https://a.example/$k", title: "Antes $k" }, 1)?.0) }
+    p.soy_la_ventana()
+    let s = Estado { alcance: .All }
+    recargar(mut s)
+    scope {
+        let lee = fork { for i in ids { titular_en_cuanto_se_marque(i) } }
+        defer std.tasks.Task.join_ok(move lee)
+        for i in ids { let x = mensaje_a(p, mut s, .Favorito(i)); assert x.is_empty(); while ((library.get(i) ?? .None) is .Some(b) && b.title.starts_with("Antes")) { std.sys.Clock.sleep(std.time.millis(1)) } }
+    }
+    for _ in ids { let _ = library.undo(ahora())? }
+    let mal: Vec<str> = []
+    for i in ids { if library.get(i)? is .Some(b) { if b.favorite || b.title != "Del lector" { mal.push("$i: «${b.title}»") } } }
+    std.test.assert_msg(mal.is_empty(), "deshacer el favorito se lleva también el título de ${mal.len()} de 30: ${std.text.join(mal, ", ")}")
+}
+priv fn titular_en_cuanto_se_marque(id: i64) needs { sql.Db } {
+    for _ in 0..2_000_000u64 {
+        if (sql"SELECT favorite FROM bookmarks WHERE id = $id".scalar<i64>() ?? 0) == 1 { library.set_title(id, "Del lector", 5) ?? (); return }
+    }
+}
+
+/// Dos vacían la papelera a la vez: entre los dos dicen los que se han ido, y no el doble.
+priv fn dos_vacian() needs { sql.Db, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for k in 0..400i64 { let _ = library.add(library.NewBookmark { url: "https://a.example/$k", title: "Uno $k" }, 1)? } } })?
+    library.trash_many(library.ids()?, 30)?
+    let (a, b) = (std.sync.Atomic.new(0i64), std.sync.Atomic.new(0i64))
+    scope {
+        let uno = fork { a.store(vaciar_papelera() ?? -1000, .Release) }
+        defer std.tasks.Task.join_ok(move uno)
+        let otro = fork { b.store(vaciar_papelera() ?? -1000, .Release) }
+        defer std.tasks.Task.join_ok(move otro)
+    }
+    std.test.assert_msg(a.load(.Acquire) + b.load(.Acquire) == 400 && library.trash_size()? == 0, "dicen ${a.load(.Acquire)} y ${b.load(.Acquire)}")
+}
+
+enum Que_turno { Papelera, Lector, Favoritos, Orden, No_entra, Callando, Leyendo, Miniapp, Notas, Asistente, Dos }
+priv fn en_disco(que: Que_turno, lectores: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, macos.Sys, macos.Cofre, ui.WindowHost, std.test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("turnos")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = std.path.join(std.r#test.TempDir.path(tmp), "biblioteca.sqlite")
+    provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+    let p = Turnos.new(lectores)
+    defer Turnos.soltar(move p)
+    con_turnos_en(base, p, que, lectores)?
+}
+priv fn con_turnos_en(base: str, p: Turnos, que: Que_turno, lectores: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, macos.Sys, macos.Cofre, ui.WindowHost, std.test.Asserts } fails { sql.Error } {
+    let lleno = std.sync.Atomic.new(0u64)
+    con_disco_en(base, p, que, lectores, lleno)?
+}
+priv fn con_disco_en(base: str, p: Turnos, que: Que_turno, lectores: u64, lleno: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, macos.Sys, macos.Cofre, ui.WindowHost, std.test.Asserts } fails { sql.Error } {
+    provide { sql.sqlite.Open(base, .{ readers: lectores }), Con_disco(lleno), Con_turnos(p) } {
+        match que { .Favoritos => favoritos_ocupada(p)?, .Orden => orden_con_otros(p)?, .Lector => lo_del_lector_no_es_suyo(p)?, .No_entra => lo_que_no_entra(base, p)?, .Callando => no_falla_callando(p, lleno)?, .Leyendo => con_muchos_leyendo(p)?, .Miniapp => la_miniapp_lee(p)?, .Papelera => vaciar_con_gente(p)?, .Notas => notas_hasta_que_entren(p, lleno, base)?, .Asistente => el_asistente_no_retiene(p)?, .Dos => dos_vacian()? }
+    }
+}
+layer De_turnos = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, macos.Sys, macos.Cofre, ui.WindowHost }
+
+test "cuarenta favoritos con la app trabajando entran todos, y todos se pueden deshacer" { provide { De_turnos } { en_disco(.Favoritos, 3)? } }
+test "cambiar una etiqueta o una colección de cientos, pedido al asistente, no retiene la biblioteca y se deshace de una vez" { provide { De_turnos } { en_disco(.Asistente, 3)? } }
+test "deshacer un favorito no se lleva el título que el lector cambió a la vez" { provide { De_turnos } { en_disco(.Lector, 3)? } }
+test "dos que vacían la papelera a la vez no cuentan dos veces lo mismo" { provide { De_turnos } { en_disco(.Dos, 3)? } }
+test "una nota que no entra no se pierde: ni probando mucho rato, ni al cambiar de enlace, ni al cerrar" { provide { De_turnos } { en_disco(.Notas, 3)? } }
+test "lo último que se pide es lo que queda, lo pida la ventana o un hilo de fondo" { provide { De_turnos } { en_disco(.Orden, 3)? } }
+test "si otro programa no suelta la biblioteca, el cambio se dice y la pantalla vuelve a lo guardado" { provide { De_turnos } { en_disco(.No_entra, 3)? } }
+test "un ajuste, la voz o el tamaño de la letra que no se guardan no fallan callando" { provide { De_turnos } { en_disco(.Callando, 3)? } }
+test "leer no espera a los que leen de fondo, y una transacción no se espera a sí misma" { provide { De_turnos } { en_disco(.Leyendo, 3)? } }
+test "el panel de la barra lee aunque alguien esté escribiendo" { provide { De_turnos } { en_disco(.Miniapp, 1)? } }
+test "vaciar una papelera grande deja paso a lo que se hace entretanto" { provide { De_turnos } { en_disco(.Papelera, 3)? } }

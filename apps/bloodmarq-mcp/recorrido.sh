@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 BLOOD="$ROOT/.tools/blood/bin/blood"
-export BLOOD_DB="$ROOT/.blood-db"
 export TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 DATOS="$TMPDIR/datos"; mkdir -p "$DATOS"
@@ -12,11 +11,14 @@ touch "$DATOS/biblioteca.sqlite"
 export BLOODMARQ_DATOS="$DATOS"
 BIN="$TMPDIR/bloodmarq-mcp"
 
-"$BLOOD" --db "$BLOOD_DB" build bloodmarq.mcp.main -o "$BIN"
+(cd "$ROOT" && "$BLOOD" build bloodmarq.mcp.main -o "$BIN")
+# El servidor dice la versión de la app con la que viaja.
+VERSION=$(sed -n 's/.*version: "\(.*\)".*/\1/p' "$ROOT/apps/bloodmarq/package.blood")
 
-python3 - "$BIN" <<'PY'
+python3 - "$BIN" "$VERSION" <<'PY'
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -72,6 +74,7 @@ enviar({
 inicial = responder()
 assert inicial["result"]["protocolVersion"] == "2025-11-25"
 assert inicial["result"]["serverInfo"]["name"] == "bloodmarq.mcp"
+assert inicial["result"]["serverInfo"]["version"] == sys.argv[2], inicial["result"]["serverInfo"]
 enviar({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
 enviar({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -91,6 +94,10 @@ assert len(herramientas) == 26
 por_nombre = {herramienta["name"]: herramienta for herramienta in herramientas}
 assert por_nombre["search_bookmarks"]["annotations"]["readOnlyHint"] is True
 assert por_nombre["delete_collection"]["annotations"]["destructiveHint"] is True
+assert por_nombre["delete_collection"]["annotations"]["idempotentHint"] is True
+assert por_nombre["add_highlight"]["annotations"]["idempotentHint"] is False
+assert all(h["outputSchema"]["type"] == "object" for h in herramientas)
+assert por_nombre["move_collection"]["inputSchema"]["required"] == ["id", "parent_id"]
 
 creada = llamada(3, "create_bookmark", {
     "url": "https://recorrido.example/uno",
@@ -99,6 +106,8 @@ creada = llamada(3, "create_bookmark", {
 })
 assert "isError" not in creada
 id_enlace = texto_resultado(creada)["id"]
+
+assert creada["structuredContent"]["id"] == id_enlace
 
 busqueda = llamada(4, "search_bookmarks", {"query": "Uno", "limit": 100})
 assert "isError" not in busqueda
@@ -141,5 +150,23 @@ proceso.stdin.close()
 assert proceso.wait(timeout=10) == 0
 errores = proceso.stderr.read()
 assert errores == "", errores
+
+# Desde 2026-07-28 no hay saludo: se pregunta qué hay y cada petición dice quién es. Así hablan ya Claude Code y Codex.
+META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+proceso = subprocess.Popen([binario], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+enviar({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": META}})
+assert responder()["result"]["supportedVersions"] == ["2026-07-28"]
+enviar({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_bookmark", "arguments": {"url": "https://recorrido.example/dos"}, "_meta": META}})
+assert "isError" not in responder()["result"]
+proceso.stdin.close()
+assert proceso.wait(timeout=10) == 0
+# Lo que se ha cambiado queda apuntado con su nombre, no con un «MCP» de nadie.
+db = sqlite3.connect(os.path.join(os.environ["BLOODMARQ_DATOS"], "biblioteca.sqlite"))
+apunte = db.execute("SELECT title FROM history ORDER BY id DESC LIMIT 1").fetchone()[0]
+assert apunte.endswith("(Codex)"), apunte
 print(f"recorrido: OK; 26 herramientas; datos={os.environ['BLOODMARQ_DATOS']}")
 PY

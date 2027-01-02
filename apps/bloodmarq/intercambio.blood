@@ -5,42 +5,119 @@ namespace bloodmarq
 priv const MAX_IMPORTAR: u64 = 300_000_000
 
 /// Qué panel del sistema hay que abrir.
-pub enum Pide { Compartir { enlaces: Vec<str>, rutas: Vec<str>, x: f32, y: f32 }, Comprobar(Vec<i64>), Muestra(u64), SinMuestra, GuardarRevista { r: Revista, que: Que_exportar }, Importar, Modelo, Archivos, Portada, Exportar(str), ExportarCitas(str), ExportarTodo, Barra, ClavesCsv, ClavesCopiaDe, ClavesCopiaEn, ClavesCsvEn, CarpetaCopias, MisCopias }
+pub enum Pide { Compartir { enlaces: Vec<str>, rutas: Vec<str>, x: f32, y: f32 }, Comprobar(Vec<i64>), Muestra(u64), SinMuestra, GuardarRevista { r: Revista, que: Que_exportar }, Importar, Modelo, Archivos, Portada, Exportar(str), ExportarCitas(str), ExportarTodo, Barra, ClavesCsv, ClavesCopiaDe, ClavesCopiaEn, ClavesCsvEn, CarpetaCopias, MisCopias
+    /// Imágenes o un PDF para enseñárselos al asistente, y una captura de la pantalla.
+    Ensenar, Captura }
 
-pub fn leer_importacion(ruta: str) -> Resultado needs { std.sys.Fs } {
+pub fn leer_importacion(ruta: str, en: str = "") -> Resultado needs { std.sys.Fs, macos.Sys } {
     // Uno de los nuestros puede llevar vídeos dentro: no se lee entero.
     if mirar_equipaje(ruta) is .Some(e) { return if !e.se_entiende() { .Nota(DE_MAS_NUEVA.clone()) } else if e.enlaces == 0 { .Nota("No hay ningún enlace en ese archivo") } else { .Equipaje(e) } }
     let tamano = std.sys.Fs.stat(ruta) ?? return .Nota("No se ha podido leer ese archivo")
     if tamano.len > MAX_IMPORTAR { return .Nota("El archivo pasa de 300 MB. Divídelo y vuelve a intentarlo. Si es el de X, descomprímelo y elige data/bookmark.js") }
     let datos = std.sys.Fs.read(ruta) ?? return .Nota("No se ha podido leer ese archivo")
+    // Un ZIP lleva ceros, y lo que ya es UTF-8 no hay que traducirlo. Lo demás puede ser de un Windows chino o ruso.
+    if !datos.is_empty() && datos[0] != 0xff && datos[0] != 0xfe && !datos.any({ b => b == 0 }) && (try std.text.from_utf8_slice(datos)) is .Err(_) { let t = macos.en_letras(datos); datos = [b for b in std.bytes.of_str(t)] }
     let r = exchange.parse(ruta, datos) catch { e => return if e is .Passwords { .Haz([.DeClaves(.Soltado(ruta.clone()))]) } else { .Nota(match e {
         .TooLarge => "El archivo es demasiado grande"
         .Unknown => "No reconozco ese archivo. Valen HTML, CSV, JSON, TXT, ENEX y ZIP"
         _ => "El archivo está incompleto o dañado. Expórtalo otra vez"
     }) } }
-    if r.items.is_empty() { return .Nota("No hay ningún enlace en ese archivo") }
+    if r.items.is_empty() && r.files.is_empty() { return .Nota("No hay ningún enlace en ese archivo") }
     // Con «www.» o sin él es la misma página: si se guardasen de una en una, la segunda perdería su carpeta.
     exchange.join_same(mut r, [library.duplicate_key(x.url) for x in r.items])
+    apartar_archivos(mut r, en)
     .Importable(r)
 }
+
+// Lo que venía dentro: los adjuntos y las notas que no son de ninguna página
+
+priv fn carpeta_importando(datos: str) -> str { std.path.join(datos, "importando") }
+priv fn lista_importando(datos: str) -> str { std.path.join(datos, "importacion-archivos.json") }
+
+/// Deja en el disco lo que venía dentro del archivo: así no ocupa memoria mientras se pregunta, y si la app se cierra a medias sigue estando. De lo que aquí no se
+/// puede guardar se dice qué era.
+priv fn apartar_archivos(mut r: exchange.Summary, datos: str) needs { std.sys.Fs } {
+    if r.files.is_empty() { return }
+    let quedan: Vec<exchange.File> = []
+    // Cada lectura en la suya: puede haber otra importación en marcha.
+    let dir = ""
+    for i in 0..1000u64 { let d = std.path.join(carpeta_importando(datos), "$i"); if !(std.sys.Fs.exists(d.clone()) ?? false) { dir = d; break } }
+    for i in 0..r.files.len() {
+        let f = r.files[i].clone()
+        let nombre = nombre_seguro(f.name.replace("/", "-"))
+        let clase = clase_propia(nombre)
+        if clase.is_empty() { exchange.count_left(mut r, if library.extension(nombre).is_empty() { "adjuntos" } else { "adjuntos .${library.extension(nombre)}" }); continue }
+        // Dos con el mismo nombre no se pisan: cada uno va en su carpeta.
+        let suya = std.path.join(dir, "$i")
+        let ruta = std.path.join(suya, nombre)
+        let puesto = try { std.sys.Fs.make_dir_all(suya)?; std.sys.Fs.write(ruta.clone(), f.data)? }
+        if puesto is .Err(_) { exchange.count_left(mut r, "adjuntos"); continue }
+        quedan.push(exchange.File { name: nombre, path: ruta, data: [], ..f })
+    }
+    r.files = quedan
+}
+
+/// Guarda los que se dejaron aparte. Cada uno se quita de la lista al entrar: lo que no quepa espera. `leidos`, los que acaba de traer el archivo, por si su lista
+/// no se ha podido escribir: entran igual, aunque entonces no se pueda seguir otro día.
+priv fn importar_archivos(datos: str, mut m: Marcha, canal: std.sync.Channel<Resultado>, leidos: [exchange.File]) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+    let lista: Vec<exchange.File> = std.json.decode<Vec<exchange.File>>(std.sys.Fs.read_text(lista_importando(datos)) ?? "") ?? [f.clone() for f in leidos]
+    if lista.is_empty() { return true }
+    let nuevos: Vec<i64> = []
+    let carpetas: Map<str, i64> = Map.new()
+    let sigue = true
+    let (n, i) = (lista.len(), 0u64)
+    while i < n {
+        let f = lista[i]
+        // Ya entró antes de que se cerrase la app.
+        if !(std.sys.Fs.exists(f.path) ?? true) { i += 1; continue }
+        let coleccion = asegurar_carpeta(f.folder, mut carpetas) ?? 0
+        match try guardar_archivo(datos, f.path, Donde { coleccion, origen: "importado", con: Con_el_archivo { etiquetas: f.tags.clone() } }) {
+            .Ok((id, nuevo)) => {
+                let _ = sumar_nota(id, f.note, m.empezo) ?? false
+                if nuevo { nuevos.push(id); m.archivos += 1; if f.created_ms > 0 { library.set_saved(id, std.num.min<i64>(f.created_ms, m.empezo)) ?? () } } else { m.estaban += 1 }
+            }
+            .Err(_) => if macos.sin_holgura(datos) { sigue = false; break } else { m.fuera += 1 }
+        }
+        std.sys.Fs.remove(f.path) ?? ()
+        i += 1
+        va_por(IMPORTAR, i, n, canal)
+    }
+    if !nuevos.is_empty() { if (try library.photo([])) is .Ok(f) { let _ = library.record_many("$IMPORTAR ${n_enlaces(nuevos.len())}", library.Photo { ..f }, nuevos, 0 - m.empezo, m.empezo, true) ?? false } }
+    if sigue { std.sys.Fs.remove(lista_importando(datos)) ?? () } else { 
+        let quedan: Vec<exchange.File> = [lista[k].clone() for k in i..n]
+        // Sin poder apuntarlos no van a entrar solos: se cuentan como que se han quedado fuera.
+        if (try escribir_entero(lista_importando(datos), std.json.encode(quedan))) is .Err(_) && !(std.sys.Fs.exists(lista_importando(datos)) ?? false) { m.fuera += n - i; return true }
+    }
+    sigue
+}
+
+/// Quita lo que se dejó aparte de una importación que no se va a hacer.
+pub fn soltar_apartados(r: exchange.Summary) needs { std.sys.Fs } { if !r.files.is_empty() { std.sys.Fs.remove_tree(carpeta_de(carpeta_de(r.files[0].path))) ?? () } }
 
 /// Con este nombre se apunta una importación a medias.
 const IMPORTAR: str = "Importar"
 
-/// Lo que ha pasado con cada enlace de un archivo. `esperan`: los que no han cabido en el disco y siguen apuntados.
+/// Lo que ha pasado con cada enlace de un archivo. `esperan`: los que no han cabido en el disco y siguen apuntados. `subrayados`: los que no caben en su enlace.
 @derive(Copy, Eq, Show)
-pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub esperan: u64 = 0 }
+pub struct Importados { pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub esperan: u64 = 0, pub archivos: u64 = 0, pub subrayados: u64 = 0, pub de_un_uso: u64 = 0 }
 
 fn contar_importados(n: Importados) -> str {
     let nuevos = if n.nuevos == 1 { "1 enlace importado" } else { "${cifra(n.nuevos.to_i64())} enlaces importados" }
     let dicho = if n.estaban == 0 { nuevos } else if n.estaban == 1 { "$nuevos; 1 ya estaba" } else { "$nuevos; ${cifra(n.estaban.to_i64())} ya estaban" }
+    if n.nuevos + n.estaban == 0 && n.archivos > 0 { dicho = if n.archivos == 1 { "1 archivo importado" } else { "${cifra(n.archivos.to_i64())} archivos importados" } }
+    else if n.archivos > 0 { dicho = if n.archivos == 1 { "$dicho, y 1 archivo" } else { "$dicho, y ${cifra(n.archivos.to_i64())} archivos" } }
     if n.esperan > 0 { return "$dicho. No queda sitio en el disco: faltan ${cifra(n.esperan.to_i64())} y entrarán solos en cuanto lo haya" }
-    if n.fuera == 0 { dicho } else { "$dicho. No han entrado: ${cifra(n.fuera.to_i64())}" }
+    if n.fuera > 0 { dicho = "$dicho. No han entrado: ${cifra(n.fuera.to_i64())}" }
+    if n.subrayados > 0 { dicho = "$dicho. Subrayados que no caben en su enlace: ${cifra(n.subrayados.to_i64())}" }
+    dicho
 }
+
+/// Cuántos de los que han entrado son de un solo uso, que se quedan sin visitar. Va al final de lo que se cuente.
+fn contar_de_un_uso(n: Importados) -> str { if n.de_un_uso == 0 { "" } else { ". De un solo uso, sin abrir: ${cifra(n.de_un_uso.to_i64())}" } }
 
 /// Por dónde va una importación. Se escribe en la misma transacción que cada parte: si la app se cierra, al abrirla sigue justo ahí.
 @derive(Copy, std.Json)
-pub struct Marcha { pub empezo: i64, pub hechos: u64 = 0, pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub veces: u64 = 0 }
+pub struct Marcha { pub empezo: i64, pub hechos: u64 = 0, pub nuevos: u64 = 0, pub estaban: u64 = 0, pub fuera: u64 = 0, pub veces: u64 = 0, pub archivos: u64 = 0, pub subrayados: u64 = 0, pub de_un_uso: u64 = 0 }
 
 priv const MARCHA: str = "importando"
 priv fn archivo_importacion(datos: str) -> str { std.path.join(datos, "importacion.json") }
@@ -61,7 +138,11 @@ pub fn retomar_importacion(datos: str) -> Option<(Vec<exchange.Item>, Marcha)> n
 priv fn soltar_importacion(datos: str) needs { sql.Db, std.sys.Fs } {
     ajustar(MARCHA, "") ?? ()
     ajustar("a_medias", "") ?? ()
-    if !datos.is_empty() { std.sys.Fs.remove(archivo_importacion(datos)) ?? () }
+    if datos.is_empty() { return }
+    std.sys.Fs.remove(archivo_importacion(datos)) ?? ()
+    // Lo apartado se va con ella. Si otra lectura está esperando respuesta, lo suyo es de otra carpeta y sigue.
+    for f in std.json.decode<Vec<exchange.File>>(std.sys.Fs.read_text(lista_importando(datos)) ?? "") ?? [] { std.sys.Fs.remove(f.path) ?? () }
+    std.sys.Fs.remove(lista_importando(datos)) ?? ()
 }
 
 /// Guarda lo importado con su fecha, carpeta, etiquetas, nota y subrayados. Lo que ya estaba se completa sin pisar nada, así que importar otra
@@ -71,12 +152,15 @@ pub fn importar(r: exchange.Summary, ahora_ms: i64, canal: std.sync.Channel<Resu
     let ruta = archivo_importacion(datos)
     // Lo leído se guarda aparte mientras dura. Si no se puede, se importa igual, sin poder retomarla; pero sin sitio ni se empieza.
     let guardado = (try escribir_entero(ruta, std.json.encode(r.items))) is .Ok(_)
-    if !guardado { if macos.sin_holgura(datos) { return Importados { fuera: r.items.len() } } }
+    if !guardado { if macos.sin_holgura(datos) { soltar_apartados(r); return Importados { fuera: r.items.len() + r.files.len() } } }
+    if !r.files.is_empty() { escribir_entero(lista_importando(datos), std.json.encode(r.files)) ?? () }
     ajustar(MARCHA, if guardado { std.json.encode(m) } else { "" }) ?? ()
-    seguir_importando(r.items, m, canal, datos)
+    let n = seguir_importando(r.items, m, canal, datos, r.files)
+    if n.esperan == 0 { soltar_apartados(r) }
+    n
 }
 
-pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync.Channel<Resultado>, datos: str) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
+pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync.Channel<Resultado>, datos: str, leidos: [exchange.File] = []) -> Importados needs { sql.Db, std.sys.Clock, std.sys.Fs, macos.Sys } {
     let carpetas: Map<str, i64> = Map.new()
     let titulo = "$IMPORTAR ${n_enlaces(items.len())}"
     while m.hechos < items.len() {
@@ -89,38 +173,55 @@ pub fn seguir_importando(items: [exchange.Item], move m: Marcha, canal: std.sync
         // Se mira el archivo y no el apunte, porque sin sitio la biblioteca puede no dejarse ni leer.
         if hecha is .Err(_) && macos.sin_holgura(datos) && (std.sys.Fs.exists(archivo_importacion(datos)) ?? false) {
             ajustar("a_medias", "") ?? ()
-            return Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera, esperan: items.len() - m.hechos }
+            return Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera, esperan: items.len() - m.hechos, subrayados: m.subrayados, de_un_uso: m.de_un_uso }
         }
         if hecha is .Ok(y) { m = y } else { m = Marcha { fuera: m.fuera + suyos.len(), hechos: hasta, ..m }; carpetas = previas }
         va_por(IMPORTAR, m.hechos, items.len(), canal)
     }
+    if !importar_archivos(datos, mut m, canal, leidos) {
+        ajustar(MARCHA, std.json.encode(m)) ?? ()
+        ajustar("a_medias", "") ?? ()
+        let faltan = std.json.decode<Vec<exchange.File>>(std.sys.Fs.read_text(lista_importando(datos)) ?? "") ?? []
+        return Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera, esperan: faltan.len(), archivos: m.archivos, subrayados: m.subrayados, de_un_uso: m.de_un_uso }
+    }
     soltar_importacion(datos)
-    Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera }
+    Importados { nuevos: m.nuevos, estaban: m.estaban, fuera: m.fuera, archivos: m.archivos, subrayados: m.subrayados, de_un_uso: m.de_un_uso }
+}
+
+/// Una versión anterior pudo guardarlo con otra dirección por leer mal el archivo: si está solo con aquella, es este y pasa a tener la buena.
+priv fn reconocer_mal_leido(x: exchange.Item, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if x.was.is_empty() || library.id_of(x.url)? is .Some(_) { return }
+    let id = library.id_of(x.was)? ?? return
+    let b = library.get(id)? ?? return
+    if b.source != "importado" { return }
+    // El título que se sacó de allí era solo medio nombre; el que haya puesto la persona se queda.
+    let medio = !b.title.is_empty() && x.title.ends_with("/${b.title}")
+    library.edit(id, x.url, if medio { x.title.clone() } else { b.title.clone() }, b.description, b.cover, ahora_ms, true) ?? ()
 }
 
 priv fn importar_parte(titulo: str, suyos: [exchange.Item], m: Marcha, mut carpetas: Map<str, i64>) -> Marcha needs { sql.Db } fails { sql.Error } {
     let habia: Vec<i64> = []
-    for x in suyos { let ya = ya_guardada(x.url)?; if ya is .None { ya = library.id_of(x.url)? }; if ya is .Some(i) { habia.push(i) } }
+    for x in suyos { reconocer_mal_leido(x, m.empezo)?; let ya = ya_guardada(x.url)?; if ya is .None { ya = library.id_of(x.url)? }; if ya is .Some(i) { habia.push(i) } }
     let foto = library.photo(habia)?
     let n = Importados {}
     let nuevos: Vec<i64> = []
     for x in suyos { importar_uno(x, m.empezo, mut carpetas, mut n, mut nuevos) }
     // Negativa: es una sola acción de la persona, hecha por partes.
     let _ = library.record_many(titulo, foto, nuevos, 0 - m.empezo, m.empezo, true)?
-    let y = Marcha { empezo: m.empezo, hechos: m.hechos + suyos.len(), nuevos: m.nuevos + n.nuevos, estaban: m.estaban + n.estaban, fuera: m.fuera + n.fuera }
+    let y = Marcha { empezo: m.empezo, hechos: m.hechos + suyos.len(), nuevos: m.nuevos + n.nuevos, estaban: m.estaban + n.estaban, fuera: m.fuera + n.fuera, archivos: m.archivos, subrayados: m.subrayados + n.subrayados, de_un_uso: m.de_un_uso + n.de_un_uso }
     if !(ajuste(MARCHA)?).is_empty() { ajustar(MARCHA, std.json.encode(y))? }
     y
 }
 
 /// Lo que se cuenta al acabar: cuántos han entrado y, si venían sin carpeta, que se están ordenando.
 priv fn acabar_importacion(n: Importados, canal: std.sync.Channel<Resultado>, datos: str) needs { sql.Db, macos.Sys } {
-    if n.esperan > 0 { let _ = canal.try_send(.Haz([.Importado(contar_importados(n), false, false), .EsperanSitio])); return }
-    if n.nuevos + n.estaban == 0 && n.fuera > 0 && macos.sin_holgura(datos) { let _ = canal.try_send(.Haz([.Terminado("No queda sitio en el disco para importar. No se ha cambiado nada: haz sitio y vuelve a elegir el archivo", false)])); return }
+    if n.esperan > 0 { let _ = canal.try_send(.Haz([.Importado("${contar_importados(n)}${contar_de_un_uso(n)}", false, false), .EsperanSitio])); return }
+    if n.nuevos + n.estaban + n.archivos == 0 && n.fuera > 0 && macos.sin_holgura(datos) { let _ = canal.try_send(.Haz([.Terminado("No queda sitio en el disco para importar. No se ha cambiado nada: haz sitio y vuelve a elegir el archivo", false)])); return }
     let sueltos = importados_por_ordenar() ?? 0
     let ordena = sueltos > 0
     let que = if !ordena { "" } else if (ajuste("modelo_auto") ?? "").is_empty() { ". Los ordenaré cuando esté listo el modelo" } else if !macos.enchufado() { ". Los ordenaré cuando enchufes el Mac" } else if sueltos >= n.nuevos.to_i64() { if sueltos == 1 { ". Le busco sitio" } else { ". Les busco sitio" } } else if sueltos == 1 { ". Busco sitio al que venía sin carpeta" } else { ". Busco sitio a los ${cifra(sueltos)} sin carpeta" }
     let vuelve = if (library.pending(true) ?? .None) is .Some(p) { p.batch < 0 && p.title.starts_with(IMPORTAR) } else { false }
-    let _ = canal.try_send(.Haz([.Importado("${contar_importados(n)}$que", vuelve, ordena)]))
+    let _ = canal.try_send(.Haz([.Importado("${contar_importados(n)}${contar_de_un_uso(n)}$que", vuelve, ordena)]))
 }
 
 /// Lo que trae un archivo, sin lo que no puede ser: una fecha que aún no ha llegado dejaría ese enlace el primero para siempre, y una dirección no es un
@@ -134,17 +235,17 @@ priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64
     let cuando = if x.created_ms > 0 { x.created_ms } else { ahora_ms }
     let entra: Option<()> = try {
         // Una publicación de X puede estar guardada con el enlace que lleva dentro.
-        if ya_guardada(x.url)? is .Some(id) { completar_importado(id, false, x, cuando, [], [], mut carpetas)?; fechar_tuit(id, ahora_ms)?; n.estaban += 1; return }
+        if ya_guardada(x.url)? is .Some(id) { n.subrayados += completar_importado(id, false, x, cuando, [], [], mut carpetas)?; fechar_tuit(id, ahora_ms)?; n.estaban += 1; return }
         let coleccion = asegurar_carpeta(x.folder, mut carpetas)?
         let (id, nuevo) = library.add(library.NewBookmark { url: x.url.clone(), title: x.title.clone(), description: x.description.clone(), cover: x.cover.clone(), collection: coleccion, source: "importado", note: x.note.clone(), tags: x.tags.clone(), own_title: 1 }, cuando)?
-        completar_importado(id, nuevo, x, cuando, [], [], mut carpetas)?
+        n.subrayados += completar_importado(id, nuevo, x, cuando, [], [], mut carpetas)?
         if !tuit_de(x.url).is_empty() { apuntar_de_x(tuit_de(x.url), id)? }
         fechar_tuit(id, ahora_ms)?
         // Su portada y su icono llegarán en los ratos libres.
-        if nuevo { nuevos.push(id); if !un_solo_uso(x.url) { apuntar_visita(id)? } }
+        if nuevo { nuevos.push(id); apuntar_visita(id)? }
         // Lo que traía carpeta ya tiene su sitio; lo suelto lo coloca el modelo.
         if nuevo && coleccion == 0 { apuntar_orden(id)? }
-        if nuevo { n.nuevos += 1 } else { n.estaban += 1 }
+        if nuevo { n.nuevos += 1; if un_solo_uso(x.url) { n.de_un_uso += 1 } } else { n.estaban += 1 }
     }
     if entra is .None { n.fuera += 1 }
 }
@@ -153,14 +254,26 @@ priv fn importar_uno(x: exchange.Item, ahora_ms: i64, mut carpetas: Map<str, i64
 /// no es la propia publicación espera a la de su página.
 fn fechar_tuit(id: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { if library.get(id)? is .Some(b) { library.set_published(id, fecha_tuit(tuit_de(b.url)), ahora_ms)? } }
 
-/// Lo que un enlace importado trae además de su dirección. Lo que ya tuviera no se pisa.
-fn completar_importado(id: i64, nuevo: bool, x: exchange.Item, cuando: i64, dentro: [str], anclas: [str], mut carpetas: Map<str, i64>) needs { sql.Db } fails { sql.Error } {
-    let previo = library.get(id)? ?? return
-    if !x.note.is_empty() && previo.note.is_empty() { library.set_note(id, x.note, cuando)? }
+/// Suma la nota que trae un archivo debajo de la que hubiera: sin tope, porque es suya, y sin repetirla si ya está.
+priv fn sumar_nota(id: i64, nota: str, ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let b = library.get(id)? ?? return false
+    if nota.trim().is_empty() || lleva_nota(b.note, nota) { return false }
+    library.set_note(id, if b.note.trim().is_empty() { nota.clone() } else if b.note.ends_with("\n") { "${b.note}$nota" } else { "${b.note}\n$nota" }, ahora_ms)?
+    true
+}
+
+/// Lo que un enlace importado trae además de su dirección. Lo que ya tuviera no se pisa. Devuelve cuántos subrayados no han cabido.
+/// `nuestro` es que viene de un ZIP de la app: ahí lo que ya se tiene no cambia, que puede ser una copia de hace meses.
+fn completar_importado(id: i64, nuevo: bool, x: exchange.Item, cuando: i64, dentro: [str], anclas: [str], mut carpetas: Map<str, i64>, nuestro: bool = false) -> u64 needs { sql.Db } fails { sql.Error } {
+    let previo = library.get(id)? ?? return 0
+    let sin_sitio: u64 = 0
+    if !nuestro || previo.note.is_empty() { let _ = sumar_nota(id, x.note, cuando)? }
     if x.favorite && !previo.favorite { library.set_favorite(id, true, cuando)? }
     if x.read && !previo.read { library.set_read(id, true, cuando)? }
     if x.reminder_ms > 0 && previo.reminder_ms == 0 { library.set_reminder(id, x.reminder_ms, cuando)? }
     library.set_published(id, x.published_ms, x.published_ms)?
+    // La que ya sea de otro enlace se queda donde está.
+    for o in x.other { library.add_address(id, o.url, o.name, cuando) ?? () }
     if !x.highlights.is_empty() {
         let previos = library.highlights_of(id)?
         let sitios: Map<i64, str> = Map.new()
@@ -181,12 +294,15 @@ fn completar_importado(id: i64, nuevo: bool, x: exchange.Item, cuando: i64, dent
             if ya { continue }
             if library.is_anchor(sitio) {
                 let h = library.add_anchored(id, m.text.clone(), m.color.clone(), sitio, cuando)?
-                if h != 0 && !m.note.is_empty() { library.edit_highlight(h, m.note.clone(), m.color.clone())? }
-            } else { let _ = library.add_highlight(id, m.text.clone(), m.note.clone(), m.color.clone(), cuando)? }
+                if h == 0 { sin_sitio += 1 } else if !m.note.is_empty() { library.edit_highlight(h, m.note.clone(), m.color.clone())? }
+            } else if library.add_highlight(id, m.text.clone(), m.note.clone(), m.color.clone(), cuando, false)? == 0 { sin_sitio += 1 }
         }
+        // Uno a uno solo se apuntan: con cientos, rehacer cada vez lo que se busca del enlace tardaría minutos.
+        library.reindex(id)?
     }
     // Si ya se tenía, sus colecciones son las de aquí: importar otra vez no deshace lo ordenado.
     if nuevo { for otra in x.also { library.add_to_collection([id], asegurar_carpeta(en_camino(dentro, otra), mut carpetas)?, cuando)? } }
+    sin_sitio
 }
 
 priv fn asegurar_carpeta(partes: [str], mut hechas: Map<str, i64>) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -233,19 +349,22 @@ pub fn exportar(ruta: str, que: Que_exportar) -> Resultado needs { sql.Db, std.s
     let hecho: Option<Resultado> = try {
         let cs = library.collections()?
         let salen: Vec<exchange.Item> = []
-        let (archivos, privados): (u64, u64) = (0, 0)
+        let (archivos, privados, con_otras): (u64, u64, u64) = (0, 0, 0)
         for b in que.enlaces()? {
             // Ahí dejaría de ser privado: el archivo no lo dice, y al volver a importarlo se visitaría por fuera de Tor.
             if b.source == DE_TOR { privados += 1; continue }
             // Estos formatos solo llevan direcciones, y un archivo no la tiene: se saca arrastrándolo.
             if !b.file.is_empty() { archivos += 1; continue }
-            salen.push(exchange.Item { note: nota_para_fuera(b), ..en_item(b, cs)? })
+            let otras = [exchange.Address { url: a.url.clone(), name: a.name.clone() } for a in library.addresses_of(b.id)?]
+            if !otras.is_empty() { con_otras += 1 }
+            salen.push(exchange.Item { note: nota_para_fuera(b), other: otras, ..en_item(b, cs)? })
         }
         let texto = if ruta.ends_with(".csv") { exchange.to_csv(salen) } else if ruta.ends_with(".txt") { exchange.to_txt(salen) } else if ruta.ends_with(".md") { exchange.to_markdown(que.nombre, salen) } else if ruta.ends_with(".json") { exchange.to_json(salen) } else { exchange.to_html(salen) }
         escribir_entero(ruta, texto)?
         macos.como_los_demas(ruta)
         let dicho = if salen.len() == 1 { "1 enlace exportado" } else { "${salen.len()} enlaces exportados" }
         dicho.push(sin_los_privados(privados))
+        if con_otras > 0 && !ruta.ends_with(".json") { dicho.push(if con_otras == 1 { ". Las otras direcciones de 1 enlace no caben; en JSON y en el ZIP, sí" } else { ". Las otras direcciones de $con_otras enlaces no caben; en JSON y en el ZIP, sí" }) }
         .Nota(if archivos == 0 { dicho } else { "$dicho. Los archivos no van en ese formato: $archivos" })
     }
     hecho ?? .Nota("No se ha podido escribir el archivo")

@@ -2,9 +2,11 @@
 namespace bloodmarq
 
 /// Lo que se enseña como nota del enlace abierto.
-fn Estado.ver_nota_como(mut s: Estado, n: str) {
-    for i in 0..s.filas.len() { if s.filas[i].id == s.elegido { s.filas[i].note = n.clone() } }
-    if s.suelto is .Some(b) { if b.id == s.elegido { s.suelto = .Some(library.Bookmark { note: n.clone(), ..b.clone() }) } }
+fn Estado.ver_nota_como(mut s: Estado, n: str) { s.ver_la_nota_de(s.elegido, n) }
+
+fn Estado.ver_la_nota_de(mut s: Estado, id: i64, n: str) {
+    for i in 0..s.filas.len() { if s.filas[i].id == id { s.filas[i].note = n.clone() } }
+    if s.suelto is .Some(b) { if b.id == id { s.suelto = .Some(library.Bookmark { note: n.clone(), ..b.clone() }) } }
 }
 
 /// Pone la portada que ha elegido la persona. Con otra forma, la tarjeta vuelve a medirse.
@@ -97,6 +99,7 @@ priv fn abrir_en_pdf(mut s: Estado, b: library.Bookmark, ruta: str, marca: i64) 
     s.sub_abierto = 0
     s.tramo = .None
     s.publicacion = .None
+    s.origenes = []
     s.lateral = .Nada
     s.leyendo = id
     s.subrayados = library.highlights_of(id) ?? []
@@ -112,7 +115,7 @@ priv fn subrayar(mut s: Estado, x: Tramo, mut cmds: ui.Cmds<Msg>) needs { sql.Db
     let texto = texto_de_tramo(texto_bloque(a.blocks[x.bloque]), x)
     if texto.is_empty() { return }
     match try library.add_highlight(s.leyendo, texto, "", if s.color_sub.is_empty() { tinta_del_tema(s.tema) } else { s.color_sub.clone() }, ahora()) {
-        .Ok(0) => avisar(mut s, "Este enlace ya tiene cien subrayados, y no caben más. Quita alguno para añadir otro", mut cmds)
+        .Ok(0) => avisar(mut s, "Este enlace ya tiene dos mil subrayados, y no caben más. Quita alguno para añadir otro", mut cmds)
         .Ok(id) => { traer_subrayados(mut s, s.leyendo); s.sub_abierto = id; s.fresco = id; s.fresco_ns = ui.WindowHost.now_ns(); s.afinar = true }
         .Err(_) => fallar(mut s, "No se ha podido guardar el subrayado", mut cmds)
     }
@@ -141,14 +144,105 @@ priv fn elegir_destino(mut s: Estado, id: i64, a: Hoja_menu, mut cmds: ui.Cmds<M
     cmds.focus(foco_menu(s))
 }
 
-priv fn poner_nota(mut s: Estado, n: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+/// Si lo escrito no entra, sigue en el campo, que borrárselo a quien escribe sería peor, pero lo que cuenta como guardado es lo que había: la letra
+/// siguiente se compara con eso. Comparada con lo que no llegó a entrar, parecería que la nota la ha cambiado otro Mac y quedarían las dos.
+/// Hasta que entre, también está en un archivo: ni cerrar la app ni que se caiga se lleva lo escrito.
+priv fn poner_nota(mut s: Estado, n: str, mut cmds: ui.Cmds<Msg>, callada: bool = false) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
+    let id = s.elegido
+    let pendiente = s.notas_firmes.lookup(id)
     // Puede haber llegado otra de otro Mac desde que se pintó la que se está escribiendo.
-    let antes = n.clone()
-    if s.fila(s.elegido) is .Some(b) { antes = b.note.clone() }
-    let queda = library.edit_note(s.elegido, antes, n, ahora()) ?? { fallar(mut s, "No se ha podido guardar la nota", mut cmds); n.clone() }
+    let antes = if pendiente is .Some(x) { x.nota.clone() } else if s.fila(id) is .Some(b) { b.note.clone() } else { n.clone() }
+    let queda = match try library.edit_note(id, antes, n, ahora()) {
+        .Ok(x) => { if pendiente is .Some(_) { let _ = s.notas_firmes.remove(id); apuntar_pendientes(s) }; x }
+        .Err(_) => {
+            let nacio = if pendiente is .Some(x) { x.nacio } else if s.fila(id) is .Some(b) { b.created_ms } else { 0 }
+            s.notas_firmes.insert(id, Nota_firme { id, nota: antes, escrita: n.clone(), nacio })
+            apuntar_pendientes(s)
+            pedir_otra_vez(mut s, mut cmds)
+            if !callada { fallar(mut s, "No se ha podido guardar la nota", mut cmds) }
+            n.clone()
+        }
+    }
     s.ver_nota_como(queda)
-    // Lo del otro va delante: la línea que se escribe ha bajado.
-    if queda != n && s.linea_nota >= 0 && queda.ends_with(n) { s.linea_nota += (lineas_de(queda).len() - lineas_de(n).len()).to_i64(); s.linea_movida = true }
+    bajar_la_linea(mut s, n, queda)
+}
+
+/// Lo del otro va delante: la línea que se escribe ha bajado.
+priv fn bajar_la_linea(mut s: Estado, mia: str, queda: str) {
+    if queda != mia && s.linea_nota >= 0 && queda.ends_with(mia) { s.linea_nota += (lineas_de(queda).len() - lineas_de(mia).len()).to_i64(); s.linea_movida = true }
+}
+
+/// Cada cuánto se prueba otra vez con lo que no entró.
+priv const OTRA_VEZ_S: i64 = 2
+priv fn pedir_otra_vez(mut s: Estado, mut cmds: ui.Cmds<Msg>) { if !s.reintenta_notas { s.reintenta_notas = true; cmds.after(std.time.seconds(OTRA_VEZ_S), .ReintentaNotas) } }
+
+/// Las notas que no entraron, otra vez, estén abiertas o no, hasta que entren. Cada una queda en el historial como si hubiera entrado a la primera.
+priv fn reintentar_notas(mut s: Estado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs } {
+    s.reintenta_notas = false
+    let van: Vec<Nota_firme> = [x.clone() for x in s.notas_firmes.values_view()]
+    for x in van {
+        // Si el suyo se ha borrado del todo, se fue con su nota.
+        if es_de_otro(x) { let _ = s.notas_firmes.remove(x.id); apuntar_pendientes(s); continue }
+        let foto = try library.photo([x.id])
+        if x.id == s.elegido { poner_nota(mut s, x.escrita, mut cmds, true) }
+        else if (try library.edit_note(x.id, x.nota, x.escrita, ahora())) is .Ok(queda) {
+            let _ = s.notas_firmes.remove(x.id)
+            s.ver_la_nota_de(x.id, queda)
+            apuntar_pendientes(s)
+        }
+        if s.notas_firmes.contains(x.id) { break }
+        if foto is .Ok(f) { let _ = library.record("Escribir la nota", f, 0, "nota-${x.id}", ahora()) ?? false }
+        s.novedades = true
+    }
+    if s.notas_firmes.len() > 0 { pedir_otra_vez(mut s, mut cmds) }
+}
+
+/// Si no se puede mirar, no se sabe: se prueba, y lo que no entre sigue pendiente.
+priv fn es_de_otro(x: Nota_firme) -> bool needs { sql.Db } {
+    match try library.get(x.id) { .Ok(.Some(b)) => x.nacio != 0 && b.created_ms != x.nacio, .Ok(.None) => true, .Err(_) => false }
+}
+
+/// Lo escrito que aún no ha entrado sigue siendo lo que se ve, aunque se acabe de leer la biblioteca. Si mientras tanto la nota cambió por otro lado, lo que
+/// se ve es la mezcla, que es lo que se guardará.
+fn reponer_pendientes(mut s: Estado) {
+    let van: Vec<Nota_firme> = [x.clone() for x in s.notas_firmes.values_view()]
+    for x in van {
+        let .Some(b) = s.fila(x.id) else { continue }
+        if b.note == x.escrita || (x.nacio != 0 && b.created_ms != x.nacio) { continue }
+        let queda = library.blend_note(x.nota, b.note, x.escrita)
+        s.notas_firmes.insert(x.id, Nota_firme { id: x.id, nota: b.note.clone(), escrita: queda.clone(), nacio: b.created_ms })
+        s.ver_la_nota_de(x.id, queda)
+        if x.id == s.elegido { bajar_la_linea(mut s, x.escrita, queda) }
+    }
+}
+
+priv fn donde_pendientes(datos: str) -> str { std.path.join(datos, "notas-sin-guardar.json") }
+
+/// El archivo dice lo mismo que la memoria: sin notas pendientes, no está. Una por línea: que una se estropee no se lleva a las demás.
+priv fn apuntar_pendientes(s: Estado) needs { std.sys.Fs } {
+    if s.datos.is_empty() { return }
+    let f = donde_pendientes(s.datos)
+    let van: Vec<Nota_firme> = [x.clone() for x in s.notas_firmes.values_view()]
+    if van.is_empty() { std.sys.Fs.remove(f) ?? () } else { std.sys.Fs.write_atomic(f, std.bytes.of_str(std.text.join([std.json.encode(x) for x in van], "\n"))) ?? () }
+}
+
+/// Lo que no había entrado al cerrar. Entra en cuanto la ventana empieza a atender, y el archivo se borra entonces. Si algo no se entiende, el archivo se deja
+/// aparte tal como está: ahí puede seguir lo que la persona escribió.
+fn recoger_pendientes(mut s: Estado) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let f = donde_pendientes(s.datos)
+    if !(std.sys.Fs.exists(f) ?? false) { return false }
+    let dice: Option<str> = try std.sys.Fs.read_text(f)
+    let mal = dice is .None
+    for l in (dice ?? "").split("\n") {
+        if l.trim().is_empty() { continue }
+        if (try std.json.decode<Nota_firme>(l)) is .Ok(x) { s.notas_firmes.insert(x.id, x.clone()) } else { mal = true }
+    }
+    if mal {
+        let aparte = std.path.join(s.datos, "notas-sin-guardar-${ahora()}.txt")
+        if (try std.sys.Fs.rename(f, aparte)) is .Ok(_) { s.notas_rotas = aparte; apuntar_pendientes(s) }
+    }
+    s.reintenta_notas = s.notas_firmes.len() > 0
+    s.reintenta_notas
 }
 
 /// Abre la ficha de una fila de la lista, o de un enlace esté o no en ella.
@@ -162,6 +256,8 @@ priv fn elegir(mut s: Estado, fila: i64) needs { sql.Db } {
     s.elegido = id
     // Si aún no tiene ficha, la suya es la siguiente.
     ajustar("foco", "$id") ?? ()
+    // Las fotos que se soltaron para ganar sitio vuelven al abrirla.
+    reponer_fotos_de(id) ?? ()
     s.lateral = .Ficha
     s.linea_nota = -1
     s.campo_nota.set("")
@@ -184,6 +280,7 @@ priv fn elegir(mut s: Estado, fila: i64) needs { sql.Db } {
     s.subrayados = library.highlights_of(id) ?? []
     s.motivo = motivo_de(id) ?? ""
     s.habla = habla_de(id) ?? .None
+    traer_video_yt(mut s)
     s.parecidos = parecidos_a(id, 4, s.idioma) ?? []
     s.motivos_ficha = Map.new()
     s.pide_motivos = !s.parecidos.is_empty()
@@ -195,10 +292,14 @@ priv fn elegir(mut s: Estado, fila: i64) needs { sql.Db } {
 /// Lo siguiente que se abra se lee como siempre, y no por lo que se dice en ello.
 priv fn dejar_de_oir(mut s: Estado) { if s.oyendo { s.oyendo = false; s.lectura_de = 0 } }
 
+/// Lo que se sabe del vídeo de la ficha, si lo es.
+priv fn traer_video_yt(mut s: Estado) needs { sql.Db } { s.video_ficha = if s.elegido == 0 { .None } else if (library.get(s.elegido) ?? .None) is .Some(b) { video_yt_de(b) } else { .None } }
+
 priv fn traer_publicacion(mut s: Estado) needs { sql.Db } {
     let id = if s.leyendo != 0 { s.leyendo } else { s.elegido }
     // Al cerrarse, la ficha se va con lo que enseñaba. Si a su enlace llevan varias, la que se pulsó.
     if id != 0 { s.publicacion = publicacion_abierta(id, if library.bookmark_of(s.fila_elegida) == id && s.publicadas.get_view(s.fila_elegida) is .Some(q) { q.x.id.clone() } else { "" }) ?? .None }
+    s.origenes = if id == 0 { [] } else if (library.get(id) ?? .None) is .Some(b) { publicaciones_que_llevan(b) ?? [] } else { [] }
 }
 
 /// Quien abre un hilo para leerlo lo quiere entero: si aún no se ha mirado, es el siguiente. Por leer lo demás no se pide nada a X, ni nada en absoluto si

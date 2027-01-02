@@ -1,0 +1,378 @@
+/// Cómo se ven las imágenes que se le enseñan al asistente y qué pasa al tocarlas: junto a la barra antes de enviarse, dentro de la conversación y en grande.
+namespace bloodmarq
+
+/// Lo que mide cada miniatura junto a la barra, y las de un turno con varias.
+priv const LADO_PUESTA: f32 = 62.0
+priv const LADO_EN_CHARLA: f32 = 92.0
+/// La de un turno con una sola, como mucho.
+priv const ANCHA_SOLA: f32 = 250.0
+priv const ALTA_SOLA: f32 = 190.0
+
+/// Cada una tiene su lámina, con su número si está en la memoria o con su archivo.
+fn clave_ensenada(im: Ensenada, k: u64 = 0) -> str { "ens-${if im.archivo.is_empty() { "${im.numero}" } else { im.archivo.clone() }}${if k > 0 { "#$k" } else { "" }}" }
+
+/// De una muy alargada, en pequeño se enseña el principio: entera sería una raya.
+priv fn principio_visto(im: Ensenada) -> Option<Trozo_visto> {
+    if !es_alargada(im.w, im.h) { return .None }
+    let corto = std.num.min<u64>(im.w, im.h)
+    let largo = corto * 16 / 10
+    .Some(if im.h > im.w { Trozo_visto { x: 0, y: 0, w: im.w, h: largo, aw: 400, ah: 640 } } else { Trozo_visto { x: 0, y: 0, w: largo, h: im.h, aw: 640, ah: 400 } })
+}
+
+priv fn encargo_de(s: Estado, im: Ensenada, lado: u64) -> Encargo { Encargo { clave: clave_ensenada(im), ruta: if im.archivo.is_empty() { "" } else { std.path.join(carpeta_charla(s.datos), im.archivo) }, lado } }
+
+/// Las que se ven ahora. En grande, una muy larga va por trozos: entera no cabe en una textura y no se leería.
+fn encargos_de_ensenadas(s: Estado, mut quiero: Vec<Encargo>) {
+    for a in s.ensena.hay { if a.fase == .Lista { quiero.push(Encargo { trozo: principio_visto(a.im), ..encargo_de(s, a.im, 320) }) } }
+    if s.lateral == .Agente && !s.viendo_charlas && !s.viendo_modelos {
+        let n = s.turnos.len()
+        for i in (if n > 60 { n - 60 } else { 0 })..n { for im in s.turnos[i].imagenes { quiero.push(Encargo { trozo: principio_visto(im), ..encargo_de(s, im, 640) }) } }
+    }
+    if s.ensena.mirando is .Some(m) {
+        let im = m.hay[m.i]
+        let van = trozos_de_imagen(im.w, im.h, FICHAS_MAS)
+        if van.len() == 1 { quiero.push(Encargo { clave: clave_ensenada(im, 1), ..encargo_de(s, im, LADO_VISTO) }) } else { for k in 0..van.len() { quiero.push(Encargo { clave: clave_ensenada(im, k + 1), trozo: .Some(van[k]), ..encargo_de(s, im, LADO_VISTO) }) } }
+    }
+}
+/// Los bytes de la que puede no estar aún en el disco, para quien la dibuja.
+fn bytes_ensenados(s: Estado, clave: str) -> Vec<u8> {
+    let limpia = clave[0..clave.find("#") ?? clave.len()].clone()
+    for a in s.ensena.hay { if clave_ensenada(a.im) == limpia { return a.im.bytes.clone() } }
+    if s.ensena.mirando is .Some(m) { for im in m.hay { if clave_ensenada(im) == limpia { return im.bytes.clone() } } }
+    for t in s.turnos { for im in t.imagenes { if !im.bytes.is_empty() && clave_ensenada(im) == limpia { return im.bytes.clone() } } }
+    []
+}
+
+// Qué hace cada cosa
+
+/// Lo que dice de sí misma una, para quien la oye.
+fn nombre_ensenada(l: Idioma, im: Ensenada) -> str { if im.nombre.is_empty() { decir_en(l, "Imagen") } else { una_linea(im.nombre, 80) } }
+
+priv fn sumar_ensenada(mut s: Estado, move de: De_donde, mut cmds: ui.Cmds<Msg>) needs { macos.Sys } {
+    if s.ensena.hay.len() >= MAX_ADJUNTAS { fallar(mut s, "Caben $MAX_ADJUNTAS imágenes en un mensaje", mut cmds); return }
+    s.ensena.n += 1
+    // Lo que se coge de un enlace guardado es de la biblioteca, se mire lo que se mire.
+    s.ensena.hay.push(Adjunta { n: s.ensena.n, aparte: !(de is .De_enlace { .. }) && (s.privada_delante() || s.aparte) })
+    s.ensena.pide.push(.Prepara { n: s.ensena.n, de })
+}
+
+/// Con qué se queda uno al enseñar algo: escribiendo.
+priv fn a_la_barra(mut s: Estado, ordenes: std.sync.Channel<Orden>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    // Que el modelo vaya despertando, como al empezar a escribir.
+    if !s.modelo_libre { if s.motor_propio { pedir_modelo() }; let _ = ordenes.try_send(.Calentar) }
+    s.ultimo_uso = ahora()
+    // Con enlaces marcados la barra deja su sitio, y leyendo o navegando no está.
+    desmarcar(mut s)
+    // De una privada no se sale sin que lo pida la persona: en una ventana estrecha la barra está en la conversación, que se abre al lado.
+    if s.web.viendo && s.web.privada() && s.estrecha() && s.leyendo == 0 && s.copia == 0 { s.lateral = .Agente; s.viendo_charlas = false; s.viendo_modelos = false }
+    else if s.navega() || s.leyendo != 0 || s.copia != 0 { s.web.viendo = false; s.equis.viendo = false; s.leyendo = 0; s.copia = 0 }
+    cmds.focus(id_barra(s.estrecha() && s.lateral == .Agente))
+}
+
+priv fn se_ensena(ruta: str) -> bool { ["image", "document"].any({ c => c == clase_propia(ruta) }) && (clase_propia(ruta) == "image" || std.text.lower(ruta).ends_with(".pdf")) || [".heic", ".heif", ".tif", ".tiff", ".bmp", ".ico", ".svg", ".avif"].any({ x => std.text.lower(ruta).ends_with(x) }) }
+
+priv fn ensenar(mut s: Estado, move que: Que_adjunta, ordenes: std.sync.Channel<Orden>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    match que {
+        .Menu => {
+            let a = s.ancla
+            s.ancla = Ancla {}
+            abrir_menu(mut s, .Ensenar, if a.x == 0.0 { s.nav + 240.0 } else { a.x }, if a.x == 0.0 { s.alto - 78.0 } else { a.y }, false, ahora())
+            if std.mem.take(mut s.menu_ctx) is .Some(m) { s.menu_ctx = .Some(Menu { sube: true, origen: s.foco_vivo, ..m }) }
+            cmds.focus(foco_menu(s))
+        }
+        .Pegar => {
+            // Lo copiado puede no haber llegado aún de la otra app, del iPhone o de otro Mac: se lee fuera de la ventana.
+            s.cambios_portapapeles = macos.cambios_portapapeles()
+            let _ = tomar_copia(s.cambios_portapapeles)
+            sumar_ensenada(mut s, .Copiado, mut cmds)
+            a_la_barra(mut s, ordenes, mut cmds)
+        }
+        .Son_archivos(n, rutas) => {
+            if puesta_de(s, n) is .None { return }
+            quitar_puesta(mut s, n)
+            let van: Vec<str> = [r.clone() for r in rutas if se_ensena(r)]
+            // Cualquier otro archivo copiado se guarda, que es lo que se hace con él al soltarlo.
+            if van.is_empty() { cmds.send(.GuardarRutas(rutas)) } else { cmds.send(.DeEnsenar(.Rutas(van))) }
+        }
+        .Tarda(n, dice) => if puesta_de(s, n) is .Some(i) { s.ensena.hay[i].espera = dice }
+        .Rutas(rs) => {
+            let caben = std.num.min<u64>(rs.len(), MAX_ADJUNTAS - std.num.min<u64>(MAX_ADJUNTAS, s.ensena.hay.len()))
+            for r in rs[0..caben] { sumar_ensenada(mut s, .Ruta(r.clone()), mut cmds) }
+            // Si no, parecería que han entrado todas.
+            if caben < rs.len() { if caben == 0 { fallar(mut s, "Caben $MAX_ADJUNTAS imágenes en un mensaje", mut cmds) } else { avisar(mut s, "He cogido $caben de ${rs.len()}: en un mensaje caben $MAX_ADJUNTAS", mut cmds) } }
+            a_la_barra(mut s, ordenes, mut cmds)
+        }
+        .Suelta(b, n) => { sumar_ensenada(mut s, .Suelta(b, n), mut cmds); a_la_barra(mut s, ordenes, mut cmds) }
+        .De_enlace(id) => if (library.get(id) ?? .None) is .Some(b) {
+            let ruta = if se_ensena(b.file) { ruta_archivo(s.datos, b.file) } else { ruta_portada(s.datos, std.path.join(s.datos, "imagenes"), b) }
+            sumar_ensenada(mut s, .De_enlace { id, ruta, titulo: titulo_corto(b), privada: b.source == DE_TOR }, mut cmds)
+            a_la_barra(mut s, ordenes, mut cmds)
+        }
+        .De_medio(id, url) => if (library.get(id) ?? .None) is .Some(b) {
+            s.visor = .None
+            sumar_ensenada(mut s, .De_enlace { id, ruta: ruta_medio(s, b, url, std.path.join(s.datos, "imagenes")), titulo: titulo_corto(b), privada: b.source == DE_TOR }, mut cmds)
+            a_la_barra(mut s, ordenes, mut cmds)
+        }
+        .Capturar => s.pide = .Some(.Captura)
+        .Tomada(x) => { s.ensena.tomando = false; match x {
+            .Imagen(b) => { sumar_ensenada(mut s, .Suelta(b.clone(), decir_en(Idioma.de(s.idioma), "Captura")), mut cmds); if !s.ensayando { macos.venir_delante() }; a_la_barra(mut s, ordenes, mut cmds) }
+            .Falla => fallar(mut s, "macOS no ha podido hacer la captura", mut cmds)
+            .Nada | .Espera => {}
+        } }
+        .Lista(n, ims, dice) => {
+            let i = puesta_de(s, n) ?? return
+            let antes: Vec<Adjunta> = []
+            for k in 0..s.ensena.hay.len() { if k == i { for im in ims { antes.push(Adjunta { n: im.numero, im: im.clone(), fase: .Lista, aparte: s.ensena.hay[i].aparte }) } } else { antes.push(Adjunta { n: s.ensena.hay[k].n, im: s.ensena.hay[k].im.clone(), fase: s.ensena.hay[k].fase, aparte: s.ensena.hay[k].aparte }) } }
+            let sobran = antes.len() > MAX_ADJUNTAS
+            antes.truncate(MAX_ADJUNTAS)
+            s.ensena.hay = antes
+            if !dice.is_empty() { avisar(mut s, dice, mut cmds) } else if sobran { avisar(mut s, "Caben $MAX_ADJUNTAS imágenes en un mensaje", mut cmds) }
+            if s.ensena.envia && !s.ensena.preparando() && !s.hay_que_esperar_para_enviar() { s.ensena.envia = false; cmds.send(.Enviar) }
+        }
+        .No_sirve(n, x) => {
+            if puesta_de(s, n) is .None { return }
+            quitar_puesta(mut s, n)
+            fallar(mut s, x, mut cmds)
+            // Sin ella, lo que se iba a preguntar puede no tener sentido: se queda escrito.
+            s.ensena.envia = false
+        }
+        .Leida(n, texto, pudo) => {
+            if puesta_de(s, n) is .Some(i) { s.ensena.hay[i].im.texto = texto; s.ensena.hay[i].im.letras = if pudo { .Leidas } else { .No_se_ha_podido }; return }
+            // Ya se ha enviado: se apunta con su conversación, para cuando se retome.
+            if !s.aparte && s.turnos.any({ t => t.imagenes.any({ im => im.numero == n }) }) { apuntar_letras(s.charla, texto) }
+        }
+        .Prometen(llega) => { s.traen = .None; avisar(mut s, if llega { ESPERA_ARCHIVO.clone() } else { NO_ACABA_DE_LLEGAR.clone() }, mut cmds) }
+        .Ve(si) => s.ensena.no_ve = !si
+        .Ve_justo(nombre, id, listo) => if !s.ensena.hay.is_empty() && !s.ensena.justo {
+            s.ensena.justo = true
+            s.ensena.mejor = nombre
+            s.ensena.mejor_id = id
+            s.ensena.mejor_listo = listo
+            ajustar(YA_DICHO_QUE_VE_JUSTO, "si") ?? ()
+        }
+        .Guardada(archivo) => for i in 0..s.turnos.len() { for k in 0..s.turnos[i].imagenes.len() { if s.turnos[i].imagenes[k].archivo == archivo { s.turnos[i].imagenes[k].bytes = [] } } }
+        .Quitar(n) => { s.ensena.pide.push(.Olvida(n)); quitar_puesta(mut s, n); cmds.focus(id_barra(s.estrecha() && s.lateral == .Agente)) }
+        .Quitar_todas => { for a in s.ensena.hay { s.ensena.pide.push(.Olvida(a.n)) }; s.ensena.hay = []; s.ensena.envia = false }
+        .Mirar(n) => if puesta_de(s, n) is .Some(i) { let hay: Vec<Ensenada> = s.ensena.listas(); let k: u64 = 0; for x in 0..hay.len() { if hay[x].numero == s.ensena.hay[i].im.numero { k = x } }; if !hay.is_empty() { s.ensena.mirando = .Some(Mirando { hay, i: k }) } }
+        .Mirar_de(t, i) => if t < s.turnos.len() && i < s.turnos[t].imagenes.len() { s.ensena.mirando = .Some(Mirando { hay: [x.clone() for x in s.turnos[t].imagenes], i }) }
+        // Acercado, las flechas van de una parte a la siguiente.
+        .Pasar(d) => if s.ensena.mirando is .Some(m) {
+            let (k, n) = if m.parte >= 0 { (m.parte + d, partes_en_grande(m.hay[m.i]).len()) } else { (m.i.to_i64() + d, m.hay.len()) }
+            if k >= 0 && k < n.to_i64() { s.ensena.mirando = .Some(if m.parte >= 0 { Mirando { hay: [x.clone() for x in m.hay], i: m.i, parte: k } } else { Mirando { hay: [x.clone() for x in m.hay], i: k.to_u64() } }) }
+        }
+        .Acercar(k) => if s.ensena.mirando is .Some(m) { let van = partes_en_grande(m.hay[m.i]); s.ensena.mirando = .Some(Mirando { hay: [x.clone() for x in m.hay], i: m.i, parte: if m.parte >= 0 || k < 0 || k >= van.len().to_i64() { -1 } else { k } }) }
+        .Cerrar => { if s.ensena.mirando is .Some(m) { if m.parte >= 0 { s.ensena.mirando = .Some(Mirando { hay: [x.clone() for x in m.hay], i: m.i }); return } }; s.ensena.mirando = .None }
+    }
+}
+/// Las partes a las que se puede acercar: las de una pantalla grande. Las muy altas se recorren con la rueda.
+fn partes_en_grande(im: Ensenada) -> Vec<Trozo_visto> { let van = trozos_de_imagen(im.w, im.h, FICHAS_MAS); if van.len() > 1 && !(im.h > im.w && es_alargada(im.w, im.h)) { van } else { [] } }
+/// La parte que hay en ese punto, de 0 a 1.
+pub fn parte_en(van: [Trozo_visto], w: u64, h: u64, x: f32, y: f32) -> i64 {
+    let (a, b) = ((x * w.to_f32()).to_u64(), (y * h.to_f32()).to_u64())
+    for k in 0..van.len() { if a >= van[k].x && a < van[k].x + van[k].w && b >= van[k].y && b < van[k].y + van[k].h { return k.to_i64() } }
+    0
+}
+priv fn puesta_de(s: Estado, n: i64) -> Option<u64> { for i in 0..s.ensena.hay.len() { if s.ensena.hay[i].n == n { return .Some(i) } }; .None }
+priv fn quitar_puesta(mut s: Estado, n: i64) { let quedan: Vec<Adjunta> = []; for a in std.mem.take(mut s.ensena.hay) { if a.n != n { quedan.push(Adjunta { n: a.n, im: a.im.clone(), fase: a.fase, por_que: a.por_que.clone(), aparte: a.aparte }) } }; s.ensena.hay = quedan; if s.ensena.hay.is_empty() { s.ensena.envia = false } }
+
+priv fn de_ensenar(s: Estado) -> Vec<Opcion> {
+    let l = Idioma.de(s.idioma)
+    let out: Vec<Opcion> = [hacer(.Foto, decir_en(l, "Elegir imágenes o un PDF…"), [.Pedir(.Ensenar)]), hacer(.Portatil, decir_en(l, "Capturar una ventana o la pantalla…"), [.DeEnsenar(.Capturar)])]
+    if s.ensena.copiada { out.push(hacer(.Portapapeles, decir_en(l, "Pegar la imagen copiada"), [.DeEnsenar(.Pegar)])) }
+    out
+}
+
+/// Si lo que se trae de otra app está sobre la barra o sobre la conversación: ahí se le enseña, y en lo demás se guarda.
+pub fn sobre_el_asistente(s: Estado, x: f32, y: f32) -> bool {
+    if x < s.nav || s.navega() || s.con_hoja() { return false }
+    if s.lateral == .Agente && (s.estrecha() || x >= s.ancho - 10.0 - ANCHO_LATERAL) { return true }
+    let derecha = s.ancho - 10.0 - s.hueco_lateral()
+    !s.lector_puesto() && s.copia == 0 && s.marcados.is_empty() && x < derecha && y > s.alto - 10.0 - s.bajo_la_barra() - (if s.ensena.hay.is_empty() { 10.0 } else { LADO_PUESTA + 24.0 })
+}
+
+// Cómo se ve
+
+/// El botón que abre el menú, dentro de la barra.
+fn boton_ensenar(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let abre = if s.menu_ctx is .Some(m) { m.de is .Ensenar } else { false }
+    boton_rotulo(s, mut v, t, p, "ensenar", .Foto, di(t, "Enseñarle una imagen"), abre, .DeEnsenar(.Menu), 1.0, "", .Some(Abre { msg: .DeEnsenar(.Menu), sube: true }))
+}
+
+/// Lo que ocupan encima de la barra, para que no tapen lo último que se ha dicho ni las tape un aviso.
+pub fn Estado.alto_bandeja(s: Estado) -> f32 { if s.ensena.hay.is_empty() { 0.0 } else { LADO_PUESTA + 18.0 + 8.0 + (if s.ensena.no_ve { 24.0 } else if s.ensena.justo { 35.0 } else { 0.0 }) + (if s.ensena.hay.any({ a => !a.espera.is_empty() && a.fase == .Prepara }) { 24.0 } else { 0.0 }) } }
+
+/// Las que van a ir con lo que se escriba, encima de la barra.
+fn bandeja_de_imagenes(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    if s.ensena.hay.is_empty() { return }
+    let placa = ui.Style { overlay: true, blocks_input: false, radius: 18.0, squircle: true, border_w: if t.contraste { 1.0 } else { 0.5 }, border: .Some(t.raya(0.18)), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: if t.claro { 0.14 } else { 0.5 }, fade_enter: true, animate: true, enter_dy: 10.0 }
+    v.row("ensenadas", ui.Box { h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        v.col("placa", ui.Box { w: .Hug, gap: 7.0, pad: ui.Insets.xy(9.0, 9.0), style: v.style(t.vidrio(placa)) }) { mut v =>
+            v.row("fila", ui.Box { w: .Hug, gap: 8.0 }) { mut v => for a in s.ensena.hay { foto_puesta(s, mut v, t, p, a) } }
+            // Cuando una tarda en llegar se dice por qué; las demás siguen.
+            for a in s.ensena.hay {
+                if a.espera.is_empty() || a.fase != .Prepara { continue }
+                v.row("espera", ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, gap: 7.0, align: .Center }) { mut v => v.text("dice", di(t, a.espera), v.style(t.texto(12.0, ui.FACE_MEDIUM, t.media))) }
+                v.describe_live_polite()
+                break
+            }
+            if s.ensena.justo && !s.ensena.no_ve {
+                v.row("justo", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 7.0, align: .Center }) { mut v =>
+                    icono(mut v, p, "icono", .Ojo, 17.0, 0.0, 0.0)
+                    v.text("dice", di(t, "Este modelo ve lo justo: repasa cifras y código"), v.style(t.texto(12.0, ui.FACE_MEDIUM, t.media)))
+                    if !s.ensena.mejor.is_empty() { enlace_al_canto(mut v, t, "otro", if s.ensena.mejor_listo { di(t, "Usar ${s.ensena.mejor}") } else { di(t, "${s.ensena.mejor} ve mejor") }, t.acento_texto, if s.ensena.mejor_listo { .UsarModelo(s.ensena.mejor_id.clone()) } else { .VerModelos }) }
+                }
+                v.describe_live_polite()
+            }
+            if s.ensena.no_ve {
+                v.row("no-ve", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                    icono(mut v, p, "icono", .Ojo, 17.0, 0.0, 0.0)
+                    v.text("dice", di(t, LE_FALTA_VISTA), v.style(t.texto(12.0, ui.FACE_MEDIUM, t.media)))
+                }
+                v.describe_live_polite()
+            }
+        }
+    }
+}
+
+priv fn foto_puesta(s: Estado, mut v: ui.View<Msg>, t: Tema, p: Pulso, a: Adjunta) {
+    let nombre = nombre_ensenada(t.idioma, a.im)
+    v.stack("a${a.n}", ui.Box { w: .Fixed { pt: LADO_PUESTA }, h: .Fixed { pt: LADO_PUESTA }, style: v.style(ui.Style { fade_enter: true, animate: true }) }) { mut v =>
+        let cerca = ui.clamp01(v.spring("cerca", if encima(mut v) { 1.0 } else { 0.0 }, p.muelle(motion.POP)))
+        v.stack("foto", ui.Box { w: .Fixed { pt: LADO_PUESTA }, h: .Fixed { pt: LADO_PUESTA }, style: v.style(t.foco(ui.Style { radius: 12.0, squircle: true, clip_children: true, bg: .Some(t.velo(0.08)) })) }) { mut v =>
+            if s.lamina(clave_ensenada(a.im)) is .Some(l) && a.fase == .Lista { imagen(s, mut v, t, "imagen", l, LADO_PUESTA, LADO_PUESTA, 12.0, 0.0, true) }
+            else { v.row("espera", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icono(mut v, p, "icono", .Pensando, 26.0, 1.0) } }
+        }
+        if a.fase == .Lista { v.on_click(.DeEnsenar(.Mirar(a.n))) }
+        al_oido(mut v, if a.fase == .Lista { di(t, "Ver $nombre en grande") } else { di(t, "Preparando la imagen") })
+        // El aspa va sobre una placa maciza: tiene que verse sobre cualquier foto.
+        v.row("esquina", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: 2.0, right: 2.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.row("quitar", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.row("sello", ui.Box { w: .Fixed { pt: 19.0 + cerca }, h: .Fixed { pt: 19.0 + cerca }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 10.0, bg: .Some(t.maciza()), border_w: 1.0, border: .Some(t.raya(0.28)) }) }) { mut v => aspa(mut v, t.tinta, 9.0) }
+            }
+            v.on_click(.DeEnsenar(.Quitar(a.n)))
+            al_oido(mut v, di(t, "Quitar $nombre"))
+        }
+    }
+}
+
+/// Las de un turno de la persona, encima de lo que dijo. Una sola se ve entera; varias, en fila y a la misma medida.
+fn imagenes_del_turno(s: Estado, mut v: ui.View<Msg>, t: Tema, p: Pulso, i: u64, ancho: f32) {
+    let ims = s.turnos[i].imagenes
+    if ims.is_empty() { return }
+    let libre = ancho - 40.0
+    if ims.len() == 1 {
+        let (w, h) = medida_en_charla(ims[0], std.num.min<f32>(ANCHA_SOLA, libre))
+        v.row("ensena", ui.Box { justify: .End }) { mut v => en_la_charla(s, mut v, t, p, i, 0, w, h) }
+        return
+    }
+    let por_fila = std.num.max<u64>(1, ((libre + 6.0) / (LADO_EN_CHARLA + 6.0)).to_u64())
+    v.col("ensena", ui.Box { gap: 6.0 }) { mut v =>
+        for f in 0..(ims.len() + por_fila - 1) / por_fila { v.row_ix(f, ui.Box { gap: 6.0, justify: .End }) { mut v => for k in f * por_fila..std.num.min<u64>(ims.len(), (f + 1) * por_fila) { en_la_charla(s, mut v, t, p, i, k, LADO_EN_CHARLA, LADO_EN_CHARLA) } } }
+    }
+}
+/// Entera si cabe. De una muy alargada se ve el principio.
+pub fn medida_en_charla(im: Ensenada, ancho: f32) -> (f32, f32) {
+    let (w, h) = (std.num.max<u64>(1, im.w).to_f32(), std.num.max<u64>(1, im.h).to_f32())
+    let k = std.num.min<f32>(1.0, std.num.min<f32>(ancho / w, ALTA_SOLA / h))
+    (std.f32.clamp(w * k, 110.0, ancho), std.f32.clamp(h * k, 64.0, ALTA_SOLA))
+}
+
+priv fn en_la_charla(s: Estado, mut v: ui.View<Msg>, t: Tema, p: Pulso, i: u64, k: u64, w: f32, h: f32) {
+    let im = s.turnos[i].imagenes[k]
+    if im.ida {
+        v.row("im$k", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { radius: 12.0, squircle: true, bg: .Some(t.velo(0.06)) }) }) { mut v =>
+            icono(mut v, p, "icono", .Foto, 16.0)
+            v.text("dice", di(t, "Imagen liberada"), v.style(t.texto(12.5, ui.FACE_MEDIUM, t.media)))
+        }
+        return
+    }
+    v.stack("im$k", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(t.foco(ui.Style { radius: 14.0, squircle: true, clip_children: true, bg: .Some(t.velo(0.08)), fade_enter: true, animate: true, enter_dy: 10.0 })) }) { mut v =>
+        let cerca = ui.clamp01(v.spring("cerca", if encima(mut v) { 1.0 } else { 0.0 }, p.muelle(motion.POP)))
+        let l = s.laminas.lookup(clave_ensenada(im))
+        if s.lamina(clave_ensenada(im)) is .Some(x) { imagen(s, mut v, t, "imagen", x, w, h, 14.0, 0.10 * (1.0 - cerca), true) }
+        // Se buscó y no está: la han quitado de su carpeta.
+        else if l is .Some(_) { v.row("falta", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icono(mut v, p, "icono", .Roto, 24.0) } }
+    }
+    v.on_click(.DeEnsenar(.Mirar_de(i, k)))
+    al_oido(mut v, di(t, "Ver ${nombre_ensenada(t.idioma, im)} en grande"))
+}
+
+/// En grande, sobre oscuro, con la rueda para recorrer las largas. Se cierra pulsando fuera, con Esc o con la barra espaciadora.
+fn ver_ensenada(s: Estado, de_fuera: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let abierto = ui.clamp01(v.spring("ensenada", if s.ensena.mirando is .Some(_) { 1.0 } else { 0.0 }, motion.SETTLE))
+    let .Some(m) = s.ensena.mirando else { return }
+    let im = m.hay[m.i]
+    let t = de_fuera.a_oscuras()
+    let claro = ui.Color { r: 0.96, g: 0.93, b: 0.93, a: 1.0 }
+    let alto_cabeza = CORNISA + CABEZA_VISOR
+    v.col("ensenada-tapa", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v => v.rect("negro", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x0a0506).with_alpha(abierto)) }) }) }
+    v.on_click(.DeEnsenar(.Cerrar))
+    v.on_input { move e => match e.kind { .Wheel { .. } => .Take, _ => .Pass } }
+    al_oido(mut v, di(t, "Cerrar"))
+    v.col("ensenada", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false, opacity: abierto }) }) { mut v =>
+        for (k, q) in [(ui.KeyIn.Escape, Que_adjunta.Cerrar), (.Space, .Cerrar), (.Left, .Pasar(-1)), (.Right, .Pasar(1)), (.Enter, .Acercar(0))] { v.key(k, ui.Mods {}, .DeEnsenar(q.clone())) }
+        v.row("cabeza", ui.Box { h: .Fixed { pt: alto_cabeza }, gap: 10.0, align: .Center, pad: ui.Insets { left: MARGEN_VISOR, top: CORNISA, right: MARGEN_VISOR - 8.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.text_box("nombre", nombre_ensenada(t.idioma, im), .Fill, .Fixed { pt: 19.0 }, v.style(t.texto(14.0, ui.FACE_SEMIBOLD, claro)))
+            if m.hay.len() > 1 {
+                v.text("cual", "${m.i + 1}/${m.hay.len()}", v.style(t.texto(12.5, ui.FACE_MEDIUM, claro.with_alpha(0.72))))
+                paso_ensenada(mut v, "antes", "‹", di(t, "Anterior"), claro, m.i > 0, -1)
+                paso_ensenada(mut v, "despues", "›", di(t, "Siguiente"), claro, m.i + 1 < m.hay.len(), 1)
+            }
+            boton_icono(mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .DeEnsenar(.Cerrar))
+        }
+        let (sw, sh) = (s.ancho - MARGEN_VISOR * 2.0, s.alto - alto_cabeza - MARGEN_VISOR)
+        let van = trozos_de_imagen(im.w, im.h, FICHAS_MAS)
+        let (w, h) = (im.w.to_f32(), im.h.to_f32())
+        if van.len() > 1 && h > w && es_alargada(im.w, im.h) {
+            // Una captura alta, a lo ancho que se lee y rodando.
+            let ancho = std.num.min<f32>(sw, std.num.min<f32>(w, 820.0))
+            v.row("centro", ui.Box { h: .Fixed { pt: sh }, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                v.scroll("rueda", ui.Box { w: .Fixed { pt: ancho }, h: .Fixed { pt: sh } }) { mut v =>
+                    let hasta: u64 = 0
+                    for k in 0..van.len() {
+                        // Lo que se repite entre dos trozos se ve una sola vez.
+                        let quita = hasta.saturating_sub(van[k].y)
+                        let alto = (van[k].h - std.num.min<u64>(quita, van[k].h)).to_f32() * ancho / w
+                        hasta = van[k].y + van[k].h
+                        v.col("t$k", ui.Box { w: .Fixed { pt: ancho }, h: .Fixed { pt: alto }, justify: .End, style: v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x1a0f11)) }) }) { mut v => if s.lamina(clave_ensenada(im, k + 1)) is .Some(l) { v.image("imagen", ui.Size { w: ancho, h: van[k].h.to_f32() * ancho / w }, l.id) } }
+                    }
+                }
+            }
+            al_oido(mut v, nombre_ensenada(t.idioma, im))
+            return
+        }
+        // Acercado a una de sus partes, ella sola llena el sitio.
+        let sola: Option<Trozo_visto> = if m.parte >= 0 && m.parte.to_u64() < van.len() { .Some(van[m.parte.to_u64()]) } else { .None }
+        let (ow, oh) = if sola is .Some(q) { (q.w.to_f32(), q.h.to_f32()) } else { (w, h) }
+        let k = std.num.min<f32>(std.num.min<f32>(sw / ow, sh / oh), 1.0)
+        let (a, b) = (std.f32.floor(ow * k), std.f32.floor(oh * k))
+        let partes = partes_en_grande(im)
+        v.col("marco", ui.Box { h: .Fixed { pt: sh }, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.stack("medio", ui.Box { w: .Fixed { pt: a }, h: .Fixed { pt: b }, style: v.style(ui.Style { radius: 12.0, squircle: true, clip_children: true, bg: .Some(rgb(0x1a0f11)), scale: 0.96 + 0.04 * abierto }) }) { mut v =>
+                if van.len() == 1 { let l = s.lamina(clave_ensenada(im, 1)); if l is .None { l = s.lamina(clave_ensenada(im)) }; if l is .Some(x) { imagen(s, mut v, t, "imagen", x, a, b, 12.0) } }
+                else {
+                    for q in 0..van.len() {
+                        if m.parte >= 0 && m.parte.to_u64() != q { continue }
+                        // Cada una en su sitio; lo que repiten dos se tapa.
+                        let (x, y): (f32, f32) = if m.parte >= 0 { (0.0, 0.0) } else { (van[q].x.to_f32() * k, van[q].y.to_f32() * k) }
+                        v.col("t$q", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v => if s.lamina(clave_ensenada(im, q + 1)) is .Some(l) { v.image("imagen", ui.Size { w: van[q].w.to_f32() * k, h: van[q].h.to_f32() * k }, l.id) } }
+                    }
+                }
+            }
+            if !partes.is_empty() {
+                let (iw, ih) = (im.w, im.h)
+                let cerca = m.parte >= 0
+                v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.DeEnsenar(.Acercar(if cerca { -1 } else { parte_en(partes, iw, ih, e.x / a, e.y / b) }))), _ => .Pass } }
+                al_oido(mut v, if cerca { di(t, "Ver ${nombre_ensenada(t.idioma, im)} entera") } else { di(t, "Ver de cerca una parte de ${nombre_ensenada(t.idioma, im)}") })
+            } else { v.describe_image(nombre_ensenada(t.idioma, im)) }
+            // Lo que ya se ha leído en ella es la mejor descripción que hay.
+            if !im.texto.trim().is_empty() { v.describe(0u8, una_linea(im.texto, 600)) }
+        }
+    }
+}
+
+priv fn paso_ensenada(mut v: ui.View<Msg>, key: str, dice: str, nombre: str, tinta: ui.Color, puede: bool, d: i64) {
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, hover_bg: .Some(tinta.with_alpha(0.12)), pressed_bg: .Some(tinta.with_alpha(0.2)) }) }) { mut v => v.text("texto", dice, v.style(ui.Style { font: letra(24.0, ui.FACE_MEDIUM), color: .Some(tinta.with_alpha(if puede { 1.0 } else { 0.25 })) })) }
+    // La que no lleva a ningún sitio se ve apagada, y quien la oye no la encuentra.
+    if puede { v.on_click(.DeEnsenar(.Pasar(d))); al_oido(mut v, nombre) } else { v.decorative() }
+}

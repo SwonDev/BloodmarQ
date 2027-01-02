@@ -1,0 +1,460 @@
+/// De una publicación con varios enlaces, lo que vale por sí mismo se hace ficha propia. La de la publicación se queda con su nombre y su dirección, y cada uno
+/// sabe del otro. Qué merece ficha lo dice `recursos.blood`; aquí se reparte, se cuenta y se puede deshacer.
+///
+/// Lo que se guardó antes de saber repartir_publicacion tenía la ficha del primer enlace, con su título. Esa misma ficha pasa a ser la de la publicación y el enlace recibe
+/// una nueva. Al revés no puede ser: en el otro Mac, una publicación que cambia de ficha junta las dos en una.
+namespace bloodmarq
+
+pub fn reparto_migrar() needs { sql.Db } fails { sql.Error } {
+    let nueva = library.columns_of("x_reparto")?.is_empty()
+    // `x_lleva`: los enlaces de cada publicación, con la clave de lo que se guardaría. `hecha`: 0, por decidir; 1, tiene ficha o la tuvo, y si ya no está es que la
+    // persona la quitó; 2, se miró y solo se ofrece. `estado`: 0, por repartir_publicacion; 1, hecho; 2, deshecho y sin atender; 3, deshecho; 4, rehecho y sin atender.
+    // En un disparador manda la política de conflictos de quien lo despierta, y un «OR IGNORE» no valdría: se quita antes de poner.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS x_lleva(tuit TEXT NOT NULL, clave TEXT NOT NULL, url TEXT NOT NULL, sitio TEXT NOT NULL DEFAULT '', hecha INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tuit, clave)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS x_lleva_clave ON x_lleva(clave); CREATE TABLE IF NOT EXISTS x_reparto(tuit TEXT PRIMARY KEY, estado INTEGER NOT NULL DEFAULT 0, tanda INTEGER NOT NULL DEFAULT 0, nuevas INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS x_por_mirar(tuit TEXT PRIMARY KEY) WITHOUT ROWID; CREATE TRIGGER IF NOT EXISTS reparto_alta AFTER INSERT ON x_posts BEGIN DELETE FROM x_por_mirar WHERE tuit = NEW.tuit; INSERT INTO x_por_mirar(tuit) VALUES(NEW.tuit); END; CREATE TRIGGER IF NOT EXISTS reparto_cambio AFTER UPDATE OF datos, hilo ON x_posts WHEN OLD.datos <> NEW.datos OR OLD.hilo <> NEW.hilo BEGIN DELETE FROM x_por_mirar WHERE tuit = NEW.tuit; INSERT INTO x_por_mirar(tuit) VALUES(NEW.tuit); END;")?
+    if nueva { let _ = sql"INSERT OR IGNORE INTO x_por_mirar(tuit) SELECT tuit FROM x_posts".exec()? }
+    reparto_atender()?
+}
+
+/// Lo que se deshace se apunta en el momento, se deshaga desde donde se deshaga: no vuelve a repartirse.
+fn reparto_atender() needs { sql.Db } fails { sql.Error } {
+    if library.columns_of("history")?.is_empty() { return }
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS reparto_deshecho AFTER UPDATE OF undone ON history WHEN NEW.undone = 1 AND NEW.merge_key = 'aparte' BEGIN UPDATE x_reparto SET estado = 2 WHERE tanda = NEW.batch AND estado IN (1, 4); END; CREATE TRIGGER IF NOT EXISTS reparto_rehecho AFTER UPDATE OF undone ON history WHEN NEW.undone = 0 AND NEW.merge_key = 'aparte' BEGIN UPDATE x_reparto SET estado = 4 WHERE tanda = NEW.batch AND estado IN (2, 3); END;")?
+}
+
+fn limpiar_reparto() needs { sql.Db } fails { sql.Error } {
+    // Lo que se le hizo ficha se recuerda aunque la publicación ya no esté: si otra lo enlaza, sigue sabiéndose que la persona lo quitó.
+    let _ = sql"DELETE FROM x_lleva WHERE hecha <> 1 AND tuit NOT IN (SELECT tuit FROM x_posts)".exec()?
+    let _ = sql"DELETE FROM x_reparto WHERE tuit NOT IN (SELECT tuit FROM x_posts)".exec()?
+}
+
+/// Encendido, mientras la persona no diga lo contrario.
+pub fn reparte() -> bool needs { sql.Db } { (ajuste("x_repartir") ?? "") != "no" }
+
+/// Con qué dirección se guardaría: la del repositorio, aunque el enlace lleve a un archivo suyo.
+pub fn raiz_de_enlace(url: str) -> str { clase_de_enlace(url, "", "", 0).1 }
+
+@derive(sql.Row)
+priv struct Un_tuit { pub tuit: str }
+
+/// Apunta adónde llevan las publicaciones que han llegado o han cambiado. No sale a internet. Dice cuántas ha mirado.
+pub fn apuntar_lo_que_llevan(cuantas: i64) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let hay = sql"SELECT tuit FROM x_por_mirar ORDER BY length(tuit) DESC, tuit DESC LIMIT $cuantas".query_as<Un_tuit>()?
+    if hay.is_empty() { return 0 }
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for f in hay {
+        let _ = sql"DELETE FROM x_por_mirar WHERE tuit = ${f.tuit}".exec()?
+        let p = publicacion_de(f.tuit)? ?? continue
+        if (library.get(p.marcador)? ?? continue).source == DE_TOR { continue }
+        let van = p.recursos()
+        if van.is_empty() { continue }
+        let nuevos: i64 = 0
+        for e in van { nuevos += sql"INSERT INTO x_lleva(tuit, clave, url, sitio) VALUES(${f.tuit}, ${e.clave}, ${e.url}, ${library.site_of(e.url)}) ON CONFLICT(tuit, clave) DO NOTHING".exec()? }
+        // Los que no van a tener ficha también se enseñan con el icono de su sitio.
+        if van.len() > 1 { for e in van { if !e.que.vale() && e.que != .UnUso { pedir_icono(library.site_of(e.url), e.url) } } }
+        if van.len() > 1 && nuevos > 0 { let _ = sql"INSERT INTO x_reparto(tuit) VALUES(${f.tuit}) ON CONFLICT(tuit) DO UPDATE SET estado = 0 WHERE estado = 1".exec()? }
+        // Con alguno sin leer, aunque una versión anterior la diera por completa, se vuelve a por él.
+        for u in p.lleva_a() { if sql"SELECT 1 FROM x_enlaces WHERE url = $u".scalar_opt<i64>()? is .None { let _ = sql"UPDATE x_posts SET falta = 1, intentos = 0, despues = 0 WHERE tuit = ${f.tuit} AND falta = 0".exec()?; break } }
+    } } })?
+    hay.len()
+}
+
+/// Lo que ha salido de repartir_publicacion una. `convertida`: su ficha era la del primer enlace y ahora es la suya.
+@derive(Eq)
+pub struct Repartida { pub tuit: str, pub marcador: i64 = 0, pub quien: str = "", pub enlaces: u64 = 0, pub nuevas: Vec<i64> = [], pub convertida: bool = false, pub sigue: bool = true, pub decididos: Vec<(str, Clase_x, Destino_x)> = [] }
+/// Qué se ha hecho con cada enlace, para poder contarlo.
+@derive(Copy, Eq, Show)
+pub enum Destino_x { Ficha, YaEstaba, EnPapelera, Quitado, SeOfrece }
+
+/// Por dónde va la fila de las que esperan: las que están en la biblioteca, a la vista y no en privado.
+priv const POR_REPARTIR: str = "FROM x_reparto r JOIN x_vistos v ON v.tuit = r.tuit JOIN bookmarks b ON b.id = v.marcador WHERE r.estado = 0 AND b.deleted_ms = 0 AND b.source <> 'tor' AND r.tuit NOT IN (SELECT post FROM tossed)"
+pub fn por_repartir() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) ${sql.frag(POR_REPARTIR)}".scalar<i64>()? }
+
+/// Si la persona lo tuvo y lo quitó: aquí, porque se le hizo ficha y ya no está, o en cualquiera de sus Mac.
+priv fn lo_quito(raiz: str, clave: str, idos: Set<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT 1 FROM x_lleva WHERE clave = $clave AND hecha = 1 LIMIT 1".scalar_opt<i64>()? is .Some(_) { return true }
+    if sql"SELECT 1 FROM bookmarks WHERE clave = $clave AND deleted_ms < 0 LIMIT 1".scalar_opt<i64>()? is .Some(_) { return true }
+    idos.contains(raiz)
+}
+
+/// Si la ficha de una publicación es todavía la de su primer enlace y se puede poner a su nombre: la trajo X, no la comparte con otra y la persona no le ha puesto
+/// título, explicación ni subrayados, que son de lo que ella tiene delante.
+priv fn se_convierte(b: library.Bookmark, p: Publicacion) -> bool needs { sql.Db } fails { sql.Error } {
+    if b.source != "x" || es_tuit(b.url) || !b.file.is_empty() || b.own_title != 0 { return false }
+    if sql"SELECT count(*) FROM x_vistos WHERE marcador = ${b.id} AND tuit NOT IN (SELECT post FROM tossed)".scalar<i64>()? != 1 { return false }
+    if sql"SELECT (SELECT count(*) FROM highlights WHERE bookmark = ${b.id}) + (SELECT count(*) FROM enrichments WHERE bookmark = ${b.id} AND had_body >= 90)".scalar<i64>()? > 0 { return false }
+    // La persona la guardó también por su cuenta, con su dirección.
+    library.id_of(p.post.url())? is .None && p.lleva_a().any({ u => misma_direccion(u, b.url) })
+}
+
+/// Las fichas que se hacen de una vez. Cada una cuesta unas milésimas de tener la biblioteca cogida, y quien esté guardando algo no puede esperar a cuarenta.
+priv const DE_UN_REPARTO: u64 = 4
+
+/// Reparte una. `largos`, adónde llevan los acortados que se han podido preguntar. Las fichas van de pocas en pocas, y cada tramo lleva su apunte en la misma
+/// tanda: se deshacen juntas, y si se corta a medias, la siguiente vez sigue por donde iba.
+pub fn repartir_publicacion(tuit: str, tanda: i64, ahora_ms: i64, largos: [(str, str)] = []) -> Repartida needs { sql.Db } fails { sql.Error } {
+    let p = publicacion_de(tuit)? ?? return Repartida { tuit: tuit.clone(), sigue: false }
+    let van = p.recursos(largos)
+    let idos = library.sync_gone([e.raiz.clone() for e in van])?
+    let out = Repartida { tuit: tuit.clone() }
+    while out.sigue {
+        let r = sql.tx_write(|mut tx: sql.Tx| -> Repartida { provide { sql.InTx(tx.id()) } { repartir_en(p, van, idos, tanda, ahora_ms)? } })?
+        for i in r.nuevas { out.nuevas.push(i) }
+        for d in r.decididos { out.decididos.push(d.clone()) }
+        out = Repartida { nuevas: std.mem.take(mut out.nuevas), decididos: std.mem.take(mut out.decididos), convertida: out.convertida || r.convertida, sigue: r.sigue, marcador: r.marcador, quien: r.quien.clone(), enlaces: r.enlaces, tuit: r.tuit.clone() }
+        if out.sigue { dejar_hueco() }
+    }
+    out
+}
+/// Un hueco para que escriba otro.
+priv fn dejar_hueco() { let f = std.sync.WaitFlag.new(); let _ = f.wait_timeout(10_000_000); std.sync.WaitFlag.close(move f) }
+
+priv fn repartir_en(p: Publicacion, van: [Suelto_x], idos: Set<str>, tanda: i64, ahora_ms: i64) -> Repartida needs { sql.Db } fails { sql.Error } {
+    let tuit = p.post.id.clone()
+    let out = Repartida { tuit: tuit.clone(), sigue: false }
+    let b = library.get(p.marcador)? ?? return out
+    if b.deleted_ms != 0 || b.source == DE_TOR { return out }
+    out.marcador = b.id
+    out.quien = if p.post.nombre.is_empty() { "@${p.post.usuario}" } else { p.post.nombre.clone() }
+    out.enlaces = van.len()
+    let _ = sql"UPDATE x_reparto SET estado = 1, tanda = CASE WHEN tanda = 0 THEN $tanda ELSE tanda END WHERE tuit = $tuit".exec()?
+    if van.len() < 2 { return out }
+    let convierte = se_convierte(b, p)?
+    // Deshecho en otro Mac: allí el primer enlace recuperó su ficha y la que se le había hecho ya no está. No se vuelve a hacer.
+    if convierte { for e in van { if misma_direccion(e.url, b.url) && lo_quito(e.raiz, e.clave, idos)? { let _ = sql"UPDATE x_reparto SET estado = 3 WHERE tuit = $tuit".exec()?; let _ = sql"UPDATE x_lleva SET hecha = 2 WHERE tuit = $tuit AND hecha = 0".exec()?; return out } } }
+    let crear: Vec<(Suelto_x, bool)> = []
+    for e in van {
+        // Lo que ya se decidió en otra vuelta no se vuelve a decidir: pudo quitarlo la persona.
+        if crear.len() >= DE_UN_REPARTO { out.sigue = true; break }
+        if (sql"SELECT hecha FROM x_lleva WHERE tuit = $tuit AND clave = ${e.clave}".scalar_opt<i64>()? ?? 0) != 0 { continue }
+        let es_el_suyo = convierte && misma_direccion(e.url, b.url)
+        let ya: Option<i64> = if es_el_suyo { .None } else { library.id_of(e.raiz)? }
+        let que: Destino_x = if ya is .Some(i) { if (library.get(i)? ?? continue).deleted_ms != 0 { .EnPapelera } else { .YaEstaba } }
+            // El que tenía ficha por ser el primero no la pierde por ser dudoso; un perfil o una invitación, sí.
+            else if !e.que.vale() && !(es_el_suyo && e.que == .Duda) { .SeOfrece }
+            else if !es_el_suyo && lo_quito(e.raiz, e.clave, idos)? { .Quitado }
+            else { crear.push((e.clone(), es_el_suyo)); .Ficha }
+        out.decididos.push((e.raiz.clone(), e.que, que))
+        let _ = sql"INSERT INTO x_lleva(tuit, clave, url, sitio, hecha) VALUES($tuit, ${e.clave}, ${e.url}, ${library.site_of(e.url)}, ${if que == .SeOfrece { 2i64 } else { 1 }}) ON CONFLICT(tuit, clave) DO UPDATE SET hecha = excluded.hecha".exec()?
+    }
+    if out.sigue { let _ = sql"UPDATE x_reparto SET estado = 0 WHERE tuit = $tuit".exec()? }
+    if !convierte && crear.is_empty() { return out }
+    let foto = if convierte { library.photo_texts([b.id])? } else { library.photo([])? }
+    let pagina = if convierte { cuerpo_de_pagina(library.body_of(b.id)?) } else { "" }
+    // Primero deja libre la dirección del enlace, y después se le da a la ficha nueva: el otro Mac lo recibe en este orden y no las confunde.
+    if convierte { poner_a_su_nombre(b, p, ahora_ms)?; out.convertida = true }
+    // Su puesto es el que tiene en la publicación, aunque vayan en varios tramos.
+    for (e, es_el_suyo) in crear {
+        let k: i64 = 1
+        for i in 0..van.len() { if van[i].clave == e.clave { k += i.to_i64() } }
+        // A su lado en la lista: con la fecha en que se guardó la publicación y justo debajo de ella.
+        let cuando = b.created_ms - k
+        let dicho = sql"SELECT titulo FROM x_enlaces WHERE url = ${e.url}".scalar_opt<str>()? ?? ""
+        let nueva = if es_el_suyo { library.NewBookmark { url: e.raiz.clone(), title: b.title.clone(), description: b.description.clone(), cover: b.cover.clone(), body: pagina.clone(), source: DE_PUBLICACION.clone(), collection: b.collection } }
+            else { library.NewBookmark { url: e.raiz.clone(), title: if e.raiz == e.url { dicho } else { "" }, source: DE_PUBLICACION.clone(), collection: b.collection } }
+        let (id, entra) = library.add(nueva, cuando, false)?
+        if !entra { continue }
+        if es_el_suyo {
+            library.set_kind(id, b.kind)?
+            // Lo que se explicó de él es de él.
+            library.move_enrichment(b.id, id)?
+        }
+        out.nuevas.push(id)
+        if b.collection == 0 { apuntar_orden(id)? }
+        visitar_con_calma(id, e.raiz, ahora_ms)?
+    }
+    let _ = sql"UPDATE x_reparto SET nuevas = nuevas + ${out.nuevas.len().to_i64()} WHERE tuit = $tuit".exec()?
+    let _ = library.record_aside("Enlaces de una publicación", foto, out.nuevas, tanda, ahora_ms)?
+    out
+}
+
+/// De dónde salen estas fichas. No es «x»: con la publicación no se van ellas.
+pub const DE_PUBLICACION: str = "publicacion"
+
+/// La ficha que era del primer enlace pasa a ser la de la publicación.
+priv fn poner_a_su_nombre(b: library.Bookmark, p: Publicacion, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    library.edit(b.id, p.post.url(), titulo_tuit(p.post), recortar(texto_con_cita(p.post), 4000), p.post.imagen, ahora_ms, true) catch { library.UrlError.Repeated | library.UrlError.Empty | library.UrlError.Scheme | library.UrlError.Host => fail sql.Error.Constraint, e => fail e }
+    // La nota decía quién lo contó y dónde: ahora lo dice la ficha entera. Lo que haya escrito la persona se queda.
+    if b.note == nota_de_tuit(p.post) { library.set_note(b.id, "", ahora_ms)? }
+    library.set_kind(b.id, clase_de_tuit(p.post))?
+    library.set_body(b.id, cuerpo_con_x(b.id, p.post.url(), "")?, ahora_ms)?
+    library.explain_again(b.id, ahora_ms)?
+    let _ = sql"DELETE FROM vectores WHERE id = ${b.id}".exec()?
+}
+
+/// Lo que se deja entre una página y la siguiente del mismo sitio. Cientos de repositorios pedidos a la vez acaban en que GitHub deja de contestar a todo.
+priv const ENTRE_PAGINAS_MS: i64 = 4000
+priv fn visitar_con_calma(id: i64, url: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    apuntar_visita(id)?
+    let ultima = sql"SELECT coalesce(max(v.despues), 0) FROM visitas v JOIN bookmarks b ON b.id = v.id WHERE b.site = ${library.site_of(url)} AND b.source = $DE_PUBLICACION AND v.intentos = 0 AND v.id <> $id".scalar<i64>()?
+    let _ = sql"UPDATE visitas SET despues = ${std.num.max<i64>(ahora_ms, ultima + ENTRE_PAGINAS_MS)} WHERE id = $id".exec()?
+}
+
+// De fondo
+
+/// Lo que pasa entre una y otra de las que ya estaban.
+const ENTRE_REPARTOS: i64 = 400
+/// Más de estas juntas no es que haya llegado algo: es la biblioteca de antes, y va a su ritmo sin avisar de cada una.
+priv const MUCHAS_X: i64 = 20
+
+/// Lo hecho de una tanda, para decirlo de una vez.
+@derive(sql.Row, Copy, Eq)
+pub struct Cuenta_reparto { pub publicaciones: i64, pub nuevas: i64 }
+pub fn cuenta_de_tanda(tanda: i64) -> Cuenta_reparto needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) AS publicaciones, coalesce(sum(nuevas), 0) AS nuevas FROM x_reparto WHERE tanda = $tanda AND tanda <> 0 AND estado IN (1, 4)".query_one<Cuenta_reparto>()? }
+/// La de lo que ya estaba guardado, que es una sola.
+pub fn tanda_de_antes() -> i64 needs { sql.Db } { std.num.parse_i64(ajuste("x_reparto_antes") ?? "") ?? 0 }
+
+/// Una vuelta: atiende lo deshecho, apunta lo que llega y reparte lo que toque. Dice si queda algo por hacer.
+pub fn repartir_siempre(imagenes: str, canal: std.sync.Channel<Resultado>) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    if (atender_vueltas(imagenes) ?? 0) > 0 { let _ = canal.try_send(.Biblioteca); return true }
+    if (apuntar_lo_que_llevan(200) ?? 0) > 0 { return true }
+    if !reparte() { return false }
+    let quedan = por_repartir() ?? 0
+    let antes = tanda_de_antes()
+    let va_la_de_antes = antes != 0 && (ajuste("x_reparto_fin") ?? "") != "si"
+    if quedan == 0 {
+        if va_la_de_antes {
+            ajustar("x_reparto_fin", "si") ?? ()
+            let c = cuenta_de_tanda(antes) ?? Cuenta_reparto { publicaciones: 0, nuevas: 0 }
+            if c.nuevas > 0 { let _ = canal.try_send(.Haz([.DeReparto(.Varias { tanda: antes, publicaciones: c.publicaciones, nuevas: c.nuevas })])) }
+        }
+        return false
+    }
+    if quedan > MUCHAS_X || va_la_de_antes {
+        if !va_la_de_antes { antes = library.new_batch(ahora()) ?? return false; ajustar("x_reparto_antes", "$antes") ?? return false; ajustar("x_reparto_fin", "") ?? () }
+        let _ = repartir_una(imagenes, antes)
+        let _ = canal.try_send(.Biblioteca)
+        return true
+    }
+    // Las que acaban de llegar se dicen juntas.
+    let tanda = library.new_batch(ahora()) ?? return false
+    let hechas: Vec<Repartida> = []
+    for _ in 0..quedan { if repartir_una(imagenes, tanda) is .Some(r) { if !r.nuevas.is_empty() { hechas.push(r) } } }
+    let _ = canal.try_send(.Biblioteca)
+    if hechas.len() == 1 { let _ = canal.try_send(.Haz([.DeReparto(.Una { tanda, enlaces: hechas[0].enlaces.to_i64(), quien: hechas[0].quien.clone(), nuevas: hechas[0].nuevas.len().to_i64() })])) }
+    else if !hechas.is_empty() { let n: i64 = 0; for h in hechas { n += h.nuevas.len().to_i64() }; let _ = canal.try_send(.Haz([.DeReparto(.Varias { tanda, publicaciones: hechas.len().to_i64(), nuevas: n })])) }
+    false
+}
+
+priv fn repartir_una(imagenes: str, tanda: i64) -> Option<Repartida> needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys, std.sys.Fs } {
+    let tuit = (sql"SELECT r.tuit ${sql.frag(POR_REPARTIR)} ORDER BY b.created_ms DESC LIMIT 1".scalar_opt<str>() ?? .None) ?? return .None
+    // De un acortado no se sabe qué es hasta preguntar adónde lleva.
+    let largos: Vec<(str, str)> = []
+    if (publicacion_de(tuit) ?? .None) is .Some(p) { for e in p.recursos() { if e.que == .Corto && largos.len() < 10 { largos.push((e.url.clone(), donde_acaba(e.url))) } } }
+    let .Ok(r) = try repartir_publicacion(tuit, tanda, ahora(), largos) else {
+        // No puede quedarse la primera de la fila para siempre.
+        let _ = sql"UPDATE x_reparto SET estado = 3 WHERE tuit = $tuit".exec() ?? 0
+        return .None
+    }
+    if r.convertida { vestir_de_nuevo(imagenes, r.marcador) ?? () }
+    .Some(r)
+}
+
+/// Su portada era la del enlace que tenía antes: se busca la suya. También al deshacerlo, que vuelve a ser la de su enlace.
+priv fn vestir_de_nuevo(imagenes: str, id: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let b = library.get(id)? ?? return
+    std.sys.Fs.remove(archivo_portada(imagenes, id)) ?? ()
+    let _ = sql"DELETE FROM portadas WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM vectores WHERE id = $id".exec()?
+    if !es_tuit(b.url) { library.set_kind(id, "link")? }
+    apuntar_visita(id)?
+}
+
+@derive(sql.Row)
+priv struct De_vuelta_x { pub tuit: str, pub marcador: i64, pub estado: i64 }
+/// Lo que se ha deshecho o rehecho: cada ficha recupera la portada, la clase y la explicación que le tocan.
+pub fn atender_vueltas(imagenes: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let hay = sql"SELECT r.tuit AS tuit, v.marcador AS marcador, r.estado AS estado FROM x_reparto r JOIN x_vistos v ON v.tuit = r.tuit WHERE r.estado IN (2, 4) LIMIT 50".query_as<De_vuelta_x>()?
+    for f in hay {
+        let b = library.get(f.marcador)?
+        if b is .Some(x) && x.source == "x" {
+            let clave = library.duplicate_key(x.url)
+            if f.estado == 2 && !es_tuit(x.url) { if sql"SELECT id FROM bookmarks WHERE clave = $clave AND id <> ${x.id} AND deleted_ms < 0 ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? is .Some(otra) { library.move_enrichment(otra, x.id)? } }
+            if es_tuit(x.url) == (f.estado == 4) { vestir_de_nuevo(imagenes, x.id)? }
+        }
+        let _ = sql"UPDATE x_reparto SET estado = ${if f.estado == 2 { 3i64 } else { 1 }} WHERE tuit = ${f.tuit}".exec()?
+    }
+    hay.len()
+}
+
+/// Deshace una tanda entera: las fichas que se hicieron se van sin pasar por la papelera y las publicaciones vuelven a como estaban.
+pub fn deshacer_reparto(tanda: i64, ahora_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = cuenta_de_tanda(tanda)?
+    let _ = library.cross_batch(tanda, true, ahora_ms)?
+    c.nuevas
+}
+
+// Enseñarlo
+
+/// Los enlaces de una publicación, con lo que se sabe de cada uno.
+pub fn enlaces_de_publicacion(p: Publicacion) -> Vec<Enlace_x> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Enlace_x> = []
+    let lengua = idioma_en_uso()
+    for u in p.lleva_a() {
+        let e = Enlace_x { url: u.clone() }
+        if sql"SELECT titulo, texto FROM x_enlaces WHERE url = $u".query_opt<Pagina_x>()? is .Some(x) {
+            e.titulo = x.titulo.trim().clone()
+            e.linea = una_linea(primera_frase(x.texto, e.titulo), 110)
+            e.como = if e.titulo.is_empty() && x.texto.trim().is_empty() { .NoSeDeja } else { .Leido }
+        }
+        // El que se guardó en privado no se señala desde aquí.
+        let suya: Option<i64> = if library.id_of(u, false)? is .Some(i) { .Some(i) } else { library.id_of(raiz_de_enlace(u), false)? }
+        if suya is .Some(i) && library.get_localized(i, lengua)? is .Some(b) && b.deleted_ms == 0 {
+            e.ficha = i
+            if !b.title.is_empty() && !es_tuit(b.url) { e.titulo = titulo_de(b); if !b.description.trim().is_empty() { e.linea = una_linea(b.description, 110) } }
+            if e.como == .Falta && !library.body_of(i)?.is_empty() { e.como = .Leido }
+        }
+        out.push(e)
+    }
+    out
+}
+@derive(sql.Row)
+priv struct Pagina_x { pub titulo: str, pub texto: str }
+/// La primera línea que dice algo y no es su título otra vez.
+priv fn primera_frase(texto: str, titulo: str) -> str {
+    for l in texto.split("\n") { let x = l.trim(); if x.len() >= 30 && !titulo.contains(x) { return x.clone() } }
+    ""
+}
+
+/// «12 de 24 leídos»; vacío si no falta ninguno por leer.
+pub fn decir_leidos(es: [Enlace_x]) -> str {
+    let n: u64 = 0
+    for e in es { if e.como == .Leido { n += 1 } }
+    if n == es.len() { "" } else { "$n de ${es.len()} leídos" }
+}
+
+/// De qué publicación salió un enlace, para decirlo en su ficha.
+@derive(Eq, sql.Row)
+pub struct Origen_x { pub tuit: str, pub marcador: i64, pub nombre: str, pub usuario: str, pub foto: str }
+pub fn publicaciones_que_llevan(b: library.Bookmark) -> Vec<Origen_x> needs { sql.Db } fails { sql.Error } {
+    if es_tuit(b.url) || b.source == DE_TOR || !b.file.is_empty() { return [] }
+    // Las que se guardaron con esta misma ficha ya salen en ella.
+    sql"SELECT p.tuit AS tuit, v.marcador AS marcador, p.nombre AS nombre, p.usuario AS usuario, p.foto AS foto FROM x_lleva l JOIN x_posts p ON p.tuit = l.tuit JOIN x_vistos v ON v.tuit = l.tuit JOIN bookmarks k ON k.id = v.marcador WHERE l.clave = ${library.duplicate_key(b.url)} AND v.marcador <> ${b.id} AND k.deleted_ms = 0 AND k.source <> $DE_TOR AND l.tuit NOT IN (SELECT post FROM tossed) ORDER BY length(p.tuit) DESC, p.tuit DESC".query_as<Origen_x>()?
+}
+pub fn Origen_x.quien(o: Origen_x) -> str { if o.nombre.is_empty() { "@${o.usuario}" } else { o.nombre.clone() } }
+
+/// Lo que ha entrado al pedirlo la persona: los nuevos y cuántos ya estaban.
+pub struct Guardados_de { pub nuevos: Vec<i64> = [], pub estaban: u64 = 0, pub coleccion: i64 = 0 }
+
+/// Guarda los enlaces de una publicación porque la persona lo pide: todos, o solo `cuales`. En su misma colección, sin repetir los que ya se tienen, y aquí vale
+/// también lo que la app no se habría atrevido a guardar. Quien llama lo apunta para deshacerlo.
+pub fn guardar_los_de(id: i64, cuales: [str], ahora_ms: i64) -> Guardados_de needs { sql.Db } fails { sql.Error } {
+    let b = library.get(id)? ?? return Guardados_de {}
+    let out = Guardados_de { coleccion: b.collection }
+    let k: i64 = 0
+    for p in publicaciones_de(id)? { for e in p.recursos() {
+        if !cuales.is_empty() && !cuales.any({ u => u == e.url }) { continue }
+        let va = if e.que.vale() { e.raiz.clone() } else { e.url.clone() }
+        if misma_direccion(va, b.url) { continue }
+        k += 1
+        // También si es solo de una publicación guardada en privado: eso no se dice aquí.
+        if library.id_of(va, false)? is .Some(i) && library.get(i)? is .Some(x) && x.deleted_ms == 0 { out.estaban += 1; continue }
+        let (n, _) = library.add(library.NewBookmark { url: va.clone(), title: if va == e.url { sql"SELECT titulo FROM x_enlaces WHERE url = ${e.url}".scalar_opt<str>()? ?? "" } else { "" }, source: DE_PUBLICACION.clone(), collection: b.collection }, b.created_ms - k, false)?
+        out.nuevos.push(n)
+        let _ = sql"UPDATE x_lleva SET hecha = 1 WHERE tuit = ${p.post.id} AND clave = ${e.clave}".exec()?
+        if b.collection == 0 { apuntar_orden(n)? }
+        visitar_con_calma(n, va, ahora_ms)?
+    } }
+    out
+}
+
+// En la ventana
+
+/// Lo que se pide y lo que se cuenta del reparto.
+pub enum De_reparto {
+    Una { tanda: i64, enlaces: i64, quien: str, nuevas: i64 }
+    Varias { tanda: i64, publicaciones: i64, nuevas: i64 }
+    Deshacer(i64)
+    Deshecho(i64)
+    Encender
+    /// Los de la publicación de esa ficha: todos los que falten, o solo esos.
+    Guardar(i64, Vec<str>)
+}
+
+priv fn guardados_dicho(n: i64) -> str { if n == 1 { "1 guardado" } else { "${cifra(n)} guardados" } }
+
+fn atender_reparto(mut s: Estado, move que: De_reparto, trabajos: std.sync.Channel<Trabajo>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    match que {
+        // Lo que se cuenta ya tiene que verse: la lista no puede llegar después que el aviso.
+        .Una { tanda, enlaces, quien, nuevas } => { recargar(mut s); avisar(mut s, "${cifra(enlaces)} enlaces de una publicación de $quien: ${guardados_dicho(nuevas)}", mut cmds); ofrecer(mut s, "Deshacer", .DeReparto(.Deshacer(tanda)), mut cmds) }
+        .Varias { tanda, publicaciones, nuevas } => { recargar(mut s); avisar(mut s, if publicaciones == 1 { "1 publicación con varios enlaces: ${guardados_dicho(nuevas)}" } else { "${cifra(publicaciones)} publicaciones con varios enlaces: ${guardados_dicho(nuevas)}" }, mut cmds); ofrecer(mut s, "Deshacer", .DeReparto(.Deshacer(tanda)), mut cmds) }
+        .Deshacer(tanda) => { s.de_enlaces.deshace = true; encargar(mut s, trabajos, .DeshacerReparto(tanda)) }
+        .Deshecho(n) => { s.de_enlaces.deshace = false; recargar(mut s); traer_cuenta_reparto(mut s); if n < 0 { fallar(mut s, "No se ha podido deshacer", mut cmds) } else { avisar(mut s, if n == 0 { "No hay nada que deshacer" } else if n == 1 { "1 enlace de publicaciones quitado" } else { "${cifra(n)} enlaces de publicaciones quitados" }, mut cmds) } }
+        .Encender => { if !apuntar_gusto(mut s, "x_repartir", if s.de_enlaces.encendido { "no" } else { "si" }, mut cmds) { return }; s.de_enlaces.encendido = !s.de_enlaces.encendido }
+        .Guardar(id, cuales) => {
+            let t = ahora()
+            let hecho: Option<Guardados_de> = try { sql.tx_write(|mut tx: sql.Tx| -> Guardados_de { provide { sql.InTx(tx.id()) } {
+                let g = guardar_los_de(id, cuales, t)?
+                if !g.nuevos.is_empty() { let _ = library.record_many(if g.nuevos.len() == 1 { "Guardar un enlace" } else { "Guardar ${g.nuevos.len()} enlaces" }, library.photo([])?, g.nuevos, 0, t)? }
+                g
+            } })? }
+            let g = hecho ?? { fallar(mut s, "No se ha podido guardar", mut cmds); return }
+            if g.nuevos.is_empty() { avisar(mut s, if g.estaban == 1 { "Ya lo tenías guardado" } else { "Ya tenías todos esos enlaces" }, mut cmds); return }
+            let donde = nombre_de(s, if g.coleccion == 0 { .Inbox } else { .Collection(g.coleccion) })
+            hacer_sonar(mut s, .Cae)
+            recargar(mut s)
+            avisar(mut s, if g.nuevos.len() == 1 { "Guardado en «$donde»" } else { "${g.nuevos.len()} enlaces en «$donde»" }, mut cmds)
+            ofrecer_vuelta(mut s, .Deshacer)
+            encargar(mut s, trabajos, .Despertar)
+        }
+    }
+}
+
+/// Cómo va lo que ya estaba guardado, para los ajustes.
+@derive(Eq, Copy)
+pub struct Cuenta_de_x { pub encendido: bool = true, pub quedan: i64 = 0, pub tanda: i64 = 0, pub hechas: i64 = 0, pub nuevas: i64 = 0, pub deshace: bool = false }
+fn traer_cuenta_reparto(mut s: Estado) needs { sql.Db } {
+    let tanda = tanda_de_antes()
+    let c = cuenta_de_tanda(tanda) ?? Cuenta_reparto { publicaciones: 0, nuevas: 0 }
+    s.de_enlaces = Cuenta_de_x { encendido: reparte(), quedan: por_repartir() ?? 0, tanda, hechas: c.publicaciones, nuevas: c.nuevas, deshace: s.de_enlaces.deshace }
+}
+
+fn Cuenta_de_x.dicho(r: Cuenta_de_x) -> str {
+    if r.deshace { "Deshaciéndolo…" }
+    else if r.encendido && r.quedan > 0 && r.hechas + r.quedan > 1 { "Repasando lo que ya tenías: ${cifra(r.hechas)} de ${cifra(r.hechas + r.quedan)} publicaciones, ${guardados_dicho(r.nuevas)}" }
+    else if r.nuevas > 0 { "De lo que ya tenías: ${guardados_dicho(r.nuevas)}" }
+    else { "Cada uno con su ficha y en la misma colección. Ni perfiles, ni invitaciones, ni tiendas: esos se abren desde la publicación" }
+}
+
+fn ajuste_reparto(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    renglon_ajuste(mut v, t, p, "repartir_publicacion", .Capas, "Guardar también los repositorios y proyectos que trae una publicación", s.de_enlaces.dicho()) { mut v =>
+        if s.de_enlaces.nuevas > 0 && !s.de_enlaces.deshace { enlace_al_canto(mut v, t, "deshacer", di(t, "Deshacer"), t.acento_texto, .DeReparto(.Deshacer(s.de_enlaces.tanda))) }
+        interruptor(mut v, t, p, "si", di(t, "Guardar también los repositorios y proyectos que trae una publicación"), s.de_enlaces.encendido, .DeReparto(.Encender))
+    }
+}
+
+/// Los enlaces de una publicación en su ficha: todos, con lo que se sabe de cada uno y si ya tiene la suya.
+fn ver_enlaces_de_x(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, es: [Enlace_x], mut v: ui.View<Msg>) {
+    let sin: u64 = 0
+    for e in es { if e.ficha == 0 { sin += 1 } }
+    v.col("enlaces", ui.Box { gap: 6.0 }) { mut v =>
+        if es.len() > 1 {
+            let leidos = decir_leidos(es)
+            v.row("cuantos", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("dice", "${di(t, "${es.len()} enlaces")}${if leidos.is_empty() { "" } else { " · ${di(t, leidos)}" }}", .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.media)))
+                v.describe_live_polite()
+                if sin > 1 { enlace_texto(mut v, t, "todos", di(t, if sin == es.len() { "Guardar los $sin" } else { "Guardar los $sin que faltan" }), t.acento_texto, .DeReparto(.Guardar(b.id, []))) }
+                else if sin == 0 { v.text("ya", di(t, "Todos guardados"), v.style(t.texto(12.5, 0u8, t.suave))) }
+            }
+        }
+        for k in 0..es.len() { salida(s, mut v, t, p, k, es[k], b.id) }
+    }
+}
+
+/// De qué publicaciones salió: pulsar una lleva a ella.
+fn ver_origenes_x(s: Estado, t: Tema, mut v: ui.View<Msg>) {
+    if s.origenes.is_empty() { return }
+    v.col("de-publicacion", ui.Box { gap: 4.0 }) { mut v =>
+        let n = std.num.min<u64>(ORIGENES, s.origenes.len())
+        for k in 0..n {
+            let o = s.origenes[k].clone()
+            let dice = di(t, "De una publicación de ${una_linea(o.quien(), 40)}")
+            v.row("o$k", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(t.velo(0.07)), pressed_bg: .Some(t.velo(0.12)), radius: 9.0, squircle: true }) }) { mut v =>
+                cara_de(s, mut v, t, o.foto, o.nombre, o.usuario, 20.0)
+                v.text_box("dice", dice, .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(12.5, ui.FACE_MEDIUM, t.media)))
+            }
+            v.on_click(.VerFicha(o.marcador))
+            al_oido(mut v, dice)
+        }
+        if s.origenes.len() > n { v.text_box("mas", di(t, if s.origenes.len() - n == 1 { "y otra publicación más" } else { "y otras ${s.origenes.len() - n} publicaciones más" }), .Fill, .Fixed { pt: 17.0 }, v.style(t.texto(12.0, 0u8, t.suave))) }
+    }
+}
+priv const ORIGENES: u64 = 4

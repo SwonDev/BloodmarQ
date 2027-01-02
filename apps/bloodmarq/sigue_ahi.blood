@@ -1,0 +1,208 @@
+/// Si lo que se guardó de una página se podría volver a traer ahora mismo. Se mira justo antes de quitarla del disco: que el sitio conteste no basta, tiene
+/// que seguir diciendo lo que se guardó.
+namespace bloodmarq
+
+/// Lo que llevaba dentro una página guardada, sacado de su propio archivo: su título, lo que decía y todo lo que lleva, para compararlo. Lo que consta del enlace no
+/// vale, que se pone al día en otra visita y haría pasar por la misma una que hubiera cambiado.
+pub struct Guardada { pub titulo: str = "", pub texto: str = "", pub lleva: Contenido = Contenido {} }
+
+/// Quien averigua si lo de `ruta` se podría volver a traer de `url`. De lo que no es una página, `g` solo lleva el texto.
+pub service Comprobador { fn sigue(url: str, ruta: str, g: Guardada) -> Presencia }
+
+/// Lo que se descansa entre dos páginas del mismo sitio. Cada sitio lo atiende un solo hilo, así que nunca le llegan dos a la vez.
+priv const ENTRE_DOS_MS: i64 = 250
+
+layer Por_internet: Comprobador needs { macos.Sys, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    fn sigue(url: str, ruta: str, g: Guardada) -> Presencia {
+        let r = match pedir_pagina(url) {
+            .No(c) => if c.sin_red { Presencia.SinRed } else if c.calma { .Frena } else if c.ida { .NoExiste } else { .Dudosa }
+            // Un PDF o una imagen se guardaron tal cual: o es el mismo archivo, o no es ese.
+            .Suelto { cuerpo, .. } => if (std.sys.Fs.read(ruta) ?? []) == cuerpo { .Sigue } else { .Otra }
+            .Pagina { donde, fuente, .. } => if library.extension(ruta) == "html" && (provide { Sin_letras } { es_la_misma(url, donde, fuente, g) }) { .Sigue } else { .Otra }
+        }
+        std.sys.Clock.sleep(std.time.millis(ENTRE_DOS_MS))
+        r
+    }
+}
+
+/// Trae las piezas enteras, como al guardar la página, menos las letras: con cuáles se dibuja no cambia lo que dice ni lo que enseña.
+layer Sin_letras: Despensa needs { macos.Sys, std.sys.Clock, http.HostLookup } {
+    fn pieza(url: str, tope: u64) -> Option<Recurso> { if tope == MAX_LETRA { .None } else { provide { DeInternet } { Despensa.pieza(url, tope) } } }
+}
+
+/// Sin salir a buscar nada: para leer lo que dice una página tal como quedaría guardada.
+priv layer Sin_salir: Despensa { fn pieza(_url: str, _tope: u64) -> Option<Recurso> { .None } }
+
+/// Con menos letras que estas, lo que se saca de una página es sobre todo su menú y su pie, que son los mismos aunque lo demás ya no esté.
+priv const ARTICULO: u64 = 400
+
+/// Lo que dice una página sin lo que la rodea; vacío si no llega para saber de qué trata.
+priv fn articulo_suelto(url: str, fuente: str) -> str { let t = reader.plain_text(reader.extract(url, fuente)); if t.len() < ARTICULO { "" } else { t } }
+
+/// Lo que llevaba dentro la copia; nada si con ello no se podría saber si la página es la misma.
+pub fn leer_guardada(url: str, ruta: str) -> Option<Guardada> needs { std.sys.Fs } {
+    // La copia la ha escrito la app: siempre va en UTF-8.
+    let fuente = tijera.texto_de(std.sys.Fs.read(ruta) ?? return .None)
+    let texto = articulo_suelto(url, fuente)
+    if texto.is_empty() { return .None }
+    .Some(Guardada { titulo: leer_pagina(url, fuente).rotulo, texto, lleva: lo_que_lleva(url, fuente) })
+}
+
+/// Si lo que da ahora el sitio es lo que se guardó: se titula igual y lleva lo mismo, palabra por palabra, con los mismos signos, enlaces e imágenes y en el mismo
+/// orden. Ante la duda, no lo es.
+pub fn es_la_misma(url: str, donde: str, fuente: str, g: Guardada) -> bool needs { Despensa, macos.Sys, std.sys.Clock } {
+    if es_la_portada(donde) && !es_la_portada(url) { return false }
+    // A quien no paga se le puede estar dando solo una parte.
+    if dice_de_pago(fuente) || titulo_igualado(leer_pagina(donde, fuente).rotulo) != titulo_igualado(g.titulo) { return false }
+    // Se compara como quedaría guardada, que al guardarla se le quita lo que no se puede conservar. Primero lo que se lee: si ya no es igual, no se baja nada más.
+    let llana = Maleta {}
+    if !lleva_lo_mismo(g.lleva, lo_que_lleva(donde, provide { Sin_salir } { congelar(donde, fuente, "", mut llana) }), false) { return false }
+    if !g.lleva.con_imagenes() { return true }
+    let m = Maleta { hasta_ms: ahora() + PLAZO_COPIA_MS }
+    lleva_lo_mismo(g.lleva, lo_que_lleva(donde, congelar(donde, fuente, "", mut m)), true)
+}
+
+priv fn titulo_igualado(t: str) -> str { std.text.join([x.clone() for x in std.text.lower(t).replace("\n", " ").replace("\t", " ").split(" ") if !x.is_empty()], " ") }
+
+/// Cuántas palabras seguidas se miran juntas: así cuentan el orden, las cifras y los «no», y se nota lo que se ha cortado.
+priv const PALABRAS_JUNTAS: u64 = 5
+
+/// Si la página sigue diciendo todo lo que decía, palabra por palabra. Puede decir más, como comentarios nuevos, pero no menos ni otra cosa.
+pub fn dice_lo_mismo(antes: str, ahora_: str) -> bool {
+    let eran = de_cinco_en_cinco(antes)
+    if eran.is_empty() { return false }
+    let son = de_cinco_en_cinco(ahora_)
+    for x in eran.items_view() { if !son.contains(x) { return false } }
+    true
+}
+
+priv fn de_cinco_en_cinco(t: str) -> Set<str> {
+    let ps = palabras_seguidas(t)
+    let out: Set<str> = Set.new()
+    if ps.len() < PALABRAS_JUNTAS { return out }
+    for i in 0..ps.len() - PALABRAS_JUNTAS + 1 { out.insert(std.text.join([ps[i + k].clone() for k in 0..PALABRAS_JUNTAS], " ")) }
+    out
+}
+
+/// Las palabras de un texto, en orden. En chino y japonés no van separadas: cada letra cuenta por una.
+priv fn palabras_seguidas(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let va = std.bytes.Bytes.new()
+    for c in std.text.lower(t).chars() {
+        // Comillas, rayas, espacios duros y demás signos separan, como los corrientes.
+        let signo = (c >= 0xa0 && c < 0xc0) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3040)
+        let junta = tijera.cuadrada(c) && !signo
+        let letra = (c > 127 && !signo) || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+        if (junta || !letra) && va.len() > 0 { out.push((va.to_str() ?? "").clone()); va = std.bytes.Bytes.new() }
+        if junta { out.push(std.text.from_scalar(c)) } else if letra { va.push_bytes(std.bytes.of_str(std.text.from_scalar(c))) }
+    }
+    if va.len() > 0 { out.push((va.to_str() ?? "").clone()) }
+    out
+}
+
+// Pedirlo de muchas
+
+/// Cómo va lo que tarda, y si la persona ha dicho que se pare.
+pub service Cuenta_de_espacio { fn va(hechas: u64, de: u64); fn parar() -> bool }
+
+/// Una página guardada que se va a preguntar: su archivo, lo que mide y las direcciones de los enlaces que lo usan. Una vez comprobada lleva también lo que
+/// decía, para apuntarlo antes de quitarla.
+pub struct Por_soltar { pub archivo: str, pub pesa: i64, pub urls: Vec<str> = [], pub texto: str = "" }
+
+/// Sitios a los que se pregunta a la vez.
+priv const A_LA_VEZ_S: u64 = 6
+/// Con tantas sin contestar bien, seguidas o si son más que las buenas, el sitio no quiere o no puede: se le deja, y lo suyo se queda.
+priv const HARTO: u64 = 5
+priv const MIRAR_NS: u64 = 200_000_000
+
+@derive(sql.Row)
+priv struct Texto_guardado { texto: str }
+
+/// Pregunta por cada una, de una en una en cada sitio, y va soltando las que siguen ahí, de pocas en pocas y según llegan.
+pub fn comprobar_paginas(datos: str, van: [Por_soltar], ahora_ms: i64, mut out: Soltado) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys, Comprobador, Cuenta_de_espacio, std.tasks.Tasks } {
+    let por_sitio: Map<str, Vec<u64>> = Map.new()
+    for i in 0..van.len() { let s = servidor(van[i].urls[0]); let v = por_sitio.remove(s.clone()) ?? []; v.push(i); por_sitio.insert(s, v) }
+    let sitios: Vec<Vec<u64>> = [v.clone() for v in por_sitio.values()]
+    // Los sitios con más páginas, primero: son los que marcan lo que se tarda.
+    sitios.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
+    let (para, turno) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let dicho = std.sync.Channel.unbounded<(u64, Presencia, str)>()
+    defer std.sync.Channel.release(move dicho)
+    scope {
+        let hilos: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.min<u64>(A_LA_VEZ_S, sitios.len()) { hilos.push(fork { atender_sitios(datos, van, sitios, turno, para, dicho, ahora_ms) }) }
+        let juntas: Vec<Por_soltar> = []
+        let quedan: Vec<str> = []
+        let hechas: u64 = 0
+        let desde = std.sys.Clock.now()
+        while hechas < van.len() {
+            if Cuenta_de_espacio.parar() { out.corte = "Parado: lo demás se queda"; break }
+            if dicho.recv_timeout(MIRAR_NS) is .Ok((i, r, texto)) {
+                if r == .SinRed { out.corte = "Sin conexión no se quita nada más"; break }
+                hechas += 1
+                if r == .Sigue { juntas.push(Por_soltar { archivo: van[i].archivo.clone(), pesa: van[i].pesa, texto }) } else { out.quedan += 1; if r != .NoExiste { quedan.push(van[i].archivo.clone()) } }
+                Cuenta_de_espacio.va(hechas, van.len())
+            }
+            if !out.corte.is_empty() { break }
+            // De pocas en pocas: si se para o se cierra la app, lo comprobado y sin soltar es poco, y lo soltado ya está apuntado.
+            if juntas.len() >= TANDA_S || quedan.len() >= TANDA_S || std.sys.Clock.now() - desde > 3_000_000_000 {
+                if !juntas.is_empty() { soltar_tanda(datos, juntas, mut out); juntas = [] }
+                dejar_para_otro_dia(quedan, ahora_ms)
+                quedan = []
+                desde = std.sys.Clock.now()
+            }
+        }
+        std.sync.Atomic.store(para, 1, .SeqCst)
+        if out.corte.is_empty() && !juntas.is_empty() && hechas == van.len() { soltar_tanda(datos, juntas, mut out) }
+        dejar_para_otro_dia(quedan, ahora_ms)
+        for h in move hilos { std.tasks.Task.join_ok(move h) }
+    }
+}
+
+/// Cada hilo coge un sitio y no lo suelta hasta acabarlo.
+priv fn atender_sitios(datos: str, van: [Por_soltar], sitios: [Vec<u64>], turno: std.sync.Atomic<u64>, para: std.sync.Atomic<u64>, dicho: std.sync.Channel<(u64, Presencia, str)>, ahora_ms: i64) needs { sql.Db, std.sys.Fs, Comprobador } {
+    while true {
+        let k = std.sync.Atomic.fetch_add(turno, 1, .SeqCst)
+        if k >= sitios.len() { return }
+        let (seguidas, malas, buenas, basta): (u64, u64, u64, bool) = (0, 0, 0, false)
+        for i in sitios[k] {
+            if std.sync.Atomic.load(para, .SeqCst) != 0 { return }
+            let (r, texto) = if basta { (Presencia.Frena, "") } else { preguntar_una(datos, van[i], ahora_ms) }
+            if r == .Dudosa { seguidas += 1; malas += 1 } else { seguidas = 0; buenas += 1 }
+            basta = basta || r == .Frena || seguidas >= HARTO || (malas >= HARTO && malas > buenas)
+            let _ = dicho.try_send((i, r, texto))
+        }
+    }
+}
+priv const TANDA_S: u64 = 20
+
+/// Si la usan varios enlaces, tienen que seguir todos. Devuelve también lo que decía la copia. La que no lleva texto con que compararla ni se pregunta: no se
+/// podría saber, y quitarla dejaría a la persona sin él.
+priv fn preguntar_una(datos: str, p: Por_soltar, ahora_ms: i64) -> (Presencia, str) needs { sql.Db, std.sys.Fs, Comprobador } {
+    let ruta = std.path.join(carpeta_paginas(datos), p.archivo)
+    let g = Guardada {}
+    match library.extension(p.archivo) {
+        "html" => g = leer_guardada(p.urls[0], ruta) ?? return (.Otra, "")
+        // El de un PDF se sacó al abrirlo, y el archivo no ha cambiado desde entonces.
+        "pdf" => { g.texto = if (sql"SELECT CASE WHEN c.text <> '' THEN c.text ELSE b.body END AS texto FROM page_copies c JOIN bookmarks b ON b.id = c.bookmark WHERE c.file = ${p.archivo} LIMIT 1".query_opt<Texto_guardado>() ?? .None) is .Some(x) { x.texto.clone() } else { "" }; if g.texto.trim().is_empty() { return (.Otra, "") } }
+        _ => {}
+    }
+    for u in p.urls {
+        let r = Comprobador.sigue(u, ruta, g)
+        if r == .NoExiste { apuntar_ida(p.archivo, u, ahora_ms) ?? () }
+        if r != .Sigue { return (r, "") }
+    }
+    (.Sigue, g.texto)
+}
+
+/// La que no se ha podido dar por buena no se vuelve a preguntar en un día: ni se insiste al sitio ni se ofrece ganar lo que no se va a ganar.
+priv const OTRO_DIA_S: i64 = 86_400_000
+priv fn dejar_para_otro_dia(archivos: [str], ahora_ms: i64) needs { sql.Db } {
+    if archivos.is_empty() { return }
+    let _: Option<()> = try { sql.tx_write(|mut tx: sql.Tx| -> () { for a in archivos { let _ = tx.exec(sql"INSERT INTO sin_soltar(archivo, hasta) VALUES($a, ${ahora_ms + OTRO_DIA_S}) ON CONFLICT(archivo) DO UPDATE SET hasta = excluded.hasta")? } })? }
+}
+
+/// El sitio dice que ya no está. Vale como un aviso de los del repaso mensual, que son los que dicen si está rota: dos seguidas aquí no cuentan dos.
+priv fn apuntar_ida(archivo: str, url: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO salud(id, mirada, fallos) SELECT id, $ahora_ms, 1 FROM bookmarks WHERE url = $url AND id IN (SELECT bookmark FROM page_copies WHERE file = $archivo) ON CONFLICT(id) DO UPDATE SET mirada = excluded.mirada, fallos = max(fallos, 1)".exec()?
+}

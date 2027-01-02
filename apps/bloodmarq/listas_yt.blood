@@ -1,0 +1,291 @@
+/// Las listas de reproducción de YouTube: se pega una y entra entera en su colección. Lo que ya se tenía no se repite, se suma a ella; lo que no se puede ver se
+/// cuenta; y cada tanto se mira si hay algo nuevo. Lo que la persona ha quitado de la colección no vuelve solo.
+namespace bloodmarq
+
+/// Cada cuánto se mira sola si una lista tiene algo nuevo.
+priv const CADA_LISTA: i64 = 86_400_000
+/// Lo que se espera entre una página y la siguiente. Cada una trae cien.
+priv const ENTRE_HOJAS_MS: i64 = 350
+/// Los que se guardan de una vez.
+priv const TROZO_HOJA: u64 = 25
+/// Cincuenta mil vídeos: más es que da vueltas.
+priv const MAX_HOJAS_YT: u64 = 500
+/// Las veces que se sigue sola una que se corta, cada vez más espaciadas. Después la trae la persona, si quiere.
+priv const MAX_CORTES_YT: i64 = 6
+
+fn listas_yt_migrar() needs { sql.Db } fails { sql.Error } {
+    // `a_medias`: 1, falta por traer; 2 y 3, la persona la ha deshecho, ya acabada o a medias. `empezo`: cuándo la pidió, que es lo que la ordena y lo que la
+    // deshace entera. `cortes`: las veces que se ha cortado. `de_otro`: la trajo otro Mac, y aquí aún no se ha mirado. `era`: la colección que tenía, si se ha quitado.
+    // `yt_de_lista`: todo lo que se ha visto en ella, esté guardado o no; `vez`, la última vez que se pidió entera.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS yt_listas(lista TEXT PRIMARY KEY, coleccion INTEGER NOT NULL DEFAULT 0, titulo TEXT NOT NULL DEFAULT '', de TEXT NOT NULL DEFAULT '', son INTEGER NOT NULL DEFAULT 0, no_se_ven INTEGER NOT NULL DEFAULT 0, mirada INTEGER NOT NULL DEFAULT 0, a_medias INTEGER NOT NULL DEFAULT 0, empezo INTEGER NOT NULL DEFAULT 0, cortes INTEGER NOT NULL DEFAULT 0, de_otro INTEGER NOT NULL DEFAULT 0, era INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS yt_de_lista(lista TEXT NOT NULL, video TEXT NOT NULL, vez INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(lista, video)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS yt_en_que_lista ON yt_de_lista(video);")?
+}
+
+/// Lo que se apunta en el momento, se haga desde donde se haga: el historial no vale para saberlo después, porque la acción siguiente borra lo deshecho.
+fn listas_yt_atender() needs { sql.Db } fails { sql.Error } {
+    if library.columns_of("collections")?.is_empty() || library.columns_of("history")?.is_empty() { return }
+    sql.exec_script("DROP TRIGGER IF EXISTS yt_sin_coleccion")?
+    // El número de una colección borrada puede volver a usarse: la lista no puede acabar en una que no es la suya. Solo la recupera deshacer que se quitara.
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS yt_se_quita AFTER DELETE ON collections BEGIN UPDATE yt_listas SET coleccion = 0, era = OLD.id WHERE coleccion = OLD.id; END")?
+    // Un apunte dice cómo era («a») y cómo quedó («d») cada cosa: si quedó en nada, es que se quitó. El motor de la base no sabe leer JSON
+    // ni mirar una fila desde otra dentro de un disparador.
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS yt_vuelve AFTER UPDATE OF undone ON history WHEN NEW.undone = 1 BEGIN UPDATE yt_listas SET coleccion = era, era = 0 WHERE coleccion = 0 AND era <> 0 AND era IN (SELECT id FROM collections) AND instr(NEW.changes, '\"c|' || era || '|fila\",\"a\":\"{') > 0 AND substr(substr(NEW.changes, instr(NEW.changes, '\"c|' || era || '|fila\",\"a\":\"{')), instr(substr(NEW.changes, instr(NEW.changes, '\"c|' || era || '|fila\",\"a\":\"{')), '\",\"d\":\"') + 7, 1) = '\"'; END")?
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS yt_deshecha AFTER UPDATE OF undone ON history WHEN NEW.undone = 1 AND NEW.batch < 0 BEGIN UPDATE yt_listas SET a_medias = a_medias + 2 WHERE empezo = 0 - NEW.batch AND a_medias < 2; END")?
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS yt_rehecha AFTER UPDATE OF undone ON history WHEN NEW.undone = 0 AND NEW.batch < 0 BEGIN UPDATE yt_listas SET a_medias = a_medias - 2, cortes = 0 WHERE empezo = 0 - NEW.batch AND a_medias > 1; END")?
+}
+
+/// Traer una lista porque la ha pegado la persona, en la colección `en` (0, arriba del todo), o mirar si la de una colección tiene algo nuevo.
+pub enum Pide_lista { Traer { lista: str, en: i64 }, Mirar(i64) }
+
+@derive(sql.Row, Eq)
+pub struct Lista_yt { pub lista: str, pub coleccion: i64, pub titulo: str, pub son: i64, pub no_se_ven: i64, pub mirada: i64, pub a_medias: bool }
+
+pub fn lista_de_coleccion(c: i64) -> Option<Lista_yt> needs { sql.Db } { sql"SELECT lista, coleccion, titulo, son, no_se_ven, mirada, a_medias = 1 AS a_medias FROM yt_listas WHERE coleccion = $c AND coleccion <> 0".query_opt<Lista_yt>() ?? .None }
+pub fn colecciones_de_lista() -> Set<i64> needs { sql.Db } fails { sql.Error } { let out: Set<i64> = Set.new(); for x in sql"SELECT coleccion AS id FROM yt_listas WHERE coleccion <> 0".query_as<Un_numero>()? { out.insert(x.id) }; out }
+
+/// Mirar si hay algo nuevo en una que se deshizo es volver a quererla: se trae entera.
+fn esta_deshecha(lista: str) -> bool needs { sql.Db } { ((sql"SELECT a_medias FROM yt_listas WHERE lista = $lista".scalar_opt<i64>() ?? .None) ?? 0) > 1 }
+
+fn vino_en_lista(id: i64) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM yt_videos v JOIN yt_de_lista d ON d.video = v.video WHERE v.id = $id".scalar<i64>() ?? 0) > 0 }
+
+/// Lo que ha pasado al traerla. `tirados` son los que están en la papelera: ahí se quedan.
+@derive(Copy, Eq, Show)
+pub struct Cuenta_lista { pub nuevos: i64 = 0, pub estaban: i64 = 0, pub tirados: i64 = 0, pub privados: i64 = 0, pub borrados: i64 = 0, pub no_se_ven: i64 = 0 }
+fn Cuenta_lista.fuera(c: Cuenta_lista) -> i64 { c.privados + c.borrados + c.no_se_ven }
+
+priv fn uno_o(n: i64, uno: str, varios: str) -> str { if n == 1 { "1 $uno" } else { "${cifra(n)} $varios" } }
+
+/// La pide el asistente por la persona. Tarda más que él en contestar: se queda trayéndola, y la app dice cómo ha ido.
+fn lista_del_asistente(lista: str, dentro: str, canal: std.sync.Channel<Resultado>) -> str needs { sql.Db } {
+    if youtube.es_propia(lista) { return no_permitido_eso(LISTA_PROPIA) }
+    let en: i64 = 0
+    for c in library.collections() ?? [] { if !dentro.trim().is_empty() && library.sin_tildes(c.name) == library.sin_tildes(dentro.trim()) { en = c.id; break } }
+    let _ = canal.try_send(.Haz([.DeYoutube(.Traer { lista: lista.clone(), en })]))
+    std.json.encode(Bien { hecho: "La lista de YouTube se está trayendo entera a su propia colección. Aún no ha acabado: la app dirá cuántos vídeos han entrado" })
+}
+
+/// Cómo se cuenta: cuántos han entrado, y por qué no están los demás.
+pub fn dicho_lista(titulo: str, c: Cuenta_lista, mirada: bool) -> str {
+    let out = if c.nuevos == 0 && c.estaban == 0 { if mirada { "«$titulo» no tiene nada nuevo" } else { "«$titulo» no tiene vídeos que se puedan guardar" } }
+        else if mirada { "${uno_o(c.nuevos + c.estaban, "vídeo nuevo", "vídeos nuevos")} en «$titulo»" }
+        else { "${uno_o(c.nuevos + c.estaban, "vídeo", "vídeos")} en «$titulo»" }
+    // Cada cuenta es una frase suelta: así se dice en cualquier idioma, estén las que estén.
+    for (n, que) in [(if mirada { 0 } else { c.estaban }, "Ya tenías"), (c.tirados, "En la papelera"), (c.privados, "Privados"), (c.borrados, "Borrados"), (c.no_se_ven, "No disponibles")] { if n > 0 { out.push(". $que: ${cifra(n)}") } }
+    out
+}
+
+pub fn dicho_mal_lista(m: youtube.Mal_lista) -> str {
+    match m { .NoEsta => "Esa lista no existe o su dueño la ha borrado", .Privada => "Esa lista es privada. Su dueño puede ponerla como «oculta» para que entre quien tenga el enlace", .Cambio => "YouTube ha contestado algo que no entiendo. Prueba dentro de un rato" }
+}
+pub const LISTA_PROPIA: str = "«Ver más tarde» y «Me gusta» solo te los enseña YouTube a ti. Pásalos a una lista oculta y pega su enlace"
+
+/// La colección de una lista: la que ya tuviera; si no, una con su nombre. Con ese nombre puede haber otra que no tiene que ver: entonces lleva también el canal.
+fn coleccion_para_lista(lista: str, titulo: str, de: str, en: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let suya = sql"SELECT coleccion FROM yt_listas WHERE lista = $lista".scalar_opt<i64>()? ?? 0
+    let cs = library.collections()?
+    if suya != 0 && cs.any({ c => c.id == suya }) { return suya }
+    let nombre = library.nombre_limpio(if titulo.is_empty() { "Lista de YouTube" } else { titulo })
+    let ocupado = cs.any({ c => c.parent == en && library.sin_tildes(c.name) == library.sin_tildes(nombre) && c.count > 0 })
+    let id = library.ensure_collection(if ocupado && !de.is_empty() { library.nombre_limpio("$nombre · $de") } else { nombre }, if cs.any({ c => c.id == en }) { en } else { 0 })?
+    for c in library.collections()? { if c.id == id && c.icon.is_empty() { library.set_collection_look(id, "${icono_de_video()}", c.view, c.sort, c.hide)? } }
+    id
+}
+fn icono_de_video() -> u64 { for i in 0..ICONOS_COLECCION.len() { if ICONOS_COLECCION[i] == .Video { return i } }; 0 }
+
+/// Una lista que se está trayendo. `todo`: la ha pedido la persona, y entra también lo que ya se había visto en ella; si no, solo lo que no constaba. `sigue`: se
+/// cortó y se retoma, con lo que la persona haya hecho entre medias. `solo_apunta`: es de otro Mac, que es quien trae sus vídeos; aquí solo se toma nota de cuáles son. `vistos`: los de las páginas anteriores.
+pub struct Trayendo { pub lista: str, pub coleccion: i64, pub empezo: i64, pub todo: bool = true, pub sigue: bool = false, pub solo_apunta: bool = false, pub van: i64 = 0, pub vistos: Set<str> = Set.new(), pub cuenta: Cuenta_lista = Cuenta_lista {} }
+
+/// Si aún hay que traerla: está su colección, sigue siendo la suya y la persona no la ha deshecho.
+pub fn Trayendo.viva(x: Trayendo) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM collections WHERE id = ${x.coleccion}".scalar<i64>()? > 0
+        && (sql"SELECT coleccion FROM yt_listas WHERE lista = ${x.lista}".scalar_opt<i64>()? ?? x.coleccion) == x.coleccion
+        && (sql"SELECT a_medias FROM yt_listas WHERE lista = ${x.lista}".scalar_opt<i64>()? ?? 0) < 2
+        // Lo que se trae al mirar si hay algo nuevo es otra acción, y deshacerla no deshace la lista.
+        && (x.todo || sql"SELECT count(*) FROM history WHERE batch = ${0 - x.empezo} AND undone = 1".scalar<i64>()? == 0)
+}
+
+/// La primera página ya dice cómo se llama: queda apuntada, y se puede retomar si se corta. `pedida`: la pide la persona ahora.
+fn Trayendo.apuntar(x: Trayendo, titulo: str, de: str, pedida: bool, t: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO yt_listas(lista, coleccion, titulo, de, mirada, a_medias, empezo) VALUES(${x.lista}, ${x.coleccion}, $titulo, $de, $t, ${x.todo}, ${if x.todo { x.empezo } else { 0 }}) ON CONFLICT(lista) DO UPDATE SET coleccion = excluded.coleccion, titulo = excluded.titulo, de = excluded.de, mirada = excluded.mirada, a_medias = CASE WHEN $pedida OR a_medias < 2 THEN excluded.a_medias ELSE a_medias END, era = 0, empezo = CASE WHEN ${x.todo} THEN excluded.empezo ELSE empezo END, cortes = CASE WHEN ${x.sigue} THEN cortes ELSE 0 END".exec()?
+}
+fn Trayendo.acabar(x: Trayendo) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE yt_listas SET son = ${x.van}, no_se_ven = CASE WHEN ${x.todo} THEN ${x.cuenta.fuera()} ELSE no_se_ven + ${x.cuenta.fuera()} END, a_medias = 0, cortes = 0, de_otro = 0 WHERE lista = ${x.lista} AND a_medias < 2".exec()?
+}
+
+/// Mete una página, en el orden de la lista: el primero, el más reciente. Falso si ya no hay que traerla, y entonces no toca nada.
+pub fn meter_hoja(mut x: Trayendo, van: [youtube.De_lista]) -> bool needs { sql.Db } fails { sql.Error } {
+    if !x.viva()? { return false }
+    let (suyos, habia): (Vec<(youtube.De_lista, Option<i64>, i64)>, Vec<i64>) = ([], [])
+    for k in 0..van.len() {
+        let v = van[k]
+        // El mismo dos veces en la lista, en esta página o en otra: YouTube lo permite, y aquí es uno.
+        if x.vistos.contains(v.id) { continue }
+        x.vistos.insert(v.id.clone())
+        let vez = sql"SELECT vez FROM yt_de_lista WHERE lista = ${x.lista} AND video = ${v.id}".scalar_opt<i64>()?
+        let constaba = vez is .Some(_)
+        // Entró antes del corte. Si ahora no está donde se dejó, es que lo ha quitado la persona.
+        let entro = x.sigue && vez == .Some(x.empezo)
+        let _ = sql"INSERT INTO yt_de_lista(lista, video, vez) VALUES(${x.lista}, ${v.id}, ${x.empezo}) ON CONFLICT(lista, video) DO UPDATE SET vez = excluded.vez WHERE ${x.todo} AND vez <> excluded.vez".exec()?
+        // Uno que la persona ya sacó de la colección.
+        if x.solo_apunta || (constaba && !x.todo) { continue }
+        match v.falta { .Privado => { x.cuenta.privados += 1; continue }, .Borrado => { x.cuenta.borrados += 1; continue }, .NoSeVe => { x.cuenta.no_se_ven += 1; continue }, .Nada => {} }
+        let ya = library.id_of(youtube.direccion_video(v.id), false)?
+        if ya is .Some(i) {
+            let b = library.get(i)? ?? continue
+            if b.deleted_ms != 0 { x.cuenta.tirados += 1; continue }
+            if library.collections_of(i)?.contains(x.coleccion) {
+                // Los que entraron antes del corte se cuentan como nuevos, que es lo que son para quien la pidió.
+                if x.todo { if x.sigue && b.source == "importado" && b.created_ms <= x.empezo && b.created_ms > x.empezo - MAX_HOJAS_YT.to_i64() * 200 { x.cuenta.nuevos += 1 } else { x.cuenta.estaban += 1 } }
+                continue
+            }
+            if entro { continue }
+            habia.push(i)
+        } else if entro { continue }
+        suyos.push((v.clone(), ya, x.van + k.to_i64()))
+    }
+    x.van += van.len().to_i64()
+    if suyos.is_empty() { return true }
+    let foto = library.photo(habia)?
+    let nuevos: Vec<i64> = []
+    for (v, ya, puesto) in suyos {
+        if ya is .Some(i) { library.add_to_collection([i], x.coleccion, x.empezo)?; x.cuenta.estaban += 1; continue }
+        let (id, _) = library.add(library.NewBookmark { url: youtube.direccion_video(v.id), title: recortar(v.titulo, 300), cover: "https://i.ytimg.com/vi/${v.id}/hqdefault.jpg", collection: x.coleccion, source: "importado" }, x.empezo - puesto, false)?
+        library.set_kind(id, "video")?
+        apuntar_video_yt(id, v.id, youtube.Ficha { canal: v.canal.clone(), dura_ms: v.dura_ms }, [])?
+        // Su fecha, su descripción y sus capítulos llegan después, de uno en uno.
+        apuntar_visita(id)?
+        nuevos.push(id)
+        x.cuenta.nuevos += 1
+    }
+    // Negativa: es una sola acción de la persona, hecha por partes.
+    let _ = library.record_many("Traer una lista de YouTube", foto, nuevos, 0 - x.empezo, x.empezo, true)?
+    true
+}
+
+/// Por qué se ha cortado. `empezada`: algo entró, y se sigue sola.
+@derive(Eq, Show)
+pub enum Corte { SinRed, Basta, Otro(str) }
+pub fn dicho_corte(c: Corte, empezada: bool) -> str {
+    match c {
+        .SinRed => if empezada { "Sin conexión: la lista sigue sola cuando vuelva" } else { "Sin conexión: vuelve a pegar la lista cuando la haya" }
+        .Basta => if empezada { "YouTube no deja preguntar más por ahora. La lista sigue sola dentro de una hora" } else { "No se ha podido traer la lista: YouTube no deja preguntar más por ahora. Prueba dentro de una hora" }
+        .Otro(x) => if empezada { "La lista se ha quedado a medias y sigue sola dentro de un rato: $x" } else { "No se ha podido traer la lista: $x" }
+    }
+}
+
+fn corte_por(f: Fallo) -> Corte needs { sql.Db, std.sys.Clock } { if f is .SinConexion { .SinRed } else if yt_descansa(ahora()) { .Basta } else { .Otro(f.texto()) } }
+
+/// Deshacer cuenta cuántas páginas hay y luego las quita: una que entre justo en medio se queda. Aquí, ya parada, se quita también.
+pub fn rematar_deshecha(empezo: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM yt_listas WHERE empezo = $empezo AND a_medias > 1".scalar<i64>()? > 0 { let _ = library.cross_batch(0 - empezo, true, ahora_ms)? }
+}
+/// Y las que se estaban deshaciendo cuando se cerró la app.
+pub fn rematar_deshechas(ahora_ms: i64) needs { sql.Db } fails { sql.Error } { for x in sql"SELECT empezo AS id FROM yt_listas WHERE a_medias > 1 AND empezo <> 0".query_as<Un_numero>()? { rematar_deshecha(x.id, ahora_ms)? } }
+
+/// `Parada`: la persona la ha deshecho o ha borrado su colección mientras llegaba.
+enum Acabo_lista { Bien { titulo: str, cuenta: Cuenta_lista, coleccion: i64 }, Mal(youtube.Mal_lista), Corta(Corte, bool), Parada(i64) }
+
+/// La que se retoma sigue siendo la misma acción: conserva cuándo se pidió.
+pub fn empezo_lista(lista: str, sigue: bool, ahora_ms: i64) -> i64 needs { sql.Db } { let e = if sigue { (sql"SELECT empezo FROM yt_listas WHERE lista = $lista".scalar_opt<i64>() ?? .None) ?? 0 } else { 0 }; if e > 0 { e } else { ahora_ms } }
+
+/// Trae una lista entera, página a página. Cada página se guarda según llega: si se corta, lo que entró está, y se sigue la próxima vez.
+fn traer_lista(lista: str, en: i64, todo: bool, sigue: bool, canal: std.sync.Channel<Resultado>, callada: bool) -> Acabo_lista needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    let l = idioma_en_uso()
+    let x = Trayendo { lista: lista.clone(), coleccion: 0, empezo: empezo_lista(lista, sigue, ahora()), todo, sigue, solo_apunta: !todo && (sql"SELECT de_otro FROM yt_listas WHERE lista = $lista".scalar_opt<i64>() ?? .None) == .Some(1) }
+    let (titulo, por, vistas): (str, str, Set<str>) = ("", "", Set.new())
+    let dice: i64 = 0
+    for n in 0..MAX_HOJAS_YT {
+        let empezada = sigue || n > 0
+        let cuerpo = ""
+        // Una página que falla se vuelve a pedir: por una no se deja la lista a medias. Si YouTube dice que basta, no.
+        for intento in 0..3u64 {
+            if intento > 0 { std.sys.Clock.sleep(std.time.millis(1500 * intento.to_i64())) }
+            match try preguntar_como(.Fondo, { v => if n == 0 { youtube.pide_lista(lista, v, l) } else { youtube.pide_mas(por, v, l) } }) { .Ok(t) => { cuerpo = t.clone(); break }, .Err(f) => { if intento == 2 || f is .SinConexion || yt_descansa(ahora()) { return .Corta(corte_por(f), empezada) } } }
+        }
+        yt_bien()
+        let h = youtube.leer_hoja(cuerpo) catch { m => { if n == 0 { return .Mal(m) }; return .Corta(.Otro(dicho_mal_lista(.Cambio)), true) } }
+        if n == 0 {
+            titulo = if h.titulo.is_empty() { "Lista de YouTube" } else { h.titulo.clone() }
+            dice = h.dice
+            // Una que se retoma y ya no tiene colección es que la ha borrado la persona.
+            if sigue && lista_de_coleccion(en) is .None { return .Parada(x.empezo) }
+            x.coleccion = if sigue { en } else { coleccion_para_lista(lista, h.titulo, h.de, en) ?? return .Corta(.Otro("No se ha podido crear la colección"), false) }
+            x.apuntar(titulo, h.de, !sigue && !callada, ahora()) ?? return .Corta(.Otro("No se ha podido guardar la lista"), false)
+        }
+        // Mientras se escribe, quien quiera guardar otra cosa espera: en trozos pequeños no se nota.
+        for de in 0..(h.van.len() + TROZO_HOJA - 1) / TROZO_HOJA {
+            if de > 0 { std.sys.Clock.sleep(std.time.millis(15)) }
+            let (antes, trozo) = (x.clone(), [h.van[i].clone() for i in de * TROZO_HOJA..std.num.min<u64>(h.van.len(), (de + 1) * TROZO_HOJA)])
+            let hecha = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<Option<Trayendo>, sql.Error> { let q = antes.clone(); provide { sql.InTx(tx.id()) } { let r = try meter_hoja(mut q, trozo); match r { .Ok(si) => .Ok(if si { .Some(q) } else { .None }), .Err(e) => .Err(e) } } })
+            match move hecha { .Ok(.Some(q)) => { x = q }, .Ok(.None) => return .Parada(x.empezo), .Err(_) => return .Corta(.Otro("No se han podido guardar sus vídeos"), true) }
+        }
+        por = h.sigue.clone()
+        if !callada && !por.is_empty() { let _ = canal.try_send(.Haz([.DeYoutube(.Avanza("Trayendo «${una_linea(titulo, 40)}» · ${cifra(x.van)}${if dice > x.van { " de ${cifra(dice)}" } else { "" }}"))])); macos.despertar() }
+        // Si repite por dónde seguir, da vueltas.
+        if por.is_empty() || vistas.contains(por) { break }
+        vistas.insert(por.clone())
+        std.sys.Clock.sleep(std.time.millis(ENTRE_HOJAS_MS))
+    }
+    // Deshecha mientras entraba la última página.
+    if !(x.viva() ?? true) { return .Parada(x.empezo) }
+    let faltan = std.num.max<i64>(0, dice - x.van)
+    if todo { x.cuenta.no_se_ven += faltan }
+    x.acabar() ?? ()
+    .Bien { titulo, cuenta: x.cuenta, coleccion: x.coleccion }
+}
+
+/// La que toca sola, si su colección sigue ahí: la que se quedó a medias —entonces `a_medias`—, o la que lleva un día sin mirarse. La que la persona deshizo no se
+/// mira más; si la rehace, se sigue por donde iba.
+pub fn lista_que_toca(ahora_ms: i64) -> Option<Lista_yt> needs { sql.Db } {
+    sql"SELECT l.lista AS lista, l.coleccion AS coleccion, l.titulo AS titulo, l.son AS son, l.no_se_ven AS no_se_ven, l.mirada AS mirada, l.a_medias = 1 AS a_medias FROM yt_listas l JOIN collections c ON c.id = l.coleccion WHERE (l.a_medias = 1 AND l.cortes < $MAX_CORTES_YT AND (l.cortes = 0 OR l.mirada < $ahora_ms - 300000 * l.cortes OR l.mirada > $ahora_ms)) OR (l.a_medias = 0 AND (l.mirada < ${ahora_ms - CADA_LISTA} OR l.mirada > ${ahora_ms + CADA_LISTA})) ORDER BY l.a_medias DESC, l.mirada LIMIT 1".query_opt<Lista_yt>() ?? .None
+}
+
+/// Lo que se espera al abrir la app antes de seguir con una lista que se quedó a medias, y cada cuánto se mira después si toca alguna.
+priv const TRAS_ABRIR_NS: u64 = 6_000_000_000
+priv const CADA_RONDA_NS: u64 = 120_000_000_000
+
+/// El hilo de las listas: atiende lo que pide la persona y, entre medias, sigue las que se cortaron y mira las que ya tiene.
+pub fn listas_yt_siempre(datos: str, pedidos: std.sync.Channel<Pide_lista>, canal: std.sync.Channel<Resultado>) needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    rematar_deshechas(ahora()) ?? ()
+    let espera = TRAS_ABRIR_NS
+    while true {
+        let pide: Option<Pide_lista> = match pedidos.recv_timeout(espera) { .Ok(p) => .Some(p), .Err(e) => { if e is .Closed { return }; .None } }
+        espera = CADA_RONDA_NS
+        if pide is .Some(p) {
+            let (lista, en, todo) = match p { .Traer { lista, en } => (lista.clone(), en, true), .Mirar(c) => if lista_de_coleccion(c) is .Some(x) { (x.lista.clone(), c, esta_deshecha(x.lista)) } else { let _ = canal.try_send(.Haz([.Terminado("Esta colección no viene de una lista de YouTube", false)])); continue } }
+            let _ = contar_lista(traer_lista(lista, en, todo, false, canal, false), todo, lista, canal)
+            continue
+        }
+        if macos.apurado(datos) || !hay_conexion() { continue }
+        while !yt_descansa(ahora()) && lista_que_toca(ahora()) is .Some(x) {
+            // Antes de mirarla, para que una que falle siempre no impida mirar las demás.
+            let _ = sql"UPDATE yt_listas SET mirada = ${ahora()} WHERE lista = ${x.lista}".exec() ?? break
+            if x.a_medias {
+                let _ = canal.try_send(.Haz([.DeYoutube(.Retoma)]))
+                if !contar_lista(traer_lista(x.lista, x.coleccion, true, true, canal, false), true, x.lista, canal, true) { break }
+            } else if traer_lista(x.lista, x.coleccion, false, false, canal, true) is .Bien { cuenta, .. } { if cuenta.nuevos + cuenta.estaban > 0 { let _ = canal.try_send(.Biblioteca); macos.despertar() } } else { break }
+            std.sys.Clock.sleep(std.time.seconds(5))
+            if pedidos.len() > 0 { break }
+        }
+    }
+}
+
+/// Dice cómo ha ido, y deja apuntado lo que falte. Con `sola`, un corte no se cuenta: ya se contó el primero. Falso si se ha cortado.
+priv fn contar_lista(move r: Acabo_lista, todo: bool, lista: str, canal: std.sync.Channel<Resultado>, sola: bool = false) -> bool needs { sql.Db, macos.Sys, std.sys.Clock } {
+    let bien = !(r is .Corta(_, _))
+    match move r {
+        .Bien { titulo, cuenta, coleccion } => {
+            let vuelve = cuenta.nuevos + cuenta.estaban > 0 && ((library.pending(true) ?? .None) is .Some(x) && x.batch < 0)
+            let _ = canal.try_send(.Haz([.Terminado(dicho_lista(una_linea(titulo, 60), cuenta, !todo), vuelve), .DeYoutube(.Llego(coleccion))]))
+        }
+        .Mal(m) => { let _ = canal.try_send(.Haz([.Terminado(dicho_mal_lista(m), false)])) }
+        .Corta(c, empezada) => {
+            // Sin red no es un corte suyo: se sigue en cuanto la haya.
+            if empezada && !(c is .SinRed) { let _ = sql"UPDATE yt_listas SET cortes = cortes + 1 WHERE lista = $lista".exec() ?? 0 }
+            let _ = canal.try_send(.Haz([if sola { .DeYoutube(.Parada) } else { .Terminado(dicho_corte(c, empezada && todo), false) }]))
+        }
+        .Parada(empezo) => { rematar_deshecha(empezo, ahora()) ?? (); let _ = canal.try_send(.Haz([.DeYoutube(.Parada)])) }
+    }
+    macos.despertar()
+    bien
+}

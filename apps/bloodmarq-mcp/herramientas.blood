@@ -7,6 +7,13 @@ priv const MAX_DIRECCION: u64 = 2_048
 priv const MAX_NOMBRE: u64 = 120
 priv const MAX_DESPLAZAMIENTO: u64 = 1_000_000
 
+/// Lo que ocupa como mucho una página de resultados. Un agente corta o rechaza respuestas mucho mayores, y cien enlaces con sus notas llegaban a varios megas.
+priv const MAX_PAGINA: u64 = 60_000
+/// En un resultado de búsqueda basta con reconocer el enlace: lo entero lo da get_bookmark.
+priv const TITULO_EN_LISTA: u64 = 500
+priv const TEXTO_EN_LISTA: u64 = 600
+priv const ETIQUETAS_EN_LISTA: u64 = 30
+
 @derive(Copy, Eq, Show)
 priv enum ErrorValidacion {
     ListaVacia
@@ -18,6 +25,8 @@ priv enum ErrorValidacion {
     ColeccionRequerida
     EtiquetaInvalida
     EtiquetaInexistente
+    /// Cuántos enlaces han cambiado, y de cuántos.
+    AMedias(u64, u64)
 }
 
 pub struct Salida {
@@ -212,6 +221,8 @@ priv struct BookmarkJson {
     pub created_ms: i64
     pub updated_ms: i64
     pub deleted_ms: i64
+    /// Solo en una búsqueda, cuando algo de lo de arriba no viene entero.
+    @std.Json(omit_empty: true) pub truncated: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -228,6 +239,9 @@ priv struct HighlightJson {
 priv struct SearchResultJson {
     pub total: u64
     pub bookmarks: Vec<BookmarkJson>
+    /// El offset de la página siguiente; 0 si no queda nada.
+    pub next_offset: u64
+    @std.Json(omit_empty: true) pub notice: str = ""
 }
 
 @derive(std.Json)
@@ -314,7 +328,7 @@ priv fn accion(mensaje: str, id: Option<i64>, count: Option<u64>) -> str {
 priv fn decodificar<T: std.Json>(json: str) -> Result<T, str> {
     match try std.json.decode<T>(json) {
         .Ok(v) => .Ok(v),
-        .Err(_) => .Err("Los argumentos no son un JSON válido o contienen campos no permitidos."),
+        .Err(e) => .Err("Los argumentos no son un JSON válido, les falta algo o sobra algo${if e.field is .Some(f) { ": revisa «$f»" } else { "" }}."),
     }
 }
 
@@ -470,7 +484,7 @@ priv fn bookmark_json(b: library.Bookmark, todas: [library.Collection]) -> Bookm
     let suyas: Vec<i64> = [c for c in library.collections_of(b.id)? if coleccion_en(c, todas)]
     BookmarkJson {
         id: b.id
-        url: b.url.clone()
+        url: library.direccion_sin_llave(b.url)
         title: titulo_visto(b)
         description: b.description.clone()
         site: b.site.clone()
@@ -486,6 +500,50 @@ priv fn bookmark_json(b: library.Bookmark, todas: [library.Collection]) -> Bookm
         updated_ms: b.updated_ms
         deleted_ms: b.deleted_ms
     }
+}
+
+/// Las primeras `max` letras, y si se ha dejado algo fuera.
+priv fn recorte(s: str, max: u64) -> (str, bool) {
+    if letras(s) <= max { return (s.clone(), false) }
+    let (n, fin) = (0u64, 0u64)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 0x80 && bytes[i] <= 0xBF { continue }
+        if n == max { fin = i; break }
+        n += 1
+    }
+    ("${s[0..fin]}…", true)
+}
+
+priv fn en_lista(b: library.Bookmark, todas: [library.Collection]) -> BookmarkJson needs { sql.Db } fails { sql.Error } {
+    let x = bookmark_json(b, todas)?
+    let (titulo, a) = recorte(x.title, TITULO_EN_LISTA)
+    let (descripcion, c) = recorte(x.description, TEXTO_EN_LISTA)
+    let (nota, d) = recorte(x.note, TEXTO_EN_LISTA)
+    let e = x.tags.len() > ETIQUETAS_EN_LISTA
+    let tags: Vec<str> = [x.tags[i].clone() for i in 0..std.num.min<u64>(x.tags.len(), ETIQUETAS_EN_LISTA)]
+    BookmarkJson { title: titulo, description: descripcion, note: nota, tags, truncated: if a || c || d || e { .Some(true) } else { .None }, ..x }
+}
+
+/// Los que caben en una respuesta, y cuántas filas de las pedidas quedan contadas. Siempre va al menos uno. En la papelera un enlace puede salir varias
+/// veces, una por cada vez que se tiró: van juntas, o la página siguiente se las saltaría.
+priv fn pagina(pedidas: [library.Bookmark], vistas: [library.Bookmark], todas: [library.Collection]) -> (Vec<BookmarkJson>, u64) needs { sql.Db } fails { sql.Error } {
+    let items: Vec<BookmarkJson> = []
+    let (ocupan, k) = (0u64, 0u64)
+    for i in 0..pedidas.len() {
+        let suyas: Vec<BookmarkJson> = []
+        let pesan: u64 = 0
+        while k < vistas.len() && vistas[k].id == pedidas[i].id {
+            let x = en_lista(vistas[k], todas)?
+            pesan += std.json.encode(x).len() + 1
+            suyas.push(x)
+            k += 1
+        }
+        if !items.is_empty() && ocupan + pesan > MAX_PAGINA { return (items, i) }
+        ocupan += pesan
+        for x in suyas { items.push(x.clone()) }
+    }
+    (items, pedidas.len())
 }
 
 priv fn highlight_json(h: library.Highlight) -> HighlightJson {
@@ -561,6 +619,9 @@ priv struct Nombrado {
     @std.Json(default: true) names: Option<Vec<str>>
 }
 
+/// Tras un cambio sobre muchos, la búsqueda tarda un rato en saberlo: se dice, para que nadie dé por perdido lo que está.
+priv fn aviso_atrasados() -> str needs { sql.Db } fails { sql.Error } { let n = library.stale_links()?; if n == 0 { "" } else { "La búsqueda se está poniendo al día y le ${if n == 1 { "falta 1 enlace" } else { "faltan $n enlaces" }}: puede no salir todo. Con BloodmarQ abierta tarda segundos." } }
+
 priv fn n_enlaces(n: u64) -> str { if n == 1 { "1 enlace" } else { "$n enlaces" } }
 
 /// Cómo se llamará un cambio en el historial de la app, y los enlaces que toca. Nada si la herramienta solo lee.
@@ -568,28 +629,18 @@ priv fn alcance_del_cambio(nombre: str, a: Nombrado) -> Option<(str, Vec<i64>)> 
     let ids = a.ids.clone() ?? []
     let n = n_enlaces(ids.len())
     let id = a.id ?? 0
-    let de_etiquetas: Vec<i64> = []
-    if nombre.ends_with("_tag") || nombre == "merge_tags" {
-        for e in library.normalize_tags(a.names.clone() ?? [(a.old_name ?? a.name ?? "").clone()]) { for i in library.ids_with_tag(e)? { de_etiquetas.push(i) } }
-    }
     .Some(match nombre {
         "create_bookmark" => { let u = (a.url ?? "").clone(); ("Guardar ${library.site_of(u)}", if library.id_of(u, false)? is .Some(i) { [i] } else { [] }) }
         "update_bookmark" => ("Cambiar un enlace", [id])
         "move_bookmarks" => ("Mover $n", ids)
         "add_to_collection" => ("Añadir $n a otra colección", ids)
         "remove_from_collection" => ("Sacar $n de una colección", ids)
-        "tag_bookmarks" => ("Etiquetar $n", ids)
         "favorite_bookmarks" => ("Cambiar favoritos: $n", ids)
         "trash_bookmarks" => ("Tirar $n", ids)
         "restore_bookmarks" => ("Restaurar $n", ids)
         "create_collection" => ("Crear una colección", [])
         "rename_collection" => ("Cambiar el nombre de una colección", [])
         "move_collection" => ("Mover una colección", [])
-        "merge_collections" => { let suyos: Vec<i64> = []; for c in ids { for i in library.ids_directly_in(c)? { suyos.push(i) } }; ("Fusionar dos colecciones", suyos) }
-        "delete_collection" => ("Quitar una colección", library.ids_directly_in(id)?)
-        "rename_tag" => ("Cambiar el nombre de «${a.old_name ?? ""}»", de_etiquetas)
-        "merge_tags" => ("Fusionar etiquetas", de_etiquetas)
-        "delete_tag" => ("Borrar la etiqueta «${a.name ?? ""}»", de_etiquetas)
         "add_highlight" => ("Subrayar", [a.bookmark_id ?? 0])
         "delete_highlight" => ("Quitar un subrayado", [(sql"SELECT bookmark FROM highlights WHERE id = $id".scalar_opt<i64>()? ?? 0)])
         _ => return .None
@@ -600,15 +651,19 @@ priv fn alcance_del_cambio(nombre: str, a: Nombrado) -> Option<(str, Vec<i64>)> 
 /// juntos: sin el uno no se hace el otro.
 pub fn ejecutar(nombre: str, json: str, cliente: str = "MCP") -> Salida needs { sql.Db, std.sys.Clock } {
     let .Ok(a) = try std.json.decode<Nombrado>(json) else { return responder(nombre, json) }
-    if !cambia_algo(nombre) { return responder(nombre, json) }
+    // También de una vez, y así todo lo que dice es del mismo momento.
+    if !cambia_algo(nombre) {
+        let dicho = try sql.tx(|mut tx: sql.Tx| -> Salida { provide { sql.InTx(tx.id()) } { responder(nombre, json) } })
+        return match move dicho { .Ok(s) => s, .Err(e) => por_que_no(e) }
+    }
+    if EN_PARTES.any({ x => x == nombre }) { return responder(nombre, json, cliente) }
     let fallida: Option<Salida> = .None
     let r = try sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<Salida, sql.Error> { provide { sql.InTx(tx.id()) } { try {
         let (titulo, ids) = alcance_del_cambio(nombre, a)? ?? fail sql.Error.Usage
         let foto = if nombre == "trash_bookmarks" { library.photo_repeats(ids)? } else if nombre == "update_bookmark" || nombre == "create_bookmark" { library.photo_texts(ids)? } else { library.photo(ids)? }
-        // Las que puede dejar sin nada público. La que borra o funde es suya: esa sí tiene que dejar de estar.
-        let vacia = ["move_bookmarks", "remove_from_collection", "trash_bookmarks", "restore_bookmarks", "move_collection", "delete_collection", "merge_collections", "update_bookmark"].any({ x => x == nombre })
-        let quitadas: Vec<i64> = if nombre == "delete_collection" { [a.id ?? 0] } else if nombre == "merge_collections" { a.ids.clone() ?? [] } else { [] }
-        let veia: Vec<i64> = if vacia { [c.id for c in library.spoken_outside()? if !quitadas.contains(c.id)] } else { [] }
+        // Las que puede dejar sin nada público.
+        let vacia = ["move_bookmarks", "remove_from_collection", "trash_bookmarks", "restore_bookmarks", "move_collection", "update_bookmark"].any({ x => x == nombre })
+        let veia: Vec<i64> = if vacia { [c.id for c in library.spoken_outside()?] } else { [] }
         let salida = responder(nombre, json)
         if salida.error { fallida = .Some(salida); fail sql.Error.Usage }
         if vacia { library.keep_spoken(veia)? }
@@ -624,8 +679,33 @@ priv fn cambia_algo(nombre: str) -> bool { !["search_bookmarks", "get_bookmark",
 
 priv fn por_que_no(e: sql.Error) -> Salida { fallo(if e is .Busy || e is .Timeout { "La biblioteca está ocupada; inténtalo de nuevo." } else { "La biblioteca no pudo completar la acción." }) }
 
-priv fn responder(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock } {
-    try { ejecutar_interno(nombre, json)? } catch {
+/// Las que pueden tocar miles de enlaces y rehacer su índice. Van por partes, cada una con su apunte, para no tener parada la app que está delante.
+priv const EN_PARTES: [str; 6] = ["tag_bookmarks", "rename_tag", "merge_tags", "delete_tag", "merge_collections", "delete_collection"]
+
+/// Los enlaces públicos que están ahora en estas colecciones, o que llevan alguna de estas etiquetas.
+priv fn de_estas(cs: [i64]) -> Vec<i64> needs { sql.Db } fails { sql.Error } { let out: Vec<i64> = []; for c in cs { for i in library.ids_directly_in(c)? { if !out.contains(i) { out.push(i) } } }; library.public_only(out)? }
+priv fn con_estas(es: [str]) -> Vec<i64> needs { sql.Db } fails { sql.Error } { library.public_only(library.ids_with_tags(es)?)? }
+
+/// Hace el cambio por partes y, al acabar con los enlaces, el remate. `quedan` dice cuáles le tocan al remate. Todas llevan la misma tanda: la persona las deshace de una vez.
+priv fn por_tandas(titulo: str, cliente: str, ids: [i64], ahora: i64, each: |[i64], u64| -> Result<(), sql.Error>, quedan: |u64| -> Result<Vec<i64>, sql.Error>, remate: |[i64], u64| -> Result<(), sql.Error>) needs { sql.Db } fails { sql.Error, ErrorValidacion } {
+    let log = library.Log { title: "$titulo ($cliente)", batch: library.new_batch(ahora)?, now_ms: ahora }
+    let n = library.in_parts(ids, log, each)
+    if n < ids.len() { if n == 0 { fail sql.Error.Busy }; fail ErrorValidacion.AMedias(n, ids.len()) }
+    // Mientras tanto otro agente, o la persona, ha podido meter alguno más. El remate también se los lleva: se miran con la biblioteca ya cogida y van en su apunte,
+    // que si no, al deshacerlo se quedarían cambiados.
+    sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> { provide { sql.InTx(tx.id()) } { try {
+        let suyos = quedan(tx.id())?
+        let foto = library.photo(suyos)?
+        remate(suyos, tx.id())?
+        let _ = library.record(log.title, foto, log.batch, "", log.now_ms)?
+    } } })?
+    // La búsqueda lo sabe después. Con la app abierta lo hace ella; si no, aquí se adelanta lo que se pueda sin hacer esperar a quien llama.
+    let hasta = std.perf.now_ns() + 1_500_000_000
+    library.refresh_stale({ => std.perf.now_ns() < hasta })
+}
+
+priv fn responder(nombre: str, json: str, cliente: str = "MCP") -> Salida needs { sql.Db, std.sys.Clock } {
+    try { ejecutar_interno(nombre, json, cliente)? } catch {
         ErrorValidacion.ListaVacia => fallo("Debes indicar al menos un identificador.")
         ErrorValidacion.ListaDemasiadoLarga => fallo("Una lista no puede tener más de $MAX_IDS elementos.")
         ErrorValidacion.IdentificadorInvalido => fallo("Los identificadores deben ser positivos.")
@@ -634,6 +714,7 @@ priv fn responder(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Cloc
         ErrorValidacion.ScopeInvalido => fallo("scope no vale con esos campos: collection_id va con scope=collection, y tag, con scope=tag.")
         ErrorValidacion.ColeccionRequerida => fallo("collection_id es obligatorio con scope=collection.")
         ErrorValidacion.EtiquetaInvalida => fallo("tag es obligatorio y debe ser una etiqueta válida con scope=tag.")
+        ErrorValidacion.AMedias(n, de) => fallo("Se ha quedado a medias: hechos $n de $de, porque la biblioteca estaba ocupada. Lo hecho está guardado; repite la misma llamada para acabar.")
         ErrorValidacion.EtiquetaInexistente => fallo("No existe la etiqueta indicada.")
         e => {
             if e is .Busy || e is .Timeout {
@@ -649,7 +730,7 @@ priv fn responder(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Cloc
     }
 }
 
-priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.sys.Clock } fails { sql.Error, ErrorValidacion } {
+priv fn ejecutar_interno(nombre: str, json: str, cliente: str) -> Salida needs { sql.Db, std.sys.Clock } fails { sql.Error, ErrorValidacion } {
     let ahora = std.num.max<i64>(1, std.sys.Clock.wall().ns / 1_000_000)
     match nombre {
         "search_bookmarks" => {
@@ -666,11 +747,11 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let orden = match orden_valido(a.order.clone() ?? (if consulta.trim().is_empty() { "newest" } else { "relevance" })) { .Ok(v) => v, .Err(m) => return fallo(m) }
             let total = library.count_matching(ambito, consulta, false, false)?
             let filas = library.list_sorted(ambito, consulta, orden, false, limite, desplazamiento, false)?
-            if ambito is .Trash { filas = library.trash_rows(filas)? }
+            let vistas = if ambito is .Trash { library.trash_rows(filas)? } else { filas.clone() }
             let colecciones = colecciones_a_la_vista()?
-            let items: Vec<BookmarkJson> = []
-            for b in filas { items.push(bookmark_json(b, colecciones)?) }
-            exito(std.json.encode(SearchResultJson { total: total.to_u64(), bookmarks: items }))
+            let (items, contadas) = pagina(filas, vistas, colecciones)?
+            let sigue = desplazamiento + contadas
+            exito(std.json.encode(SearchResultJson { total: total.to_u64(), bookmarks: items, next_offset: if contadas > 0 && sigue < total.to_u64() { sigue } else { 0 }, notice: if consulta.is_empty() { "" } else { aviso_atrasados()? } }))
         }
         "get_bookmark" => {
             let a = match decodificar<IdArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
@@ -687,9 +768,11 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let b = match a_la_vista(a.id)? { .Some(v) => v, .None => return fallo("No existe el enlace con id ${a.id}.") }
             let texto = texto_guardado(b)?
             if texto.is_empty() { return fallo("De ese enlace no hay texto guardado: puede ser una imagen sin letras o una página que aún no se ha visitado.") }
-            let desde = texto.floor_char_boundary(std.num.min<u64>(a.offset ?? 0, texto.len()))
+            // Contestar con un texto vacío parecería que ahí acaba.
+            if (a.offset ?? 0) >= texto.len() { return fallo("offset pasa del final del texto, que ocupa ${texto.len()}: usa 0 o el next_offset que te haya dado.") }
+            let desde = texto.floor_char_boundary(a.offset ?? 0)
             let hasta = texto.floor_char_boundary(std.num.min<u64>(desde + MAX_LECTURA, texto.len()))
-            exito(std.json.encode(ReadResultJson { id: b.id, title: titulo_visto(b), url: b.url.clone(), text: texto[desde..hasta].clone(), next_offset: if hasta < texto.len() { hasta } else { 0 } }))
+            exito(std.json.encode(ReadResultJson { id: b.id, title: titulo_visto(b), url: library.direccion_sin_llave(b.url), text: texto[desde..hasta].clone(), next_offset: if hasta < texto.len() { hasta } else { 0 } }))
         }
         "create_bookmark" => {
             let a = match decodificar<CreateArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
@@ -779,9 +862,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             if agregar.is_empty() && quitar.is_empty() { return fallo("Debes indicar al menos una etiqueta para añadir o quitar.") }
             for t in agregar { if quitar.contains(t) { return fallo("Una etiqueta no puede estar a la vez en add y remove.") } }
             let ids: Vec<i64> = [b.id for b in enlaces]
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.tag_many(ids, agregar, quitar, ahora) }
-            })?
+            por_tandas("Etiquetar ${n_enlaces(ids.len())}", cliente, ids, ahora, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, agregar, quitar, ahora) } }, { _ => .Ok([]) }, { _, _ => .Ok(()) })?
             exito(accion("Etiquetas actualizadas.", .None, .Some(ids.len())))
         }
         "favorite_bookmarks" => {
@@ -842,7 +923,8 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let a = match decodificar<MoveCollectionArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             let todas = colecciones_a_la_vista()?
             if a.id <= 0 || !coleccion_en(a.id, todas) { return fallo("No existe la colección indicada.") }
-            let padre = a.parent_id ?? 0
+            // Si se diera por supuesto el 0, olvidarlo sacaría la colección de donde está.
+            let .Some(padre) = a.parent_id else { return fallo("Falta parent_id: la colección que la recibe, o 0 para dejarla en el primer nivel.") }
             let antes = a.before_id ?? 0
             if padre != 0 && !coleccion_en(padre, todas) { return fallo("No existe la colección padre.") }
             if padre == a.id || es_descendiente(a.id, padre, todas) { return fallo("El movimiento crearía un ciclo en las colecciones.") }
@@ -863,17 +945,19 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             if a.destination_id <= 0 || !existe_coleccion(a.destination_id)? { return fallo("No existe la colección de destino.") }
             for c in origen { if c.id == a.destination_id { return fallo("La colección de destino no puede formar parte del origen.") } }
             let ids: Vec<i64> = [c.id for c in origen]
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.merge_collections(ids, a.destination_id, ahora, false) }
-            })?
+            let veia: Vec<i64> = [c.id for c in library.spoken_outside()? if !ids.contains(c.id)]
+            por_tandas("Fusionar dos colecciones", cliente, de_estas(ids)?, ahora, { t, tx => provide { sql.InTx(tx) } { try {
+                library.add_to_collection(t, a.destination_id, ahora)?
+                for c in ids { library.remove_from_collection(t, c, ahora)? }
+                library.keep_spoken(veia)?
+            } } }, { tx => provide { sql.InTx(tx) } { try de_estas(ids) } }, { _, tx => provide { sql.InTx(tx) } { try { library.merge_collections(ids, a.destination_id, ahora, false)?; library.keep_spoken(veia)? } } })?
             exito(accion("Colecciones fusionadas.", .None, .Some(ids.len())))
         }
         "delete_collection" => {
             let a = match decodificar<IdArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if a.id <= 0 || !existe_coleccion(a.id)? { return fallo("No existe la colección indicada.") }
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.delete_collection(a.id, false) }
-            })?
+            let veia: Vec<i64> = [c.id for c in library.spoken_outside()? if c.id != a.id]
+            por_tandas("Quitar una colección", cliente, de_estas([a.id])?, ahora, { t, tx => provide { sql.InTx(tx) } { try { library.remove_from_collection(t, a.id, ahora)?; library.keep_spoken(veia)? } } }, { tx => provide { sql.InTx(tx) } { try de_estas([a.id]) } }, { _, tx => provide { sql.InTx(tx) } { try { library.delete_collection(a.id, false)?; library.keep_spoken(veia)? } } })?
             if existe_coleccion(a.id)? { return fallo("La colección no se eliminó.") }
             exito(accion("Colección eliminada. Sus enlaces siguen en las demás en que estuvieran; los que no estaban en otra, en la Bandeja.", .None, .None))
         }
@@ -888,9 +972,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let nuevo = match una_etiqueta(a.new_name) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if viejo == nuevo { return fallo("La etiqueta nueva es igual a la anterior.") }
             if !existe_etiqueta(viejo)? { return fallo("No existe la etiqueta indicada.") }
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.rename_tag(viejo, nuevo, false) }
-            })?
+            por_tandas("Cambiar el nombre de «$viejo»", cliente, con_estas([viejo.clone()])?, ahora, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [nuevo.clone()], [viejo.clone()], ahora) } }, { tx => provide { sql.InTx(tx) } { try con_estas([viejo.clone()]) } }, { _, tx => provide { sql.InTx(tx) } { try library.rename_tag(viejo, nuevo, false) } })?
             exito(accion("Etiqueta renombrada o fusionada.", .None, .None))
         }
         "merge_tags" => {
@@ -902,18 +984,14 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
                 if n == destino { return fallo("La etiqueta de destino no puede formar parte del origen.") }
                 if !existe_etiqueta(n)? { return fallo("No existe una de las etiquetas de origen.") }
             }
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.merge_tags(nombres, destino, false) }
-            })?
+            por_tandas("Fusionar etiquetas", cliente, con_estas(nombres)?, ahora, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [destino.clone()], nombres, ahora) } }, { tx => provide { sql.InTx(tx) } { try con_estas(nombres) } }, { _, tx => provide { sql.InTx(tx) } { try library.merge_tags(nombres, destino, false) } })?
             exito(accion("Etiquetas fusionadas.", .None, .None))
         }
         "delete_tag" => {
             let a = match decodificar<TagNameArgs>(json) { .Ok(v) => v, .Err(m) => return fallo(m) }
             let nombre_limpio = match una_etiqueta(a.name) { .Ok(v) => v, .Err(m) => return fallo(m) }
             if !existe_etiqueta(nombre_limpio)? { return fallo("No existe la etiqueta indicada.") }
-            let _ = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
-                provide { sql.InTx(tx.id()) } { try library.delete_tag(nombre_limpio, false) }
-            })?
+            por_tandas("Borrar la etiqueta «$nombre_limpio»", cliente, con_estas([nombre_limpio.clone()])?, ahora, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [], [nombre_limpio.clone()], ahora) } }, { tx => provide { sql.InTx(tx) } { try con_estas([nombre_limpio.clone()]) } }, { _, tx => provide { sql.InTx(tx) } { try library.delete_tag(nombre_limpio, false) } })?
             exito(accion("Etiqueta eliminada de los enlaces.", .None, .None))
         }
         "list_highlights" => {
@@ -935,7 +1013,7 @@ priv fn ejecutar_interno(nombre: str, json: str) -> Salida needs { sql.Db, std.s
             let id = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
                 provide { sql.InTx(tx.id()) } { try library.add_highlight(a.bookmark_id, a.text, nota, color, ahora) }
             })?
-            if id == 0 { return fallo("El enlace ya tiene 100 subrayados; no se añadió ninguno.") }
+            if id == 0 { return fallo("El enlace ya tiene ${library.MAX_ANCHORED} subrayados, que es el límite; no se añadió ninguno.") }
             exito(accion("Subrayado añadido.", .Some(id), .None))
         }
         "delete_highlight" => {

@@ -56,27 +56,67 @@ pub fn rename_tag(old: str, new: str, secrets: bool = true) needs { sql.Db } fai
 /// y no sabe que están.
 pub fn merge_tags(names: [str], into: str, secrets: bool = true) needs { sql.Db } fails { sql.Error } {
     let .Some(destino) = primera_tag(into) else { return }
-    cambiar_tags(names, .Some(destino), secrets)?
+    cambiar_tags(names, .Some(destino.clone()), secrets)?
+    etiquetas_en_buscadas([(tag_name(n), destino.clone()) for n in names])?
 }
 
 /// Muchas de una vez: cada una pasa a llamarse como su pareja, y si la pareja está vacía se quita. Cada enlace se rehace una sola vez y de pocos en pocos, para no tener
 /// esperando a quien esté usando la app. Por lo que se repite: «a» que va a «b» y «b» que va a «c» no se encadenan, eso lo trae resuelto quien llama.
 pub fn recast_tags(pairs: [(str, str)]) needs { sql.Db } fails { sql.Error } {
-    let va: Map<str, str> = Map.new()
-    for (era, es) in pairs { va.insert(sin_tildes(era), tag_name(es)) }
     let ids = ids_with_tags([p.0.clone() for p in pairs])?
     let i: u64 = 0
     while i < ids.len() {
-        let estos: Vec<i64> = [ids[k] for k in i..std.num.min<u64>(i + 40, ids.len())]
-        i += 40
-        sql.tx_write(|mut tx: sql.Tx| -> () { for id in estos {
-            let quedan: Vec<str> = []
-            for e in etiquetas_en(mut tx, id)? { let q = va.lookup(sin_tildes(e)) ?? e; if !q.is_empty() && !hay_etiqueta(quedan, q) { quedan.push(q.clone()) } }
-            poner_etiquetas(mut tx, id, quedan)?
-            reindexar(mut tx, id)?
-        } })?
+        let hasta = std.num.min<u64>(i + RECAST_PART, ids.len())
+        recast_tags_of(ids[i..hasta], pairs)?
+        i = hasta
     }
+    recast_rest(pairs)?
+}
+
+/// Cuántos enlaces se cambian de una vez: cada uno rehace su fila del índice, y mientras no escribe nadie más.
+pub const RECAST_PART: u64 = 40
+
+/// Una parte de `recast_tags`, para quien apunta cada una por su lado. Al acabar todas hace falta `recast_rest`.
+pub fn recast_tags_of(ids: [i64], pairs: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    let va: Map<str, str> = Map.new()
+    for (era, es) in pairs { va.insert(sin_tildes(era), tag_name(es)) }
+    sql.tx_write(|mut tx: sql.Tx| -> () { for id in ids {
+        if !hay_enlace(mut tx, id)? { continue }
+        let quedan: Vec<str> = []
+        for e in etiquetas_en(mut tx, id)? { let q = va.lookup(sin_tildes(e)) ?? e; if !q.is_empty() && !hay_etiqueta(quedan, q) { quedan.push(q.clone()) } }
+        poner_etiquetas(mut tx, id, quedan)?
+    }; reindexar_varios(mut tx, ids)? })?
+}
+
+/// Lo que queda al acabar: las etiquetas sin ningún enlace y las búsquedas guardadas que las pedían.
+pub fn recast_rest(pairs: [(str, str)]) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM bookmark_tags)")? })?
+    etiquetas_en_buscadas(pairs)?
+}
+
+/// Las búsquedas guardadas que piden una etiqueta pasan a pedirla como se llama ahora. La que se quita del todo se queda escrita: no hay otra que poner.
+priv fn etiquetas_en_buscadas(pairs: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'saved_searches'".scalar<i64>()? == 0 { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for b in tx.query_as<Regla_guardada>(sql"SELECT id, query, refs FROM saved_searches ORDER BY id")? {
+            let nueva = std.text.join([etiqueta_en_regla(p, pairs) for p in pieces(b.query)], " ")
+            if nueva != b.query { let _ = tx.exec(sql"UPDATE saved_searches SET query = $nueva WHERE id = ${b.id}")? }
+        }
+    })?
+}
+
+priv fn etiqueta_en_regla(token: str, pairs: [(str, str)]) -> str {
+    let .Some((col, dice)) = as_filter(token) else { return token.clone() }
+    if col != "tags" { return token.clone() }
+    for (era, es) in pairs {
+        let nuevo = tag_name(es)
+        if nuevo.is_empty() || nuevo.contains("\"") || !same_tag(era, dice) || nuevo == dice { continue }
+        let neg = token.starts_with("-")
+        let cuerpo = if neg { token[1..token.len()].clone() } else { token.clone() }
+        let antes = if cuerpo.starts_with("#") { "#" } else { cuerpo[0..(cuerpo.find(":") ?? return token.clone()) + 1].clone() }
+        return "${if neg { "-" } else { "" }}$antes${if nuevo.contains(" ") || cuerpo.contains("\"") { "\"$nuevo\"" } else { nuevo }}"
+    }
+    token.clone()
 }
 
 pub fn delete_tag(name: str, secrets: bool = true) needs { sql.Db } fails { sql.Error } { cambiar_tags([name.clone()], .None, secrets)? }
@@ -116,13 +156,15 @@ priv fn cambiar_tags(names: [str], destino: Option<str>, secrets: bool) needs { 
             let esta = etiqueta_en(mut tx, name)? ?? continue
             let otra_forma = destino is .Some(d) && sin_tildes(d) == clave
             if otra_forma { if destino is .Some(d) { if d == esta.name { continue }; llamar_etiqueta(mut tx, d)? } }
+            let tocados: Vec<i64> = []
             for r in tx.query_as<Id>(sql"SELECT bookmark_id AS id FROM bookmark_tags WHERE tag_id = ${esta.id}")? {
                 if !secrets && es_privado(mut tx, r.id)? { continue }
                 let quedan: Vec<str> = [e.clone() for e in etiquetas_en(mut tx, r.id)? if sin_tildes(e) != clave]
                 if destino is .Some(d) { if !hay_etiqueta(quedan, d) { quedan.push(d.clone()) } }
                 poner_etiquetas(mut tx, r.id, quedan)?
-                reindexar(mut tx, r.id)?
+                tocados.push(r.id)
             }
+            reindexar_varios(mut tx, tocados)?
             if !otra_forma { let _ = tx.exec(sql"DELETE FROM tags WHERE id = ${esta.id} AND id NOT IN (SELECT tag_id FROM bookmark_tags)")? }
         }
     })?

@@ -1,0 +1,118 @@
+/// Las imágenes de las conversaciones en el disco: cuánto ocupan, cómo se sueltan sin perder lo que se dijo de ellas, y qué queda de una conversación borrada, que tiene que
+/// ser nada.
+///
+/// Cada una está dos veces: en la carpeta `charla` y, entera, en lo que el modelo recuerda de la conversación. Se quitan de las dos.
+namespace bloodmarq
+
+/// Lo que se puede deshacer el borrado de una conversación, y desde cuándo una imagen es de las viejas.
+pub const UN_MES_MS: i64 = 2_592_000_000
+/// Lo más que ocupan solas. Pasado, se sueltan las más viejas.
+priv const TOPE_CHARLA: i64 = 1_000_000_000
+priv const SESIONES_EN: [str; 4] = ["asistente/pi/sesiones", "asistente/sesiones", "asistente/apartadas/asistente/pi/sesiones", "asistente/apartadas/asistente/sesiones"]
+/// Lo que le queda al modelo en lugar de la imagen.
+priv const SIN_LA_IMAGEN: str = "{\"type\":\"text\",\"text\":\"(Aquí había una imagen que ya no se guarda.)\"}"
+
+/// Cuándo se enseñó, que va en su nombre.
+priv fn cuando_se_enseno(archivo: str) -> i64 { std.num.parse_i64(archivo[0..archivo.find("-") ?? 0]) ?? 0 }
+
+@derive(sql.Row)
+priv struct Turno_con_imagen { pub id: i64, pub conversacion: i64, pub imagenes: str }
+priv fn turnos_con_imagen() -> Vec<Turno_con_imagen> needs { sql.Db } { sql"SELECT id, conversacion, imagenes FROM turnos WHERE imagenes <> ''".query_as<Turno_con_imagen>() ?? [] }
+
+/// Las que se pueden soltar: de antes de `hasta`, y no las de la conversación abierta, que se están viendo.
+priv fn por_soltar_de_charlas(hasta: i64) -> Vec<str> needs { sql.Db } {
+    let abierta = std.num.parse_i64(ajuste("charla") ?? "") ?? 1
+    let out: Vec<str> = []
+    for t in turnos_con_imagen() { if t.conversacion != abierta { for im in imagenes_apuntadas(t.imagenes) { if es_de_charla(im.archivo) && cuando_se_enseno(im.archivo) < hasta { out.push(im.archivo.clone()) } } } }
+    out
+}
+
+/// Un renglón de lo que recuerda el modelo, sin las imágenes que lleve.
+pub fn sin_sus_imagenes(renglon: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (try renglon.find_from("{\"type\":\"image\",", i)) is .Ok(a) {
+        let b = renglon.find_from("}", a) ?? break
+        out.push_str(renglon[i..a])
+        out.push_str(SIN_LA_IMAGEN)
+        i = b + 1
+    }
+    out.push_str(renglon[i..renglon.len()])
+    out.into_str_lossy()
+}
+
+/// Suelta las de antes de `hasta`. Dice cuántas no se han dejado.
+pub fn soltar_imagenes_de_charlas(datos: str, hasta: i64) -> u64 needs { sql.Db, std.sys.Fs } {
+    let abierta = std.num.parse_i64(ajuste("charla") ?? "") ?? 1
+    let fallan: u64 = 0
+    let suyas: Set<i64> = Set.new()
+    for t in turnos_con_imagen() {
+        if t.conversacion == abierta { continue }
+        let (ims, alguna) = (imagenes_apuntadas(t.imagenes), false)
+        for k in 0..ims.len() {
+            let archivo = ims[k].archivo.clone()
+            if !es_de_charla(archivo) || cuando_se_enseno(archivo) >= hasta { continue }
+            for ruta in [std.path.join(carpeta_charla(datos), archivo), "$datos/copias/charla/$archivo"] { std.sys.Fs.remove(ruta) ?? () }
+            if std.sys.Fs.exists(std.path.join(carpeta_charla(datos), archivo)) ?? true { fallan += 1; continue }
+            ims[k] = Ensenada { archivo: "", ida: true, ..ims[k].clone() }
+            alguna = true
+        }
+        if alguna { suyas.insert(t.conversacion); let _ = sql"UPDATE turnos SET imagenes = ${apunte_de_imagenes(ims)} WHERE id = ${t.id}".exec() ?? 0 }
+    }
+    // Lo que el modelo recuerda va por días: con el de la última que se suelta basta.
+    let dia = std.time.format_date(std.time.civil_from_days(hasta / 86_400_000))
+    for c in suyas.items_view() {
+        for s in sql"SELECT sesion AS texto FROM sesiones WHERE conversacion = $c".query_as<Texto_suelto>() ?? [] { aligerar_sesion(datos, s.texto, dia) }
+    }
+    fallan
+}
+priv fn aligerar_sesion(datos: str, sesion: str, dia: str) needs { std.sys.Fs } {
+    if sesion.len() < 30 { return }
+    for dir in SESIONES_EN {
+        for e in std.sys.Fs.list(std.path.join(datos, dir)) ?? [] {
+            if !e.name.ends_with("_$sesion.jsonl") { continue }
+            let ruta = std.path.join(std.path.join(datos, dir), e.name)
+            let era = std.sys.Fs.read_text(ruta) ?? continue
+            let ahora_ = std.text.join([if l.contains("{\"type\":\"image\",") && (dato(std.json.Cursor.new(std.bytes.of_str(l)), ["timestamp"]) < dia) { sin_sus_imagenes(l) } else { l.clone() } for l in era.split("\n")], "\n")
+            if ahora_ != era { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(ahora_)) ?? () }
+        }
+    }
+}
+
+/// Lo que ocupan las conversaciones, con lo que el modelo recuerda de ellas, y lo que se ganaría al soltar las imágenes de hace más de un mes.
+fn medir_charlas(datos: str, ahora_ms: i64, mut vistos: Contados) -> (i64, i64) needs { sql.Db, std.sys.Fs, macos.Sys } {
+    let pesan = pesa_carpeta(carpeta_charla(datos), mut vistos)
+    for d in SESIONES_EN { pesan += pesa_carpeta(std.path.join(datos, d), mut vistos) }
+    let gana: i64 = 0
+    let suyas = Contados {}
+    for n in por_soltar_de_charlas(ahora_ms - UN_MES_MS) { let g = con_su_clon(datos, "charla", n, mut suyas); gana += g + g * 4 / 3 }
+    (pesan, std.num.min<i64>(gana, pesan))
+}
+
+/// Si las imágenes pasan del tope, se sueltan las más viejas hasta dejar sitio para las siguientes.
+pub fn acotar_charlas(datos: str, tope: i64 = TOPE_CHARLA) needs { sql.Db, std.sys.Fs } {
+    let hay: Vec<(i64, i64)> = []
+    let total: i64 = 0
+    for x in std.sys.Fs.list(carpeta_charla(datos)) ?? [] { if es_de_charla(x.name) { total += (std.sys.Fs.stat(std.path.join(carpeta_charla(datos), x.name)) ?? continue).len.to_i64() } }
+    if total <= tope { return }
+    for n in por_soltar_de_charlas(std.i64.MAX) { hay.push((cuando_se_enseno(n), (std.sys.Fs.stat(std.path.join(carpeta_charla(datos), n)) ?? continue).len.to_i64())) }
+    hay.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let hasta: i64 = 0
+    for (ms, pesa) in hay { if total <= tope * 8 / 10 { break }; total -= pesa; hasta = ms + 1 }
+    let _ = soltar_imagenes_de_charlas(datos, hasta)
+}
+
+/// Borra una conversación sin vuelta atrás: ni en lo que se puede deshacer, ni sus imágenes, ni lo que el modelo recuerda. Los archivos se van con `limpiar_borrado`.
+pub fn borrar_charla_del_todo(id: i64) needs { sql.Db } fails { sql.Error } {
+    borrar_conversacion(id)?
+    let marca = "\"c\":\"v|$id|"
+    let _ = sql"DELETE FROM history WHERE instr(changes, $marca) > 0".exec()?
+    ajustar("por_limpiar", "si")?
+}
+/// Lo mismo con las borradas hace más de un mes: «borrar» no puede querer decir «hasta que hagas otras doscientas cosas». Dice si había alguna.
+pub fn olvidar_charlas_borradas(ahora_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'history'".scalar<i64>()? == 0 { return false }
+    let n = sql"DELETE FROM history WHERE title = 'Borrar la conversación' AND at_ms < ${ahora_ms - UN_MES_MS}".exec()?
+    if n > 0 { ajustar("por_borrar", "si")? }
+    n > 0
+}

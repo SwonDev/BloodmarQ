@@ -50,6 +50,10 @@ for f in libbloodmarq-oido.dylib bloodmarq-habla; do codesign --sign - --force "
 # El que lee los PDF, encerrado: es el único que mira por dentro un archivo que puede venir de cualquiera.
 .tools/blood/bin/blood build bloodmarq.pdf.main -o "$A/Contents/Helpers/bloodmarq-pdf"
 codesign --sign - --force "$A/Contents/Helpers/bloodmarq-pdf"
+# El que encierra cada orden de la terminal del asistente, y por el que sale a la red. Es el único que puede dejar la caja del asistente: «runtime» no deja que otro programa se le
+# cuele dentro.
+.tools/blood/bin/blood build bloodmarq.caja.main -o "$A/Contents/Helpers/bloodmarq-caja"
+codesign --sign - --options runtime --force "$A/Contents/Helpers/bloodmarq-caja"
 # El que habla con los demás Mac de la persona por la red local.
 # Lleva dentro su versión, firmada con él: la clave de este Mac no se le pasa a una más antigua.
 V=$(mktemp); printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>es.bloodmarq.enlace</string><key>CFBundleVersion</key><string>%s</string></dict></plist>' "$(plutil -extract CFBundleShortVersionString raw empaquetado/Info.plist)" > "$V"

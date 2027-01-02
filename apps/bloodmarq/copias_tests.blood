@@ -166,21 +166,10 @@ test "los fallos al borrar una copia no se dan por hechos" {
         assert s.aviso is .Some(a) && a.fallo && a.texto == "No se ha podido borrar la copia"
         assert library.copies_of(id)?.len() == 1 && std.sys.Fs.exists(ruta)? && std.sys.Fs.exists(paso)?
         assert correr("/bin/chmod", ["755", "$dir/paginas"], 5) is .Some(_)
-        // Si ya se apartó el archivo, un fallo al quitarlo también se dice con su estado real.
-        let (otro, _) = library.add(library.NewBookmark { url: "https://a.es/2" }, 2)?
-        library.add_copy_of(otro, 6, "$otro-6.html", 9, false, "hola")?
-        let otra = library.copies_of(otro)?[0].clone()
-        let ruta2 = "$dir/paginas/${otra.file}"
-        let paso2 = "$ruta2.borrando"
-        std.sys.Fs.make_dir_all("$ruta2/hijo")?
-        let t = Estado { datos: dir.clone(), copias_web: library.copies_of(otro)? }
-        al_tocar(mut t, .TirarCopia(otra.id))
-        assert t.aviso is .Some(a) && a.fallo && a.texto == "No se ha podido borrar el archivo de la copia, que ya no está en la biblioteca"
-        assert library.copies_of(otro)?.is_empty() && std.sys.Fs.exists(paso2)?
     }
 }
 
-test "tirar una copia borra la ficha y el archivo, y no deja un .borrando a medio borrar" {
+test "tirar una copia la aparta, deshacer la devuelve igual, y si no se pide se borra del todo" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
         library.migrate()?
         memoria_migrar()?
@@ -196,8 +185,14 @@ test "tirar una copia borra la ficha y el archivo, y no deja un .borrando a medi
         let s = Estado { datos: dir.clone(), copias_web: library.copies_of(id)? }
         al_tocar(mut s, .TirarCopia(copia.id))
         assert s.aviso is .Some(a) && !a.fallo && a.texto == "Copia borrada"
-        assert library.copies_of(id)?.is_empty()
-        assert (!std.sys.Fs.exists(ruta)?) && (!std.sys.Fs.exists("$ruta.borrando")?)
+        assert library.copies_of(id)?.is_empty() && !std.sys.Fs.exists(ruta)? && sin_copia_querida(id)?
+        al_tocar(mut s, .Deshacer)
+        assert library.copies_of(id)? == [copia.clone()] && std.sys.Fs.read_text(ruta)? == "hola" && library.copy_text(id)? == .Some((5, "hola")) && !sin_copia_querida(id)?
+        al_tocar(mut s, .TirarCopia(copia.id))
+        // Lo que se haga después es lo que deshace ⌘Z; el botón del aviso sigue siendo de la copia.
+        al_tocar(mut s, .SoltarRescate(s.rescates - 1))
+        assert std.sys.Fs.exists("$ruta.borrando")?
+        al_tocar(mut s, .SoltarRescate(s.rescates))
         assert std.sys.Fs.list("$dir/paginas")?.is_empty()
     }
 }
@@ -231,6 +226,89 @@ test "volver a una copia anterior a los nombres de enlace la deja entera y sus n
             let nota2 = (library.get(pag)? ?? fail sql.Error.NotFound).note
             assert nota2 == "Mira [Pan](bmq:$nombre)" && library.bmq_id("bmq:$nombre")? == .Some(pan)
             assert library.upgrade_pending()? is .Nada
+        }
+    }
+}
+
+test "la limpieza no se lleva la copia que la persona está mirando para volver a ella" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("copia-mirada")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "A" }, 1)?
+            let t = ahora()
+            let elegida = backup.make(dir, t - 2 * 86_400_000)?
+            library.set_note(id, "cambio", 2)?
+            let _ = backup.make(dir, t - 86_400_000)?
+            apuntar_comparada(elegida.path)
+            let _ = backup.purge(dir, t, true, copia_comparada())
+            assert backup.verify(elegida.path) && volver_a_copia(dir, dir, elegida, t) && library.get(id)?.get()?.note.is_empty()
+            // Pasada una hora ya nadie la está mirando.
+            ajustar("copia_mirada", "${t - 3_700_000}|${elegida.path}")?
+            assert copia_comparada().is_empty()
+        }
+    }
+}
+
+test "volver a una copia que se borra mientras tanto, o que no tiene enlaces, no cambia nada" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("copias-ida")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let vacia = backup.make(dir, ahora() - 9 * 86_400_000)?
+            sql.tx_write(|mut tx: sql.Tx| -> () { for i in 1..20001i64 { let _ = tx.exec(sql"INSERT INTO bookmarks(id, url, title, site, body, source, created_ms, updated_ms) VALUES($i, ${"https://s.invalid/$i"}, 'T', 's.invalid', '', '', $i, $i)")? } })?
+            let de = backup.make(dir, ahora() - 5 * 86_400_000)?
+            let _ = library.add(library.NewBookmark { url: "https://a.es/despues", title: "otro" }, 3)?
+            // De este hace falta lo que decía la copia, que ya no estará.
+            library.set_note(5, "de hoy", 4)?
+            let habia = library.count(.All)?
+            assert !volver_a_copia(dir, dir, vacia, ahora() + 30_000) && library.count(.All)? == habia
+            let paso = "$dir/copias/antes-de-restaurar-${de.made_ms + 60_000}.tmp"
+            scope {
+                // Otro hilo la borra justo cuando la vuelta está guardando cómo estaba todo.
+                let borra = fork { for _ in 0..6000u64 { if std.sys.Fs.exists(paso) ?? false { break }; std.sys.Clock.sleep(std.time.millis(1)) }; std.sys.Fs.remove(de.path) ?? () }
+                let bien = volver_a_copia(dir, dir, de, de.made_ms + 60_000)
+                std.tasks.Task.join_ok(move borra)
+                std.test.assert_msg(!bien && library.count(.All)? == habia, "dice $bien y quedan ${library.count(.All)?} de $habia")
+            }
+            assert !(std.sys.Fs.exists(de.path) ?? true)
+        }
+    }
+}
+
+test "volver a una copia solo toca lo que ha cambiado, y si se cierra antes de rehacer la búsqueda, se sigue al abrir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("copias-poco")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for k in 0..200i64 { let _ = library.add(library.NewBookmark { url: "https://a.es/$k", title: "Antiguo $k", tags: ["vieja"] }, 1)? } } })?
+            let ids = library.ids()?
+            let de = backup.make(dir, 1_700_000_000_000)?
+            library.tag_many(ids[0..100], ["nueva"], ["vieja"], 2)?
+            library.refresh_stale({ => true })
+            let era = leer_como_era(de.path)?
+            // Como si la app se cerrara justo después de cambiar las filas.
+            assert poner_como_era(std.path.join(dir, "biblioteca.sqlite"), era, { => true }, { _ => .Ok(()) })? && comparar_copia(de).igual
+            std.test.assert_msg(library.stale_index()? == 100, "de doscientos se rehacen ${library.stale_index()?}")
+            // Al abrirla, la ventana dice que la búsqueda va por detrás; lo demás ya es lo de la copia.
+            library.migrate()?
+            let s = Estado { alcance: .All, consulta: "nueva" }
+            relistar(mut s)
+            assert s.atrasados == 100 && library.ids_with_tag("vieja")?.len() == 200 && library.ids_with_tag("nueva")?.is_empty()
+            library.refresh_stale({ => true })
+            assert mirar_atrasados(mut s) && s.atrasados == 0 && s.filas.is_empty() && library.count_matching(.All, "vieja", true)? == 200
+            // Si falla a mitad, no ha cambiado nada.
+            library.tag_many(ids[0..3], ["otra"], [], 3)?
+            assert (try poner_como_era(std.path.join(dir, "biblioteca.sqlite"), era, { => true }, { _ => .Err(sql.Error.Internal) })) is .Err(_) && library.ids_with_tag("otra")?.len() == 3
         }
     }
 }

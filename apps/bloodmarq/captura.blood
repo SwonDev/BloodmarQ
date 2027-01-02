@@ -2,9 +2,10 @@
 namespace bloodmarq
 
 /// `otras` son las demás imágenes que ofrece, por si la portada no vale; `rotulo`, lo que pone en la pestaña, que puede no ser el título.
-pub struct Pagina { pub url: str = "", pub titulo: str = "", pub rotulo: str = "", pub descripcion: str = "", pub portada: str = "", pub otras: Vec<str> = [], pub iconos: Vec<(u64, str)> = [], pub texto: str = "", pub salto: str = "", pub tipo: str = "", pub fuente: str = "", pub publicado: i64 = 0 }
+pub struct Pagina { pub url: str = "", pub titulo: str = "", pub rotulo: str = "", pub descripcion: str = "", pub portada: str = "", pub otras: Vec<str> = [], pub iconos: Vec<(u64, str)> = [], pub texto: str = "", pub salto: str = "", pub tipo: str = "", pub fuente: str = "", pub bytes: Vec<u8> = [], pub publicado: i64 = 0 }
 
-pub enum Fallo { Privada, SinConexion, Red(str), Estado(i64), Muro }
+/// `Dicho`, lo que cuenta el propio sitio de por qué no está: volver a probar no lo cambia. `Se_gasta` es que solo vale una vez, y no se ha ido.
+pub enum Fallo { Privada, SinConexion, Red(str), Estado(i64), Muro, Dicho(str), Se_gasta }
 
 /// A dónde lleva una dirección.
 @derive(Copy, Eq, Show)
@@ -17,8 +18,12 @@ fn Fallo.texto(f: Fallo) -> str {
         .Red(q) => "No se ha podido visitar: $q"
         .Estado(n) => "El sitio ha respondido con un error $n"
         .Muro => NO_DEJA.clone()
+        .Dicho(q) => q.clone()
+        .Se_gasta => DE_UN_USO.clone()
     }
 }
+
+pub const DE_UN_USO: str = "Es un enlace de un solo uso: visitarlo lo gastaría"
 
 /// El sitio contesta, pero no a un programa: pide una cuenta, un pago o demostrar que se es una persona.
 pub const NO_DEJA: str = "El sitio no deja leerlo desde fuera"
@@ -64,8 +69,11 @@ pub fn titulo_de_entrar_en(titulo: str, url: str) -> bool {
 
 /// El título es el de una puerta —«Just a moment…», «Log in | Sitio»— o el del sitio a secas, y no el de la página que se guardó.
 pub fn titulo_de_muro(titulo: str, url: str) -> bool {
+    if [Idioma.Es, .En, .Zh].any({ l => titulo == decir_en(l, SIN_VER) }) { return true }
     if titulo_de_puerta(titulo) { return true }
+    // «- YouTube»: la página no sabía cómo se llama lo que enseña, y solo ha puesto el sitio.
     let t = std.text.lower(titulo.trim()).replace("!", "").replace("…", "").replace("...", "").trim().clone()
+    for raya in ["- ", "– ", "— ", "| ", "· "] { if t.starts_with(raya) { t = t[raya.len()..t.len()].trim().clone() } }
     if absoluta(url, "/") == url || absoluta(url, "/") == "$url/" { return false }
     let sitio = library.site_of(url)
     !t.is_empty() && (t == sitio || t == sitio[0..sitio.find(".") ?? sitio.len()])
@@ -165,6 +173,8 @@ priv fn traer(url: str, tope: u64, plazo_ms: u64 = 15_000, solo_web: bool = fals
         if r.direccion.is_empty() || http.is_private(r.direccion) { fail .Privada }
         if r.estado >= 300 && r.estado < 400 && !r.destino.is_empty() {
             actual = absoluta(actual, r.destino)
+            // Un boletín disfraza así sus enlaces de baja. Dentro del mismo sitio es su manera de comprobar quién entra.
+            if gasta_al_abrir(actual) && library.site_of(actual) != library.site_of(url) { fail .Se_gasta }
             continue
         }
         if r.estado >= 400 { fail .Estado(r.estado) }
@@ -179,7 +189,7 @@ pub fn donde_acaba(url: str) -> str needs { macos.Sys, std.sys.Clock, http.HostL
     let r = macos.obtener(url, 200_000, 8_000) ?? return ""
     if r.direccion.is_empty() || http.is_private(r.direccion) { return "" }
     if r.estado >= 300 && r.estado < 400 { return absoluta(url, r.destino) }
-    if r.estado == 200 { leer_pagina(url, a_texto(r.cuerpo)).salto } else { "" }
+    if r.estado == 200 { leer_pagina(url, a_texto(r)).salto } else { "" }
 }
 
 pub fn visitar(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
@@ -191,12 +201,19 @@ pub fn visitar(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.HostLo
 }
 
 priv fn visitar_una(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    if un_solo_uso(url) { fail .Se_gasta }
     let (donde, r) = traer(url, MAX_BYTES, 15_000, true)?
     if !r.tipo.contains("html") && !r.tipo.contains("xml") { return Pagina { url: donde, tipo: r.tipo.clone(), portada: if r.tipo.starts_with("image/") || r.tipo.starts_with("application/pdf") { url.clone() } else { "" } } }
-    let fuente = a_texto(r.cuerpo)
+    pagina_traida(donde, r)
+}
+
+/// La página que dice una respuesta.
+pub fn pagina_traida(donde: str, r: macos.Respuesta) -> Pagina needs { macos.Sys } {
+    let fuente = a_texto(r)
     let p = leer_pagina(donde, fuente)
     p.tipo = r.tipo.clone()
     p.fuente = move fuente
+    p.bytes = r.cuerpo.clone()
     p
 }
 
@@ -204,11 +221,14 @@ priv fn visitar_una(url: str) -> Pagina needs { macos.Sys, std.sys.Clock, http.H
 @derive(Copy)
 pub struct Portada { pub w: u64, pub h: u64, pub buena: bool }
 
+/// Cuántas imágenes se prueban: las cinco que puede ofrecer la página, y antes y después las que se sabe dónde están sin mirarla.
+const SE_PRUEBAN: u64 = 7
+
 /// Prueba las imágenes en orden y guarda, reducida, la primera buena; si no hay ninguna, la menos mala. `repetidas` son las que ya llevan otros
 /// enlaces del mismo sitio. Con `solo_buena`, la menos mala no se guarda: ya hay otra puesta.
 pub fn guardar_portada(urls: [str], repetidas: [str], ruta: str, solo_buena: bool) -> Option<Portada> needs { macos.Sys, std.sys.Clock, std.sys.Fs, http.HostLookup } {
     let suplente: Option<(Vec<u8>, u64, u64)> = .None
-    for k in 0..std.num.min<u64>(urls.len(), 6) {
+    for k in 0..std.num.min<u64>(urls.len(), SE_PRUEBAN) {
         let (_, r) = traer(urls[k], if lleva_a_pdf(urls[k]) { MAX_HOJA_PDF } else { MAX_IMAGEN }) ?? continue
         // El doble de lo que mide en pantalla, para que en una Retina se vea nítida.
         let (jpeg, w, h) = macos.miniatura(r.cuerpo, 960, 1600, false) ?? continue
@@ -356,16 +376,8 @@ priv fn probar_iconos(candidatos: [(u64, str)], ruta: str) -> u64 needs { macos.
     mide
 }
 
-/// UTF-8 si lo es; si no, Latin-1, que siempre se puede leer.
-priv fn a_texto(cuerpo: Vec<u8>) -> str {
-    let leido = try std.text.from_utf8_slice(cuerpo)
-    if leido is .Ok(s) { return s.clone() }
-    let b = std.bytes.Bytes.with_capacity(cuerpo.len() + cuerpo.len() / 4)
-    for x in cuerpo {
-        if x < 128 { b.push_byte(x) } else { b.push_byte(0xc0 | (x >> 6)); b.push_byte(0x80 | (x & 0x3f)) }
-    }
-    b.to_str() ?? ""
-}
+/// Lo que dice una respuesta, en el alfabeto en que venga escrita.
+priv fn a_texto(r: macos.Respuesta) -> str needs { macos.Sys } { macos.en_letras(r.cuerpo, r.tipo) }
 
 /// Si `s` contiene `aguja`, ya en minúsculas, en la posición `i`.
 priv fn coincide(s: str, i: u64, aguja: str) -> bool {
@@ -531,12 +543,14 @@ pub fn leer_pagina(url: str, fuente: str) -> Pagina {
     if p.publicado == 0 { p.publicado = datos.publicado_ms / 86_400_000 * 86_400_000 }
     otra(mut p, datos.imagen)
     if p.publicado == 0 { if (try fuente.find("\"datePublished\"")) is .Ok(k) { if (try fuente.find_from("\"", k + 16)) is .Ok(m) { if m < k + 24 { p.publicado = dia_iso(tijera.tramo(fuente, m + 1, m + 11)) } } } }
+    titulo_suelto = tijera.a_la_vista(titulo_suelto)
+    p.titulo = tijera.a_la_vista(p.titulo)
     p.rotulo = recortar(titulo_suelto, 300)
     if p.titulo.is_empty() { p.titulo = titulo_suelto }
     if p.descripcion.is_empty() { p.descripcion = descripcion_suelta }
     p.titulo = recortar(p.titulo, 300)
-    p.descripcion = recortar(p.descripcion, 1000)
-    let limpio = en_linea(html.decode_entities(texto.to_str() ?? ""))
+    p.descripcion = recortar(tijera.a_la_vista(p.descripcion), 1000)
+    let limpio = tijera.a_la_vista(en_linea(html.decode_entities(texto.to_str() ?? "")))
     p.texto = tijera.principio(limpio, MAX_TEXTO)
     p
 }
@@ -560,6 +574,13 @@ fn recortar_vista(s: str, tope: u64) -> str {
     if ancho_extra { visible } else { recortar(s, tope) }
 }
 
+/// Si lo que hay en `k` es el valor de un atributo. Entre el `=` y las comillas puede haber espacios.
+priv fn tras_el_igual(s: str, k: u64) -> bool {
+    let j = k
+    while j > 0 && es_blanco(s.byte(j - 1)) { j -= 1 }
+    j > 0 && s.byte(j - 1) == '='
+}
+
 /// Dónde acaba la etiqueta que empieza en `i`; un `>` entre comillas no cuenta.
 priv fn cierre(s: str, i: u64) -> Option<u64> {
     let comilla: u8 = 0
@@ -567,7 +588,7 @@ priv fn cierre(s: str, i: u64) -> Option<u64> {
         let b = s.byte(k)
         if comilla != 0 { if b == comilla { comilla = 0 } }
         else if b == '>' { return .Some(k) }
-        else if (b == '"' || b == '\'') && s.byte(k - 1) == '=' { comilla = b }
+        else if (b == '"' || b == '\'') && tras_el_igual(s, k) { comilla = b }
     }
     .None
 }
@@ -586,13 +607,29 @@ priv fn nombre_es(etiqueta: str, nombre: str) -> bool {
 }
 
 /// Lo que se sabe de una página al mirar si sigue ahí. `Dudosa`: el sitio ha contestado otra cosa —un muro, un corte suyo, «ahora no»— y eso no dice que
-/// esté ni que falte. `SinRed`: no se ha llegado a preguntar.
+/// esté ni que falte. `SinRed`: no se ha llegado a preguntar. Al comprobar una copia, además, `Otra`: contesta bien, pero no es lo que se guardó; y `Frena`: pide
+/// que se le deje en paz un rato.
 @derive(Copy, Eq, Show)
-pub enum Presencia { Sigue, NoExiste, Dudosa, SinRed }
+pub enum Presencia { Sigue, NoExiste, Dudosa, SinRed, Otra, Frena }
 
 priv fn presencia_de(f: Fallo) -> Presencia { match f { .Estado(n) => if n == 404 || n == 410 { .NoExiste } else { .Dudosa }, .SinConexion => .SinRed, _ => .Dudosa } }
 
 /// Si esa página sigue donde estaba, preguntándoselo al propio sitio.
 pub fn presencia(url: str) -> Presencia needs { macos.Sys, std.sys.Clock, http.HostLookup } {
-    match try traer(url, 3_000_000) { .Ok(_) => .Sigue, .Err(f) => presencia_de(f) }
+    match try traer(url, 3_000_000) { .Ok((donde, r)) => if es_otra_cosa(url, donde, r) { .Dudosa } else { .Sigue }, .Err(f) => presencia_de(f) }
+}
+
+/// Si lo que ha llegado no es la página que se pidió aunque el sitio conteste que todo va bien: su puerta, un muro o su portada, que es adonde muchos mandan
+/// cuando ya no la tienen.
+priv fn es_otra_cosa(url: str, donde: str, r: macos.Respuesta) -> bool needs { macos.Sys } {
+    (es_de_entrar(donde) && !es_de_entrar(url)) || (es_la_portada(donde) && !es_la_portada(url)) || (r.tipo.contains("html") && es_muro(leer_pagina(donde, a_texto(r)), url))
+}
+
+/// Si una dirección es la de un sitio a secas.
+pub fn es_la_portada(url: str) -> bool {
+    let i = (url.find("://") ?? return false) + 3
+    let hasta = std.num.min<u64>(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    if hasta <= i { return false }
+    let b = url.find_from("/", i) ?? return true
+    b + 1 >= hasta
 }

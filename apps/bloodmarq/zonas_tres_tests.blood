@@ -1,0 +1,306 @@
+/// Segunda tanda de lo encontrado por zonas: la charla, lo que suena, importar, el espacio y los agentes de fuera.
+namespace bloodmarq
+
+test "abrir YouTube cierra el vídeo X que ya sonaba" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let (yt, _) = library.add(library.NewBookmark { url: youtube.direccion_video("aaaaaaaaaaa") }, 1)?
+        let (xid, _) = library.add(library.NewBookmark { url: "https://x.com/ana/status/1", source: "x" }, 2)?
+        let b = library.get(xid)? ?? { assert false; return }
+        let m = x.Medio { url: "https://pbs.twimg.com/media/V.jpg", video: true, dura_ms: 4_000, ver: "https://video.twimg.com/V.mp4" }
+        let s = Estado { visor: .Some(Visor { marcador: xid, b, hay: [(x.Tuit { id: "1", usuario: "ana" }, m)] }) }
+        let cmds = ui.Cmds.new<Msg>()
+        atender_youtube(mut s, .Ver { id: yt, ms: -1 }, mut cmds)
+        assert s.visor is .None
+        // Y al revés: abrir el de X quita el cine y para el de la ventanita.
+        let antes = s.suenan()
+        s.escucha.suena = true
+        s.visor = .Some(Visor { marcador: xid, b: library.get(xid)?.get()?, hay: [(x.Tuit { id: "1", usuario: "ana" }, x.Medio { url: "https://pbs.twimg.com/media/V.jpg", video: true, dura_ms: 4_000, ver: "https://video.twimg.com/V.mp4" }), (x.Tuit { id: "1", usuario: "ana" }, x.Medio { url: "https://pbs.twimg.com/media/F.jpg" })] })
+        callar_lo_de_antes(mut s, antes)
+        assert s.cine is .None && s.calla_ventanita && !s.escucha.suena && s.escucha.pausa && s.visor is .Some(_)
+        // Una foto no calla a nadie.
+        s.escucha.suena = true
+        let con_video = s.suenan()
+        if s.visor is .Some(w) { s.visor = .Some(Visor { i: 1, ..w.clone() }) }
+        callar_lo_de_antes(mut s, con_video)
+        assert s.escucha.suena && s.visor is .Some(_)
+        // Ponerse a escuchar un artículo quita el vídeo.
+        s.escucha.suena = false
+        if s.visor is .Some(w) { s.visor = .Some(Visor { i: 0, ..w.clone() }) }
+        let callado = s.suenan()
+        s.escucha.suena = true
+        callar_lo_de_antes(mut s, callado)
+        assert s.visor is .None && s.escucha.suena
+    }
+}
+
+test "apartar una pregunta que no entró conserva el intercambio anterior" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7 }
+        decir(mut s, .Persona, "intercambio guardado")
+        decir(mut s, .Asistente, "respuesta guardada")
+        let privada = "pregunta sobre la pestaña privada"
+        sql.exec_script("CREATE TRIGGER no_cabe BEFORE INSERT ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        decir(mut s, .Persona, privada)
+        assert llevar_aparte(mut s) == privada
+        assert sql"SELECT count(*) FROM turnos WHERE conversacion = 7 AND texto IN ('intercambio guardado', 'respuesta guardada')".scalar<i64>()? == 2
+    }
+}
+
+test "un turno llevado a privada no reaparece al reintentar" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7 }
+        let privada = "pregunta sobre la pestaña privada"
+        sql.exec_script("CREATE TRIGGER no_cabe BEFORE INSERT ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        decir(mut s, .Persona, privada)
+        assert !s.sin_escribir.is_empty()
+        assert llevar_aparte(mut s) == privada && s.aparte
+        sql.exec_script("DROP TRIGGER no_cabe;")?
+        entrar_aparte(mut s, false)
+        decir(mut s, .Persona, "hola público")
+        assert sql"SELECT count(*) FROM turnos WHERE conversacion = 7 AND texto = ${privada}".scalar<i64>()? == 0
+    }
+}
+
+test "completar una respuesta también reemplaza su copia pendiente" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7, pensando: true, hablando: "Tienes sie" }
+        let ordenes = std.sync.Channel.unbounded<Orden>()
+        defer std.sync.Channel.release(move ordenes)
+        sql.exec_script("CREATE TRIGGER no_cabe BEFORE INSERT ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        preguntar(mut s, "sigue", ordenes)
+        assert completar(mut s, "Tienes siete enlaces")
+        sql.exec_script("DROP TRIGGER no_cabe;")?
+        decir(mut s, .Persona, "otra pregunta")
+        assert sql"SELECT count(*) FROM turnos WHERE conversacion = 7 AND voz = 'asistente' AND texto = 'Tienes siete enlaces'".scalar<i64>()? == 1
+    }
+}
+
+priv fn pintar_charla_larga(s: Estado, mut v: ui.View<Msg>) { dibujar(s, 1_000_000, mut v) }
+
+test "una respuesta que crece no mueve el turno que se está leyendo" {
+    let s = Estado { lateral: .Agente, ancho: 1200.0, alto: 780.0, pensando: true }
+    for i in 0..64u64 { s.turnos.push(Turno { voz: if i % 2 == 0 { .Persona } else { .Asistente }, texto: "turno $i ".repeat(16) }) }
+    let _ = s.altos.repasar(s.turnos, "", true)
+    let w = ui.Scene.open<Msg>(4096, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let desde = s.turnos.len() - 60
+    let id = id_turno(62, desde)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_charla_larga)
+    if w.rect_of(id_turnos().child("vivo")) is .Some(z) { s.altos.medir_vivo(z.h) }
+    s.subir_charla(120.0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_charla_larga)
+    let y = match w.rect_of(id) { .Some(q) => q.y, .None => -1.0 }
+    s.hablando = "respuesta larga que sigue llegando\n".repeat(80)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_charla_larga)
+    let nuevo_y = match w.rect_of(id) { .Some(q) => q.y, .None => -1.0 }
+    std.test.assert_msg(y > 0.0 && nuevo_y > 0.0 && std.f32.abs(nuevo_y - y) < 1.0, "$y → $nuevo_y")
+    // Al rodar se cuenta con lo que ha crecido: bajar lo mismo que se subió ya no es llegar al final.
+    if w.rect_of(id_turnos().child("vivo")) is .Some(z) { s.altos.medir_vivo(z.h) }
+    let vivo = w.rect_of(id_turnos().child("vivo"))
+    std.test.assert_msg(s.subida_de_verdad() > 1_000.0, "${s.subida_de_verdad()} ${vivo is .Some(_)} ${if vivo is .Some(z) { z.h } else { 0.0 }} ${s.altos.pie(64)} ${s.charla_pie}")
+    // Abajo del todo se sigue viendo lo último según llega.
+    s.subir_charla(0.0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_charla_larga)
+    let fin = match w.rect_of(id_turnos().child("vivo")) { .Some(q) => q.y + q.h, .None => 0.0 }
+    s.hablando = "${s.hablando}y más\ny más\ny más\n"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_charla_larga)
+    let otro = match w.rect_of(id_turnos().child("vivo")) { .Some(q) => q.y + q.h, .None => 0.0 }
+    std.test.assert_msg(fin > 0.0 && std.f32.abs(fin - otro) < 1.0, "$fin → $otro")
+}
+
+test "si en ese momento no se puede quitar lo de la privada, se quita antes de escribir nada más" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7 }
+        decir(mut s, .Persona, "pública")
+        decir(mut s, .Persona, "de la privada")
+        sql.exec_script("CREATE TRIGGER no_sale BEFORE DELETE ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        assert llevar_aparte(mut s) == "de la privada" && s.por_apartar is .Some(_)
+        sql.exec_script("DROP TRIGGER no_sale;")?
+        entrar_aparte(mut s, false)
+        decir(mut s, .Persona, "otra pública")
+        assert [x.texto.clone() for x in sql"SELECT texto FROM turnos WHERE conversacion = 7 ORDER BY id".query_as<Texto_suelto>()?] == ["pública", "otra pública"] && s.por_apartar is .None
+    }
+}
+
+test "lo que no se pudo guardar entra en su conversación, aunque ya se esté en otra" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7 }
+        let ordenes = std.sync.Channel.unbounded<Orden>()
+        defer std.sync.Channel.release(move ordenes)
+        sql.exec_script("CREATE TRIGGER no_cabe BEFORE INSERT ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        decir(mut s, .Persona, "de la siete")
+        cambiar_charla(mut s, 8, ordenes)
+        decir(mut s, .Persona, "de la ocho")
+        // En esta también se avisa, y al volver a la otra sigue estando lo que se dijo.
+        assert s.turnos.any({ t => t.texto.contains("No se ha podido guardar lo último") })
+        cambiar_charla(mut s, 7, ordenes)
+        assert s.turnos.any({ t => t.texto == "de la siete" })
+        sql.exec_script("DROP TRIGGER no_cabe;")?
+        decir(mut s, .Persona, "sigo")
+        assert sql"SELECT group_concat(conversacion || ' ' || texto, '; ') FROM (SELECT * FROM turnos ORDER BY id)".scalar<str>()? == "7 de la siete; 8 de la ocho; 7 sigo"
+    }
+}
+
+test "una muesca conserva 120 ms en el lateral" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        let s = Estado { ancho: 1200.0, alto: 780.0, mas_etiquetas: 2, etiquetas: [library.TagCount { name: "e$i", count: 1 } for i in 0..50] }
+        let w = ui.Scene.open<Msg>(4096, 1200.0, 780.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar)
+        w.input_with(mut s, ui.Input.Wheel { x: 100.0, y: 400.0, dy: 40.0, precise: false }, pintar, { mut s, move m, move c => al_tocar(mut s, move m); move c })
+        let t = ui.WindowHost.now_ns()
+        assert s.rueda_nav.resto(t + 60_000_000) > 15.0 && s.rueda_nav.resto(t + 60_000_000) < 25.0
+    }
+}
+
+test "deshacer no deja una fila sin el archivo de la copia" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("bq-deshacer-copia-falla")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all("$datos/paginas")?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+        library.add_copy_of(id, 5, "$id-5.html", 9, false, "hola")?
+        let copia = library.copies_of(id)?[0].clone()
+        let ruta = "$datos/paginas/${copia.file}"
+        std.sys.Fs.write(ruta, std.bytes.of_str("hola"))?
+        let s = Estado { datos: datos.clone(), copias_web: library.copies_of(id)? }
+        al_tocar(mut s, .TirarCopia(copia.id))
+        sql.exec_script("CREATE TRIGGER falla_devolver BEFORE DELETE ON repasados WHEN OLD.parte = 'copia' BEGIN SELECT RAISE(FAIL, 'fallo'); END;")?
+        al_tocar(mut s, .Deshacer)
+        assert (library.copies_of(id)?.len() == 1) == std.sys.Fs.exists(ruta)?
+    }
+}
+
+test "una importación no pierde un adjunto si falla su manifiesto" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/notas.enex", std.bytes.of_str("<en-export><note><title>Apuntes</title><content><![CDATA[<en-note>Texto</en-note>]]></content></note></en-export>"))?
+        let .Importable(r) = leer_importacion("/notas.enex", "/d") else { assert false; return }
+        assert r.files.len() == 1
+        std.sys.Fs.make_dir_all("/d/importacion-archivos.json.parcial")?
+        let n = importar(r, 1_798_500_000_000, canal, "/d")
+        assert n.archivos + n.esperan + n.fuera == 1
+    }
+}
+
+test "deshacer un buscador comprueba que se haya guardado" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let b = Buscador { clave: "r", nombre: "Recetas", plantilla: "https://r.es/?q=%s" }
+        let s = Estado {}
+        s.web.buscadores = [b.clone()]
+        assert guardar_buscadores(s.web.buscadores)
+        al_tocar(mut s, .ListaWeb(.Buscador(.Quitar(0))))
+        sql.exec_script("CREATE TRIGGER falla_buscador BEFORE UPDATE ON ajustes WHEN OLD.clave = 'web_buscadores' BEGIN SELECT RAISE(FAIL, 'fallo'); END;")?
+        al_tocar(mut s, .Deshacer)
+        // No ha podido ser: se dice, y lo que se ve es lo que hay guardado.
+        assert s.aviso is .Some(a) && a.fallo && s.web.buscadores.is_empty()
+    }
+}
+
+test "liberar un vídeo compartido deja la reposición para todos sus enlaces" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio-compartido")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all("$datos/videos")?
+        let con = "$datos/curl"
+        std.sys.Fs.write(con, std.bytes.of_str(CURL_DE_ESPACIO))?
+        assert correr("/bin/chmod", ["+x", con.clone()], 5) is .Some(_)
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let a = library.add(library.NewBookmark { url: "https://x.com/ana/status/1", source: "x" }, 1)?.0
+            let b = library.add(library.NewBookmark { url: "https://x.com/ana/status/2", source: "x" }, 2)?.0
+            let m = x.Medio { url: "https://pbs.twimg.com/media/V.jpg", video: true, ver: "https://video.twimg.com/1.mp4" }
+            let archivo = nombre_video(m.url)
+            for (id, tuit) in [(a, "50000000001"), (b, "50000000002")] {
+                let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES($tuit, $id, 1)".exec()?
+                let _ = guardar_publicacion(x.Tuit { id: tuit.clone(), usuario: "ana", texto: tuit.clone(), medios: [m.clone()] })?
+                apuntar_video(tuit, archivo, 200_000, 1)?
+            }
+            std.sys.Fs.write("$datos/videos/$archivo", relleno(200_000))?
+            let (_, e) = liberar(datos, .Videos, ahora(), con)
+            let ids = reponer(.Videos)?
+            // Uno de los dos a la papelera: el otro lo sigue pudiendo traer.
+            library.trash(a, 9)?
+            assert reponer(.Videos)? == [b] && medir_espacio(datos).videos_soltados == 1
+            library.trash(b, 9)?
+            assert reponer(.Videos)?.is_empty() && medir_espacio(datos).videos_soltados == 0
+            assert e.videos_soltados == 1 && ids.len() == 2 && ids.contains(a) && ids.contains(b)
+        }
+    }
+}
+
+test "un lote no da por buena una copia reciente que ya no abre" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("copias-antes-rota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let _ = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            assert copiar_antes(dir, true)
+            let rota = backup.list_before(dir)[0]
+            std.sys.Fs.write(rota.path, std.bytes.of_str("rota"))?
+            assert !backup.verify(rota.path)
+            assert copiar_antes(dir, false)
+            assert backup.list_before(dir).any({ c => backup.verify(c.path) })
+        }
+    }
+}
+
+test "de una copia de fuera con un paquete dañado se avisa antes de recuperarla" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, Sin_parar } {
+        let tmp = std.r#test.TempDir.with_prefix("fuera-danada")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raiz = std.r#test.TempDir.path(tmp)
+        for d in ["mac", "disco"] { std.sys.Fs.make_dir_all("$raiz/$d")? }
+        let datos = "$raiz/mac"
+        let a = estrenar_almacen("$raiz/disco", datos, "", .Es)?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            let _ = sembrar(datos)?
+            let i = a.hacer(datos, NACE_F)?.i
+            assert a.faltan_en(i) == 0
+            let puestos: Vec<str> = []
+            for p in i.paquetes { for _ in p.t { puestos.push(p.n.clone()) } }
+            let roto = puestos[i.archivos[0].t[0].to_u64()].clone()
+            let afectados: i64 = 0
+            for c in i.archivos { if c.t.any({ k => puestos[k.to_u64()] == roto }) { afectados += 1 } }
+            let bueno = std.sys.Fs.read("${a.dir}/trozos/$roto")?
+            // Cortado a la mitad, y cambiado por otra cosa.
+            for malo in [bueno[0..bueno.len() / 2].to_vec(), [b for b in std.bytes.of_str("no es un ZIP")]] {
+                std.sys.Fs.write("${a.dir}/trozos/$roto", malo)?
+                assert afectados > 0 && a.faltan_en(i) == afectados && buscar_copias("$raiz/disco", "").copias[0].faltan == afectados
+            }
+        }
+    }
+}

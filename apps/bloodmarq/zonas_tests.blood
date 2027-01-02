@@ -1,0 +1,397 @@
+/// Fallos encontrados leyendo la app por zonas: cada prueba es lo que le pasaba a la persona.
+namespace bloodmarq
+
+test "pegar con una pestaña privada guarda en privado y no encarga visita" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?; memoria_migrar()?
+        let url = "https://sitio.example/cita?codigo=reservado"
+        let s = Estado {}
+        s.web.pestanas = [Pestana { id: 1, url: "https://privado.example/", privada: true }]
+        s.web.activa = 1
+        s.web.viendo = true
+        s.delante = true
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let cmds = ui.Cmds.new<Msg>()
+        assert guardar_direcciones(mut s, url, trabajos, mut cmds)
+        let id = library.id_of(url)? ?? 0
+        assert id != 0 && library.get(id)?.get()?.source == DE_TOR
+        assert sql"SELECT count(*) FROM visitas WHERE id = $id".scalar<i64>()? == 0
+        assert trabajos.try_recv() is .Err(_)
+    }
+}
+
+test "guardar en una colección crea una copia pública sin tocar el enlace privado" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?; memoria_migrar()?
+        let url = "https://doble.example/receta"
+        let c = library.ensure_collection("Públicas", 0)?
+        let privado = library.add(library.NewBookmark {
+            url: url.clone(), source: DE_TOR, note: "solo privado", tags: ["oculta"]
+        }, 1)?.0
+        let s = Estado { alcance: .Collection(c) }
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let cmds = ui.Cmds.new<Msg>()
+        assert guardar(mut s, url, "manual", trabajos, mut cmds, ["pública"], "nota pública")
+        assert library.id_of(url, false)? is .Some(id) && id != privado
+        assert library.get(privado)? is .Some(b) && b.note == "solo privado"
+        assert library.tags_of(privado)?.contains("oculta")
+        assert !library.tags_of(privado)?.contains("pública")
+        assert !library.collections_of(privado)?.contains(c)
+    }
+}
+
+test "al soltar una dirección inválida junto a otra válida, avisa que quedó fuera" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?; memoria_migrar()?
+        let s = Estado {}
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        defer std.sync.Channel.release(move trabajos)
+        let cmds = ui.Cmds.new<Msg>()
+        guardar_traido(mut s, [
+            .Enlace { url: "https://bien.example/", titulo: "Bien" },
+            .Enlace { url: "http://", titulo: "Rota" }
+        ], 900.0, 500.0, trabajos, mut cmds)
+        assert library.id_of("https://bien.example/")? is .Some(_)
+        assert s.aviso is .Some(a) && a.fallo && a.texto.contains("No se han podido guardar: 1")
+    }
+}
+
+test "pegar un enlace con una pestaña privada delante lo propone y lo guarda en privado, con su texto" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys, ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, macos.Cofre } {
+        library.migrate()?
+        memoria_migrar()?
+        let url = "https://sitio.example/cita?codigo=reservado"
+        for privada_ in [true, false] {
+            let s = Estado {}
+            s.web.pestanas = [Pestana { id: 1, url: "https://privado.example/", privada: privada_ }]
+            s.web.activa = 1
+            s.web.viendo = true
+            s.delante = true
+            let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+            defer std.sync.Channel.release(move t)
+            defer std.sync.Channel.release(move o)
+            defer std.sync.Channel.release(move r)
+            let c = ui.Cmds.new<Msg>()
+            actualizar(mut s, .PegarRico("Mi cita · $url", ""), mut c, t, o, r)
+            assert s.por_guardar is .Some(p) && p.privada == privada_ && p.ya.is_empty()
+            actualizar(mut s, .GuardarPropuesto, mut c, t, o, r)
+            // La privada no se visita; la de siempre hace otra, aparte, y sí.
+            let id = if privada_ { privado_de(url) } else { library.id_of(url, false)? ?? 0 }
+            assert id != 0 && library.get(id)?.get()?.title == "Mi cita"
+            let van = false
+            while t.try_recv() is .Ok(x) { if x is .Visitar { .. } { van = true } }
+            assert van == !privada_
+            // Guardarlo es una sola cosa que deshacer, con lo que se escribió.
+            assert sql"SELECT count(*) FROM history".scalar<i64>()? == (if privada_ { 1 } else { 2 })
+        }
+        assert library.count(.All)? == 2
+    }
+}
+
+test "un fallo al escribir la lectura no la da por recibida" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("lectura-no-escrita")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let imagenes = std.path.join(dir, "imagenes")
+        std.sys.Fs.write(imagenes, [1])? // Es un archivo, no un directorio escribible.
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let mac = "bbbbbbbbbbbbbbbb"
+            library.sync_start("aaaaaaaaaaaaaaaa")?
+            library.sync_add_mac(mac, "B", "")?
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/lectura" }, 1)?
+            let _ = sql"INSERT INTO sinc_piezas(bookmark, que, nombre) VALUES($id, 'lectura', '')".exec()?
+            let m = library.Missing { bookmark: id, uid: "", what: "lectura", name: "" }
+            let c = cable_que_traga()?
+            defer soltar_cable(move c)
+            c.tratos = [Trance { mac: mac.clone(), entiende: true }]
+            c.pedidos = [Encargo_mac { id: 5, mac: mac.clone(), que: m.clone(), ruta: "$dir/lectura.parte", desde_ms: 0 }]
+            let articulo = reader.Article { title: "Lectura", byline: "", published_ms: 0, language: "es", blocks: [reader.Block.Paragraph("Artículo guardado")], words: 2 }
+            atender_recado(mac, Recado { id: 5, texto: std.json.encode(articulo), ..recado("toma") }, mut c, dir, imagenes, canal)
+            assert library.sync_still_missing(m) && sql"SELECT count(*) FROM sinc_piezas WHERE luego < ${ahora() + 60_000}".scalar<i64>()? == 1
+            // Si el otro dice que no la tiene, no se le pide más.
+            c.pedidos = [Encargo_mac { id: 6, mac: mac.clone(), que: m.clone(), ruta: "$dir/lectura.parte", desde_ms: 0 }]
+            atender_recado(mac, Recado { id: 6, ..recado("nohay") }, mut c, dir, imagenes, canal)
+            assert !library.sync_still_missing(m)
+        }
+    }
+}
+
+test "completar una respuesta no reescribe turnos anteriores iguales" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        memoria_migrar()?
+        tocar_conversacion(1, "Prueba", 1)?
+        guardar_turno(Turno { voz: .Asistente, texto: "Sí" }, 1, 1)?
+        guardar_turno(Turno { voz: .Persona, texto: "¿Ya quedó?" }, 1, 2)?
+        guardar_turno(Turno { voz: .Asistente, texto: "Sí" }, 1, 3)?
+        let s = Estado {
+            charla: 1,
+            turnos: [Turno { voz: .Asistente, texto: "Sí" }, Turno { voz: .Persona, texto: "¿Ya quedó?" }, Turno { voz: .Asistente, texto: "Sí" }],
+            cortada: "Sí",
+        }
+        assert completar(mut s, "Sí, ya quedó")
+        let guardados = turnos_recientes(1, 10)?
+        assert guardados[0].texto == "Sí"
+        assert guardados[2].texto == "Sí, ya quedó"
+    }
+}
+
+test "un hilo sin numerar que se dejó a medio bajar no se da por entero, y se vuelve a por él" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemProcess, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let raiz = x.Tuit { id: "50000000001", usuario: "ada", texto: "Abro hilo 🧵" }
+        let _ = guardar_tuits([raiz.clone()], "", 1)?
+        visita_hecha(library.list(.All, "", 5, 0)?[0].id)?
+        let trozo = [raiz, x.Tuit { id: "50000000002", usuario: "ada", texto: "Sigo", responde_a: "50000000001" }]
+        let _ = guardar_hilo(trozo, "50000000001")?
+        assert cerrar_lectura("50000000001", 10, "{\"suyas\":1,\"tope\":true}")? == "a medias"
+        let p = publicacion_de("50000000001")?.get()?
+        assert !p.mirada && p.faltan_del_hilo(false) == .Some(0) && decir_hilo_a_medias(p, 0).contains("puede que siga")
+        assert siguiente_hilo(11)? is .None && siguiente_hilo(11 + 8 * 86_400_000)? is .Some(_)
+        // La siguiente vez se llega al final: entonces sí está entero.
+        let _ = guardar_hilo(trozo, "50000000001")?
+        assert cerrar_lectura("50000000001", 20, "{\"suyas\":1,\"tope\":false}")? == "llega" && publicacion_de("50000000001")?.get()?.faltan_del_hilo(false) is .None
+    }
+}
+
+test "un error al buscar el ancla no fija la única coincidencia parcial" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys, ui.WindowHost } {
+        library.migrate()?
+        memoria_migrar()?
+        let (b, _) = library.add(library.NewBookmark { url: "https://a.es/1.pdf" }, 1)?
+        let h = library.add_highlight(b, "corre por", "", "azul", 2)?
+        let s = Estado { pdf: abierto_de(3) }
+        s.pdf.id = b
+        s.pdf.planas.insert(0, escrita_en(["La sangre corre por las venas"]))
+        s.pdf.anclando = .Some((h, "corre por", [pliego.Hallada { hoja: 0, de: 10, a: 19 }]))
+        s.pdf.espera = .Some(Espera_pdf { sello: 9, hoja: 1, ns: 0, para: .Anclar, aspecto: 0, lado: 60, giro: 0 })
+        recibir_pdf(mut s, 0, Del_lector { numero: 1, d: pliego.Dice { que: pliego.BUSCA, hoja: 1, sello: 9 }, falla: true }, 100 * SEG)
+        assert s.pdf.marcas.is_empty() && library.anchors_of(b)?.is_empty()
+    }
+}
+
+test "un cambio de capítulo fallido avisa que no se guardó" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        let (id, _) = library.add_file(library.NewFile { sha: "b1", name: "libro.epub", title: "Libro", kind: "book", bytes: 10 }, 1)?
+        library.file_opened(id, "Libro", "", "", ["I", "II"], 2)?
+        sql.exec_script("CREATE TRIGGER no_capitulo BEFORE UPDATE OF chapter ON stored_files BEGIN SELECT RAISE(ABORT, 'fallo'); END;")?
+        let s = Estado { leyendo: id, capitulos: ["I", "II"], aviso: .None }
+        let trabajos = std.sync.Channel.unbounded<Trabajo>()
+        let ordenes = std.sync.Channel.unbounded<Orden>()
+        let resultados = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move trabajos)
+        defer std.sync.Channel.release(move ordenes)
+        defer std.sync.Channel.release(move resultados)
+        let cmds = ui.Cmds.new<Msg>()
+        atender_mensaje(mut s, .Capitulo(1), mut cmds, trabajos, ordenes, resultados)
+        assert s.aviso is .Some(a) && a.fallo
+        assert sql"SELECT chapter FROM stored_files WHERE bookmark = $id".scalar<i64>()? == 0
+    }
+}
+
+test "el aviso del límite de subrayados dice 2000" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys, ui.WindowHost } {
+        library.migrate()?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/libro" }, 1)?
+        for i in 0..2000u64 { let _ = library.add_highlight(id, "sub $i", "", "azul", 2, false)? }
+        let a = reader.Article { title: "", byline: "", published_ms: 0, language: "es", blocks: [reader.Block.Paragraph("frase nueva")], words: 2 }
+        let s = Estado { leyendo: id, lectura: .Some(a) }
+        let cmds = ui.Cmds.new<Msg>()
+        subrayar(mut s, Tramo { bloque: 0, desde: 0, hasta: 1, id: 0 }, mut cmds)
+        assert s.aviso is .Some(x) && x.texto.contains("dos mil")
+    }
+}
+
+test "mientras se busca una frase por el resto del PDF no se da por buena la primera que sale" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys, ui.WindowHost } {
+        library.migrate()?
+        memoria_migrar()?
+        let (b, _) = library.add(library.NewBookmark { url: "https://a.es/1.pdf" }, 1)?
+        let h = library.add_highlight(b, "corre por", "", "azul", 2)?
+        let s = Estado { pdf: abierto_de(3) }
+        s.pdf.id = b
+        s.pdf.anclando = .Some((h, "corre por", [pliego.Hallada { hoja: 0, de: 10, a: 19 }]))
+        s.pdf.ancla_sigue = .Some(1)
+        // La persona pasa por esa hoja y llega su letra antes de acabar de buscar.
+        let letra = std.bytes.Bytes.new()
+        for l in escrita_en(["La sangre corre por las venas"]).letras { pliego.escribir_letra(mut letra, l.u, l.caja) }
+        s.pdf.espera = .Some(Espera_pdf { sello: 9, hoja: 0, ns: 0, para: .Leer, aspecto: 0, lado: 0, giro: 0 })
+        recibir_pdf(mut s, 0, Del_lector { numero: 1, d: pliego.Dice { que: pliego.LETRAS, hoja: 0, sello: 9 }, bytes: [x for x in letra.view_of()] }, 100 * SEG)
+        assert library.anchors_of(b)?.is_empty() && s.pdf.ancla_sigue == .Some(1)
+    }
+}
+
+test "cerrar la única pestaña pendiente libera la búsqueda en todas" {
+    provide { macos.Sys, std.sys.MemFs } {
+        let s = Estado {}
+        s.web.pestanas = [Pestana { id: 1, url: "https://a.es/" }]
+        s.web.lista = Lista_abierta { cual: .Texto, busca: "aguja", esperan: [1] }
+        quitar_pestana(mut s, 1, 10)
+        assert s.web.pestanas.is_empty() && s.web.lista.esperan.is_empty()
+    }
+}
+
+priv fn cada_dia(t: str) -> Option<Argumentos> { .Some(std.json.decode<Argumentos>("{\"texto\":${std.json.encode<str>(t)},\"hora\":\"9:00\",\"dia\":\"todos\"}") ?? return .None) }
+
+test "una rutina guarda el encargo entero, y el que no cabe no se programa a medias" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let texto = std.text.join(["x" for _ in 0..1501u64], "")
+        assert programar(cada_dia(texto).get()?, canal).contains("Programada")
+        assert rutinas()?[0].texto == texto
+        let r = programar(cada_dia(std.text.join(["x" for _ in 0..9000u64], "")).get()?, canal)
+        assert r.contains("no se ha programado") && rutinas()?.len() == 1
+    }
+}
+
+test "una página que no contesta deja de esperarse, y si contesta tarde cuenta" {
+    let w = Navegador { lista: Lista_abierta { cual: .Texto, busca: "aguja", esperan: [1, 2] } }
+    dejar_de_esperar(mut w.lista, 1_000)
+    dejar_de_esperar(mut w.lista, 3_000)
+    assert w.lista.esperan == [1, 2] && w.lista.faltan.is_empty()
+    oir_hallada(mut w, 7, 1, "HALLADA\n7\n0\n")
+    dejar_de_esperar(mut w.lista, 3_600)
+    assert w.lista.esperan.is_empty() && w.lista.faltan == [2]
+    oir_hallada(mut w, 7, 2, "HALLADA\n7\n3\nuna aguja aquí")
+    assert w.lista.faltan.is_empty() && w.lista.halladas.len() == 1 && w.lista.halladas[0].veces == 3
+}
+
+test "en una página muy larga se busca hasta el final, y de la que se durmió a medias se sabe que falta" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("larga")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ruta = std.path.join(std.r#test.TempDir.path(tmp), "x.js")
+        // Las dos funciones tal como van en la página.
+        let g = GUION_VELA
+        let suyas = std.text.join([l.clone() for l in g.split("\n") if l.starts_with("function texto(") || l.starts_with("function pliega(") || l.starts_with("  halla: ")], "\n").replace("  halla: ", "var H = {halla: ")
+        std.sys.Fs.write_atomic(ruta, std.bytes.of_str("var document = {body: {getElementsByTagName: function(){ return []; }, innerText: 'x'.repeat(1500001) + ' Aguja fina'}}, mano = {postMessage: function(m){ print(JSON.stringify(m)); }};\n$suyas};\nH.halla(4, 'aguja', false); print(JSON.stringify(texto(300000).slice(-2))); document.body.innerText = 'corta'; print(JSON.stringify(texto(300000)));"))?
+        let dice = (correr("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc", [ruta], 20) ?? "").trim().split("\n")
+        std.test.assert_msg(dice.len() == 3 && dice[0].starts_with("\"HALLADA\\n4\\n1\\n") && dice[1] == "\"x\\n\"" && dice[2] == "\"corta\"", std.text.join([recortar(d, 200) for d in dice], " | "))
+        assert a_medio_guardar("xxx\n") && !a_medio_guardar("corta")
+    }
+}
+
+test "una fusión sin apunte de historial no se anuncia como hecha" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        library.prepare_history()?
+        let origen = library.ensure_collection("Origen", 0)?
+        let destino = library.ensure_collection("Destino", 0)?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1", collection: origen }, 1)?
+        let foto = library.photo([id])?
+        library.set_favorite(id, true, 2)?
+        assert library.record("Anterior", foto, 0, "", 2)?
+        sql.exec_script("CREATE TRIGGER no_fusion BEFORE INSERT ON history WHEN NEW.title = 'Fusionar dos colecciones' BEGIN SELECT RAISE(ABORT, 'corte'); END;")?
+        let s = Estado {}
+        recargar(mut s)
+        let (t, o, r) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+        defer std.sync.Channel.release(move t)
+        defer std.sync.Channel.release(move o)
+        defer std.sync.Channel.release(move r)
+        let c = ui.Cmds.new<Msg>()
+        actualizar(mut s, .FusionarColeccion(origen, destino), mut c, t, o, r)
+        assert s.aviso is .Some(a) && a.fallo
+        assert library.history_titles()?.0 == "Anterior"
+    }
+}
+
+test "una tanda fallida no equivale a cero resultados" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, sql.sqlite.Memory, ui.WindowHost } {
+        let s = Estado { pdf: abierto_de(100) }
+        s.pdf.buscando = true
+        s.pdf.busca = "sangre"
+        s.pdf.sigue = .Some(0)
+        s.pdf.espera = .Some(Espera_pdf { sello: 8, hoja: 0, ns: 0, para: .Buscar, aspecto: 0, lado: 60, giro: 0 })
+        recibir_pdf(mut s, 0, Del_lector { numero: 1, d: pliego.Dice { que: pliego.BUSCA, hoja: 0, sello: 8 }, falla: true }, 100 * SEG)
+        // Se sigue por las de detrás, y al acabar no se dice que no está.
+        assert s.pdf.sigue == .Some(60) && s.pdf.busca_corta
+        s.pdf.espera = .Some(Espera_pdf { sello: 9, hoja: 60, ns: 0, para: .Buscar, aspecto: 0, lado: 60, giro: 0 })
+        recibir_pdf(mut s, 0, Del_lector { numero: 1, d: pliego.Dice { que: pliego.BUSCA, hoja: 60, sello: 9 }, falla: true }, 101 * SEG)
+        assert s.pdf.sigue is .None && s.pdf.busca_corta && s.pdf.halladas.is_empty()
+    }
+}
+
+test "dos envíos antes de mover preguntan por las dos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bq-claves")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        library.migrate()?
+        let s = mi_estado(t.path())?
+        let g = Paginas {}
+        let sale: Vec<Msg> = []
+        s.web.pestanas.push(Pestana { id: 3, url: "https://otro.es/alta" })
+        oir_claves(mut s, 1, false, "CLAVES\nENVIA\n{\"o\":\"https://nuevo.es\",\"u\":\"ana\",\"p\":\"primera-1\",\"n\":false,\"a\":\"\"}", 100)
+        oir_claves(mut s, 3, false, "CLAVES\nENVIA\n{\"o\":\"https://otro.es\",\"u\":\"eva\",\"p\":\"segunda-1\",\"n\":false,\"a\":\"\"}", 100)
+        oir_claves(mut s, 1, false, "CLAVES\nQUEDA\n{\"si\":false}", 101)
+        oir_claves(mut s, 3, false, "CLAVES\nQUEDA\n{\"si\":false}", 101)
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        mover_claves(mut g, mut s, ahora(), mut sale)
+        assert s.claves.preguntas.any({ q => q.clave == "primera-1" })
+        assert s.claves.preguntas.any({ q => q.clave == "segunda-1" })
+    }
+}
+
+test "restaurar solo una pendiente no dice que ya estaba" {
+    provide { macos.Cofre } {
+        let origen = claves.Boveda {}
+        let _ = origen.apuntar(claves.Entrada { sitios: ["https://a.es"], clave: "por decidir" })
+        let copia = claves.leer_copia(claves.hacer_copia(origen, "frase de prueba"), "frase de prueba")?
+        let destino = claves.Boveda {}
+        let m = destino.volver(copia)
+        assert destino.pendientes.len() == 1
+        let s = Estado {}
+        s.claves.hoja = .Traidas
+        s.claves.traida = Traida_dicha { nuevas: m.nuevas, por_decidir: m.por_decidir }
+        assert se_lee_en_pantalla(s, ["Ya las tenías todas", "1 contraseña guardada, por decidir"]) == [false, true]
+    }
+}
+
+test "no se acepta un GGUF multipartes al que le falta una pieza" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("trozo-falta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        let ruta = "$d/modelo-00001-of-00002.gguf"
+        finge_gguf(ruta, "llama", 291, 4_400_000_000)?
+        let (id, no) = poner_suyo("$d/mia", ruta, [], mac(24))
+        assert id.is_empty() && !no.is_empty()
+    }
+}
+
+test "el mmproj de un modelo propio también cuenta para saber si cabe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let tmp = std.r#test.TempDir.with_prefix("vista-memoria")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = macos.ruta_real(std.r#test.TempDir.path(tmp))
+        finge_gguf("$d/Mistral-7B.gguf", "llama", 291, 3_900_000_000)?
+        finge_gguf("$d/mmproj-Mistral-7B.gguf", "clip", 200, 2_000_000_000)?
+        let e = Equipo { grafica: 5_500_000_000, ..mac(8) }
+        let (id, no) = poner_suyo("$d/mia", "$d/Mistral-7B.gguf", [], e)
+        // Sin ella cabe: se pone, sin vista, y se dice.
+        assert id == TUYO && no.contains("sin mirar imágenes") && !(std.sys.Fs.exists("$d/mia/$TUYO/ojos.gguf") ?? true)
+        assert poner_suyo("$d/mia", "$d/Mistral-7B.gguf", [], mac(24)).1.is_empty() && (std.sys.Fs.exists("$d/mia/$TUYO/ojos.gguf") ?? false)
+    }
+}
+
+test "una contraseña muy larga también se pregunta" {
+    let s = con_puerta(SITIO)
+    let larga = std.text.join(["x" for _ in 0..1001u64], "")
+    envia(mut s, false, SITIO, "ana", larga, 20)
+    assert s.claves.candidata is .Some(c) && c.clave == larga
+}

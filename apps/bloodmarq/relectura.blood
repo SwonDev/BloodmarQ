@@ -1,0 +1,198 @@
+/// Releer la biblioteca porque ha cambiado algo que la persona no ha tocado: una página visitada, una ficha, una portada, otro agente. Con miles de enlaces son
+/// cuarenta milésimas, cinco imágenes, así que lo lee un hilo con su propio lector y la ventana solo pone lo leído. Si entretanto la persona ha hecho algo, lo leído
+/// puede ser más viejo que lo que ve: se tira y se vuelve a leer. Lo que cambia ella se lee en el momento, como siempre (`recargar`).
+namespace bloodmarq
+
+/// Lo que la app recuerda para sí misma, que no es un cambio de la persona: la ventana no espera a que otro acabe de escribir, lo deja encargado. Va en el orden en que se
+/// pide y por su propio sitio, así que lo último es lo que queda.
+pub fn dejar_apuntado(mut s: Estado, clave: str, valor: str) needs { sql.Db } { if s.app_abierta { s.por_apuntar.push((clave.clone(), valor.clone())) } else { ajustar(clave, valor) ?? () } }
+
+/// Lo que otros pueden haber dejado para la ventana: recados de la miniapp o del asistente, enlaces colgando de la gota, y un resumen de la biblioteca por si ha escrito otro
+/// programa. La ventana lo miraba ella misma varias veces por segundo, y si en ese momento otro hilo estaba volcando la biblioteca al disco, la pregunta más tonta
+/// la dejaba parada medio centenar de milésimas.
+@derive(Eq)
+pub struct Vistazo { pub recados: i64, pub gotas: i64, pub huella: str }
+@derive(sql.Row, Copy)
+priv struct Dejado { pub recados: i64, pub gotas: i64 }
+pub fn echar_vistazo() -> Vistazo needs { sql.Db } fails { sql.Error } {
+    let d = sql"SELECT (SELECT count(*) FROM ajustes WHERE clave IN ('elegir_gota', 'barra_pide', 'traer_lista', 'ver_en_la_app', 'dictado_llega') AND valor <> '') AS recados, (SELECT count(*) FROM gotas) AS gotas".query_one<Dejado>()?
+    Vistazo { recados: d.recados, gotas: d.gotas, huella: huella()? }
+}
+pub fn Vistazo.trae_algo(v: Vistazo) -> bool { v.recados > 0 || v.gotas > 0 }
+
+/// Un encargo del hilo que lee.
+pub enum Aparte { Lee(Estado), Sigue(Estado), Mira, Avisos, Apunta(str, str) }
+/// Lo que devuelve.
+pub enum De_aparte { Leida(Estado), Mas(Estado), Visto(Vistazo) }
+
+/// Lo que hay pedido y lo que ha llegado y espera a que la ventana pare de rodar.
+pub struct Relectura { pub espera: bool = false, pub llegada: Option<Estado> = .None, pub trae_mas: bool = false, pub mirando: bool = false, pub visto: Vistazo = Vistazo { recados: 0, gotas: 0, huella: "" } }
+
+/// Un estado con lo justo para leer la lista que se está viendo. No lleva `app_abierta`: en su hilo no hay prisa, y lo de X se ficha de una vez.
+pub fn Estado.para_leer(s: Estado) -> Estado {
+    // De las publicaciones basta su sello: las que siguen igual no se vuelven a leer ni viajan de un hilo a otro.
+    let selladas: Map<i64, Publicada> = Map.new()
+    if s.alcance is .Posts { for b in s.filas { if s.publicadas.get_view(b.row()) is .Some(p) { selladas.insert(b.row(), Publicada { sello: p.sello.clone(), x: x.Tuit { id: "" } }) } } }
+    Estado {
+        mano: s.mano, idioma: s.idioma.clone(), desfase: s.desfase
+        alcance: s.alcance.clone(), consulta: s.consulta.clone(), lista_de: s.lista_de.clone(), tope: s.tope, desplazado: s.desplazado, marcados: s.marcados.clone()
+        vista_comun: s.vista_comun, orden_comun: s.orden_comun, campos_comun: s.campos_comun.clone(), vista_x: s.vista_x, vista: s.vista, orden: s.orden, campos: s.campos.clone()
+        colecciones: s.colecciones.clone(), buscadas: s.buscadas.clone(), vuelve: s.vuelve.clone(), subrayadas: s.subrayadas
+        // De las filas de ahora solo cuenta cuáles son: con ellas se sabe cuántas han entrado por delante.
+        filas: if s.desplazado >= 1.0 || !s.marcados.is_empty() { s.filas.clone() } else { [] }
+        quiso: s.quiso.clone(), tal_cual: s.tal_cual.clone(), afines: s.afines.clone(), afines_de: s.afines_de.clone(), sobran: s.sobran.clone(), buscando: s.buscando
+        fuentes_ya: s.fuentes_ya.clone(), publicadas: selladas, elegido: s.elegido
+        // Lo que dice cada una, de todas las que ya lo tenían: si no, al ponerlo se quedarían un momento sin ello.
+        trozos_hasta: std.num.max<u64>(los_que_caben(s), std.num.min<u64>(s.con_trozo, 1_000))
+    }
+}
+
+/// Con lo justo para leer la página siguiente.
+pub fn Estado.para_seguir(s: Estado) -> Estado { Estado { filas: if s.filas.is_empty() { [] } else { [s.filas[s.filas.len() - 1].clone()] }, publicadas: Map.new(), sigue_en: s.sigue_en, ..s.para_leer() } }
+
+/// Si queda poco por debajo de lo que se ve.
+pub fn cerca_del_final(s: Estado, fondo: f32) -> bool { s.desplazado > fondo - 8.0 * s.alto }
+
+/// Lo lee, en su hilo.
+pub fn leer_para_la_ventana(mut n: Estado) needs { sql.Db } {
+    let t = std.perf.now_ns()
+    n.bien_leida = leer_lo_de_alrededor(mut n) && { preparar_lista(mut n); leer_lista(mut n) }
+    n.leer_ns = std.perf.now_ns() - t
+}
+
+/// Atiende los encargos hasta que se cierra el canal. La ventana no pide otra lectura hasta que le llega la anterior.
+pub fn releer_siempre(pedidos: std.sync.Channel<Aparte>, lecturas: std.sync.Channel<De_aparte>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    while true {
+        let p = pedidos.recv() ?? return
+        match move p {
+            .Lee(n) => { leer_para_la_ventana(mut n); let _ = lecturas.try_send(.Leida(move n)); macos.despertar() }
+            .Sigue(n) => { leer_mas(mut n); let _ = lecturas.try_send(.Mas(move n)); macos.despertar() }
+            // Si no se ha podido mirar, se dice que no hay nada y se mira a la siguiente.
+            .Mira => { let v = echar_vistazo() ?? Vistazo { recados: 0, gotas: 0, huella: "" }; let algo = v.trae_algo(); let _ = lecturas.try_send(.Visto(move v)); if algo { macos.despertar() } }
+            // Si la biblioteca está ocupada se insiste un poco: un aviso sin poner no sonaría.
+            .Avisos => for _ in 0..5u64 { if (try cuadrar_avisos(ahora())) is .Ok(_) { break }; std.sys.Clock.sleep(std.time.seconds(1)) }
+            .Apunta(clave, valor) => for _ in 0..5u64 { if (try ajustar(clave, valor)) is .Ok(_) { break }; std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+    }
+}
+
+/// En cada vuelta de la ventana: encarga lo que se haya pedido y pone lo que haya llegado. Dice si cambia algo de lo que se ve.
+pub fn Relectura.atender(mut r: Relectura, mut s: Estado, pedidos: std.sync.Channel<Aparte>, lecturas: std.sync.Channel<De_aparte>) -> bool needs { sql.Db, std.sys.Clock, macos.Sys, ui.WindowHost } {
+    for (clave, valor) in std.mem.take(mut s.por_apuntar) { let _ = pedidos.try_send(.Apunta(clave.clone(), valor.clone())) }
+    if std.mem.take(mut s.pide_avisos) { let _ = pedidos.try_send(.Avisos) }
+    let cambia = false
+    while lecturas.try_recv() is .Ok(x) { match move x {
+        // La página siguiente se pone también rodando: es para eso.
+        .Mas(n) => { r.trae_mas = false; if poner_mas(mut s, move n) { cambia = true } }
+        .Leida(n) => { r.llegada = .Some(move n); r.espera = false }
+        // Si acaba de llegar algo, se atiende ya y no en la próxima ronda.
+        .Visto(v) => { r.mirando = false; if v.trae_algo() && v != r.visto { s.mira_ya = true }; r.visto = v.clone(); s.vistazo = .Some(move v) }
+    } }
+    if std.mem.take(mut s.pide_vistazo) && !r.mirando { r.mirando = true; let _ = pedidos.try_send(.Mira) }
+    if std.mem.take(mut s.pide_mas) && !r.trae_mas && s.hay_mas && s.busca_en == 0 { r.trae_mas = true; let _ = pedidos.try_send(.Sigue(s.para_seguir())) }
+    // Rodando se espera: al parar, lo leído sigue valiendo.
+    if r.llegada is .Some(_) && !s.rodando(ui.WindowHost.now_ns()) { if std.mem.take(mut r.llegada) is .Some(n) { cambia = poner_lo_leido(mut s, move n) } }
+    // Mientras aún se está buscando lo que dice cada fila, tampoco: habría que volver a empezar.
+    if s.pide_lectura && !r.espera && r.llegada is .None && s.busca_en == 0 && (s.trozos_de.is_empty() || s.con_trozo >= s.filas.len()) { s.pide_lectura = false; r.espera = true; let _ = pedidos.try_send(.Lee(s.para_leer())) }
+    cambia
+}
+
+/// Añade la página siguiente sin mover lo que se ve. Si mientras se leía ha cambiado la lista, no vale: al seguir bajando se pide otra.
+priv fn poner_mas(mut s: Estado, move n: Estado) -> bool needs { sql.Db, ui.WindowHost } {
+    if n.mano != s.mano || !n.bien_leida || !s.hay_mas { return false }
+    let t = ui.WindowHost.now_ns()
+    let p = plano(s, t)
+    sumar_pagina(mut s, move n)
+    medir_titulos(mut s)
+    renombrar(mut p, s)
+    mudar(mut s, p, t)
+    // Quien baja muy deprisa puede estar ya otra vez cerca.
+    if s.hay_mas && !(s.alcance is .WithHighlights) && cerca_del_final(s, s.fondo(repartir(s))) { s.pide_mas = true }
+    true
+}
+
+/// Pone lo leído aparte, si aún responde a lo que se está viendo. Dice si cambia algo de lo que se ve.
+pub fn poner_lo_leido(mut s: Estado, move n: Estado) -> bool needs { sql.Db, std.sys.Clock, macos.Sys, ui.WindowHost } {
+    if n.mano != s.mano || s.busca_en > 0 || !n.bien_leida {
+        // Se vuelve a leer, pero no en la misma vuelta: quien está tocando cosas seguiría tirando lecturas.
+        s.novedades = true
+        return false
+    }
+    let t = ui.WindowHost.now_ns()
+    let antes = s.a_la_vista()
+    let plano_de_antes: Option<Plano> = if s.lienzo == 0 { .None } else { .Some(plano(s, t)) }
+    let escribia = s.nota_abierta()
+    let eran = s.senaladas()
+    pasar_lo_leido(mut s, mut n)
+    s.mano += 1
+    s.pide_recuento = true
+    s.recontando = true
+    acabar_lista(mut s, eran)
+    tras_leer(mut s, escribia)
+    s.leida_ms = ahora()
+    cuadrar(mut s)
+    let reparada = std.mem.take(mut s.reparada)
+    let cambia = s.a_la_vista() != antes
+    if cambia && plano_de_antes is .Some(p) { asentar(mut s, move p, if s.lateral == .Ficha { s.elegido } else { 0 }, false) }
+    if reparada { s.por_reparar = false }
+    cambia
+}
+
+/// Todo lo que escriben `leer_lo_de_alrededor` y `leer_lista`, y nada más: lo que la persona tiene abierto, marcado o a medio escribir no viene de ahí.
+priv fn pasar_lo_leido(mut s: Estado, mut n: Estado) {
+    if n.novedades { s.novedades = true }
+    s.colecciones = std.mem.take(mut n.colecciones)
+    s.iconos_colecciones = std.mem.take(mut n.iconos_colecciones)
+    s.buscadas = std.mem.take(mut n.buscadas)
+    s.alcance = n.alcance.clone()
+    s.halladas = std.mem.take(mut n.halladas)
+    s.portadas = std.mem.take(mut n.portadas)
+    s.sin_portada = std.mem.take(mut n.sin_portada)
+    s.repes = std.mem.take(mut n.repes)
+    s.a_medias = std.mem.take(mut n.a_medias)
+    s.vuelve = n.vuelve.clone()
+    s.subrayadas = n.subrayadas
+    s.vista = n.vista
+    s.orden = n.orden
+    s.campos = n.campos.clone()
+    s.tope = n.tope
+    s.lista_de = n.lista_de.clone()
+    s.filas = std.mem.take(mut n.filas)
+    s.hay_mas = n.hay_mas
+    s.sigue_en = n.sigue_en
+    s.total = n.total
+    s.fuera = n.fuera
+    s.atrasados = n.atrasados
+    s.corregida = n.corregida
+    s.sin_relleno = n.sin_relleno
+    s.por_sentido = n.por_sentido
+    s.literales = std.mem.take(mut n.literales)
+    s.trozos = std.mem.take(mut n.trozos)
+    s.en_media = std.mem.take(mut n.en_media)
+    s.trozos_de = n.trozos_de.clone()
+    s.con_trozo = n.con_trozo
+    s.etiquetas_de = std.mem.take(mut n.etiquetas_de)
+    for id in n.fijas.items_view() { s.fijas.insert(id) }
+    s.faltas = std.mem.take(mut n.faltas)
+    s.herencias = std.mem.take(mut n.herencias)
+    s.pasajes = std.mem.take(mut n.pasajes)
+    s.frases = n.frases
+    s.fuentes = std.mem.take(mut n.fuentes)
+    s.fuentes_ya = n.fuentes_ya.clone()
+    s.de_lista = std.mem.take(mut n.de_lista)
+    s.hay_reintento = n.hay_reintento
+    s.contenidos_x = n.contenidos_x.clone()
+    s.hay_carpetas_x = n.hay_carpetas_x
+    if s.alcance is .Posts {
+        // La que solo trae su sello sigue como estaba; las demás son nuevas.
+        for (fila, p) in n.publicadas.entries() {
+            if p.x.id.is_empty() { continue }
+            if n.firmas.lookup(fila) is .Some(f) { s.firmas.insert(fila, f) }
+            s.publicadas.insert(fila, p.clone())
+        }
+        for b in s.filas { if !s.firmas.contains(b.row()) && s.publicadas.get_view(b.row()) is .Some(p) { let f = firma_de_publicada(b.id, p); s.firmas.insert(b.row(), f) } }
+    } else {
+        s.firmas = std.mem.take(mut n.firmas)
+        for (fila, p) in n.publicadas.entries() { s.publicadas.insert(fila, p.clone()) }
+    }
+}

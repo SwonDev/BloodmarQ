@@ -1,0 +1,340 @@
+/// Fallos encontrados leyendo la app por zonas: copias a medias, avisos, menús, exportar y fechas.
+namespace bloodmarq
+
+test "si un lote falla al empezar a reintentar, lo que esperaba en los demás no se pierde" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        copia_migrar()?
+        medias_migrar()?
+        for i in 0..101u64 {
+            let id = guardado_con("https://a.es/$i", "")?
+            library.set_archive(id, "failed")?
+            let _ = sql"INSERT INTO por_copiar(id, intentos, despues, motivo, calma) VALUES($id, 3, 0, 'fallo', 0)".exec()?
+        }
+        assert library.ids_incomplete()?.len() == 101
+        sql.exec_script("CREATE TRIGGER falla_lote BEFORE INSERT ON reintentos WHEN NEW.n = 100 BEGIN SELECT RAISE(ABORT, 'sin sitio'); END;")?
+        assert (try empezar_reintento([])) is .Err(_)
+        sql.exec_script("DROP TRIGGER falla_lote;")?
+        // Los cien primeros siguen su camino, y al volver a pedirlo entran todos.
+        assert empezar_reintento([])? == 101 && leer_reintento()?.va == .Va
+        // Y si se deja, cada uno vuelve a decir que le falta la copia.
+        parar_reintento()?
+        assert library.ids_incomplete()?.len() == 101
+    }
+}
+
+test "un mayor que dentro de un atributo con espacios no sale como texto, y sus clases cuentan" {
+    provide { macos.Sys, std.sys.Clock.Fixed } {
+        let m = Maleta {}
+        let c = congelada("<style>.rojo{color:red}</style><p class = \"rojo\" title = \"a > b\">texto</p><p title\n=\n'c > d'>más</p>", [], mut m)
+        std.test.assert_msg(c.contains(" title=\"${html.escape_attr("a > b")}\">texto</p>") && c.contains(">más</p>") && !c.contains("d'>"), c)
+        std.test.assert_msg(c.contains(".rojo{"), c)
+    }
+}
+
+test "si en vez de una imagen llega otra cosa, la copia dice que le falta" {
+    provide { macos.Sys, std.sys.Clock.Fixed } {
+        let m = Maleta {}
+        let _ = congelada("<img src=\"/foto.jpg\">", [("https://a.es/foto.jpg", "<!doctype html><html><head><title>Acceso</title></head><body>Entra para ver esto</body></html>")], mut m)
+        assert m.faltan == 1
+        // Los que cuentan visitas contestan con nada o con un punto: eso no es que falte.
+        let n = Maleta {}
+        let _ = congelada("<img src=\"/cuenta\"><img src=\"/punto\">", [("https://a.es/cuenta", ""), ("https://a.es/punto", "GIF89a------")], mut n)
+        assert n.faltan == 0
+    }
+}
+
+test "un recordatorio se nota aunque otro enlace lleve una hora adelantada" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let _ = library.add(library.NewBookmark { url: "https://a.es/futuro" }, 50_000)?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/recordar" }, 100)?
+        let antes = huella()?
+        library.set_reminder(id, 20_000, 1_000)?
+        let puesto = huella()?
+        assert puesto != antes
+        // Y lo que cambie otro programa también.
+        library.set_title(id, "Otro título", 2_000)?
+        assert huella()? != puesto
+    }
+}
+
+test "una ficha con la hora pasada no dice que avisó si macOS no deja avisar" {
+    let s = estado_ficha_visible("")
+    s.filas[0].reminder_ms = -1
+    assert leer_ficha_visible(s).contains("Te avisé")
+    s.avisos_vetados = true
+    let dice = leer_ficha_visible(s)
+    std.test.assert_msg(!dice.contains("Te avisé") && dice.contains("macOS no deja que BloodmarQ te avise"), dice)
+}
+
+test "si no se puede mover la hora de un recordatorio, sigue diciendo para qué era" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, sql.sqlite.Memory } {
+        estrenada()?
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/seguro", title: "Seguro" }, 1)?
+        library.set_reminder(id, 10_000, 2)?
+        apuntar_motivo(id, 10_000, "Llamar al seguro")?
+        negar("UPDATE OF reminder_ms ON bookmarks")?
+        assert (try mover_recordatorio(id, 20_000, "", 3)) is .Err(_)
+        dejar_ya()?
+        let b = library.get(id)?.get()?
+        assert b.reminder_ms == 10_000 && detalle_del_aviso(b, 10_000) == "Llamar al seguro · Seguro"
+        mover_recordatorio(id, 20_000, "", 3)?
+        assert detalle_del_aviso(library.get(id)?.get()?, 20_000) == "Llamar al seguro · Seguro"
+    }
+}
+
+test "con el menú de colecciones abierto, al acabar un cambio grande se ve hecho" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        estrenada()?
+        let ids: Vec<i64> = []
+        for i in 0..120i64 { ids.push(library.add(library.NewBookmark { url: "https://a.es/$i" }, i + 1)?.0) }
+        let c = library.ensure_collection("Colección", 0)?
+        let s = Estado {}
+        recargar(mut s)
+        s.menu_ctx = .Some(Menu { de: .Enlace(ids[0]), ids: ids.clone(), pagina: .Anadir, x: 0.0, y: 0.0 })
+        llenar_menu(mut s, 0)
+        assert s.menu_ctx is .Some(m) && m.filas.any({ o => o.titulo == "Colección" && !o.puesta })
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        assert hacer_lote("Añadir", ids, .Anadir(c), canal).hechos == 120
+        let _ = llega(mut s, .Terminado("Añadidos", true))
+        assert s.menu_ctx is .Some(m) && m.filas.any({ o => o.titulo == "Colección" && o.puesta })
+    }
+}
+
+test "si no se puede buscar, la paleta lo dice en vez de callarse" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let _ = library.add(library.NewBookmark { url: "https://a.es/uno", title: "Campanario" }, 1)?
+        let s = Estado { paleta: .Some(Paleta { texto: "Campanario" }) }
+        llenar_paleta(mut s)
+        assert s.paleta is .Some(p) && p.filas.any({ x => x.titulo == "Campanario" }) && !p.filas.any({ x => x.titulo == "No se ha podido buscar en tus enlaces" })
+        sql.exec_script("DROP TABLE bookmarks_fts_0;")?
+        llenar_paleta(mut s)
+        assert s.paleta is .Some(p) && p.filas.any({ x => x.titulo == "No se ha podido buscar en tus enlaces" })
+    }
+}
+
+test "empezar una revista no deshace el cancelar de un ZIP, ni cancelar una para la otra" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        pedir_parada(true)
+        parar_revista(false)
+        assert parado() && !revista_parada()
+        pedir_parada(false)
+        parar_revista(true)
+        assert !parado() && revista_parada()
+    }
+}
+
+test "de todas las imágenes de un vídeo de YouTube se prueban todas" {
+    let p = Pagina { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", portada: "https://i.es/1.jpg", otras: ["https://i.es/2.jpg", "https://i.es/3.jpg", "https://i.es/4.jpg", "https://i.es/5.jpg"] }
+    let c = candidatas(p.url, p)
+    assert c[c.len() - 1].ends_with("/hqdefault.jpg") && c.len() <= SE_PRUEBAN
+}
+
+test "las doce de la noche no son las doce del mediodía, y un plazo lleva su hora" {
+    let (manana, h) = ((dia_local(LUNES) + 1) * 86_400_000, 3_600_000i64)
+    for (escrito, espera) in [
+        ("tomorrow at 12 am", manana), ("tomorrow at 12 pm", manana + 12 * h), ("tomorrow 12:30 am", manana + h / 2), ("tomorrow at 9:30pm", manana + 21 * h + h / 2), ("tomorrow at 12 a.m.", manana)
+        ("12am", manana), ("tomorrow at 9 am", manana + 9 * h), ("mañana a las 12 de la noche", manana + 24 * h), ("mañana a las 12 de la mañana", manana + 12 * h), ("明天晚上12点", manana + 24 * h), ("esta noche a las 12", manana)
+        ("2天后下午3点", manana + 24 * h + 15 * h), ("2天后", manana + 24 * h + 9 * h), ("3天后晚上", manana + 48 * h + 21 * h), ("2小时后", LUNES + 2 * h)
+    ] { let t = leer_fecha(escrito, LUNES) ?? 0; std.test.assert_msg(t == espera, "«$escrito»: ${decir_fecha(t, LUNES)}") }
+}
+
+/// Lo que VoiceOver puede subir y bajar en una ventana: su número, cómo se llama y cuánto vale.
+priv fn se_desliza(s: Estado, pinta: |Estado, mut ui.View<Msg>| -> ()) -> Vec<(u64, str, str)> {
+    let w = ui.Scene.open<Msg>(4096, s.ancho, s.alto)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pinta)
+    let letras = ui.engine.SemTree.name_bytes(w.a11y.curr)
+    let out: Vec<(u64, str, str)> = []
+    for x in w.a11y.update.nodes {
+        if x.flags & macos.CONMUTA != macos.DESLIZA && x.flags & macos.CONMUTA != macos.REPARTE { continue }
+        let (a, b) = (x.label_at.to_u64(), x.value_at.to_u64())
+        out.push((x.id.bits, std.text.from_utf8_lossy(letras[a..a + x.label_len.to_u64()]), std.text.from_utf8_lossy(letras[b..b + x.value_len.to_u64()])))
+    }
+    out
+}
+
+test "todo lo que se desliza se puede subir y bajar con VoiceOver, y dice su número, sus extremos y cómo se lee" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        estrenada()?
+        let s = Estado { ancho: 1200.0, alto: 1400.0, ajustes: true, ajustes_en: .Aspecto, gustos: Gustos { cristal: 9 } }
+        let hay = se_desliza(s, pintar)
+        std.test.assert_msg(hay.any({ x => x.1 == "Efecto cristal" && x.2 == macos.medida_dicha(45, 0, 100, decir_en_ciento(45, .Es)) }), std.text.join(["${x.1}=${x.2}" for x in hay], "; "))
+        for x in hay { std.test.assert_msg(s.paso_de(x.0, 1) is .Some(_) && s.paso_de(x.0, -1) is .Some(_), "«${x.1}» no se mueve") }
+        let .Some(el) = hay.find({ x => x.1 == "Efecto cristal" }) else { assert false; return }
+        let cristal = el.0
+        assert entender_recado(s, ["ajusta", "$cristal", "1"]) is .Some(.Gustar(g)) && g.cristal == 10
+        assert s.paso_de(cristal, -1) is .Some(.Gustar(g)) && g.cristal == 8
+        // En los extremos no se pasa, y si manda macOS no se mueve.
+        s.gustos.cristal = CRISTAL_TODO
+        assert s.paso_de(cristal, 1) is .Some(.Gustar(g)) && g.cristal == CRISTAL_TODO
+        s.opaco = true
+        assert s.paso_de(cristal, -1) is .None
+        s.ajustes_en = .Temas
+        let tonos = se_desliza(s, pintar)
+        for n in ["Tono de la sangre", "Tono del fondo"] { let .Some(x) = tonos.find({ x => x.1 == n }) else { std.test.fail_msg("no está «$n»"); return }; assert s.paso_de(x.0, 1) is .Some(.Tema(_)) && x.2.ends_with("°") }
+        // Sin Ajustes delante queda el borde de la navegación.
+        s.ajustes = false
+        let borde = se_desliza(s, pintar)
+        assert borde.len() == 1 && s.paso_de(borde[0].0, 1) is .Some(.AnchoNav(x, true)) && x == s.nav + 8.0
+        let linea = se_desliza(s, { s, mut v => dibujar_cristal(.Cristal, s, Tema.de(0), Pulso.de(1, 0), mut v) })
+        assert linea.len() == 1 && s.paso_de(linea[0].0, -1) is .Some(.Iman(.Ancho(x))) && x == -20.0
+        assert s.paso_de(7, 1) is .None
+    }
+}
+
+test "una descarga que se borró mientras bajaba no se enseña como terminada" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory } {
+        sitios_migrar()?
+        std.sys.Env.Test.set("HOME", "/casa")
+        std.sys.Fs.make_dir_all("/casa/Downloads")?
+        let _ = macos.sucesos_de_descargas()
+        let s = Estado { datos: "/datos-bq" }
+        s.web.pestanas = [Pestana { id: 1 }]
+        s.web.activa = 1
+        let sale: Vec<Msg> = []
+        macos.fingir_descarga("DESTINO\n1\nnormal\nhttps://ejemplo.es/a.txt\na.txt")
+        mover_descargas(mut s, 0, mut sale)
+        macos.fingir_descarga("BAJADA\n1")
+        mover_descargas(mut s, 0, mut sale)
+        assert s.web.descargas[0].fin == .Mal && s.web.descargas[0].motivo == "El archivo se ha borrado mientras bajaba" && sql"SELECT count(*) FROM web_descargas".scalar<i64>()? == 0
+    }
+}
+
+test "guardar uno que ya estaba y otro que no se puede dice las dos cosas" {
+    provide { macos.Sys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        estrenada()?
+        let tmp = std.r#test.TempDir.with_prefix("lote-a-medias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        for (n, t) in [("nota.txt", "Apuntes de la API"), ("igual.txt", "Apuntes de la API"), ("malo.exe", "MZ")] { std.sys.Fs.write("$dir/$n", std.bytes.of_str(t))? }
+        let _ = guardar_archivo("$dir/datos", "$dir/nota.txt", Donde {})?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        guardar_archivos("$dir/datos", ["$dir/igual.txt", "$dir/malo.exe"], Donde {}, canal)
+        let dicho = std.text.join(dichos(canal), "|")
+        std.test.assert_msg(dicho.contains("Ya lo tenías guardado") && dicho.contains("No ha entrado todo: ") && dicho.contains("no se puede guardar"), dicho)
+    }
+}
+
+test "al volver Tor sigue también la pestaña que se quedó a medias sin que nadie la mirara" {
+    let w = Navegador { pestanas: [Pestana { id: 1, tor: true, privada: true, cargando: true, url: "https://a.example/", pedida: "https://a.example/b" }, Pestana { id: 2, tor: true, privada: true, url: "https://c.example/" }, Pestana { id: 3, cargando: true, url: "https://d.example/" }] }
+    assert cortar_las_de_tor(mut w) == [1] && !w.pestanas[0].cargando && w.pestanas[2].cargando
+    // En otra vuelta, ya caído, no se vuelve a contar.
+    assert cortar_las_de_tor(mut w).is_empty()
+    assert sigue_por_tor(mut w.pestanas[0]) == .Some("https://a.example/b") && w.pestanas[0].fallo == .Ninguno && w.pestanas[0].cargando
+    assert sigue_por_tor(mut w.pestanas[1]) is .None
+}
+
+test "lo que se pide mientras llega el modelo no se pierde: ni por otra petición en privado, ni por estar la descarga en pausa" {
+    provide { Maquina } {
+    let tmp = std.r#test.TempDir.with_prefix("espera-modelo")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let d = std.r#test.TempDir.path(tmp).clone()
+    provide { macos.Sys, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Open("$d/b.sqlite", .{}) } {
+        estrenada()?
+        // Uno de los de la app, que así no se mira si hay otro programa con el suyo en marcha.
+        let e = este_equipo("$d/modelos")
+        let .Some(r) = RECETAS.find({ r => va_en(e, r) is .Some(_) }) else { return }
+        ajustar("modelo", r.id)?
+        for pausa in [false, true] {
+            ajustar("motor_sano", "")?
+            poner_pausa(pausa)
+            let (ordenes, canal) = (std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+            defer { std.sync.Channel.release(move ordenes); std.sync.Channel.release(move canal) }
+            let ims: Vec<Ensenada> = []
+            let despues: Vec<Orden> = []
+            let ims: Vec<Ensenada> = []
+            let _ = ordenes.try_send(.Decir { texto: "segunda", contexto: "", aparte: true, encargo: 2 })
+            let _ = ordenes.try_send(.Decir { texto: "y otra", contexto: "", aparte: false, encargo: 3 })
+            scope {
+                let llega = fork { std.sys.Clock.sleep(std.time.millis(1_500)); poner_pausa(false); ajustar("motor_sano", r.id) ?? () }
+                let (ms, otra, juntas) = esperar_modelo(d, "primera", false, ordenes, canal, mut ims, mut despues)
+                std.tasks.Task.join_ok(move llega)
+                std.test.assert_msg(ms.len() == 1 && otra is .None && juntas == "primera\n\ny otra", "$pausa: ${ms.len()} $juntas")
+            }
+            assert despues.len() == 1 && despues[0] is .Decir { texto, aparte, .. } && texto == "segunda" && aparte
+            while canal.try_recv() is .Ok(x) { assert !(x is .Fallo(_) | .Acabado) }
+            // Parar lo para todo.
+            ajustar("motor_sano", "")?
+            let _ = ordenes.try_send(.Parar)
+            assert esperar_modelo(d, "primera", false, ordenes, canal, mut ims, mut despues).0.is_empty() && despues.is_empty()
+        }
+    }
+    }
+}
+
+priv fn el_modelo_dice(dice: str) needs { http.ClientStubCtrl } { http.ClientStubCtrl.clear_routes(); http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, "{\"choices\":[{\"message\":{\"content\":\"$dice\"}}]}") }
+
+test "a un modelo de otro programa no se le cuentan los enlaces privados, ni se le hace caso de una colección que no ha visto" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        estrenada()?
+        ajustar("motor_propio", "")?
+        let (agentes, codigo, diario) = (library.ensure_collection("Agentes", 0)?, library.ensure_collection("Código", 0)?, library.ensure_collection("Diario", 0)?)
+        let _ = library.ensure_collection("Modelos", 0)?
+        let todas: Vec<str> = ["agentes", "terminal", "rust", "local", "guía"]
+        for i in 0..3i64 { let _ = library.add(library.NewBookmark { url: "https://a.es/$i", collection: agentes, tags: todas.clone() }, 1)? }
+        let _ = library.add(library.NewBookmark { url: "https://privado.es/1", source: DE_TOR, collection: agentes, tags: todas.clone() }, 1)?
+        let _ = library.add(library.NewBookmark { url: "https://privado.es/2", source: DE_TOR, collection: diario }, 1)?
+        let cfg = agent.Config { base_url: "http://127.0.0.1:18799", model: "m" }
+        el_modelo_dice("UNE $diario = $codigo\\nSUELTA $diario")
+        let _ = pensar_etiquetas(cfg)
+        let (unes, sueltas) = pensar_colecciones(cfg, library.collections()?)
+        let mandado = std.text.join([lo_mandado(r) for r in http.ClientStubCtrl.requests()], "\n")
+        std.test.assert_msg(mandado.contains("rust (3)") && !mandado.contains("rust (4)") && mandado.contains("Agentes | 3 enlaces") && !mandado.contains("Diario"), mandado)
+        assert unes.is_empty() && sueltas.is_empty()
+        // Tampoco al colocar lo nuevo, ni al buscar temas entre lo que no tiene sitio.
+        let (nuevo, _) = library.add(library.NewBookmark { url: "https://a.es/nuevo", title: "Nuevo" }, 1)?
+        el_modelo_dice("$nuevo|$diario|rust")
+        let _ = una_tanda(cfg, [SinOrden { id: nuevo, titulo: "Nuevo", sitio: "a.es", texto: "", nota: "" }], library.collections()?)
+        assert library.get(nuevo)?.get()?.collection != diario
+        http.ClientStubCtrl.clear_requests()
+        let _ = juntar_por_temas(cfg, library.collections()?)
+        assert !std.text.join([lo_mandado(r) for r in http.ClientStubCtrl.requests()], "\n").contains("Diario")
+    }
+}
+
+test "si el modelo falla al buscar temas, se le vuelve a preguntar; si contesta, no hasta que haya más" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        estrenada()?
+        for i in 0..8i64 { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i", title: "Tema $i" }, 1)?; apuntar_orden(id)? }
+        let cfg = agent.Config { base_url: "http://127.0.0.1:18799", model: "m" }
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503u16, "{}")
+        assert toca_juntar()? && juntar_por_temas(cfg, []).is_empty() && toca_juntar()?
+        el_modelo_dice("nada")
+        assert juntar_por_temas(cfg, []).is_empty() && !toca_juntar()?
+    }
+}
+
+test "una colección que la persona dejó vacía no se quita al repartir" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let id = library.ensure_collection("Pendientes", 0)?
+        assert sacar_del_cajon(Map.new(), 0, id, 1, 1000) == 0 && library.collections()?.any({ c => c.id == id })
+    }
+}
+
+test "buscar desde Atajos sin poder leer la biblioteca no dice que no hay nada" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let _ = library.add(library.NewBookmark { url: "https://a.es/" }, 1)?
+        assert buscar_para_guion("") is .Some(x) && x.contains("a.es")
+        sql.exec_script("PRAGMA foreign_keys = OFF; DROP TABLE bookmarks;")?
+        assert buscar_para_guion("") is .None
+    }
+}
+
+test "soltar más cosas de las que se cogen de una vez se dice, y no se guarda solo una parte" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        estrenada()?
+        let s = Estado {}
+        let .Some(m) = entender_recado(s, ["servicio", "${macos.DE_MAS}${macos.ENTRE_COSAS}2501"]) else { assert false; return }
+        let dicho = llega(mut s, m.clone())[0]
+        std.test.assert_msg(dicho.starts_with("Son 2501 cosas de una vez") && library.ids()?.is_empty(), dicho)
+    }
+}

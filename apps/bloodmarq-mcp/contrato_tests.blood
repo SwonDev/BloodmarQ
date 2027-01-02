@@ -1,0 +1,240 @@
+/// Lo que el servidor promete a quien se conecta: sus esquemas dicen lo que de verdad acepta y devuelve, lo que marca como repetible se puede repetir, y
+/// ninguna respuesta se sale de tamaño.
+namespace bloodmarq.mcp
+
+priv fn campo_de(v: std.json.Value, clave: str) -> str {
+    if v.get_view(clave) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn numero(v: std.json.Value, clave: str) -> i64 {
+    if v.get_view(clave) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+/// La primera forma en que `v` no es lo que dice `esquema`; vacío si lo es.
+priv fn falla(v: std.json.Value, esquema: std.json.Value, donde: str) -> str {
+    match campo_de(esquema, "type") {
+        "object" => {
+            if !(v is .Object { .. }) { return "$donde no es un objeto" }
+            if esquema.get_view("required") is .Some(.List { items }) {
+                for i in 0..items.len() { let k = items[i].as_str() ?? ""; if v.get_view(k) is .None { return "$donde.$k falta" } }
+            }
+            if esquema.get_view("properties") is .Some(.Object { keys, values }) {
+                for i in 0..keys.len() {
+                    if v.get_view(keys[i]) is .Some(x) {
+                        let mal = falla(x.clone(), values[i].clone(), "$donde.${keys[i]}")
+                        if !mal.is_empty() { return mal }
+                    }
+                }
+            }
+            ""
+        }
+        "array" => {
+            let .List { items } = v else { return "$donde no es una lista" }
+            if esquema.get_view("items") is .Some(e) {
+                for i in 0..items.len() { let mal = falla(items[i].clone(), e.clone(), "$donde[]"); if !mal.is_empty() { return mal } }
+            }
+            ""
+        }
+        "string" => if v is .Str { .. } { "" } else { "$donde no es texto" },
+        "integer" => if v is .Number { .. } { "" } else { "$donde no es un número" },
+        "boolean" => if v is .Bool { .. } { "" } else { "$donde no es sí o no" },
+        _ => "$donde: el esquema no dice qué es",
+    }
+}
+
+/// Dos colecciones con otra dentro de la primera, dos enlaces en ella, uno en la papelera y un subrayado.
+priv fn sembrar() needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+    library.migrate()?
+    for (nombre, json) in [
+        ("create_collection", r#"{"name":"A"}"#),
+        ("create_collection", r#"{"name":"B"}"#),
+        ("create_collection", r#"{"name":"Hija","parent_id":1}"#),
+        ("create_bookmark", r#"{"url":"https://a.es/1","title":"Uno","collection_id":1,"tags":["x","y"]}"#),
+        ("create_bookmark", r#"{"url":"https://a.es/2","title":"Dos","collection_id":1,"tags":["x"]}"#),
+        ("create_bookmark", r#"{"url":"https://a.es/3","title":"Tres"}"#),
+        ("add_highlight", r#"{"bookmark_id":1,"text":"subrayado"}"#),
+        ("trash_bookmarks", r#"{"ids":[3]}"#),
+    ] {
+        let r = ejecutar(nombre, json)
+        std.test.assert_msg(!r.error, "$nombre: ${r.texto}")
+    }
+}
+
+/// Todo lo que la persona puede ver de su biblioteca, y lo que tiene por deshacer.
+priv fn foto() -> str needs { sql.Db } fails { sql.Error } {
+    let partes: Vec<str> = [
+        sql"SELECT ifnull(group_concat(x, '|'), '') FROM (SELECT id || ':' || url || ':' || title || ':' || description || ':' || body || ':' || note || ':' || favorite || ':' || (deleted_ms > 0) || ':' || collection AS x FROM bookmarks ORDER BY id)".scalar<str>()?
+        sql"SELECT ifnull(group_concat(x, '|'), '') FROM (SELECT id || ':' || name || ':' || parent || ':' || position AS x FROM collections ORDER BY id)".scalar<str>()?
+        sql"SELECT ifnull(group_concat(x, '|'), '') FROM (SELECT b.bookmark_id || ':' || t.name AS x FROM bookmark_tags b JOIN tags t ON t.id = b.tag_id ORDER BY b.bookmark_id, t.name)".scalar<str>()?
+        sql"SELECT ifnull(group_concat(x, '|'), '') FROM (SELECT bookmark || ':' || collection AS x FROM bookmark_collections ORDER BY bookmark, collection)".scalar<str>()?
+        sql"SELECT ifnull(group_concat(x, '|'), '') FROM (SELECT id || ':' || bookmark || ':' || text AS x FROM highlights ORDER BY id)".scalar<str>()?
+        "${sql"SELECT count(*) FROM history".scalar<i64>()?}"
+    ]
+    std.text.join(partes, "\n")
+}
+
+/// Una llamada que sale bien por cada herramienta que cambia algo.
+priv fn cambios() -> Vec<(str, str)> {
+    [
+        ("create_bookmark", r#"{"url":"https://nueva.es","title":"N","note":"n","tags":["z"],"collection_id":1}"#)
+        ("create_bookmark", r#"{"url":"https://a.es/1","title":"Otro","collection_id":2,"tags":["z"]}"#)
+        ("update_bookmark", r#"{"id":1,"url":"https://a.es/uno","title":"T","description":"d","note":"m","body":"c"}"#)
+        ("move_bookmarks", r#"{"ids":[1],"collection_id":2}"#)
+        ("move_bookmarks", r#"{"ids":[1],"collection_id":2,"from_collection_id":1}"#)
+        ("add_to_collection", r#"{"ids":[1],"collection_id":2}"#)
+        ("remove_from_collection", r#"{"ids":[1],"collection_id":1}"#)
+        ("tag_bookmarks", r#"{"ids":[1,2],"add":["z"],"remove":["x"]}"#)
+        ("favorite_bookmarks", r#"{"ids":[1],"favorite":true}"#)
+        ("trash_bookmarks", r#"{"ids":[1]}"#)
+        ("restore_bookmarks", r#"{"ids":[3]}"#)
+        ("create_collection", r#"{"name":"Nueva","parent_id":1}"#)
+        ("rename_collection", r#"{"id":2,"name":"Otra"}"#)
+        ("move_collection", r#"{"id":2,"parent_id":1}"#)
+        ("move_collection", r#"{"id":2,"parent_id":0,"before_id":1}"#)
+        ("merge_collections", r#"{"ids":[2],"destination_id":1}"#)
+        ("delete_collection", r#"{"id":1}"#)
+        ("rename_tag", r#"{"old_name":"x","new_name":"w"}"#)
+        ("merge_tags", r#"{"names":["x"],"destination":"y"}"#)
+        ("delete_tag", r#"{"name":"x"}"#)
+        ("add_highlight", r#"{"bookmark_id":1,"text":"otro"}"#)
+        ("delete_highlight", r#"{"id":1}"#)
+    ]
+}
+
+priv fn lecturas() -> Vec<(str, str)> {
+    [
+        ("search_bookmarks", "{}")
+        ("get_bookmark", r#"{"id":1}"#)
+        ("read_bookmark", r#"{"id":1}"#)
+        ("list_collections", "{}")
+        ("list_tags", "{}")
+        ("list_highlights", r#"{"bookmark_id":1}"#)
+        ("library_summary", "{}")
+    ]
+}
+
+test "MCP: ningún esquema combina condiciones en la raíz, y todos dicen qué devuelven y qué se puede repetir" {
+    let todas = herramientas()?
+    assert todas.len() == 26
+    for t in todas {
+        let entrada = std.json.Value.parse(t.input_schema.as_str().to_owned())?
+        // La API de Claude no admite anyOf, oneOf ni allOf en la raíz, y con uno solo se caería toda la lista.
+        for k in ["anyOf", "oneOf", "allOf", "if", "not"] { std.test.assert_msg(entrada.get_view(k) is .None, "${t.name}: $k") }
+        std.test.assert_msg(t.output_schema is .Some(_), "${t.name}: sin forma de salida")
+        let .Some(a) = t.annotations.clone() else { assert false; return }
+        std.test.assert_msg(a.idempotent_hint is .Some(_), "${t.name}: no dice si se puede repetir")
+        if a.read_only_hint is .Some(false) { std.test.assert_msg(cambios().any({ c => c.0 == t.name }), "${t.name}: sin caso de prueba") }
+    }
+}
+
+test "MCP: lo que devuelve cada herramienta tiene la forma que anuncia" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let todas = herramientas()?
+        let casos = cambios()
+        for c in lecturas() { casos.push(c.clone()) }
+        for (nombre, json) in casos {
+            provide { sql.sqlite.Memory } {
+                sembrar()?
+                // Para leer hace falta que haya texto.
+                if nombre == "read_bookmark" { assert !ejecutar("update_bookmark", r#"{"id":1,"body":"hay texto"}"#).error }
+                let r = ejecutar(nombre, json)
+                std.test.assert_msg(!r.error, "$nombre: ${r.texto}")
+                for t in todas {
+                    if t.name != nombre { continue }
+                    let .Some(forma) = t.output_schema.clone() else { assert false; return }
+                    let mal = falla(std.json.Value.parse(r.texto)?, std.json.Value.parse(forma.as_str().to_owned())?, nombre)
+                    std.test.assert_msg(mal.is_empty(), mal)
+                }
+            }
+        }
+    }
+}
+
+test "MCP: lo que se anuncia como repetible no cambia nada la segunda vez" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let todas = herramientas()?
+        for (nombre, json) in cambios() {
+            let repetible = todas.any({ t => t.name == nombre && t.annotations is .Some(a) && a.idempotent_hint is .Some(true) })
+            provide { sql.sqlite.Memory } {
+                sembrar()?
+                let primera = ejecutar(nombre, json)
+                std.test.assert_msg(!primera.error, "$nombre $json: ${primera.texto}")
+                let antes = foto()?
+                let _ = ejecutar(nombre, json)
+                let despues = foto()?
+                std.test.assert_msg((antes == despues) == repetible, "$nombre $json (repetible: $repetible)\n$antes\n---\n$despues")
+            }
+        }
+    }
+}
+
+test "MCP: mover una colección sin decir dónde no la manda al primer nivel" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        sembrar()?
+        let antes = foto()?
+        let r = ejecutar("move_collection", r#"{"id":3}"#)
+        assert r.error && r.texto.contains("parent_id")
+        assert foto()? == antes
+        assert !ejecutar("move_collection", r#"{"id":3,"parent_id":0}"#).error
+        assert foto()? != antes
+    }
+}
+
+test "MCP: pasarse del final de un texto no parece que haya acabado" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        sembrar()?
+        assert !ejecutar("update_bookmark", r#"{"id":1,"body":"cinco"}"#).error
+        assert !ejecutar("read_bookmark", r#"{"id":1,"offset":4}"#).error
+        for o in [5u64, 500u64] {
+            let r = ejecutar("read_bookmark", "{\"id\":1,\"offset\":$o}")
+            std.test.assert_msg(r.error && r.texto.contains("next_offset"), r.texto)
+        }
+    }
+}
+
+test "MCP: una búsqueda grande viene en páginas pequeñas y sin saltarse ni repetir ninguno" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        let largo = std.text.join(["ñandú " for _ in 0..1_600], "")
+        let n: i64 = 60
+        for i in 0..n {
+            assert !ejecutar("create_bookmark", "{\"url\":\"https://largo.es/$i\",\"title\":\"Largo $i\",\"description\":\"$largo\",\"note\":\"$largo\",\"tags\":[\"t\"]}").error
+        }
+        for papelera in [false, true] {
+            if papelera { assert !ejecutar("trash_bookmarks", "{\"ids\":[${std.text.join(["$i" for i in 1..n + 1], ",")}]}").error }
+            let vistos: Vec<i64> = []
+            let (desde, vueltas) = (0i64, 0u64)
+            loop {
+                let r = ejecutar("search_bookmarks", "{\"scope\":\"${if papelera { "trash" } else { "all" }}\",\"limit\":100,\"offset\":$desde}")
+                assert !r.error
+                std.test.assert_msg(r.texto.len() <= MAX_PAGINA + 200, "${r.texto.len()} bytes")
+                let v = std.json.Value.parse(r.texto)?
+                let .Some(.List { items }) = v.get_view("bookmarks") else { assert false; return }
+                for i in 0..items.len() {
+                    assert items[i].get_view("truncated") is .Some(.Bool { value: true })
+                    vistos.push(numero(items[i].clone(), "id"))
+                }
+                vueltas += 1
+                desde = numero(v, "next_offset")
+                if desde == 0 { break }
+                assert vueltas < 100
+            }
+            assert vueltas > 1
+            vistos.sort()
+            assert vistos == [i for i in 1..n + 1]
+        }
+        // Lo entero sigue a un paso.
+        assert !ejecutar("restore_bookmarks", r#"{"ids":[1]}"#).error
+        let v = std.json.Value.parse(ejecutar("get_bookmark", r#"{"id":1}"#).texto)?
+        let .Some(b) = v.get_view("bookmark") else { assert false; return }
+        assert campo_de(b.clone(), "note") == largo && b.get_view("truncated") is .None
+    }
+}
+
+test "MCP: quien no saluda firma igual con su nombre, y solo lo que ha ido bien lleva forma" {
+    assert quien(.Some(mcp.Implementation { name: "codex-mcp-client", version: "1", title: .Some("Codex") }), "MCP") == "Codex"
+    assert quien(.Some(mcp.Implementation { name: "claude-code", version: "1" }), "MCP") == "claude-code"
+    assert quien(.None, "sonda") == "sonda"
+    assert resultado(Salida { texto: r#"{"ok":true,"message":"Hecho."}"#, error: false }).structured is .Some(_)
+    assert resultado(Salida { texto: "No existe.", error: true }).structured is .None
+}

@@ -88,7 +88,8 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 | Where | When |
 |---|---|
 | The sites you save or open | When you save or open them, and once a month to check they’re still there. Links saved from a private tab are never visited |
-| YouTube, arXiv and GitHub’s preview images | When you save something from those sites, to get subtitles and a cover |
+| YouTube, from Google | Without you opening anything: the details, cover and subtitles of each video you save or already had, once, and the playlists you’ve added, once a day. When you copy a playlist link, how many videos it has. And when you watch a video. It uses no account and a visitor number that changes every day; what you watch uses a different one, which changes every week. Google can still see which connection is asking. Nothing is asked about what you saved privately |
+| arXiv and GitHub’s preview images | When you save something from those sites |
 | X | If you sign in from the app, and to check whether what you saved is still up |
 | DuckDuckGo, or the search engine you choose | When you search in the browser or ask the assistant to |
 | GitHub | Once a day to look for a new version, if the engine is missing, and when you ask it to search repositories |

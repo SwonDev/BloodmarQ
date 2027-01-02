@@ -1,0 +1,120 @@
+/// El cine por dentro, sin reproductor: qué viene después, qué se salta y qué pasa cuando YouTube dice que no.
+namespace bloodmarq
+
+priv fn video_de_cine(k: i64) -> str { "cine${1_000_000 + k}" }
+/// Una lista de `n` vídeos en su colección, con otra cosa en medio.
+priv fn con_lista_de_cine(n: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    library.migrate()?
+    memoria_migrar()?
+    let c = library.ensure_collection("Curso", 0)?
+    let _ = sql"INSERT INTO yt_listas(lista, coleccion, titulo) VALUES('PLc', $c, 'Curso')".exec()?
+    for k in 0..n { let _ = library.add(library.NewBookmark { url: youtube.direccion_video(video_de_cine(k)), title: "T$k", collection: c, source: "importado" }, 1_800_000_000_000 - k)? }
+    let _ = library.add(library.NewBookmark { url: "https://a.es/articulo", title: "No es un vídeo", collection: c }, 1_799_999_999_999)?
+    c
+}
+priv fn abre_cine(mut s: Estado, k: i64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } fails { sql.Error } {
+    atender_youtube(mut s, .Ver { id: library.id_of(youtube.direccion_video(video_de_cine(k)))? ?? 0, ms: -1 }, mut cmds)
+    let pide = std.mem.take(mut s.pide_videos)
+    for x in pide { if x is .Cine(.Cola { id, video, de, orden }) { atender_youtube(mut s, .Cola(video.clone(), cola_del_cine(id, video, de, orden)?), mut cmds) } }
+}
+priv fn emision_de_prueba() -> Emitido { .Aqui(youtube.Emision { donde: "https://manifest.googlevideo.com/a.m3u8", vale_ms: 21_000_000, directo: false, dura_ms: 60_000, titulo: "", canal: "", tamanos: [] }) }
+
+test "los de al lado van en el orden de la colección, y lo que no es un vídeo no cuenta" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let c = con_lista_de_cine(4)?
+        // También está en otra que no viene de YouTube: manda la lista.
+        let otra = library.ensure_collection("A mano", 0)?
+        library.add_to_collection([library.id_of(youtube.direccion_video(video_de_cine(1)))? ?? 0], otra, 5)?
+        let (s, cmds) = (Estado {}, ui.Cmds.new<Msg>())
+        abre_cine(mut s, 1, mut cmds)?
+        assert s.cola_cine.de == c && s.cola_cine.van.len() == 4 && s.cola_cine.en == 1
+        assert s.cola_cine.a(1) is .Some(y) && y.titulo == "T2" && s.cola_cine.a(-1) is .Some(z) && z.titulo == "T0" && s.cola_cine.a(3) is .None && s.cola_cine.a(-2) is .None
+        atender_youtube(mut s, .Pasa(1), mut cmds)
+        assert s.cine is .Some(x) && x.video == video_de_cine(2) && x.seguido && s.cola_cine.en == 2
+        atender_youtube(mut s, .Pasa(1), mut cmds)
+        atender_youtube(mut s, .Pasa(1), mut cmds)
+        // En el último se queda.
+        assert s.cine is .Some(x) && x.video == video_de_cine(3) && s.cola_cine.en == 3
+    }
+}
+
+test "uno que no se puede ver se salta diciéndolo; tres seguidos, no" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let _ = con_lista_de_cine(6)?
+        let (s, cmds) = (Estado {}, ui.Cmds.new<Msg>())
+        abre_cine(mut s, 0, mut cmds)?
+        atender_youtube(mut s, .Pasa(1), mut cmds)
+        atender_youtube(mut s, .Emite(video_de_cine(1), .No(.Privado)), mut cmds)
+        assert s.cine is .Some(x) && x.video == video_de_cine(2) && s.aviso is .Some(a) && a.texto == "«T1» se salta: Este vídeo es privado"
+        atender_youtube(mut s, .Emite(video_de_cine(2), .No(.NoEsta)), mut cmds)
+        atender_youtube(mut s, .Emite(video_de_cine(3), .No(.NoEsta)), mut cmds)
+        assert s.cine is .Some(x) && x.video == video_de_cine(3) && x.roto == "Este vídeo ya no está en YouTube"
+        // Si es YouTube quien no contesta, no se prueba con los demás.
+        atender_youtube(mut s, .Pasa(1), mut cmds)
+        atender_youtube(mut s, .Emite(video_de_cine(4), .No(.Mucho)), mut cmds)
+        assert s.cine is .Some(x) && x.video == video_de_cine(4) && x.roto == "YouTube no deja preguntar más por ahora"
+        atender_youtube(mut s, .Reintenta, mut cmds)
+        assert s.cine is .Some(x) && x.roto.is_empty() && s.pide_videos.len() > 0
+    }
+}
+
+test "pasar solo al siguiente se puede parar, y se recuerda si no se quiere" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let _ = con_lista_de_cine(3)?
+        let (s, cmds) = (Estado {}, ui.Cmds.new<Msg>())
+        abre_cine(mut s, 0, mut cmds)?
+        assert s.yt_seguido
+        for para in [Que_youtube.Pausa, .NoPases, .Seguido(false)] {
+            if s.cine is .Some(x) { s.cine = .Some(Cine { pasa_ms: 99, ..x.clone() }) }
+            atender_youtube(mut s, para.clone(), mut cmds)
+            assert s.cine is .Some(x) && x.pasa_ms == 0 && !x.pausa
+        }
+        s.cine = .None
+        abre_cine(mut s, 0, mut cmds)?
+        assert !s.yt_seguido
+        assert dicho_cuenta("T1", 8_000, 0) == "«T1» empieza en 8" && dicho_cuenta("T1", 8_000, 7_900) == "«T1» empieza en 1" && decir_en(.En, dicho_cuenta("T1", 8_000, 0)) == "“T1” starts in 8"
+    }
+}
+
+test "una dirección nueva para uno que se ha cortado no lo empieza otra vez" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let _ = con_lista_de_cine(2)?
+        let (s, cmds) = (Estado {}, ui.Cmds.new<Msg>())
+        abre_cine(mut s, 0, mut cmds)?
+        atender_youtube(mut s, .Emite(video_de_cine(0), emision_de_prueba()), mut cmds)
+        assert s.cine is .Some(x) && x.emision is .Some(_) && s.recambio is .None
+        s.renueva = video_de_cine(0)
+        atender_youtube(mut s, .Emite(video_de_cine(0), .SinRed), mut cmds)
+        assert s.recambio is .Some(.SinRed) && s.cine is .Some(x) && x.emision is .Some(_)
+    }
+}
+
+test "pasar diez de golpe pregunta solo por el último, y por el primero no se espera" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let _ = con_lista_de_cine(12)?
+        let (s, cmds, g, manda): (Estado, ui.Cmds<Msg>, Sala, Vec<Msg>) = (Estado { ensayando: true }, ui.Cmds.new<Msg>(), Sala {}, [])
+        let preguntas: fn(Vec<Pide_video>) -> Vec<str> = { ps => let out: Vec<str> = []; for p in ps { if p is .Cine(.Busca(v)) { out.push(v.clone()) } }; out }
+        atender_youtube(mut s, .Ver { id: library.id_of(youtube.direccion_video(video_de_cine(0)))? ?? 0, ms: -1 }, mut cmds)
+        assert preguntas(s.pide_videos) == [video_de_cine(0)]
+        for x in std.mem.take(mut s.pide_videos) { if x is .Cine(.Cola { id, video, de, orden }) { atender_youtube(mut s, .Cola(video.clone(), cola_del_cine(id, video, de, orden)?), mut cmds) } }
+        for _ in 0..10u64 { atender_youtube(mut s, .Pasa(1), mut cmds); let _ = mover_sala(mut g, mut s, mut manda); std.sys.Clock.Test.advance(std.time.millis(30)) }
+        assert preguntas(s.pide_videos).is_empty() && s.cine is .Some(x) && x.video == video_de_cine(10)
+        std.sys.Clock.Test.advance(std.time.millis(300))
+        for _ in 0..3u64 { let _ = mover_sala(mut g, mut s, mut manda) }
+        assert preguntas(s.pide_videos) == [video_de_cine(10)] && manda.is_empty()
+    }
+}
+
+test "si se guarda mientras se ve, desde donde sea, el cine deja de ofrecerlo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, macos.Sys } {
+        let _ = con_lista_de_cine(1)?
+        let (s, cmds) = (Estado {}, ui.Cmds.new<Msg>())
+        s.web.url = "https://www.youtube.com/watch?v=aircAruvnKk"
+        atender_youtube(mut s, .DeLaPagina(5_000), mut cmds)
+        recargar(mut s)
+        assert s.cine is .Some(x) && x.b.id == 0
+        let (id, _) = library.add(library.NewBookmark { url: "https://youtu.be/aircAruvnKk", title: "Redes" }, 9)?
+        recargar(mut s)
+        assert s.cine is .Some(x) && x.b.id == id && x.video == "aircAruvnKk" && x.desde_ms == 5_000
+    }
+}

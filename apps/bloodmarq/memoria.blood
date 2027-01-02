@@ -10,6 +10,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     retratos_migrar()?
     copia_migrar()?
     interior_migrar()?
+    videoteca_migrar()?
     escuchas_migrar()?
     library.prepare_history()?
     sql.exec_script("CREATE TABLE IF NOT EXISTS preferencias(id INTEGER PRIMARY KEY, texto TEXT NOT NULL UNIQUE, creada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS turnos(id INTEGER PRIMARY KEY, voz TEXT NOT NULL, texto TEXT NOT NULL, creado_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visitas(id INTEGER PRIMARY KEY, intentos INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS conversaciones(id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, sesion TEXT NOT NULL DEFAULT '', usada_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sesiones(sesion TEXT PRIMARY KEY, conversacion INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_puestos(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS avisos_luego(id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(id, ms)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS avisos_motivo(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL, texto TEXT NOT NULL);")?
@@ -19,6 +20,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     medias_migrar()?
     lecturas_de_cero()?
     entereza_migrar()?
+    letras_migrar()?
     navegador_migrar()?
     sesiones_migrar()?
     sitios_migrar()?
@@ -26,6 +28,7 @@ pub fn memoria_migrar() needs { sql.Db } fails { sql.Error } {
     gestos_migrar()?
     hablado_migrar()?
     recuerdos_migrar()?
+    ensenadas_migrar()?
     if !library.columns_of("turnos")?.contains("conversacion") { sql.exec_script("ALTER TABLE turnos ADD COLUMN conversacion INTEGER NOT NULL DEFAULT 1;")? }
     let columnas = library.columns_of("visitas")?
     if !columnas.contains("caidas") { sql.exec_script("ALTER TABLE visitas ADD COLUMN caidas INTEGER NOT NULL DEFAULT 0;")? }
@@ -46,22 +49,23 @@ priv fn Voz.nombre(v: Voz) -> str {
 }
 
 @derive(sql.Row)
-priv struct FilaTurno { pub voz: str, pub texto: str }
+priv struct FilaTurno { pub voz: str, pub texto: str, pub imagenes: str }
 
 pub fn guardar_turno(t: Turno, conversacion: i64, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     let voz = t.voz.nombre()
-    let _ = sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion) VALUES($voz, ${t.texto}, $ahora_ms, $conversacion)".exec()?
+    let _ = sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion, imagenes) VALUES($voz, ${t.texto}, $ahora_ms, $conversacion, ${apunte_de_imagenes(t.imagenes)})".exec()?
 }
 
 /// Al volver a pedirlo, los tropiezos del final dejan de contarse.
 pub fn olvidar_fallo(conversacion: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM turnos WHERE conversacion = $conversacion AND voz = 'fallo' AND id > COALESCE((SELECT MAX(id) FROM turnos WHERE conversacion = $conversacion AND voz <> 'fallo'), 0)".exec()? }
 
-pub fn completar_turno(conversacion: i64, antes: str, entero: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE turnos SET texto = $entero WHERE conversacion = $conversacion AND texto = $antes".exec()? }
+/// Solo el último que dijo eso: otro «Sí» de antes es otra respuesta.
+pub fn completar_turno(conversacion: i64, antes: str, entero: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE turnos SET texto = $entero WHERE id = (SELECT max(id) FROM turnos WHERE conversacion = $conversacion AND voz = 'asistente' AND texto = $antes)".exec()? }
 
 /// Los últimos turnos de una conversación, del más antiguo al más reciente.
 pub fn turnos_recientes(conversacion: i64, cuantos: i64) -> Vec<Turno> needs { sql.Db } fails { sql.Error } {
-    let filas = sql"SELECT voz, texto FROM (SELECT id, voz, texto FROM turnos WHERE conversacion = $conversacion ORDER BY id DESC LIMIT $cuantos) ORDER BY id".query_as<FilaTurno>()?
-    [Turno { voz: match f.voz { "persona" => .Persona, "asistente" => .Asistente, "accion" => .Accion, _ => .Fallo }, texto: f.texto.clone() } for f in filas]
+    let filas = sql"SELECT voz, texto, imagenes FROM (SELECT id, voz, texto, imagenes FROM turnos WHERE conversacion = $conversacion ORDER BY id DESC LIMIT $cuantos) ORDER BY id".query_as<FilaTurno>()?
+    [Turno { voz: match f.voz { "persona" => .Persona, "asistente" => .Asistente, "accion" => .Accion, _ => .Fallo }, texto: f.texto.clone(), imagenes: imagenes_apuntadas(f.imagenes) } for f in filas]
 }
 
 /// `sesion` es la del arnés, que guarda lo que el modelo recuerda de esta conversación. Todas las que ha tenido están en `sesiones`, para borrarlas con ella.
@@ -89,27 +93,34 @@ pub fn borrar_conversacion(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"INSERT INTO sesiones(sesion, conversacion) SELECT sesion, id FROM conversaciones WHERE id = $id AND sesion <> '' ON CONFLICT(sesion) DO NOTHING")?
         let _ = tx.exec(sql"DELETE FROM turnos WHERE conversacion = $id")?
+        let _ = tx.exec(sql"DELETE FROM letras_de_charla WHERE charla = $id")?
         let _ = tx.exec(sql"DELETE FROM conversaciones WHERE id = $id")?
     })?
     ajustar("por_borrar", "si")?
 }
 
 /// El motor de la base deja lo borrado en su hueco hasta que lo ocupa otra cosa. Dice si había algo que quitar.
-pub fn borrar_a_fondo() -> bool needs { sql.Db } {
+pub fn borrar_a_fondo() -> bool needs { sql.Db, std.sys.Clock } { borrar_a_fondo_mientras({ => true }) }
+
+/// Si `sigue` dice que no, la persona ha vuelto: se deja todo como estaba y se hará en otro rato.
+pub fn borrar_a_fondo_mientras(sigue: || -> bool) -> bool needs { sql.Db, std.sys.Clock } {
     let falta = ajuste("por_borrar") ?? ""
     if falta != "si" && falta != "diario" { return false }
-    if falta == "si" { if !library.forget_erased() { return false }; ajustar("por_borrar", "diario") ?? () }
+    if falta == "si" { if !library.forget_erased(sigue) { return false }; ajustar("por_borrar", "diario") ?? () }
     // Mientras alguien lee, el diario no se vacía y lo borrado sigue en él: queda apuntado para la próxima.
-    if !vaciar_diario() { return false }
+    // Se insiste un rato, soltando la base entre una vez y otra.
+    let vacio = vaciar_diario()
+    for _ in 0..60u64 { if vacio { break }; std.sys.Clock.sleep(std.time.millis(50)); vacio = vaciar_diario() }
+    if !vacio { return false }
     ajustar("por_borrar", "") ?? ()
     true
 }
 
-/// Lo hace cuando nadie toca el Mac: escribir de nuevo la biblioteca la tiene parada un par de segundos.
-pub fn borrar_a_fondo_siempre(datos: str) needs { sql.Db, std.sys.Clock, macos.Sys } {
+/// Lo hace cuando nadie toca el Mac: escribir de nuevo la biblioteca la tiene parada un par de segundos. Si la persona vuelve a la mitad, lo suelta.
+pub fn borrar_a_fondo_siempre(datos: str, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, macos.Sys, http.HostLookup } {
     while true {
         std.sys.Clock.sleep(std.time.seconds(60))
-        if macos.sin_tocar_ms() > SIN_NADIE_MS && !conversando() && !macos.apurado(datos) { let _ = borrar_a_fondo(); if macos.enchufado() && !macos.sin_fuelle() && toca_entereza(ahora()) { let _ = repasar_entereza() } }
+        if macos.sin_tocar_ms() > SIN_NADIE_MS && !conversando() && !macos.apurado(datos) { let _ = borrar_a_fondo_mientras({ => macos.sin_tocar_ms() > 3_000 }); library.settle_index({ => macos.sin_tocar_ms() > 3_000 }) ?? (); if macos.enchufado() && !macos.sin_fuelle() && toca_entereza(ahora()) { let _ = repasar_entereza() }; releer_en_calma(datos, std.path.join(datos, "imagenes"), canal) }
     }
 }
 
@@ -122,7 +133,18 @@ priv struct Puesto_en { pub id: i64 }
 priv struct Diario { pub busy: i64 }
 
 /// El diario de la base guarda cómo estaba cada hoja antes de cambiarla. Falso si alguien está leyendo y no se ha podido vaciar.
-fn vaciar_diario() -> bool needs { sql.Db } { (sql"PRAGMA wal_checkpoint(TRUNCATE)".returning_opt<Diario>() ?? .None) is .Some(d) && d.busy == 0 }
+/// No espera a que acabe: lo haría con la única conexión que escribe en la mano, y la ventana, detrás, parada hasta cinco segundos por cada cosa que guarde.
+fn vaciar_diario() -> bool needs { sql.Db } {
+    sql.exec_script("PRAGMA busy_timeout = 0;") ?? { return false }
+    let hecho = (sql"PRAGMA wal_checkpoint(TRUNCATE)".returning_opt<Diario>() ?? .None) is .Some(d) && d.busy == 0
+    sql.exec_script("PRAGMA busy_timeout = $ESPERA_ESCRIBIR;") ?? ()
+    hecho
+}
+/// Lo que espera una escritura a que acabe otra, de fábrica.
+priv const ESPERA_ESCRIBIR: i64 = 5000
+
+/// El de la que se empieza ahora. De una cuyos turnos no se pudieron guardar la biblioteca no sabe nada, y su número tampoco vale.
+fn Estado.charla_nueva(s: Estado) -> i64 needs { sql.Db } { std.num.max<i64>(conversacion_nueva() ?? 0, std.num.max<i64>(s.charla, s.charla_mayor) + 1) }
 
 /// El número de una borrada no vuelve a usarse mientras quede algo suyo por quitar: la nueva heredaría su sesión.
 pub fn conversacion_nueva() -> i64 needs { sql.Db } fails { sql.Error } {
@@ -131,7 +153,16 @@ pub fn conversacion_nueva() -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 /// Un enlace que hay que visitar. Queda apuntado hasta conseguirlo, aunque se cierre la app o no haya conexión.
-pub fn apuntar_visita(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO visitas(id) VALUES($id) ON CONFLICT(id) DO NOTHING".exec()? }
+/// Uno de un solo uso se queda como está: ni se apunta ni se le busca portada.
+pub fn apuntar_visita(id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT url FROM bookmarks WHERE id = $id".scalar_opt<str>()? is .Some(u) && un_solo_uso(u) { sin_visitar(id)?; return }
+    let _ = sql"INSERT INTO visitas(id) VALUES($id) ON CONFLICT(id) DO NOTHING".exec()?
+}
+/// No se va a visitar nunca, y no le falta nada por ello.
+pub fn sin_visitar(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM visitas WHERE id = $id".exec()?
+    let _ = sql"INSERT INTO portadas(id, w, h) VALUES($id, 0, 0) ON CONFLICT(id) DO NOTHING".exec()?
+}
 
 pub fn visita_hecha(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM visitas WHERE id = $id".exec()?
@@ -165,8 +196,9 @@ pub fn visita_fallida(id: i64, ahora_ms: i64, motivo: str = "") needs { sql.Db }
 pub struct PorVisitar { pub id: i64, pub url: str }
 
 /// Las siguientes visitas pendientes, si ya les toca. Primero lo más reciente, que es lo que se tiene delante al acabar de importar.
-pub fn siguientes_visitas(ahora_ms: i64, cuantas: i64) -> Vec<PorVisitar> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT b.id AS id, b.url AS url FROM visitas v JOIN bookmarks b ON b.id = v.id WHERE b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.despues <= $ahora_ms AND v.caidas < 3 ORDER BY v.intentos, b.created_ms DESC, v.id LIMIT $cuantas".query_as<PorVisitar>()?
+/// Los vídeos de YouTube van por su hilo, de uno en uno: ocho a la vez le parecen un robot. `de_youtube` dice cuáles se quieren.
+pub fn siguientes_visitas(ahora_ms: i64, cuantas: i64, de_youtube: bool = false) -> Vec<PorVisitar> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT b.id AS id, b.url AS url FROM visitas v JOIN bookmarks b ON b.id = v.id WHERE b.deleted_ms = 0 AND b.source <> $DE_TOR AND v.despues <= $ahora_ms AND v.caidas < 3 AND (b.site IN ('youtube.com', 'music.youtube.com', 'youtu.be')) = $de_youtube ORDER BY v.intentos, b.created_ms DESC, v.id LIMIT $cuantas".query_as<PorVisitar>()?
 }
 pub fn siguiente_visita(ahora_ms: i64) -> Option<PorVisitar> needs { sql.Db } fails { sql.Error } { let l = siguientes_visitas(ahora_ms, 1)?; if l.is_empty() { .None } else { .Some(l[0].clone()) } }
 
@@ -195,11 +227,26 @@ pub fn anotar_portada(id: i64, w: u64, h: u64) needs { sql.Db } fails { sql.Erro
     let _ = sql"INSERT INTO portadas(id, w, h) VALUES($id, ${w.to_i64()}, ${h.to_i64()}) ON CONFLICT(id) DO UPDATE SET w = excluded.w, h = excluded.h".exec()?
 }
 
-/// Vacía la papelera y olvida todo lo apuntado sobre lo que había en ella. En un solo paso: sus números pueden volver a usarse, y lo que entrara entre medias heredaría
-/// lo de otro. Devuelve cuánto había.
+/// Vacía la papelera y olvida todo lo apuntado sobre lo que había en ella. Devuelve cuánto ha quitado, que no es lo que había si otro la vacía a la vez. Va de pocos en pocos, para no tener esperando a quien esté
+/// usando la app, pero cada enlace se va con todo lo suyo en un solo paso: su número puede volver a usarse, y lo que entrara entre medias heredaría lo de otro.
+/// Lo que se saque de la papelera mientras tanto se queda, y haberlo sacado se puede deshacer.
 pub fn vaciar_papelera() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> i64 { provide { sql.InTx(tx.id()) } { let habia = cuantos_enlaces()?; let n = library.empty_trash()?; contar_borrados(habia)?; limpiar_restos()?; ajustar("por_limpiar", "si")?; ajustar("por_borrar", "si")?; ajustar("sesiones_vaciar", "si")?; n } })?
+    let cuanto: i64 = 0
+    // Primero hasta dónde llega el historial y después qué hay en la papelera: al revés, lo que se sacara entre medias se olvidaría.
+    let hasta_aqui = library.last_change()?
+    let ids = library.in_trash()?
+    let nuevo = library.forget_changes_of(ids, hasta_aqui)?
+    let k: u64 = 0
+    // Una pasada, aunque no haya enlaces: también se vacía lo de las conversaciones borradas.
+    loop {
+        let hasta = std.num.min<u64>(k + DE_UNA_BORRADA, ids.len())
+        sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { let (habia, pesaba) = (cuantos_enlaces()?, library.trash_size()?); library.empty_part(ids[k..hasta], nuevo)?; cuanto += pesaba - library.trash_size()?; contar_borrados(habia)?; limpiar_restos()?; for que in ["por_limpiar", "por_borrar", "sesiones_vaciar"] { ajustar(que, "si")? } } })?
+        k = hasta
+        if k >= ids.len() { return cuanto }
+    }
 }
+/// Borrar un enlace toca unas treinta tablas: cerca de medio milisegundo cada uno.
+priv const DE_UNA_BORRADA: u64 = 40
 
 priv fn cuantos_enlaces() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM bookmarks".scalar<i64>()? }
 /// Los que ha borrado la persona se cuentan: así una copia con muchos menos no parece una pérdida.
@@ -228,6 +275,7 @@ pub fn limpiar_restos() needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE x_vistos SET marcador = 0 WHERE marcador <> 0 AND tuit IN (SELECT post FROM tossed WHERE at_ms < 0)".exec()?
     let _ = sql"DELETE FROM x_ausentes WHERE tuit IN (SELECT tuit FROM x_vistos WHERE marcador = 0)".exec()?
     let _ = sql"DELETE FROM x_posts WHERE tuit NOT IN (SELECT tuit FROM x_vistos WHERE marcador <> 0)".exec()?
+    limpiar_reparto()?
     let _ = sql"DELETE FROM por_copiar WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM por_mirar WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM leidas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
@@ -239,20 +287,25 @@ pub fn limpiar_restos() needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM hablas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM retratos WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM interior WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
+    limpiar_videoteca()?
     let _ = sql"DELETE FROM escuchas WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM salud WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
     let _ = sql"DELETE FROM por_ordenar WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
-    let _ = sql"DELETE FROM iconos WHERE sitio NOT IN (SELECT site FROM bookmarks)".exec()?
+    let _ = sql"DELETE FROM iconos WHERE sitio NOT IN (SELECT site FROM bookmarks) AND sitio NOT IN (SELECT sitio FROM x_lleva)".exec()?
 }
 
-/// Un resumen barato de la biblioteca: si cambia sin que la app haya hecho nada, otro programa ha escrito en ella.
+/// Un resumen barato de la biblioteca: si cambia sin que la app haya hecho nada, otro programa ha escrito en ella. De las horas cuenta la suma y no la última:
+/// con un enlace que lleve una hora adelantada, de otro Mac o de un día con mal el reloj, la última no cambiaría con nada. Se lee solo de su índice.
 pub fn huella() -> str needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT count(*) FROM breves) || '-' || COALESCE((SELECT updated_ms FROM bookmarks ORDER BY updated_ms DESC LIMIT 1), 0) || '-' || (SELECT count(*) FROM collections) || '-' || (SELECT COALESCE(SUM(id * 7 + parent * 3 + length(name)), 0) FROM collections) || '-' || (SELECT count(*) FROM bookmark_tags) || '-' || (SELECT count(*) FROM bookmark_collections) || '-' || (SELECT count(*) FROM highlights)".scalar<str>()?
+    sql"SELECT (SELECT count(*) FROM breves) || '-' || COALESCE((SELECT SUM(updated_ms) FROM bookmarks), 0) || '-' || (SELECT count(*) FROM collections) || '-' || (SELECT COALESCE(SUM(id * 7 + parent * 3 + length(name)), 0) FROM collections) || '-' || (SELECT count(*) FROM bookmark_tags) || '-' || (SELECT count(*) FROM bookmark_collections) || '-' || (SELECT count(*) FROM highlights)".scalar<str>()?
 }
 
-/// Lo que ha guardado otro programa, también con la app cerrada, y aún no se ha visitado.
+/// Lo que ha guardado otro programa, también con la app cerrada, y aún no se ha visitado. Recorre los enlaces: con cinco mil son tres o cuatro centésimas, así que
+/// no es para la ventana. Y mirar no quita el turno a nadie: solo se escribe si hay alguno.
 pub fn apuntar_ajenos() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO visitas(id) SELECT id FROM bookmarks WHERE source = 'mcp' AND body = '' AND deleted_ms = 0 AND id NOT IN (SELECT id FROM portadas) ON CONFLICT(id) DO NOTHING".exec()?
+    let n: i64 = 0
+    for x in sql"SELECT id FROM bookmarks INDEXED BY sin_texto WHERE body = '' AND source = 'mcp' AND deleted_ms = 0 AND id NOT IN (SELECT id FROM portadas) AND id NOT IN (SELECT id FROM visitas)".query_as<Un_numero>()? { n += sql"INSERT INTO visitas(id) VALUES(${x.id}) ON CONFLICT(id) DO NOTHING".exec()? }
+    n
 }
 
 @derive(sql.Row, Copy)
@@ -280,6 +333,11 @@ pub fn apuntar_motivo(id: i64, ms: i64, texto: str) needs { sql.Db } fails { sql
     let x = una_linea(texto, 140)
     if x.is_empty() { let _ = sql"UPDATE avisos_motivo SET ms = $ms WHERE id = $id AND ms = (SELECT reminder_ms FROM bookmarks WHERE id = $id)".exec()? }
     else { let _ = sql"INSERT INTO avisos_motivo(id, ms, texto) VALUES($id, $ms, $x) ON CONFLICT(id) DO UPDATE SET ms = excluded.ms, texto = excluded.texto".exec()? }
+}
+
+/// Cambia de hora un recordatorio, con para qué era, todo o nada.
+pub fn mover_recordatorio(id: i64, ms: i64, texto: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { apuntar_motivo(id, ms, texto)?; library.set_reminder(id, ms, ahora_ms)? } })?
 }
 
 /// El aviso lo enseña macOS cuando toque, aunque la app esté cerrada: se programa ya en su idioma.

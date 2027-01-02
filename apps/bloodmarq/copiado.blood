@@ -1,0 +1,150 @@
+/// Leer lo copiado sin que la ventana espere a nadie.
+///
+/// Lo que hay en el portapapeles puede no estar aún en este Mac: quien copia solo promete entregarlo, y macOS lo pide al leerlo. Si es otra app ocupada, el
+/// iPhone u otro Mac, leerlo tarda lo que tarden ellos, sin límite; y si macOS pregunta si se le deja, lo que tarde la persona. Lo lee por eso un proceso
+/// aparte, uno por cada vez y tres como mucho, y la ventana sigue. El que está leyendo algo que ya no es lo copiado se va: nadie lo quiere, y dejaría
+/// esperando a lo siguiente.
+namespace bloodmarq
+
+/// Para qué se lee.
+pub enum Para_que {
+    /// Ofrecer guardarlo, si le toca a esta app y no a la miniapp. Con la página que se estaba viendo, que puede ser de donde salió.
+    Guardar { titulo: str, url: str }
+    /// Contar que lo copiado en una pestaña privada no se guarda solo.
+    En_privado
+    /// Lo ha pedido la persona.
+    Pegar
+    /// Ha pulsado ⌘V en un campo de esa ventana.
+    Campo(i64)
+    /// El menú de la barra de direcciones, que dice lo que se pegaría.
+    Menu { campo: Option<Campo_tocado>, turno: i64 }
+    /// No se lee: lo ha copiado la propia app, o no hay que hacerle caso. Se apunta para que la miniapp tampoco se lo haga.
+    Apuntar
+}
+
+pub struct Pide_copiado { pub cambio: i64, pub para: Para_que }
+/// Sin `c`, no ha llegado.
+pub struct Leido_copiado { pub cambio: i64, pub para: Para_que, pub c: Option<macos.Copiado> }
+
+/// Lo último que se leyó, con el número de la copia.
+pub struct Ya_leido { pub cambio: i64 = 0, pub texto: str = "" }
+
+/// Por donde se pide y por donde llega. `va` es la copia más nueva de las pedidas.
+pub struct Pizarra { pub nombre: str, pub pide: std.sync.Channel<Pide_copiado>, pub llega: std.sync.Channel<Leido_copiado>, priv va: std.sync.Atomic<i64> }
+pub fn Pizarra.new(nombre: str) -> Pizarra { Pizarra { nombre: nombre.clone(), pide: std.sync.Channel.unbounded<Pide_copiado>(), llega: std.sync.Channel.unbounded<Leido_copiado>(), va: std.sync.Atomic.new(0i64) } }
+pub fn Pizarra.soltar(move z: Pizarra) { let Pizarra { pide, llega, .. } = move z; std.sync.Channel.release(move pide); std.sync.Channel.release(move llega) }
+pub fn Pizarra.pedir(z: Pizarra, move q: Pide_copiado) { z.va.store(q.cambio, .Release); let _ = z.pide.try_send(move q) }
+
+/// El portapapeles que toca: el de la persona o, en un ensayo, uno suyo que no es de nadie.
+pub fn que_pizarra() -> str needs { std.sys.Env, std.sys.Process } {
+    if !en_ensayo() { return "" }
+    let n = std.sys.Env.var("BLOODMARQ_PIZARRA") ?? ""
+    if n.is_empty() { "es.bloodmarq.ensayo.${std.sys.Process.pid()}" } else { n }
+}
+
+/// Lo que se espera: un minuto da para contestar a macOS y para que llegue desde otro aparato.
+priv const PLAZO_COPIADO_S: u64 = 60
+
+/// Lo que hace el proceso aparte. Se va sin decir nada si se copia otra cosa o si ya no está quien lo pidió.
+pub fn copiado_y_decir() needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, macos.Sys } {
+    let nombre = std.sys.Env.arg(1) ?? ""
+    let era = macos.cambio_de_pizarra(nombre)
+    macos.caducar(PLAZO_COPIADO_S.to_u32() + 5)
+    scope {
+        let mira = fork { while true { std.sys.Clock.sleep(std.time.millis(200)); if macos.huerfano() || macos.cambio_de_pizarra(nombre) != era { std.sys.Process.exit(0) } } }
+        defer std.tasks.Task.join_ok(move mira)
+        std.sys.Stdio.write_out("${std.json.encode(macos.leer_lo_copiado(nombre))}\n") ?? ()
+        std.sys.Process.exit(0)
+    }
+}
+
+/// Cada uno de los tres que leen.
+pub fn leer_copiado_siempre(z: Pizarra) needs { sql.Db, std.sys.Process, macos.Sys } {
+    let yo = std.sys.Process.self_path() ?? return
+    while true {
+        let q = z.pide.recv() ?? return
+        let pasada = z.va.load(.Acquire) != q.cambio
+        match q.para {
+            .Apuntar => { let _ = tomar_copia(q.cambio); continue }
+            // Ya se ha copiado otra cosa.
+            .Guardar { .. } => if pasada { continue }
+            .En_privado => if pasada { let _ = tomar_copia(q.cambio); continue }
+            .Pegar | .Campo(_) | .Menu { .. } => {}
+        }
+        // Primero se lee y después se apunta: la biblioteca puede estar ocupada, y lo copiado, no.
+        let c: Option<macos.Copiado> = try std.json.decode<macos.Copiado>(correr(yo, ["pizarra", z.nombre.clone()], PLAZO_COPIADO_S) ?? "")
+        // Si la miniapp se ha adelantado, ya lo ofrece ella.
+        if q.para is .Guardar { .. } { if !tomar_copia(q.cambio) { continue } }
+        let _ = z.llega.try_send(Leido_copiado { cambio: q.cambio, para: q.para.clone(), c })
+        macos.despertar()
+        if q.para is .En_privado | .Pegar { let _ = tomar_copia(q.cambio) }
+    }
+}
+
+priv const ESPERANDO: str = "Esperando a que llegue lo copiado"
+/// Lo que se tarda en decir que se está esperando.
+priv const SE_NOTA_MS: i64 = 700
+/// Lo que el menú espera a saber qué se pegaría. Después sale sin decirlo.
+priv const MENU_ESPERA_MS: i64 = 250
+
+/// A lo que hay ahora en el portapapeles no hay que hacerle caso. Si lo ha puesto la propia app, además, ya está aquí.
+fn Estado.desoir_copia(mut s: Estado, propia: bool = true) needs { macos.Sys } {
+    s.cambios_portapapeles = macos.cambios_portapapeles()
+    if propia { s.lo_copiado = Ya_leido { cambio: s.cambios_portapapeles, texto: "" }; s.copia_mirada = s.cambios_portapapeles; macos.lo_copiado_por_llegar(false) }
+    s.pide_copiado.push(Pide_copiado { cambio: s.cambios_portapapeles, para: .Apuntar })
+}
+
+/// Si lo copiado puede no haber llegado, ⌘V espera a que lo lea el otro proceso. Solo con permiso para leerlo sin preguntar: si no, al pulsarlo la persona
+/// macOS lo deja pasar, y por el otro camino le preguntaría.
+fn Estado.mirar_si_ha_llegado(mut s: Estado) needs { macos.Sys } {
+    let n = macos.cambios_portapapeles()
+    if n == s.copia_mirada { return }
+    s.copia_mirada = n
+    let permiso = macos.permiso_portapapeles()
+    macos.lo_copiado_por_llegar(s.lo_copiado.cambio != n && (permiso is .None || permiso == .Some(2)) && macos.hay_texto_copiado())
+}
+
+/// La persona quiere pegar.
+fn pegar_lo_copiado(mut s: Estado, para: Para_que, mut cmds: ui.Cmds<Msg>) needs { macos.Sys } {
+    if !macos.hay_texto_copiado() { fallar(mut s, "No hay nada copiado. Copia antes un enlace", mut cmds); return }
+    let n = macos.cambios_portapapeles()
+    if para is .Pegar { s.cambios_portapapeles = n }
+    s.pide_copiado.push(Pide_copiado { cambio: n, para: para.clone() })
+    s.pegando = n
+    cmds.after(std.time.millis(SE_NOTA_MS), .EsperaCopiado(n))
+}
+
+/// El menú de la barra de direcciones dice si lo copiado se abriría o se buscaría: lo espera un momento.
+fn menu_con_lo_copiado(mut s: Estado, c: Option<Campo_tocado>, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    let n = macos.cambios_portapapeles()
+    if !macos.hay_texto_copiado() { abrir_menu_texto(mut s, c, true, "", mut cmds); return }
+    if s.lo_copiado.cambio == n && !s.lo_copiado.texto.is_empty() { let t = s.lo_copiado.texto.clone(); abrir_menu_texto(mut s, c, true, t, mut cmds); return }
+    s.turno_menu += 1
+    s.pide_copiado.push(Pide_copiado { cambio: n, para: .Menu { campo: c.clone(), turno: s.turno_menu } })
+    cmds.after(std.time.millis(MENU_ESPERA_MS), .MenuSinCopiado(c.clone(), s.turno_menu))
+}
+
+/// Ha llegado, o no va a llegar.
+fn recibir_copiado(mut s: Estado, x: Leido_copiado, mut cmds: ui.Cmds<Msg>) needs { sql.Db, macos.Sys } {
+    if x.c is .Some(c) {
+        // Ya entregado, leerlo desde un campo es inmediato.
+        s.lo_copiado = Ya_leido { cambio: c.cambio, texto: if c.texto.len() < 4096 { c.texto.trim().clone() } else { "" } }
+        if c.cambio == macos.cambios_portapapeles() { macos.lo_copiado_por_llegar(false) }
+    }
+    match x.para {
+        .Apuntar => {}
+        // Si entretanto se ha copiado otra cosa, ya se ha pedido aparte.
+        .Guardar { titulo, url } => if x.c is .Some(c) && c.cambio == x.cambio && c.texto.len() < 4096 && es_enlace(c.texto) { cmds.send(.DeGota(.Copiado(c.texto.trim().clone(), titulo_de_copia(c.texto.trim(), c.html, c.nombre, titulo, url)))) }
+        .En_privado => if x.c is .Some(c) && c.cambio == x.cambio && c.texto.len() < 4096 && es_enlace(c.texto) { avisar(mut s, "Lo que copias en una pestaña privada no se guarda solo", mut cmds) }
+        .Pegar | .Campo(_) => {
+            if s.pegando != x.cambio { return }
+            s.pegando = 0
+            if s.aviso is .Some(a) { if a.texto == ESPERANDO { s.aviso = .None } }
+            // Se ha copiado otra cosa mientras llegaba: lo que quiere pegar es eso.
+            if x.c is .None && macos.cambios_portapapeles() != x.cambio && macos.hay_texto_copiado() { pegar_lo_copiado(mut s, x.para, mut cmds); return }
+            let c = x.c.clone() ?? { fallar(mut s, "Lo copiado no ha llegado. Cópialo otra vez", mut cmds); return }
+            if x.para is .Campo(v) { macos.pegar_ahora(v) } else if c.texto.is_empty() { fallar(mut s, "No hay nada copiado. Copia antes un enlace", mut cmds) } else { cmds.send(.PegarRico(c.texto.clone(), c.html.clone())) }
+        }
+        .Menu { campo, turno } => if turno == s.turno_menu { s.turno_menu += 1; let t = if x.c is .Some(c) { c.texto.trim().clone() } else { "" }; abrir_menu_texto(mut s, campo, true, t, mut cmds) }
+    }
+}

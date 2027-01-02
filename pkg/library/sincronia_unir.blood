@@ -43,8 +43,9 @@ priv fn es_archivo(v: str) -> bool {
     es_numero(v[0..i].clone()) && r.len() > 65 && hex_en(r, 0, 64) && r.byte(64) == '/' && is_safe_name(r[65..r.len()].clone()) && !file_kind(r[65..r.len()].clone()).is_empty()
 }
 
-/// Lo más que mide un texto. Uno que escribió la persona no se queda fuera por largo: el otro Mac lo daría por recibido sin tenerlo.
-priv const LARGO: u64 = 16_000_000
+/// Lo más que mide un texto. Uno que escribió la persona no se queda fuera por largo: el otro Mac lo daría por recibido sin tenerlo. Es mucho más de lo que se puede
+/// escribir o pegar; solo está para que un Mac estropeado no llene la memoria de este.
+priv const LARGO: u64 = 200_000_000
 
 /// Una nota o un estado: sus versiones y lo que habían visto tienen que estar bien escritos y no ser de un turno que aún no ha llegado.
 priv fn es_de_versiones(c: Cell) -> bool {
@@ -98,6 +99,7 @@ priv fn vale(c: Cell) -> bool {
     if c.h <= 0 || c.h >= TOPE_TURNO || !es_hex(c.a, 16) { return false }
     if tipo == "x" { return vale_x(c) }
     if tipo == "m" { return vale_memoria(c) }
+    if tipo == "v" { return vale_videos(c) }
     if clase == "b" && !es_uid(c.u, "b") { return false }
     if clase == "c" && !es_uid(c.u, "c") { return false }
     if clase == "s" && !es_uid(c.u, "s") { return false }
@@ -205,7 +207,7 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
             }
         }
         for u in orden { if u.starts_with("x") { for c in de_quien.lookup(u) ?? [] { if c.c == "tirada" { recibir_tirada(mut tx, mut o, c)? } } } }
-        for u in orden { if !es_de_x(u) && !es_de_memoria(u) { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }
+        for u in orden { if !es_de_x(u) && !es_de_memoria(u) && !es_de_videos(u) { recibir(mut tx, mut o, u, de_quien.lookup(u) ?? [])? } }
         // Lo que no se quiere, antes de poner los enlaces: si no, entrarían para irse.
         for u in orden { if u.starts_with("x") { for c in de_quien.lookup(u) ?? [] { if c.c == "descarte" { recibir_descarte(mut tx, mut o, c)? } } } }
         plasmar_todo(mut tx, mut o)?
@@ -214,6 +216,9 @@ pub fn sync_merge(mac: str, since: i64, cells: [Cell], until: i64, last: bool, a
         let suyo: Vec<Cell> = []
         for u in orden { if es_de_memoria(u) { for c in de_quien.lookup(u) ?? [] { suyo.push(c.clone()) } } }
         recibir_memoria(mut tx, mut o, suyo)?
+        let de_yt: Vec<Cell> = []
+        for u in orden { if es_de_videos(u) { for c in de_quien.lookup(u) ?? [] { de_yt.push(c.clone()) } } }
+        recibir_videos(mut tx, mut o, de_yt)?
         for u in answered { let _ = tx.exec(sql"UPDATE sinc_espera SET pide = 0 WHERE uid = $u")? }
         if last && tx.query_opt<Uid>(sql"SELECT uid FROM sinc_espera LIMIT 1")? is .Some(_) {
             for e in tx.query_as<Uid>(sql"SELECT uid FROM sinc_espera WHERE uid <> $ORDEN")? { o.tocados.push(e.uid.clone()) }
@@ -833,6 +838,27 @@ pub fn sync_missing(howmany: i64, now_ms: i64) -> Vec<Missing> needs { sql.Db } 
     sql"SELECT p.bookmark AS bookmark, e.uid AS uid, p.que AS what, p.nombre AS name, ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.luego <= $now_ms ORDER BY CASE p.que WHEN 'suya' THEN 0 WHEN 'portada' THEN 1 WHEN 'lectura' THEN 2 WHEN 'archivo' THEN 3 ELSE 4 END, p.bookmark DESC LIMIT $howmany".query_as<Missing>()?
 }
 pub fn sync_got(m: Missing) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".exec()? }
+/// El otro Mac no puede dar esa copia de página porque la soltó para ganar sitio, y así lo dice su celda: no se ha perdido. Queda apuntada sin archivo, como
+/// aquí las soltadas, y se puede volver a bajar. Se le sigue pidiendo a los demás, que alguno puede guardarla, pero ya no cuenta como algo que falta.
+/// Falso si no es eso.
+pub fn sync_copy_freed(m: Missing) -> bool needs { sql.Db } fails { sql.Error } {
+    if m.what != "copia" || !is_copy_name(m.name) { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let uid = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = ${m.bookmark}")? ?? return false
+        let p = valor_en(celdas_de(mut tx, uid.uid)?, "k|${m.name}").split("|")
+        if p.len() != 3 || p[1] != "0" { return false }
+        let archivo = "${m.bookmark}-${m.name}"
+        let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) SELECT ${m.bookmark}, ${std.num.parse_i64(p[0]) ?? 0}, $archivo, 0, ${p[2] == "1"}, '' WHERE NOT EXISTS (SELECT 1 FROM page_copies WHERE bookmark = ${m.bookmark} AND file = $archivo)")?
+        true
+    })?
+}
+/// Pide a los otros Mac las copias de este enlace que aquí se liberaron. Si ninguno la guarda, no pasa nada.
+pub fn sync_ask_freed(id: i64) needs { sql.Db } fails { sql.Error } {
+    if !sync_on() { return }
+    let _ = sql"INSERT OR IGNORE INTO sinc_piezas(bookmark, que, nombre) SELECT bookmark, 'copia', substr(file, instr(file, '-') + 1) FROM page_copies WHERE bookmark = $id AND bytes = 0 AND file LIKE bookmark || '-%'".exec()?
+}
+/// Una copia que aquí consta como liberada: se acepta si alguien la da, y nadie la echa en falta.
+priv const DE_MAS_SUELTA: str = "(p.que = 'copia' AND p.bookmark || '-' || p.nombre IN (SELECT file FROM page_copies WHERE bytes = 0))"
 /// Se acaba de pedir: pase lo que pase con ella, no se vuelve a pedir antes de veinte segundos.
 pub fn sync_asked(m: Missing, now_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE sinc_piezas SET luego = $now_ms + 20000 WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".exec()? }
 /// Se ha cortado la conexión mientras venía: en cuanto haya otra se vuelve a pedir, y sigue por donde iba.
@@ -852,7 +878,7 @@ pub fn sync_fits(room: i64) -> bool needs { sql.Db } fails { sql.Error } {
 /// Lo que falta de lo que guardó la persona: cuántas cosas y cuánto miden. Con `aside`, solo lo que no cabe.
 @derive(sql.Row, Copy, Eq, Show)
 pub struct Owed { pub howmany: i64 = 0, pub bytes: i64 = 0 }
-pub fn sync_owed(aside: bool) -> Owed needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) AS howmany, coalesce(sum(bytes), 0) AS bytes FROM (SELECT ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.que IN ('archivo', 'copia', 'suya') AND (p.luego = $APARTE OR NOT $aside))".query_one<Owed>()? }
+pub fn sync_owed(aside: bool) -> Owed needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) AS howmany, coalesce(sum(bytes), 0) AS bytes FROM (SELECT ${sql.frag(MIDE)} AS bytes ${sql.frag(DE_PIEZAS)} WHERE p.que IN ('archivo', 'copia', 'suya') AND NOT ${sql.frag(DE_MAS_SUELTA)} AND (p.luego = $APARTE OR NOT $aside))".query_one<Owed>()? }
 
 /// Los restos de lo que se estaba trayendo cuyo enlace ya no está, o que ya no hace falta: `names`, los de la carpeta, que empiezan por «enlace-qué-».
 pub fn sync_leftovers(names: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
@@ -864,7 +890,7 @@ pub fn sync_leftovers(names: [str]) -> Vec<str> needs { sql.Db } fails { sql.Err
 }
 
 /// Cuánto falta por traer: con `own`, de lo que guardó la persona; si no, de lo que solo es para verlo.
-pub fn sync_missing_count(own: bool) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sinc_piezas WHERE (que IN ('archivo', 'copia', 'suya')) = $own".scalar<i64>()? }
+pub fn sync_missing_count(own: bool) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM sinc_piezas p WHERE (p.que IN ('archivo', 'copia', 'suya')) = $own AND NOT ${sql.frag(DE_MAS_SUELTA)}".scalar<i64>()? }
 pub fn sync_still_missing(m: Missing) -> bool needs { sql.Db } { (sql"SELECT count(*) FROM sinc_piezas WHERE bookmark = ${m.bookmark} AND que = ${m.what} AND nombre = ${m.name}".scalar<i64>() ?? 0) > 0 }
 
 /// De quién es ese nombre aquí; 0 si no está.
@@ -880,12 +906,18 @@ pub fn sync_coming(id: i64) -> bool needs { sql.Db } { sync_on() && (sql"SELECT 
 pub fn sync_file_here(id: i64, bytes: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM sinc_piezas WHERE bookmark = $id AND que = 'archivo'".exec()?; let _ = sql"INSERT INTO stored_files(bookmark, bytes) SELECT id, $bytes FROM bookmarks WHERE id = $id ON CONFLICT(bookmark) DO NOTHING".exec()? }
 
 /// Ya está aquí la copia de una página. Se apunta sin contarlo otra vez: el otro Mac ya la tiene.
-pub fn sync_copy_here(id: i64, name: str, file: str, text: str) needs { sql.Db } fails { sql.Error } {
+pub fn sync_copy_here(id: i64, name: str, file: str, text: str, pesa: i64 = 0) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let uid = tx.query_opt<Uid>(sql"SELECT uid FROM sinc_entes WHERE tipo = 'b' AND id = $id")? ?? return
         let p = valor_en(celdas_de(mut tx, uid.uid)?, "k|$name").split("|")
         if p.len() != 3 { return }
-        let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) VALUES($id, ${std.num.parse_i64(p[0]) ?? 0}, $file, ${std.num.parse_i64(p[1]) ?? 0}, ${p[2] == "1"}, $text)")?
+        // Quien la soltó dice que no ocupa nada; la que ha llegado de otro que la guarda ocupa lo que mide, o la limpieza la tomaría por soltada.
+        let dice = std.num.parse_i64(p[1]) ?? 0
+        let mide = if dice == 0 { pesa } else { dice }
+        // La que aquí se había liberado vuelve a su sitio, con el texto que se guardó de ella.
+        if tx.exec(sql"UPDATE page_copies SET bytes = $mide WHERE bookmark = $id AND file = $file")? == 0 {
+            let _ = tx.exec(sql"INSERT INTO page_copies(bookmark, made_ms, file, bytes, partial, text) VALUES($id, ${std.num.parse_i64(p[0]) ?? 0}, $file, $mide, ${p[2] == "1"}, $text)")?
+        }
         recortar_copias(mut tx, id)?
     })?
 }

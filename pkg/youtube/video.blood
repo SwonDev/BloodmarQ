@@ -1,0 +1,225 @@
+/// Lo que contesta YouTube de un vídeo: qué es, por qué no se deja ver y dónde está.
+namespace youtube
+
+@derive(std.Json, Eq)
+pub struct Capitulo { pub en_ms: i64, pub nombre: str }
+
+/// Lo que se sabe de un vídeo. `publicado` va como lo da YouTube, con su hora.
+@derive(Eq)
+pub struct Ficha {
+    pub id: str = ""
+    pub titulo: str = ""
+    pub canal: str = ""
+    pub canal_id: str = ""
+    pub dura_ms: i64 = 0
+    pub publicado: str = ""
+    pub descripcion: str = ""
+    pub directo: bool = false
+    pub corto: bool = false
+}
+
+/// Por qué no se puede ver. `Robot`: YouTube duda de quien pide; `Mucho`: dice que se le ha preguntado demasiado. Con las dos hay que dejar de pedirle un rato.
+/// `Cambio`: lo que ha contestado no se entiende.
+@derive(Copy, Eq, Show)
+pub enum Negativa { Privado, NoEsta, Edad, DePago, Pais, SinEmpezar, SinGrabar, Entrar, Robot, Mucho, Otra, Cambio }
+
+pub struct Calidad { pub nombre: str, pub w: i64, pub h: i64 }
+
+/// Un vídeo listo para verse: dónde está, hasta cuándo vale esa dirección y en qué tamaños viene, de mayor a menor.
+pub struct Emision { pub donde: str, pub vale_ms: i64, pub directo: bool, pub dura_ms: i64, pub titulo: str, pub canal: str, pub tamanos: Vec<Calidad> }
+
+pub fn leer_visitante(json: str) -> str { dato(std.json.Cursor.new(std.bytes.of_str(json)), ["responseContext", "visitorData"]) }
+
+priv fn tiene(dice: str, xs: [str]) -> bool { xs.any({ x => dice.contains(x) }) }
+/// Entera, y no dentro de otra: «rent» también está en «currently».
+priv fn palabra(dice: str, cual: str) -> bool { " ${dice.replace(",", " ").replace(".", " ")} ".contains(" $cual ") }
+
+/// El motivo se pide en inglés: en cada idioma lo dice de una manera.
+priv fn negativa(c: std.json.Cursor) -> Option<Negativa> {
+    let estado = dato(c, ["playabilityStatus", "status"])
+    if estado == "OK" { return .None }
+    if estado.is_empty() { return .Some(.Cambio) }
+    let dice = std.text.lower(dato(c, ["playabilityStatus", "reason"]))
+    .Some(if tiene(dice, ["not a bot", "unusual traffic"]) { .Robot }
+        else if tiene(dice, ["private"]) { .Privado }
+        else if tiene(dice, ["confirm your age", "inappropriate", "age-restricted", "age restricted"]) || estado == "AGE_CHECK_REQUIRED" || estado == "AGE_VERIFICATION_REQUIRED" { .Edad }
+        else if tiene(dice, ["members", "join this channel", "requires payment", "purchase", "premium"]) || palabra(dice, "rent") { .DePago }
+        else if tiene(dice, ["country", "region", "location"]) { .Pais }
+        else if estado == "LIVE_STREAM_OFFLINE" || tiene(dice, ["premieres", "will begin", "live event"]) { .SinEmpezar }
+        else if tiene(dice, ["recording is not available", "recording not available"]) { .SinGrabar }
+        else if tiene(dice, ["currently"]) { .Otra }
+        else if estado == "ERROR" || tiene(dice, ["removed", "terminated", "no longer available", "does not exist", "unavailable"]) { .NoEsta }
+        else if estado == "LOGIN_REQUIRED" { .Entrar } else { .Otra })
+}
+
+pub fn leer_emision(json: str) -> Emision fails { Negativa } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    if negativa(c) is .Some(n) { fail n }
+    let donde = dato(c, ["streamingData", "hlsManifestUrl"])
+    if !es_de_youtube(donde) { fail .Cambio }
+    let tamanos: Vec<Calidad> = []
+    if dentro(c, ["streamingData", "adaptiveFormats"]) is .Some(x) {
+        let it = x
+        while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(f) {
+            let q = Calidad { nombre: nombre_calidad(dato(f, ["qualityLabel"])), w: entero(f, ["width"]), h: entero(f, ["height"]) }
+            if q.w > 0 && q.h > 0 && !q.nombre.is_empty() && !tamanos.any({ y => y.nombre == q.nombre }) { tamanos.push(move q) }
+        }
+    }
+    tamanos.sort_by { a, b => if a.w * a.h > b.w * b.h { .Less } else if a.w * a.h < b.w * b.h { .Greater } else { .Equal } }
+    let vale = entero(c, ["streamingData", "expiresInSeconds"])
+    Emision { donde, vale_ms: (if vale > 0 { std.num.min<i64>(vale, 86_400) } else { 3600 }) * 1000, directo: es_cierto(c, ["videoDetails", "isLive"]), dura_ms: segundos(entero(c, ["videoDetails", "lengthSeconds"])), titulo: dato(c, ["videoDetails", "title"]), canal: dato(c, ["videoDetails", "author"]), tamanos }
+}
+
+/// «1080p60 HDR» y «1080p» son el mismo tamaño para quien elige.
+priv fn nombre_calidad(t: str) -> str { let i = t.find("p") ?? return ""; if i == 0 { "" } else { t[0..i + 1].clone() } }
+
+/// Ningún vídeo dura más de un mes: una cifra mayor es un error —la trae un directo que ya acabó—, y entonces no se sabe.
+priv fn segundos(s: i64) -> i64 { if s < 0 || s > 2_678_400 { 0 } else { s * 1000 } }
+
+/// Solo se abre lo que está en los servidores de YouTube, aunque la respuesta diga otra cosa.
+pub fn es_de_youtube(url: str) -> bool {
+    if !url.starts_with("https://") || url.contains("@") || url.contains("\\") { return false }
+    // El sitio acaba en lo primero que llegue: con una barra más adelante, lo que hay en medio ya no es el sitio.
+    let fin: u64 = 8
+    while fin < url.len() && !(url.byte(fin) == '/' || url.byte(fin) == '?' || url.byte(fin) == '#') { fin += 1 }
+    if fin == url.len() || url.byte(fin) != '/' { return false }
+    let sitio = std.text.lower(url[8..fin])
+    [".googlevideo.com", ".youtube.com"].any({ x => sitio.ends_with(x) })
+}
+
+/// La ficha. Si YouTube dice por qué no se puede ver, va también; que pida volver a cargar la página no cuenta: eso es solo para reproducirlo desde la web.
+pub fn leer_ficha(json: str) -> (Ficha, Option<Negativa>) {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let f = Ficha {}
+    if dentro(c, ["videoDetails"]) is .Some(v) {
+        f = Ficha { id: dato(v, ["videoId"]), titulo: dato(v, ["title"]), canal: dato(v, ["author"]), canal_id: dato(v, ["channelId"]), dura_ms: segundos(entero(v, ["lengthSeconds"])), descripcion: dato(v, ["shortDescription"]), directo: es_cierto(v, ["isLive"]) || es_cierto(v, ["isUpcoming"]) }
+    }
+    if dentro(c, ["microformat", "playerMicroformatRenderer"]) is .Some(m) {
+        if f.titulo.is_empty() { f.titulo = texto_de(m, ["title"]) }
+        if f.canal.is_empty() { f.canal = dato(m, ["ownerChannelName"]) }
+        if f.canal_id.is_empty() { f.canal_id = dato(m, ["externalChannelId"]) }
+        if f.descripcion.is_empty() { f.descripcion = texto_de(m, ["description"]) }
+        if f.dura_ms == 0 { f.dura_ms = segundos(entero(m, ["lengthSeconds"])) }
+        f.publicado = dato(m, ["publishDate"])
+        f.corto = es_cierto(m, ["isShortsEligible"])
+    }
+    (f.clone(), if f.titulo.is_empty() { if negativa(c) is .Some(n) { .Some(n) } else { .Some(.Cambio) } } else { .None })
+}
+
+/// Los capítulos que da YouTube. Sin ellos, vacío: la mayoría de los vídeos no tiene.
+pub fn leer_capitulos(json: str) -> Vec<Capitulo> {
+    let out: Vec<Capitulo> = []
+    let it = dentro(std.json.Cursor.new(std.bytes.of_str(json)), ["engagementPanels"]) ?? return out
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(p) {
+        // El del autor y el automático vienen en paneles distintos: vale el primero que traiga algo.
+        if !out.is_empty() { break }
+        let lista = (tras(p, "macroMarkersListRenderer") ?? continue)
+        let suyos = campo(lista, "contents") ?? continue
+        while (std.json.Cursor.next_elem(mut suyos) ?? .None) is .Some(e) {
+            let m = campo(e, "macroMarkersListItemRenderer") ?? continue
+            let (nombre, en) = (texto_de(m, ["title"]), segundos(entero(m, ["onTap", "watchEndpoint", "startTimeSeconds"])))
+            sumar_capitulo(mut out, en, nombre)
+        }
+    }
+    if out.len() < 2 { [] } else { out }
+}
+
+priv fn sumar_capitulo(mut out: Vec<Capitulo>, en_ms: i64, nombre: str) {
+    let n = nombre.replace("\n", " ").trim().clone()
+    if n.is_empty() || out.len() >= 500 || (!out.is_empty() && en_ms <= out[out.len() - 1].en_ms) { return }
+    out.push(Capitulo { en_ms, nombre: n })
+}
+
+// Los capítulos que escribe el autor en la descripción. Parten de BloodyTube, `packages/gui/chapters.blood` (MIT), rehechos.
+
+priv fn es_cifra(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// «1:02:03» en la posición `i`: dónde acaba y cuántos milisegundos son.
+priv fn marca_en(t: str, i: u64) -> Option<(u64, i64)> {
+    let (k, grupos, total): (u64, u64, i64) = (i, 0, 0)
+    while grupos < 3 {
+        let (desde, n): (u64, i64) = (k, 0)
+        while k < t.len() && es_cifra(t.byte(k)) && k - desde < 3 { n = n * 10 + (t.byte(k) - '0').to_i64(); k += 1 }
+        let largo = k - desde
+        if largo == 0 || (grupos == 0 && largo > 2) || (grupos > 0 && (largo != 2 || n > 59)) { return .None }
+        total = total * 60 + n
+        grupos += 1
+        if !(k + 1 < t.len() && t.byte(k) == ':' && es_cifra(t.byte(k + 1))) { break }
+        k += 1
+    }
+    if grupos < 2 || (k < t.len() && es_cifra(t.byte(k))) { .None } else { .Some((k, total * 1000)) }
+}
+
+/// Un nombre sin las rayas, los puntos y los paréntesis con que se separa de su minuto.
+priv fn sin_adornos(t: str) -> str {
+    let x = t.trim().clone()
+    while true {
+        let antes = x.len()
+        for s in ["-", "–", "—", "|", ":", "•", "·", ".", ",", ")", "]", "(", "[", ">", "→"] { if x.starts_with(s) { x = x[s.len()..x.len()].trim().clone() } }
+        for s in ["-", "–", "—", "|", ":", "•", "·", ",", "(", "[", "→"] { if x.ends_with(s) { x = x[0..x.len() - s.len()].trim().clone() } }
+        if x.len() == antes { return x }
+    }
+    x
+}
+
+/// Hacen falta tres y que el primero sea el cero, como pide YouTube: dos minutos sueltos en un texto no son capítulos.
+pub fn capitulos_escritos(descripcion: str) -> Vec<Capitulo> {
+    let out: Vec<Capitulo> = []
+    for l in descripcion.split("\n") {
+        let i: u64 = 0
+        while i < l.len() && !es_cifra(l.byte(i)) { i += 1 }
+        let (fin, en) = marca_en(l, i) ?? continue
+        let detras = sin_adornos(l[fin..l.len()].clone())
+        let nombre = if detras.is_empty() { sin_adornos(l[0..i].clone()) } else { detras }
+        if out.is_empty() && en != 0 { continue }
+        sumar_capitulo(mut out, en, nombre)
+    }
+    if out.len() < 3 { [] } else { out }
+}
+
+// Lo que se dice
+
+@derive(Eq)
+pub struct Pista { pub donde: str, pub lengua: str, pub automatica: bool }
+
+/// Los subtítulos que tiene; los automáticos, al final. Nada si la respuesta no se entiende.
+pub fn leer_pistas(json: str) -> Vec<Pista> fails { Negativa } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    if negativa(c) is .Some(n) { fail n }
+    let (suyas, hechas): (Vec<Pista>, Vec<Pista>) = ([], [])
+    let it = dentro(c, ["captions", "playerCaptionsTracklistRenderer", "captionTracks"]) ?? return suyas
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) {
+        let p = Pista { donde: dato(e, ["baseUrl"]), lengua: dato(e, ["languageCode"]), automatica: dato(e, ["kind"]) == "asr" }
+        if !es_de_youtube(p.donde) { continue }
+        if p.automatica { hechas.push(move p) } else { suyas.push(move p) }
+    }
+    for p in hechas { suyas.push(p.clone()) }
+    suyas
+}
+
+priv fn es_de(lengua: str, p: Pista) -> bool { !lengua.is_empty() && p.lengua.split("-")[0] == lengua.split("-")[0] }
+
+/// La que mejor cuenta el vídeo: la que escribió alguien en la lengua en que se habla, que es la de la automática; si no, la de la persona; si no, la primera.
+pub fn mejor_pista(ps: [Pista], idioma: str) -> Option<Pista> {
+    let hablada: str = for p in ps { if p.automatica { break p.lengua.clone() } } else { "" }
+    for p in ps { if !p.automatica && es_de(hablada, p) { return .Some(p.clone()) } }
+    if hablada.is_empty() { for p in ps { if es_de(idioma, p) { return .Some(p.clone()) } } }
+    for p in ps { if p.automatica { return .Some(p.clone()) } }
+    if ps.is_empty() { .None } else { .Some(ps[0].clone()) }
+}
+
+pub fn direccion_frases(p: Pista) -> str { "${p.donde}&fmt=json3" }
+
+/// Cada frase con el milisegundo en que empieza.
+pub fn leer_frases(json: str) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    let it = dentro(std.json.Cursor.new(std.bytes.of_str(json)), ["events"]) ?? return out
+    while (std.json.Cursor.next_elem(mut it) ?? .None) is .Some(e) {
+        let trozos = campo(e, "segs") ?? continue
+        let dice = ""
+        while (std.json.Cursor.next_elem(mut trozos) ?? .None) is .Some(s) { dice.push(dato(s, ["utf8"])) }
+        let x = dice.replace("\n", " ").trim().clone()
+        if !x.is_empty() && (out.is_empty() || out[out.len() - 1].1 != x) { out.push((std.num.max<i64>(0, entero(e, ["tStartMs"])), x)) }
+    }
+    out
+}

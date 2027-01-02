@@ -1,0 +1,266 @@
+/// Los vídeos de YouTube guardados: de quién son, cuánto duran, sus capítulos y por dónde se dejaron de ver. Todo sin cuenta y sin la sesión de la persona: se
+/// pregunta como lo haría cualquiera que llega. Qué se pregunta y cómo se entiende está en `pkg/youtube`; aquí se va, se guarda y se cuenta.
+namespace bloodmarq
+
+pub fn videoteca_migrar() needs { sql.Db } fails { sql.Error } {
+    // `yt_vistos` va por vídeo y no por enlace: por dónde se iba no se pierde al tirar el enlace, y se olvida al borrarlo para siempre. `sale`: cuándo se contó por
+    // última vez a los demás Mac.
+    sql.exec_script("CREATE TABLE IF NOT EXISTS yt_videos(id INTEGER PRIMARY KEY, video TEXT NOT NULL, capitulos TEXT NOT NULL DEFAULT '', corto INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS yt_vistos(video TEXT PRIMARY KEY, va_ms INTEGER NOT NULL, dura_ms INTEGER NOT NULL, cuando INTEGER NOT NULL, sale INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;")?
+    listas_yt_migrar()?
+    for (tabla, columna) in [("yt_vistos", "sale"), ("yt_listas", "empezo"), ("yt_listas", "cortes"), ("yt_listas", "de_otro"), ("yt_listas", "era"), ("yt_de_lista", "vez")] { if !library.columns_of(tabla)?.contains(columna) { let _ = sql.frag("ALTER TABLE $tabla ADD COLUMN $columna INTEGER NOT NULL DEFAULT 0").exec()? } }
+    listas_yt_atender()?
+    library.videos_attend()?
+}
+
+/// Lo apuntado de enlaces y colecciones que ya no existen.
+fn limpiar_videoteca() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM yt_videos WHERE id NOT IN (SELECT id FROM bookmarks)".exec()?
+    // Borrado para siempre, tampoco queda que se vio.
+    let _ = sql"DELETE FROM yt_vistos WHERE video NOT IN (SELECT video FROM yt_videos) AND NOT EXISTS (SELECT 1 FROM bookmarks b WHERE b.clave = 'youtube.com/watch?v=' || yt_vistos.video)".exec()?
+    let _ = sql"DELETE FROM yt_listas WHERE coleccion <> 0 AND coleccion NOT IN (SELECT id FROM collections)".exec()?
+    let _ = sql"DELETE FROM yt_de_lista WHERE lista NOT IN (SELECT lista FROM yt_listas)".exec()?
+}
+
+// Preguntar
+
+/// Lo que se deja de preguntar por cuenta de la app si YouTube duda de quien pregunta o dice que ya basta: insistir lo empeora. Un vídeo que abre la persona se
+/// pregunta siempre, una vez.
+priv const TRAS_DUDA: i64 = 2_700_000
+/// Para qué se pregunta. Cada cosa lleva su número de visitante: con uno solo, YouTube podría juntar lo que se guarda con lo que se ve.
+@derive(Copy, Eq) pub enum Para { Fondo, Ver }
+/// Cuánto dura cada número. El de fondo pregunta por la biblioteca, y cambia cada día para que no la reúna entera; el de ver, cada semana: uno recién llegado es
+/// de quien más desconfía YouTube. Una duda no los cambia: eso sería hacerse pasar por otro para colarse.
+fn Para.vida(p: Para) -> i64 { if p == .Fondo { 86_400_000 } else { 604_800_000 } }
+fn Para.ajuste(p: Para) -> str { if p == .Fondo { "yt_visitante_fondo" } else { "yt_visitante_ver" } }
+priv const MAX_HOJA_YT: u64 = 12_000_000
+
+pub fn yt_descansa(ahora_ms: i64) -> bool needs { sql.Db } { let h = std.num.parse_i64(ajuste("yt_hasta") ?? "") ?? 0; h > ahora_ms && h < ahora_ms + TRAS_DUDA * 2 }
+pub fn yt_duda(ahora_ms: i64) needs { sql.Db } { ajustar("yt_hasta", "${ahora_ms + TRAS_DUDA}") ?? () }
+/// Un no suelto le puede tocar a cualquiera. Dos seguidos, sin una respuesta buena en medio, es que no quiere que se siga.
+pub fn yt_rechazo(ahora_ms: i64) needs { sql.Db } { if (ajuste("yt_rechazo") ?? "").is_empty() { ajustar("yt_rechazo", "si") ?? () } else { yt_duda(ahora_ms); yt_bien() } }
+fn yt_bien() needs { sql.Db } { if !(ajuste("yt_rechazo") ?? "").is_empty() { ajustar("yt_rechazo", "") ?? () } }
+
+/// Lo que contesta YouTube. Si dice que se le ha preguntado demasiado, no se le pregunta otra vez, ni de otra manera.
+priv fn pedir_yt(p: youtube.Peticion) -> str needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    preguntar_yt(p) catch { f => { if f is .Estado(n) { if n == 429 { yt_duda(ahora()) } else if n == 403 { yt_rechazo(ahora()) } }; fail f } }
+}
+
+priv fn preguntar_yt(p: youtube.Peticion) -> str needs { macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    match donde_lleva(p.url) { .Internet => {}, .Privado => fail .Privada, .SinResolver => { if hay_conexion() { fail .Red("no se encuentra ese sitio") }; fail .SinConexion } }
+    let r = macos.preguntar(p.url, p.cuerpo, p.agente, p.origen, MAX_HOJA_YT, 15_000) catch { e => { if !hay_conexion() { fail .SinConexion }; fail .Red(e.texto()) } }
+    if r.direccion.is_empty() || http.is_private(r.direccion) { fail .Privada }
+    if r.estado != 200 { fail .Estado(r.estado) }
+    a_texto(r)
+}
+
+/// El número guardado, si aún vale.
+pub fn visitante_guardado(para: Para, ahora_ms: i64) -> Option<str> needs { sql.Db } {
+    let p: Vec<str> = [x.clone() for x in (ajuste(para.ajuste()) ?? "").split("|")]
+    if p.len() != 2 || p[1].is_empty() { return .None }
+    let de = std.num.parse_i64(p[0]) ?? return .None
+    if de <= ahora_ms && ahora_ms - de < para.vida() { .Some(p[1].clone()) } else { .None }
+}
+
+/// Sin número no se pregunta: YouTube lo toma por un robot, y por eso pararía todo.
+priv fn visitante_yt(para: Para) -> str needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let t = ahora()
+    if visitante_guardado(para, t) is .Some(v) { return v.clone() }
+    let v = youtube.leer_visitante(pedir_yt(youtube.pide_visitante())?)
+    if v.is_empty() || v.contains("|") { fail .Red(dicho_negativa(.Cambio)) }
+    ajustar(para.ajuste(), "$t|$v") ?? ()
+    v
+}
+
+/// Los vídeos que se guardaron antes de que la app supiera preguntar por ellos, o que llegan de otro Mac: se apuntan para completarlos, sin prisa y una sola vez.
+pub fn apuntar_videos_sin_ficha() -> i64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = 0
+    for b in sql"SELECT id, url FROM bookmarks WHERE site IN ('youtube.com', 'music.youtube.com') AND file = '' AND deleted_ms = 0 AND source <> $DE_TOR AND id NOT IN (SELECT id FROM yt_videos) AND id NOT IN (SELECT id FROM visitas) LIMIT 5000".query_as<PorVisitar>()? {
+        if youtube.video_en(b.url).is_empty() { continue }
+        apuntar_visita(b.id)?
+        n += 1
+    }
+    n
+}
+
+/// Pregunta con el número que toca. YouTube da a veces uno que él mismo rechaza siempre, con un 400 (1-1-2027, uno de cada seis): guardado, dejaría sin ver nada
+/// hasta que caducara. No es que dude de quien pregunta: ese se tira y se repite una vez con otro.
+fn preguntar_como(para: Para, pide: str -> youtube.Peticion) -> str needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let v = visitante_yt(para)?
+    match try pedir_yt(pide(v)) {
+        .Ok(x) => x.clone()
+        .Err(f) => { if !(f is .Estado(400)) { fail f.clone() }; ajustar(para.ajuste(), "") ?? (); let w = visitante_yt(para)?; pedir_yt(pide(w))? }
+    }
+}
+
+/// Cuántos vídeos tiene la lista que se ha copiado, y cómo se llama: se deja en la gota que cuelga. Si YouTube no lo dice ya, se ofrece igual, sin el número.
+fn cuantos_son(url: str) -> bool needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    if yt_descansa(ahora()) { return false }
+    let h = youtube.leer_hoja(preguntar_como(.Fondo, { v => youtube.pide_lista(youtube.lista_en(url), v, idioma_en_uso()) }) ?? return false) ?? return false
+    contar_lista_de_gota(url, std.num.max<i64>(h.dice, h.van.len().to_i64()), h.titulo) ?? return false
+    true
+}
+
+// La ficha de un vídeo
+
+/// Por qué no se puede ver, dicho para una persona.
+pub fn dicho_negativa(n: youtube.Negativa) -> str {
+    match n {
+        .Privado => "Este vídeo es privado"
+        .NoEsta => "Este vídeo ya no está en YouTube"
+        .Edad => "YouTube pide entrar con una cuenta para comprobar la edad"
+        .DePago => "Este vídeo es de pago o solo para miembros del canal"
+        .Pais => "Este vídeo no se puede ver desde aquí"
+        .SinEmpezar => "Este directo aún no ha empezado"
+        .SinGrabar => "Este directo ya acabó y no quedó grabado"
+        .Entrar => "YouTube pide entrar con una cuenta"
+        .Robot => "YouTube pide ahora comprobar que eres una persona"
+        .Mucho => "YouTube no deja preguntar más por ahora"
+        .Otra => "YouTube no lo deja ver"
+        .Cambio => "No se entiende lo que contesta YouTube"
+    }
+}
+
+/// Lo que se sabe de un vídeo, como si se hubiera visitado su página. Con dos preguntas de unos pocos KB, en vez de traer la página entera.
+pub fn visitar_video(id: i64, video: str) -> Pagina needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } fails { Fallo } {
+    let l = idioma_en_uso()
+    let (f, no) = youtube.leer_ficha(preguntar_como(.Fondo, { v => youtube.pide_ficha(video, v, l) })?)
+    if no is .Some(n) {
+        if n == .Robot { yt_duda(ahora()) }
+        if n == .Entrar { yt_rechazo(ahora()) }
+        // No es cosa del vídeo, sino de quien pregunta: se vuelve otro día.
+        if n is .Cambio | .Robot | .Entrar { fail .Red(dicho_negativa(n)) }
+        // De uno que ya no está no se vuelve a preguntar cada vez que se abre la app.
+        let _ = sql"INSERT INTO yt_videos(id, video) SELECT id, $video FROM bookmarks WHERE id = $id ON CONFLICT(id) DO NOTHING".exec() ?? 0
+        if n is .NoEsta | .Privado { llamar_sin_ver(id, l) ?? () }
+        fail .Dicho(dicho_negativa(n))
+    }
+    yt_bien()
+    let caps = youtube.capitulos_escritos(f.descripcion)
+    if caps.is_empty() { caps = youtube.leer_capitulos(preguntar_como(.Fondo, { v => youtube.pide_capitulos(video, v, l) }) ?? "") }
+    apuntar_video_yt(id, video, f, caps) ?? ()
+    Pagina { url: youtube.direccion_video(video), titulo: f.titulo.clone(), descripcion: resumen_de_video(f.descripcion), portada: "https://i.ytimg.com/vi/$video/hqdefault.jpg", texto: texto_de_video(f, caps), tipo: "text/html", publicado: dia_iso(f.publicado) }
+}
+
+/// La página de YouTube sin el vídeo: la portada, o una que no ha llegado a saber cómo se llama. Peor que nada, porque lo que dice no es de este.
+fn pagina_sin_nombre(p: Pagina, url: str) -> bool { titulo_de_muro(p.titulo, url) }
+
+/// Uno que ya no se puede ver y del que no se llegó a saber el nombre. Sin esto se llamaría «Watch», que es lo que pone en su dirección.
+pub const SIN_VER: str = "Vídeo no disponible"
+pub fn llamar_sin_ver(id: i64, idioma: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE bookmarks SET title = ${decir_en(Idioma.de(idioma), SIN_VER)} WHERE id = $id AND title = ''".exec()? }
+
+/// El principio de la descripción, que es lo que cuenta de qué va: detrás vienen los enlaces del autor y sus redes. Entera está en el texto.
+pub fn resumen_de_video(d: str) -> str {
+    let out = ""
+    for l in d.split("\n") {
+        let x = l.trim()
+        if x.is_empty() { if out.len() > 60 { break }; continue }
+        // Un renglón con una dirección no cuenta de qué va; y los capítulos van aparte.
+        if x.contains("http://") || x.contains("https://") || x.starts_with("#") || (x.byte(0) >= '0' && x.byte(0) <= '9' && x.contains(":")) { if out.is_empty() { continue }; break }
+        out.push("${if out.is_empty() { "" } else { " " }}$x")
+        if out.len() > 400 { break }
+    }
+    una_linea(out, 420, 1200)
+}
+
+/// Lo que se guarda para buscar y para que lo lea el asistente: el canal, los capítulos con su minuto y la descripción entera.
+pub fn texto_de_video(f: youtube.Ficha, caps: [youtube.Capitulo]) -> str {
+    let out = if f.canal.is_empty() { "" } else { "Canal: ${f.canal}\n" }
+    if f.dura_ms > 0 { out.push("Dura: ${minuto(f.dura_ms)}\n") }
+    if !caps.is_empty() { out.push("Capítulos:\n"); for c in caps { out.push("${minuto(c.en_ms)} ${c.nombre}\n") } }
+    if !f.descripcion.trim().is_empty() { out.push("\n${f.descripcion.trim()}") }
+    recortar(out, MAX_TEXTO)
+}
+
+pub fn apuntar_video_yt(id: i64, video: str, f: youtube.Ficha, caps: [youtube.Capitulo]) needs { sql.Db } fails { sql.Error } {
+    if id == 0 { return }
+    let van = if caps.is_empty() { "" } else { std.json.encode([c.clone() for c in caps]) }
+    let _ = sql"INSERT INTO yt_videos(id, video, capitulos, corto) VALUES($id, $video, $van, ${f.corto}) ON CONFLICT(id) DO UPDATE SET video = excluded.video, capitulos = CASE WHEN excluded.capitulos <> '' THEN excluded.capitulos ELSE capitulos END, corto = excluded.corto".exec()?
+    apuntar_interior(Interior { id, autor: recortar(f.canal, 120), dura_ms: f.dura_ms, onda: "" })?
+}
+
+/// Lo que enseña la ficha de un vídeo. `va_ms` es por dónde se dejó; 0 si no se ha empezado o si se acabó.
+@derive(Eq)
+pub struct Video_yt { pub id: i64, pub video: str, pub capitulos: Vec<youtube.Capitulo> = [], pub va_ms: i64 = 0 }
+
+pub fn video_yt_de(b: library.Bookmark) -> Option<Video_yt> needs { sql.Db } {
+    let video = if b.file.is_empty() { youtube.video_en(b.url) } else { "" }
+    if video.is_empty() { return .None }
+    let caps = std.json.decode<Vec<youtube.Capitulo>>((sql"SELECT capitulos FROM yt_videos WHERE id = ${b.id}".scalar_opt<str>() ?? .None) ?? "") ?? []
+    .Some(Video_yt { id: b.id, va_ms: por_donde_iba(video), video, capitulos: caps })
+}
+
+// Por dónde se iba
+
+/// Lo primero y lo último no cuenta: quien lo cerró nada más abrirlo no lo ha empezado, y los títulos de crédito no son dejarlo a medias.
+pub fn queda_a_medias(va_ms: i64, dura_ms: i64) -> bool { va_ms >= 10_000 && (dura_ms <= 0 || va_ms < dura_ms - std.num.max<i64>(10_000, std.num.min<i64>(60_000, dura_ms / 20))) }
+
+pub fn por_donde_iba(video: str) -> i64 needs { sql.Db } { (sql"SELECT va_ms FROM yt_vistos WHERE video = $video".scalar_opt<i64>() ?? .None) ?? 0 }
+/// Cada cuánto se cuenta a los demás Mac por dónde va uno que se está viendo. Al cerrarlo, en el momento.
+priv const CADA_CUENTA: i64 = 60_000
+pub fn apuntar_por_donde(video: str, va_ms: i64, dura_ms: i64, ahora_ms: i64, cierra: bool = false) needs { sql.Db } fails { sql.Error } {
+    let va = if queda_a_medias(va_ms, dura_ms) { va_ms } else { 0 }
+    let _ = sql"INSERT INTO yt_vistos(video, va_ms, dura_ms, cuando, sale) VALUES($video, $va, $dura_ms, $ahora_ms, $ahora_ms) ON CONFLICT(video) DO UPDATE SET va_ms = excluded.va_ms, dura_ms = excluded.dura_ms, cuando = excluded.cuando, sale = CASE WHEN $cierra OR excluded.cuando - sale > $CADA_CUENTA THEN excluded.cuando ELSE sale END".exec()?
+}
+
+// Dónde está el vídeo
+
+pub enum Emitido { Aqui(youtube.Emision), No(youtube.Negativa), SinRed }
+
+/// Pregunta dónde está, una vez. Si YouTube dice que no, o no se entiende lo que dice, ni se insiste ni se cambia de número para colarse: se abre su página, y lo
+/// de fondo descansa.
+pub fn buscar_emision(video: str) -> Emitido needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    let dice = preguntar_como(.Ver, { v => youtube.pide_ver(video, v) }) catch { f => return sin_emision(f) }
+    match try youtube.leer_emision(dice) {
+        .Ok(e) => { yt_bien(); .Aqui(e.clone()) }
+        .Err(n) => { if n == .Robot { yt_duda(ahora()) }; .No(n) }
+    }
+}
+fn sin_emision(f: Fallo) -> Emitido { match f { .SinConexion => .SinRed, .Estado(429) => .No(.Mucho), .Estado(403) => .No(.Otra), _ => .No(.Cambio) } }
+
+// Lo que se dice
+
+/// Los subtítulos de un vídeo, pedidos a YouTube. Nada si hay que probar de otra manera; vacío si no tiene.
+pub fn frases_de_video(video: str, idioma: str) -> Option<(str, Vec<library.Line>)> needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    let pistas = youtube.leer_pistas(preguntar_como(.Fondo, { v => youtube.pide_subtitulos(video, v) }) ?? return .None) catch { n => { if n == .Robot { yt_duda(ahora()) }; return .None } }
+    let p = youtube.mejor_pista(pistas, idioma) ?? return .Some(("", []))
+    let (_, r) = traer(youtube.direccion_frases(p), MAX_BYTES) catch { f => { if f is .Estado(429) { yt_duda(ahora()) }; return .None } }
+    let frases: Vec<library.Line> = [library.Line { start_ms: en, text: dice.clone() } for (en, dice) in youtube.leer_frases(a_texto(r))]
+    if frases.is_empty() { .None } else { .Some((p.lengua.clone(), agrupar(frases))) }
+}
+
+// Comprobarlo
+
+priv fn di_que(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+/// Pregunta cada cosa a YouTube y dice cuál va y cuál no. Sin biblioteca: no deja nada apuntado. Lo cuenta `pkg/youtube/LEEME.md`.
+fn comprobar_youtube(url: str) -> u8 needs { macos.Sys, std.sys.Clock, std.sys.Stdio, http.HostLookup } {
+    let mal: u8 = 0
+    let (video, lista) = (youtube.video_en(url), youtube.lista_en(url))
+    if video.is_empty() && lista.is_empty() { di_que("Di qué vídeo o qué lista: BloodmarQ youtube https://www.youtube.com/watch?v=…"); return 2 }
+    let v = youtube.leer_visitante(preguntar_yt(youtube.pide_visitante()) ?? "")
+    di_que(if v.is_empty() { mal = 1; "MAL  visitante" } else { "bien visitante" })
+    if !video.is_empty() {
+        match try youtube.leer_emision(preguntar_yt(youtube.pide_ver(video, v)) ?? "") { .Ok(e) => di_que("bien ver: ${std.text.join([q.nombre.clone() for q in e.tamanos], " ")}"), .Err(n) => { mal = 1; di_que("MAL  ver: ${dicho_negativa(n)}") } }
+        let (f, _) = youtube.leer_ficha(preguntar_yt(youtube.pide_ficha(video, v, "es")) ?? "")
+        di_que(if f.titulo.is_empty() || f.canal.is_empty() || f.publicado.is_empty() { mal = 1; "MAL  ficha: «${f.titulo}», «${f.canal}», «${f.publicado}»" } else { "bien ficha: ${f.titulo} · ${f.canal} · ${minuto(f.dura_ms)} · ${f.publicado}" })
+        di_que("     capítulos: ${youtube.leer_capitulos(preguntar_yt(youtube.pide_capitulos(video, v, "es")) ?? "").len()}; en la descripción, ${youtube.capitulos_escritos(f.descripcion).len()}")
+        match try youtube.leer_pistas(preguntar_yt(youtube.pide_subtitulos(video, v)) ?? "") {
+            .Ok(ps) => if youtube.mejor_pista(ps, "es") is .Some(p) {
+                let n = if (try traer(youtube.direccion_frases(p), MAX_BYTES)) is .Ok(r) { youtube.leer_frases(a_texto(r.1)).len() } else { 0 }
+                if n == 0 { mal = 1 }
+                di_que("${if n == 0 { "MAL " } else { "bien" }} subtítulos: ${ps.len()}; en «${p.lengua}», $n frases")
+            } else { di_que("     subtítulos: no tiene") }
+            .Err(n) => { mal = 1; di_que("MAL  subtítulos: ${dicho_negativa(n)}") }
+        }
+    }
+    if !lista.is_empty() && !youtube.es_propia(lista) {
+        match try youtube.leer_hoja(preguntar_yt(youtube.pide_lista(lista, v, "es")) ?? "") {
+            .Ok(h) => {
+                di_que("bien lista: ${h.titulo} · ${h.de} · dice ${h.dice}, trae ${h.van.len()}")
+                if !h.sigue.is_empty() { let n = if (try youtube.leer_hoja(preguntar_yt(youtube.pide_mas(h.sigue, v, "es")) ?? "")) is .Ok(x) { x.van.len() } else { 0 }; if n == 0 { mal = 1 }; di_que("${if n == 0 { "MAL " } else { "bien" }} siguiente página: $n") }
+            }
+            .Err(m) => { mal = 1; di_que("MAL  lista: ${dicho_mal_lista(m)}") }
+        }
+    }
+    mal
+}

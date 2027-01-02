@@ -12,7 +12,8 @@ namespace bloodmarq
 pub enum Orden {
     /// `contexto` es lo que la persona tiene delante, para que «este enlace» signifique algo.
     /// Con `aparte`, desde una pestaña privada: no se escribe en ningún sitio.
-    Decir { texto: str, contexto: str, aparte: bool, encargo: i64 }
+    /// `imagenes`, lo que enseña con ello.
+    Decir { texto: str, contexto: str, aparte: bool, encargo: i64, imagenes: Vec<Ensenada> = [] }
     Parar
     Decidir { llamada: agent.ToolCall, permitido: bool }
     /// Pasa a una conversación, con la sesión que tuviera; vacía si es nueva.
@@ -52,6 +53,8 @@ pub fn ruta_omp() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
 
 pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, avisos: std.sync.Channel<Arnes>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     let siguiente: Option<Orden> = .None
+    // Lo que llegó mientras se esperaba al modelo y no se puede contestar junto con lo de antes: va después.
+    let despues: Vec<Orden> = []
     // Hasta ahora la sesión en uso solo se apuntaba en su conversación al cambiar a otra.
     if (ajuste("charla_sesion") ?? "-").is_empty() { let c = std.num.parse_i64(ajuste("charla") ?? "") ?? 1; guardar_sesion(c, ajuste("sesion") ?? "") ?? (); ajustar("charla_sesion", "$c") ?? () }
     borrar_sesiones(datos)
@@ -61,29 +64,41 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
     // Lo de fondo le deja paso un momento: si no, leer las instrucciones se reparte el modelo con los resúmenes pendientes.
     let caliente: i64 = if calentar_uno(despiertos, datos, avisos) { ajustar("hablado", "${ahora() - 40_000}") ?? (); ahora() } else { 0 }
     while true {
-        let o: Orden = if std.mem.take(mut siguiente) is .Some(x) { x.clone() } else { ordenes.recv() ?? return }
+        let o: Orden = if std.mem.take(mut siguiente) is .Some(x) { x.clone() } else if despues.try_remove(0) is .Some(x) { x.clone() } else { ordenes.recv() ?? return }
         match o {
-            .Decir { texto, contexto, aparte, encargo } => {
+            .Decir { texto, contexto, aparte, encargo, imagenes: dadas } => {
                 let _ = canal.try_send(.DelEncargo(encargo))
                 let hecho = false
                 if (ajuste("motor") ?? "") != "propio" {
-                    let (ms, llega, juntas) = esperar_modelo(datos, texto, aparte, ordenes, canal)
-                    let mensaje_ = mensaje(juntas, contexto, de_hoy(if aparte { [] } else { lo_que_sabe(juntas) }))
+                    let ims = con_sus_bytes(datos, dadas)
+                    let (ms, llega, juntas) = esperar_modelo(datos, texto, aparte, ordenes, canal, mut ims, mut despues)
+                    let mensaje_ = mensaje(juntas, if ims.is_empty() { contexto } else { junto_a_una_imagen(contexto) }, de_hoy(if aparte { [] } else { lo_que_sabe(juntas) }))
                     if llega is .Some(x) { siguiente = .Some(x.clone()); continue }
                     if ms.is_empty() && hace_falta() { let _ = canal.try_send(.Acabado); continue }
                     for i in 0..ms.len() {
                         en_uso(ms[i], ms, canal)
                         let culpa_del_modelo = false
+                        let ensena = ensenar_a(ms[i], ims, datos, canal)
+                        // Lo que se sabe de la persona le distrae: de «vuelve mucho a github.com» deduce que la foto va de eso.
+                        let lo_suyo_ = if ensena.delante { mensaje(juntas, junto_a_una_imagen(contexto), de_hoy()) } else { mensaje_.clone() }
                         // El que haya elegido la persona; si no arranca, los demás.
                         for con in programas(datos, ms[i]) {
-                            match conversar(con, datos, juntas, mensaje_, aparte, encargo, ordenes, trabajos, canal, mandos) {
+                            let va = conversar(con, datos, juntas, con_lo_ensenado(if agent.es_local(con.base) { lo_suyo_ } else { sin_titulo_privado(lo_suyo_) }, juntas, ensena), aparte, encargo, ordenes, trabajos, canal, mandos, ensena.trozos, ims)
+                            // El motor no traga la imagen: se le pasan las letras, y con una sesión nueva, que en la otra la imagen haría fallar todo lo que venga detrás.
+                            if va is .Falla { motivo, .. } && !ensena.trozos.is_empty() && culpa_de_la_imagen(motivo) {
+                                no_ve(ms[i].base, ms[i].id)
+                                if !aparte { ajustar("sesion", "") ?? () }
+                                ensena = ensenar_a(ms[i], ims, datos, canal)
+                                va = conversar(con, datos, juntas, con_lo_ensenado(if agent.es_local(con.base) { lo_suyo_ } else { sin_titulo_privado(lo_suyo_) }, juntas, ensena), aparte, encargo, ordenes, trabajos, canal, mandos, ensena.trozos, ims)
+                            }
+                            match va {
                                 .Sigue(x) => { siguiente = x.clone(); hecho = true }
                                 .NoArranca => continue
                                 .Falla { motivo, pedido } => {
                                     culpa_del_modelo = true
                                     if i + 1 == ms.len() { let _ = canal.try_send(.Fallo(motivo)); hecho = true } else {
                                         let _ = canal.try_send(.Nota("${ms[i].nombre} no ha respondido. Sigo con ${ms[i + 1].nombre}."))
-                                        mensaje_ = pedido.clone()
+                                        mensaje_ = sin_imagenes(pedido)
                                     }
                                 }
                             }
@@ -97,14 +112,14 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
                 // El de reserva lleva una sola conversación para todo: lo de una privada acabaría en las demás.
                 if aparte { let _ = canal.try_send(.Fallo("Ahora no puedo hablar desde una pestaña privada. Vuelve a pedírmelo en un momento.")); continue }
                 let _ = canal.try_send(.Encargado)
-                let _ = trabajos.try_send(.Hablar { texto: texto.clone(), charla: std.num.parse_i64(ajuste("charla") ?? "") ?? 1, encargo })
+                let _ = trabajos.try_send(.Hablar { texto: texto.clone(), charla: std.num.parse_i64(ajuste("charla") ?? "") ?? 1, encargo, imagenes: dadas.clone() })
             }
             .Decidir { llamada, permitido } => {
                 let _ = canal.try_send(.Encargado)
                 let _ = trabajos.try_send(.Decidir { llamada: llamada.clone(), permitido })
             }
             .Parar => { let _ = canal.try_send(.Acabado) }
-            .Cambiar(sesion, charla) => { ajustar("sesion", sesion) ?? (); ajustar("charla_sesion", "$charla") ?? (); borrar_sesiones(datos) }
+            .Cambiar(sesion, charla) => { if (ajuste(LEYO_PRIVADO) ?? "") == "abierto" { ajustar(LEYO_PRIVADO, "borrar") ?? () }; ajustar("sesion", sesion) ?? (); ajustar("charla_sesion", "$charla") ?? (); borrar_sesiones(datos) }
             .Olvidar => borrar_sesiones(datos)
             .Usar(_, _) | .UsarSuyo(_) => poner_elegido(o, datos, canal)
             .Quitar(id) => {
@@ -117,11 +132,18 @@ pub fn pilotar(datos: str, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.
     }
 }
 
-/// Quita del disco uno que bajó la app. El que se está usando no se quita, ni aquel al que habría que volver: se elige otro antes.
+/// Quita del disco uno que bajó la app. El que se está usando o se ha elegido no se quita, ni aquel al que habría que volver: se elige otro antes.
 priv fn quitar_elegido(id: str, datos: str, canal: std.sync.Channel<Resultado>) needs { macos.Sys, sql.Db, std.sys.Fs, std.sys.Env, http.Client } {
     let dir = carpeta_modelos(datos)
     if hace_de_reserva(dir, id) { let _ = canal.try_send(.Nota("Espera a que arranque el que has elegido")) }
-    else if receta(id) is .Some(r) && id != (ajuste("motor_meta") ?? "") && id != (ajuste("motor_sano") ?? "") { quitar_modelo(dir, r) }
+    else if receta(id) is .Some(r) && modelo_se_puede_quitar(dir, id) {
+        // Un enlace a la carpeta de otro programa no lo usa nadie más que esta app.
+        if !prestada("$dir/$id") && lo_usa_otro("$dir/$id", enlaces_a_modelos(sitios_de_modelos(datos))) { let _ = canal.try_send(.Nota("Otro programa usa los archivos de este modelo: no se borra")) }
+        else {
+            let (n, quedan) = quitar_y_contar(dir, r)
+            let _ = canal.try_send(.Haz([.ModeloQuitado(n, quedan)]))
+        }
+    }
     let _ = mirar_modelos(datos, canal)
 }
 
@@ -137,7 +159,9 @@ priv fn poner_elegido(o: Orden, datos: str, canal: std.sync.Channel<Resultado>) 
         .UsarSuyo(ruta) => {
             let dir = carpeta_modelos(datos)
             let (id, no) = poner_suyo(dir, ruta, sitios_de_modelos(datos), este_equipo(dir))
-            if no.is_empty() { cambiar_modelo(id, .Auto) } else { let _ = canal.try_send(.Nota(no)); return }
+            if !no.is_empty() { let _ = canal.try_send(.Nota(no)) }
+            if id.is_empty() { return }
+            cambiar_modelo(id, .Auto)
         }
         _ => return
     }
@@ -270,9 +294,21 @@ struct Charla {
     /// Si ha leído algún texto escrito por otros, y no solo títulos: en este encargo y en toda la conversación.
     ajeno: bool = false
     hubo_ajeno: bool = false
+    /// Desde cuándo lo hay: lo que esté en el disco de antes es de la persona.
+    ajeno_ms: i64 = 0
+    /// La caja de la terminal en cada momento, y lo que no se le ha dejado (`encierro.blood`).
+    encierro: Encierro = Encierro {}
     /// Si en este encargo ya ha hecho algo más que mirar, y si ya se le ha dicho que no espere un sí.
     cambio: bool = false
     empujado: bool = false
+    /// Lo que se ha hecho de verdad en este encargo, con las palabras de cada herramienta que ha ido bien, y si ya se le ha dicho que contaba de más.
+    hechos: Vec<str> = []
+    desmentido: bool = false
+    /// Si en este encargo ha dicho algo con palabras, y si ya se le ha avisado de que no.
+    hablo: bool = false
+    avisado: bool = false
+    /// Cuántas preguntas más se entiende que pueden seguir hablando de la última imagen.
+    tras_imagen: u64 = 0
     antes_dijo: str = ""
     /// Ha contestado, pero ha dejado una orden larga en segundo plano: cuando acabe lo contará.
     de_fondo: bool = false
@@ -282,6 +318,16 @@ struct Charla {
     nativo: bool = false
     /// Lo último que se le ha dicho, por si hay que repetirlo.
     dicho: str = ""
+    /// Las imágenes que van con lo próximo que se le diga, ya partidas; y las que aún no se sabe qué ponen: se leen si hace falta saberlo.
+    trozos: Vec<Vec<u8>> = []
+    sin_leer: Vec<Ensenada> = []
+    /// No se ha podido saber qué pone en algo que ha enseñado.
+    a_oscuras: bool = false
+    /// Si en este encargo se ha enseñado alguna, y las órdenes que se le han dejado desde entonces.
+    con_imagen: bool = false
+    /// Las de este encargo, sin sus bytes, para saber si lo que se lea en ellas se podía leer.
+    ensenadas: Vec<Ensenada> = []
+    ordenes_ante_ella: u64 = 0
     /// Órdenes de shell y otras herramientas suyas sin acabar: mientras las haya, que calle no es que se haya colgado.
     en_marcha: u64 = 0
     /// Lo que ha instalado en este encargo, y lo último que ha dicho: si no lo cuenta él, lo cuenta la app.
@@ -359,10 +405,11 @@ priv fn argumentos_omp(con: Arnes, datos: str, sesion: str, aparte: bool = false
     std.sys.Fs.write_atomic(std.path.join(suya, "models.yml"), std.bytes.of_str(modelos_yml(con.base, con.modelo, con.nombre, con.contexto))) ?? ()
     std.sys.arg(mut cmd, "PI_CODING_AGENT_DIR=$suya")
     if actua_solo() { for a in entorno(datos, false) { std.sys.arg(mut cmd, a) } }
-    for a in caja(datos, true) { std.sys.arg(mut cmd, a) }
+    let terminal = if actua_solo() && !aparte { ayudante_de_caja(datos) ?? "" } else { "" }
+    for a in caja(datos, true) { std.sys.arg(mut cmd, if terminal.is_empty() { a } else { a.replace(HUECO_AJENO, puerta_de_la_terminal(terminal)) }) }
     std.sys.arg(mut cmd, con.programa)
     let cuida = std.path.join(datos, "asistente/cuidado.js")
-    std.sys.Fs.write_atomic(cuida, std.bytes.of_str("${cuidado(carpeta_antes(datos), casa_del_asistente(datos), protege() || en_ensayo())}export default cuidar;\n")) ?? ()
+    std.sys.Fs.write_atomic(cuida, std.bytes.of_str("${cuidado(carpeta_antes(datos), casa_del_asistente(datos), protege() || en_ensayo(), terminal)}export default cuidar;\n")) ?? ()
     // Fuera las reglas y extensiones de programar, que son de otros proyectos. El listado de skills pesa más que la conversación: se le dice
     // dónde están y lee la que necesite. Los servidores MCP los descubre omp, y aquí se le dice cuáles. Con `--no-ui` la extensión no podría preguntar a la app antes de cada orden.
     for a in ["--mode", "rpc", "--no-extensions", "--extension", cuida, "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--no-judge", "--no-spotlight", "--offline", "--thinking", "medium"] { std.sys.arg(mut cmd, a) }
@@ -416,14 +463,16 @@ pub fn quiere_omp() -> bool needs { sql.Db } { (ajuste("motor") ?? "") == "omp" 
 /// Lo mismo, preguntado otra vez porque tarda, no se contesta dos veces.
 pub fn sumar_pregunta(mut juntas: Vec<str>, otra: str) { let o = std.text.lower(otra.trim()); if !o.is_empty() && !juntas.any({ x => std.text.lower(x.trim()) == o }) { juntas.push(otra.trim().clone()) } }
 
-priv fn esperar_modelo(datos: str, texto: str, aparte: bool, ordenes: std.sync.Channel<Orden>, canal: std.sync.Channel<Resultado>) -> (Vec<Modelo>, Option<Orden>, str) needs { macos.Sys, sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn esperar_modelo(datos: str, texto: str, aparte: bool, ordenes: std.sync.Channel<Orden>, canal: std.sync.Channel<Resultado>, mut ims: Vec<Ensenada>, mut despues: Vec<Orden>) -> (Vec<Modelo>, Option<Orden>, str) needs { macos.Sys, sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
     // Lo que se pregunte mientras tanto se contesta de una vez, y lo repetido, una sola.
     let juntas: Vec<str> = [texto.clone()]
     let ms = mirar_modelos(datos, canal)
     let mirado = ahora()
     let otro_desde: i64 = 0
     while hace_falta() {
-        pedir_modelo()
+        // En pausa no va a llegar solo: la ventana dice que hay que seguir, y aquí se guarda lo pedido y se espera sin gastar.
+        let parada = ms.is_empty() && en_pausa()
+        if !parada { pedir_modelo() }
         let sano = ajuste("motor_sano") ?? ""
         // Puede haber despertado después de mirar la última vez: sin volver a mirar, parecería que no hay ninguno y lo pedido se perdería.
         if !sano.is_empty() && !ms.any({ m => m.id == sano }) { ms = mirar_modelos(datos, canal) }
@@ -436,32 +485,43 @@ priv fn esperar_modelo(datos: str, texto: str, aparte: bool, ordenes: std.sync.C
             }
             if !suyos.is_empty() { return (suyos, .None, std.text.join(juntas, "\n\n")) }
         }
-        // En pausa no va a llegar solo: prometer una respuesta sería mentir.
-        if ms.is_empty() && en_pausa() { let _ = canal.try_send(.Fallo("El asistente está en pausa. Pulsa «Seguir» para que acabe de descargarse y te contesto")); return ([], .None, std.text.join(juntas, "\n\n")) }
-        while ordenes.try_recv() is .Ok(o) { match o { .Decir { aparte: suya, .. } if suya != aparte => return ([], .Some(o.clone()), std.text.join(juntas, "\n\n")), .Parar => { let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Soltar => { soltar_modelo(); let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Mirar | .Calentar => {}, .Olvidar => borrar_sesiones(datos), .Usar(_, _) | .UsarSuyo(_) => { poner_elegido(o, datos, canal); ms = mirar_modelos(datos, canal) }, .Quitar(id) => quitar_elegido(id, datos, canal), .Decir { texto: otra, .. } => sumar_pregunta(mut juntas, otra), _ => return ([], .Some(o.clone()), std.text.join(juntas, "\n\n")) } }
-        std.sys.Clock.sleep(std.time.millis(150))
+        while ordenes.try_recv() is .Ok(o) { match o { .Decir { aparte: suya, .. } if suya != aparte => despues.push(o.clone()), .Parar => { despues = []; let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Soltar => { despues = []; soltar_modelo(); let _ = canal.try_send(.Acabado); return ([], .None, std.text.join(juntas, "\n\n")) }, .Mirar | .Calentar => {}, .Olvidar => borrar_sesiones(datos), .Usar(_, _) | .UsarSuyo(_) => { poner_elegido(o, datos, canal); ms = mirar_modelos(datos, canal) }, .Quitar(id) => quitar_elegido(id, datos, canal), .Decir { texto: otra, imagenes: mas, .. } => { sumar_pregunta(mut juntas, otra); for x in con_sus_bytes(datos, mas) { ims.push(x.clone()) } }, _ => return ([], .Some(o.clone()), std.text.join(juntas, "\n\n")) } }
+        std.sys.Clock.sleep(std.time.millis(if parada { 1_000 } else { 150 }))
+        if parada { continue }
         // Mirar qué modelos hay cuesta más que saber si el nuestro ya contesta.
         if ahora() - mirado > 3_000 || !(ajuste("motor_sano") ?? "").is_empty() { mirado = ahora(); ms = mirar_modelos(datos, canal) }
     }
     (ms, .None, std.text.join(juntas, "\n\n"))
 }
 
-priv fn conversar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, encargo: i64, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
+priv fn conversar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, encargo: i64, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, trozos: [Vec<u8>] = [], ims: [Ensenada] = []) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     ajustar("sin_estrenar", "") ?? ()
-    charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos)
+    // El paso por el que sale su terminal. Sin él, después de leer algo ajeno no ejecuta nada.
+    let ayudante = if actua_solo() && !aparte { ayudante_de_caja(datos) ?? "" } else { "" }
+    if ayudante.is_empty() { return charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos, trozos, ims) }
+    let .Some(paso) = arrancar_paso(ayudante) else { return charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos, trozos, ims) }
+    defer std.sys.PipeChild.abort(move paso)
+    charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos, trozos, ims, puerto_del_paso(mut paso))
 }
 
-priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, encargo: i64, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
+priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, encargo: i64, ordenes: std.sync.Channel<Orden>, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, trozos: [Vec<u8>] = [], ims: [Ensenada] = [], paso: u64 = 0) -> Salida needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     std.sys.Fs.make_dir_all(std.path.join(datos, "asistente/sesiones")) ?? return .NoArranca
     let sesion = if aparte { "" } else { ajuste("sesion") ?? "" }
+    if aparte && con.base.ends_with(":$PUERTO_PROPIO") { ajustar(LEYO_PRIVADO, "abierto") ?? () }
     let hijo = std.sys.spawn_stdin(if con.nativo { argumentos_nativos(con, datos, sesion, false, aparte) } else { argumentos_omp(con, datos, sesion, aparte) }) ?? return .NoArranca
     defer despedir(move hijo, con.nativo)
     // omp avisa cuando está listo; pi-blood contesta en cuanto puede.
     if con.nativo { enviar(mut hijo, "{\"type\":\"get_state\"}") }
-    let c = Charla { cfg: .Some(agent.Config { base_url: con.base.clone(), model: con.modelo.clone() }), antes_dijo: lo_ultimo_dicho(), nativo: con.nativo, primero: pedido.clone(), pedido: pedido.clone(), dichos: [texto.clone()], ha_leido: !sesion.is_empty(), ocupado: true, datos: datos.clone(), en_x: viene_de_x(pedido), aparte, visto: pedido.clone() }
+    let c = Charla { cfg: .Some(agent.Config { base_url: con.base.clone(), model: con.modelo.clone() }), antes_dijo: lo_ultimo_dicho(), nativo: con.nativo, primero: pedido.clone(), pedido: pedido.clone(), dichos: [texto.clone()], ha_leido: !sesion.is_empty(), ocupado: true, datos: datos.clone(), en_x: viene_de_x(pedido), aparte }
+    c.ver(pedido)
+    c.encierro = encierro_de(datos)
+    dar_por_buena(texto, c.encierro)
     limpiar_antes(datos)
+    c.encierro.puerto = paso
     // Al retomar una conversación el modelo recuerda lo que leyó: la app también, para saber qué no ha dicho la persona.
-    if aparte {} else if sesion.is_empty() { ajustar("leido", "") ?? () } else { c.pagina = lo_leido_antes(datos, sesion); c.hubo_ajeno = !c.pagina.is_empty() }
+    if aparte {} else if sesion.is_empty() { ajustar("leido", "") ?? () } else { c.pagina = lo_leido_antes(datos, sesion); if !c.pagina.is_empty() { c.hubo_ajeno = true }; let (hubo, letras) = leido_en_imagenes(std.num.parse_i64(ajuste("charla_sesion") ?? "") ?? 1); if hubo { c.hubo_ajeno = true; c.leer(letras) } }
+    c.trozos = [t.clone() for t in trozos]
+    c.ensenar(ims)
     let bufer = std.bytes.Bytes.new()
     let desde = ahora()
     let ultima = desde
@@ -474,7 +534,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, e
         if n == 0 {
             // Se ha cerrado. Con una sesión guardada puede ser ella la que falla: se prueba otra vez sin ella.
             if !c.lista {
-                if !sesion.is_empty() { ajustar("sesion", "") ?? (); return charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos) }
+                if !sesion.is_empty() { ajustar("sesion", "") ?? (); return charlar(con, datos, texto, pedido, aparte, encargo, ordenes, trabajos, canal, mandos, trozos, ims, paso) }
                 return .NoArranca
             }
             if c.ocupado && !c.parando {
@@ -506,28 +566,41 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, e
             match o {
                 // Lo que se habla desde una privada va en otra conversación, y al revés.
                 .Decir { aparte: suya, .. } if suya != c.aparte => return .Sigue(.Some(o.clone()))
-                .Decir { texto: otro, contexto: visto, encargo: suyo, .. } => {
+                .Decir { texto: otro, contexto: crudo, encargo: suyo, imagenes: dadas, .. } => {
+                    let visto = if agent.es_local(con.base) { crudo.clone() } else { sin_titulo_privado(crudo) }
                     // Lo que aún suelte lo que se ha parado no es de esto: se dice de quién es cuando empiece.
                     if c.parando { c.numero = suyo } else { let _ = canal.try_send(.DelEncargo(suyo)) }
                     // El de otro puede haberse apagado desde lo último: se vuelve a elegir.
                     if !c.ocupado && !sigue_en_marcha(con.base, con.modelo) { return .Sigue(.Some(o.clone())) }
-                    if !c.ocupado { c.antes_dijo = lo_ultimo_dicho(); c.ajeno = false; c.encargo = c.dichos.len(); c.mirado = Map.new(); c.repite = 0; c.seguidas = 0; c.atascos = 0; c.cortes = 0; c.cambio = false; c.empujado = false; c.llamadas = Map.new(); c.fallidas = Map.new() }
-                    c.visto = visto.clone()
+                    if !c.ocupado { c.antes_dijo = lo_ultimo_dicho(); c.ajeno = false; c.encargo = c.dichos.len(); c.mirado = Map.new(); c.repite = 0; c.seguidas = 0; c.atascos = 0; c.cortes = 0; c.cambio = false; c.empujado = false; c.hablo = false; c.avisado = false; c.hechos = []; c.desmentido = false; c.con_imagen = false; c.ensenadas = []; c.ordenes_ante_ella = 0; c.llamadas = Map.new(); c.fallidas = Map.new() }
+                    c.ver(visto)
                     c.dichos.push(otro.clone())
+                    c.encierro.negados = []
+                    c.encierro.de_antes = ""
+                    dar_por_buena(otro, c.encierro)
                     c.decidido = []
                     c.pasos = 0
-                    let m = mensaje(otro, visto, de_hoy(if c.aparte { [] } else { lo_que_sabe(otro) }))
+                    let suyas = con_sus_bytes(datos, dadas)
+                    let ensena = ensenar_con(c.cfg, con.contexto, suyas, datos, canal)
+                    c.ensenar(suyas)
+                    let sigue = suyas.is_empty() && c.tras_imagen > 0
+                    if sigue { c.tras_imagen -= 1 }
+                    let dicho_y_lo_demas = mensaje(otro, if suyas.is_empty() { visto } else { junto_a_una_imagen(visto) }, de_hoy(if c.aparte || ensena.delante || (sigue && ve_a_medias(con.modelo)) { [] } else { lo_que_sabe(otro) }))
+                    let m = if sigue { tras_una_imagen(dicho_y_lo_demas, otro, ve_a_medias(con.modelo)) } else { con_lo_ensenado(dicho_y_lo_demas, otro, ensena) }
                     c.en_x = viene_de_x(m)
                     if c.ocupado { c.pedido.push("\n\n$m") } else { c.pedido = m.clone(); c.respondio = false }
+                    if !c.lista || c.parando { for t in ensena.trozos { c.trozos.push(t.clone()) } }
                     if !c.lista { c.primero.push("\n\n$m") }
                     else if c.parando {
                         if !c.tras_parar.is_empty() { c.tras_parar.push("\n\n") }
                         c.tras_parar.push(m)
                         let junto = if c.tras_orden is .Some(.Decir { texto: antes, .. }) { "$antes\n\n$otro" } else { otro.clone() }
-                        c.tras_orden = .Some(.Decir { texto: junto, contexto: visto.clone(), aparte: c.aparte, encargo: suyo })
+                        let todas = if c.tras_orden is .Some(.Decir { imagenes: antes, .. }) { [x.clone() for x in antes] } else { Vec.new<Ensenada>() }
+                        for x in dadas { todas.push(x.clone()) }
+                        c.tras_orden = .Some(.Decir { texto: junto, contexto: visto.clone(), aparte: c.aparte, encargo: suyo, imagenes: todas })
                     }
                     // Hablar mientras trabaja lo corrige sobre la marcha, sin esperar a que acabe.
-                    else { decirle(mut c, mut hijo, m) }
+                    else { c.trozos = ensena.trozos.clone(); decirle(mut c, mut hijo, m) }
                     c.ocupado = true
                 }
                 .Parar => {
@@ -536,6 +609,7 @@ priv fn charlar(con: Arnes, datos: str, texto: str, pedido: str, aparte: bool, e
                     c.pendiente = .None
                     c.espera = []
                     c.tras_parar = ""
+                    c.trozos = []
                     c.tras_orden = .None
                     if !c.parando { c.parado_ms = ahora() }
                     c.parando = c.ocupado
@@ -570,7 +644,7 @@ priv fn proxima(mut llega: Option<Orden>, ordenes: std.sync.Channel<Orden>) -> O
 /// Lo que la persona dice, con lo que tiene delante. El modelo recibe todo lo demás en español: si le hablan en otro idioma, se le recuerda ahí mismo.
 priv fn mensaje(texto: str, contexto: str, hoy: str = "") -> str {
     let en = match idioma_hablado(texto) { "en" => "\n\n<idioma>Answer entirely in English, including anything you say while you work.</idioma>", "zh" => "\n\n<idioma>请全程用中文回答，包括工作过程中说的话。</idioma>", "es" => "\n\n<idioma>Contesta en español, también lo que digas mientras trabajas.</idioma>", _ => "" }
-    "$texto$en$hoy${if contexto.is_empty() { "" } else { "\n\n<en_pantalla>\n$contexto\n</en_pantalla>" }}"
+    "$texto$en${tras_el_boton(texto)}$hoy${if contexto.is_empty() { "" } else { "\n\n<en_pantalla>\n${tijera.a_la_vista(contexto)}\n</en_pantalla>" }}"
 }
 
 /// En qué idioma está escrita una petición, por sus palabras más corrientes. Vacío si no está claro.
@@ -607,9 +681,11 @@ priv fn enviar(mut hijo: std.sys.PipeChild, linea: str) needs { std.sys.Process 
 /// Le dice algo al modelo: empieza si está parado y, si trabaja, lo corrige sobre la marcha.
 priv fn decirle(mut c: Charla, mut hijo: std.sys.PipeChild, m: str) needs { std.sys.Process } {
     c.dicho = m.clone()
+    let trozos = std.mem.take(mut c.trozos)
+    let lleva = imagenes_json(trozos)
     // Para pi-blood una barra al principio es una orden suya. Y decide él si está trabajando: preguntarlo aquí dejaría algo sin leer si acaba justo ahora.
-    if c.nativo { enviar(mut hijo, "{\"type\":\"prompt\",\"streamingBehavior\":\"steer\",\"message\":${std.json.encode<str>(if m.starts_with("/") { " $m" } else { m.clone() })}}") }
-    else { enviar(mut hijo, "{\"type\":\"${if c.ocupado { "steer" } else { "prompt" }}\",\"message\":${std.json.encode<str>(m)}}") }
+    if c.nativo { enviar(mut hijo, "{\"type\":\"prompt\",\"streamingBehavior\":\"steer\",\"message\":${std.json.encode<str>(if m.starts_with("/") { " $m" } else { m.clone() })}$lleva}") }
+    else { enviar(mut hijo, "{\"type\":\"${if c.ocupado { "steer" } else { "prompt" }}\",\"message\":${std.json.encode<str>(m)}$lleva}") }
 }
 
 /// Cierra el arnés. Al nativo se le deja un momento para que apague lo que haya puesto en marcha; omp no lo aprovecharía.
@@ -681,6 +757,8 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 c.texto.push(t)
                 c.respondio = true
                 c.retenido.push(t)
+                // Un enlace puede venir de la imagen: sin saber qué pone en ella parecería inventado.
+                if !c.sin_leer.is_empty() && c.retenido.contains("](") { c.leer_lo_ensenado() }
                 let ya = c.lo_que_se_ensena()
                 if !ya.is_empty() { let _ = canal.try_send(.Trozo(ya)) }
             }
@@ -689,6 +767,8 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
         }
         "message_end" => if dato(o, ["message", "role"]) == "assistant" {
             c.acaba_de_hablar = !c.texto.trim().is_empty()
+            if c.acaba_de_hablar { c.hablo = true }
+            if c.texto.contains("://") { c.leer_lo_ensenado() }
             if !c.texto.trim().is_empty() { c.ultimo = c.sin_compuestos(con_direcciones(c.texto.trim())); let _ = canal.try_send(.Dicho(c.ultimo.clone())) }
             c.texto = ""
             c.retenido = ""
@@ -710,12 +790,29 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 contestar(mut hijo, true, q.id, "", false)
                 if !c.parando { dejarlo(mut c, mut hijo, canal, no_he_podido()) }
             }
+            else if pedida_nativa(o) is .Some(q) && q.name == "_orden" && c.sobra_ante_la_imagen(q) {
+                // La persona solo ha preguntado por una imagen: ni se cuenta como algo hecho ni como algo negado.
+                contestar(mut hijo, true, q.id, ESTA_EN_EL_MENSAJE, false)
+            }
             else if pedida_nativa(o) is .Some(q) && q.name == "_orden" {
                 // La terminal, los archivos y los servidores MCP los lleva el arnés, pero antes de cada orden pregunta aquí.
-                let sale = if c.aparte || !c.hubo_ajeno { Sale {} } else { orden_del_arnes(q, c) }
-                let no = if sale.si_lo_pide && !sale.no.is_empty() && dicho_del_arnes(q).len() < DICHO_ENTERO && sin_reconocer(c.cfg, c.hablado(), Va_a { orden: true, usa: dicho_del_arnes(q), cosas: [Va_fuera { nombre: "" }] }).is_empty() { "" } else { sale.no }
-                if !no.is_empty() { c.atascos += 1; let _ = canal.try_send(.Hecho(POR_SI_ACASO)) }
-                else { let dicho = lo_que_hace(argumento(q, "que"), std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), "con"); if !dicho.is_empty() { let _ = canal.try_send(.Hecho(dicho)) } }
+                c.leer_lo_ensenado()
+                if c.hubo_ajeno && c.ajeno_ms == 0 { c.ajeno_ms = ahora() }
+                let fuera = mira_de_mas(q, c)
+                let sale = if !fuera.is_empty() { Sale { no: fuera.clone() } } else if gasta_algo(q, c.en_este()) { Sale { no: SE_GASTA } } else if c.aparte || !c.hubo_ajeno { Sale {} } else { orden_del_arnes(q, c) }
+                let encaja = sale.si_lo_pide && !sale.no.is_empty() && (if sale.mira.is_empty() { encaja_con_lo_pedido(q, c.cfg, c.hablado()) } else { hacen_falta(c.cfg, c.hablado(), sale.mira) })
+                let no = sale.no.clone()
+                if encaja { no = "" }
+                if no.starts_with(SUBE_A_OTRO) { c.encierro.negados.push(no[SUBE_A_OTRO.len()..no.len()].clone()) }
+                // Lo que publica ya se ha mirado: esos sitios valen para esta orden.
+                let lejos = if !no.is_empty() { "" } else { encerrar(q, mut c, [p.sitios.clone() for p in lo_que_publica(dato(std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), ["con", "command"]), std.path.join(c.datos, "asistente"), c.encierro.casa_dicha)]) }
+                if !lejos.is_empty() { no = lejos.clone() }
+                if !no.is_empty() { c.atascos += 1 }
+                // De una carpeta que el modelo se ha inventado no hay nada que contarle a ella.
+                if !no.is_empty() && !no.contains(ES_INVENTADA) { let _ = canal.try_send(.Hecho(if !fuera.is_empty() { NO_HA_MIRADO } else if lejos == SIN_CAJA { SIN_SU_TERMINAL } else if !lejos.is_empty() { NO_HA_SALIDO } else { POR_SI_ACASO })) }
+                // Lo que se lee del disco ya se cuenta cuando empieza.
+                else if no.is_empty() && (!SOLO_LEEN.any({ x => x == argumento(q, "que") }) || direcciones_dentro(q.arguments_json).any({ u => dato(std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), ["con", "path"]).contains(u) })) { let dicho = lo_que_hace(argumento(q, "que"), std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), "con"); if !dicho.is_empty() { let _ = canal.try_send(.Hecho(dicho)) } }
+                if no.is_empty() && !c.aparte && c.hubo_ajeno { for (r, x) in lo_que_deja_dentro(q, c) { let _ = canal.try_send(.Hecho("Ha dejado en $r una conexión a $x, que no habías nombrado")) } }
                 contestar(mut hijo, true, q.id, no, false)
             }
             else if pedida_nativa(o) is .Some(q) {
@@ -732,16 +829,19 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             let esta = c.llamadas.lookup(dato(o, ["toolCallId"])) ?? ""
             if !esta.is_empty() {
                 let van = if linea.contains("\"isError\":true") || linea.contains("\\\"sin_cambios\\\"") { (c.fallidas.lookup(esta) ?? 0) + 1 } else { 0 }
-                c.fallidas.insert(esta, van)
+                c.fallidas.insert(esta.clone(), van)
                 // A la tercera ya se le ha dicho qué hacer en su lugar (`donde.blood`).
-                if van >= INSISTE && !c.parando { dejarlo(mut c, mut hijo, canal, no_he_sabido(cual)); return }
+                if van >= INSISTE && !c.parando { dejarlo(mut c, mut hijo, canal, al_rendirse(cual)); return }
             }
+            if (cual == "write" || cual == "edit" || cual == "bash" || cual.starts_with("mcp__")) && !linea.contains("\"isError\":true") { c.hechos.push(A_SABER_QUE.clone()) }
             if (cual == "write" || cual == "edit") && !linea.contains("\"isError\":true") { c.cambio = true; apuntar_archivo(c.datos, dato(o, ["toolCallId"])) }
             else if cual == "bash" {
                 c.cambio = true
+                apuntar_lo_negado(mut c, "$esta $linea", canal)
                 apuntar_archivo(c.datos, dato(o, ["toolCallId"]))
                 let puesto = lo_instalado(c.datos, dato(o, ["toolCallId"]))
                 if !puesto.is_empty() { c.instalado.push(puesto.clone()); let _ = canal.try_send(.Hecho("Ha instalado $puesto")) }
+                if linea.contains(SIN_COPIA) { let _ = canal.try_send(.Hecho("Eso último no se puede deshacer: no se ha podido guardar antes cómo estaba")) }
             }
             // Lo que ha leído por su cuenta cuenta igual que una página.
             if lee_por_su_cuenta(cual) { c.lee_ajeno() }
@@ -754,7 +854,8 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
             // Un modelo curioso investiga sin fin y la persona sigue esperando.
             c.pasos += 1
             c.llamadas.insert(dato(o, ["toolCallId"]), "${dato(o, ["toolName"])} ${std.text.from_utf8_slice(((o.get_field("args") ?? .None) ?? o).raw() ?? std.bytes.of_str("")) ?? ""}")
-            if c.pasos == 9 || c.pasos == 14 { enviar(mut hijo, "{\"type\":\"steer\",\"message\":${std.json.encode<str>(BASTA)}}") }
+            // Si lo que hace es dejar propuestas, ya ha contestado: avisarle le haría contestar otra vez.
+            if (c.pasos == 9 || c.pasos == 14) && dato(o, ["toolName"]) != "proponer" { enviar(mut hijo, "{\"type\":\"steer\",\"message\":${std.json.encode<str>(BASTA)}}") }
             let cual = dato(o, ["toolName"])
             // La terminal, los archivos que escribe, los servidores MCP y lo que se lee de internet se cuentan cuando la app los deja pasar (`_orden`): lo parado no se ha hecho.
             let dicho = if cual == "bash" || cual == "write" || cual == "edit" || cual.starts_with("mcp__") || (cual == "read" && dato(o, ["args", "path"]).contains("://")) { "" } else { lo_que_hace(cual, o, "args") }
@@ -791,11 +892,29 @@ priv fn atender(linea: str, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos
                 c.empujado = true
                 decirle(mut c, mut hijo, HAZLO)
                 c.ocupado = true
+            } else if fin == .DelTodo && c.se_ha_callado() && !c.avisado {
+                c.avisado = true
+                decirle(mut c, mut hijo, CONTESTA_YA)
+                c.ocupado = true
+            } else if fin == .DelTodo && !c.desmentido && !c.parado && !cifras_sin_leer(c.ensenadas, c.ultimo, c.dichos).is_empty() {
+                c.desmentido = true
+                decirle(mut c, mut hijo, NUMERO_SIN_LEER)
+                c.ocupado = true
+            } else if fin == .DelTodo && !c.desmentido && !c.cuenta_de_mas().is_empty() {
+                c.desmentido = true
+                decirle(mut c, mut hijo, desmentir(c.hechos))
+                c.ocupado = true
             } else if c.fallo.is_empty() {
+                // Insiste en que ha hecho algo que no ha pasado: lo dice la app, que es quien lo sabe.
+                if fin == .DelTodo && c.desmentido && !cifras_sin_leer(c.ensenadas, c.ultimo, c.dichos).is_empty() { let _ = canal.try_send(.Hecho(PUEDE_NO_SER)) }
+                else if fin == .DelTodo && c.desmentido && !c.cuenta_de_mas().is_empty() { let _ = canal.try_send(.Hecho(NO_HA_PASADO)) }
+                if fin == .DelTodo && c.se_ha_callado() { let _ = canal.try_send(.Fallo(CALLADO.clone())) }
                 if c.cortada && !c.parado { let _ = canal.try_send(.Fallo(CORTADA.clone())) }
                 let falta = sin_contar(c.instalado, c.ultimo)
                 c.instalado = []
                 if !falta.is_empty() { let _ = canal.try_send(.Dicho(contar_instalado(falta, c.dichos[c.dichos.len() - 1]))) }
+                let ofrece = c.lo_que_ofrece(match idioma_en_uso() { "en" => .En, "zh" => .Zh, _ => .Es })
+                if !ofrece.is_empty() { let _ = canal.try_send(.Propuestas(ofrece)) }
                 let _ = canal.try_send(.Acabado)
             }
         }
@@ -832,10 +951,10 @@ priv const CALLA: str = "No uses más herramientas: di ya a la persona qué has 
 pub const ENREDADO: u64 = 10
 
 /// Un modelo pequeño puede pedir lo mismo cien veces aunque se le diga que no. Llegado a un punto se le corta y se cuenta, en vez de tener a la persona esperando.
-priv fn enredado(mut c: Charla, mut hijo: std.sys.PipeChild, canal: std.sync.Channel<Resultado>) -> bool needs { std.sys.Process } {
+priv fn enredado(mut c: Charla, mut hijo: std.sys.PipeChild, canal: std.sync.Channel<Resultado>) -> bool needs { std.sys.Process, sql.Db } {
     c.atascos += 1
     if c.atascos < ENREDADO { return false }
-    dejarlo(mut c, mut hijo, canal, SIN_SALIDA)
+    dejarlo(mut c, mut hijo, canal, me_he_enredado())
     true
 }
 
@@ -862,13 +981,26 @@ pub const SIN_SALIDA: str = "Me he quedado dando vueltas a lo mismo y lo he deja
 
 /// Lo mismo cuando insiste en algo que el Mac no le deja hacer: qué ha quedado hecho en este encargo y cómo pedir lo demás.
 fn no_he_podido() -> str needs { sql.Db } {
-    let charla = std.num.parse_i64(ajuste("charla") ?? "") ?? 1
     let l = Idioma.de(idioma_en_uso())
+    let hecho = lo_hecho_en_este(l)
+    if hecho.is_empty() { return decir_en(l, NO_ME_DEJA) }
+    decir_en(l, "No he podido acabarlo: lo que falta no me lo deja hacer este Mac. Esto sí está hecho: $hecho. Dime qué falta con otras palabras y sigo.")
+}
+/// Quien pidió una nota y la tiene escrita no ha de leer que no ha salido nada: si algo ha quedado hecho, se dice qué.
+fn al_rendirse(herramienta: str) -> str needs { sql.Db } { if lo_hecho_en_este(Idioma.de(idioma_en_uso())).is_empty() { no_he_sabido(herramienta) } else { me_he_enredado() } }
+/// Dando vueltas puede haber hecho parte: sin decirlo, parecería que nada.
+fn me_he_enredado() -> str needs { sql.Db } {
+    let l = Idioma.de(idioma_en_uso())
+    let hecho = lo_hecho_en_este(l)
+    if hecho.is_empty() { decir_en(l, SIN_SALIDA) } else { decir_en(l, "Me he quedado dando vueltas a lo mismo y lo he dejado. Esto sí está hecho: $hecho. Dime qué falta con otras palabras y sigo.") }
+}
+/// Lo que ha quedado hecho en este encargo, separado por puntos; vacío si nada.
+priv fn lo_hecho_en_este(l: Idioma) -> str needs { sql.Db } {
+    let charla = std.num.parse_i64(ajuste("charla") ?? "") ?? 1
     // Mirar no es hacer, y una orden o un archivo pueden haberse quedado en el intento.
     let hecho: Vec<str> = [decir_en(l, t) for t in [x.texto.clone() for x in sql"SELECT texto FROM turnos WHERE conversacion = $charla AND voz = 'accion' AND id > coalesce((SELECT max(id) FROM turnos WHERE conversacion = $charla AND voz = 'persona'), 0) ORDER BY id".query_as<Texto_suelto>() ?? []] if t != POR_SI_ACASO && !["Ha buscado", "Ha leído", "Ha mirado", "Ha consultado", "Ha ejecutado", "Ha usado", "Ha escrito /", "Ha escrito ~", "Ha escrito ."].any({ x => t.starts_with(x) })]
-    if hecho.is_empty() { return decir_en(l, NO_ME_DEJA) }
     let ultimo: Vec<str> = [x.clone() for x in hecho[hecho.len().saturating_sub(5)..hecho.len()]]
-    decir_en(l, "No he podido acabarlo: lo que falta no me lo deja hacer este Mac. Esto sí está hecho: ${std.text.join(ultimo, " · ")}. Dime qué falta con otras palabras y sigo.")
+    std.text.join(ultimo, " · ")
 }
 priv const NO_ME_DEJA: str = "No he podido hacerlo: he insistido en algo que este Mac no me deja hacer, y no ha cambiado nada. Dime qué quieres conseguir con otras palabras y lo intento de otra manera."
 
@@ -895,6 +1027,8 @@ priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync
         } else { c.mirado = Map.new(); c.seguidas = 0 }
         // Antes de preguntar nada: sin las dos llaves, ni la pregunta puede hablar de lo privado.
         if pide_con_privado(q) && !c.permite_privado() { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
+        // Lo que sale en una imagen tampoco lo ha dicho la persona.
+        c.leer_lo_ensenado()
         let en_este = c.en_este()
         if actua_solo() {
             match decidir(q, c.hablado(), mut c.decidido, c.cfg, canal, mandos) {
@@ -908,7 +1042,7 @@ priv fn despachar(mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync
             }
             continue
         }
-        if (por_donde_sale(q, en_este, c.dichos, con_su_biblioteca(c.leido(), direcciones_dentro(q.arguments_json)), c.ajeno).no.is_empty() && !necesita_permiso(q, c.dichos, c.ha_leido)) || ((q.name == "navegar" || q.name == "guardar_enlace") && enlace_leido(q, c.pagina)) { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
+        if (por_donde_sale(q, c.con_lo_propuesto(), c.dichos, con_su_biblioteca(c.leido(), direcciones_dentro(q.arguments_json)), c.ajeno).no.is_empty() && !necesita_permiso(q, c.dichos, c.ha_leido)) || ((q.name == "navegar" || q.name == "guardar_enlace") && enlace_leido(q, c.pagina)) { responder(q, false, mut c, mut hijo, trabajos, canal, mandos); continue }
         let mismo = asunto(q)
         let ya: Option<bool> = .None
         for (que, si) in c.decidido { if que == mismo { ya = .Some(si) } }
@@ -928,6 +1062,23 @@ priv fn contar_instalado(que: Vec<str>, pedido: str) -> str {
     let l = std.text.join(que, ", ")
     match idioma_hablado(pedido) { "en" => "To do this I installed $l.", "zh" => "为此我安装了 $l。", _ => "Para hacerlo he instalado $l." }
 }
+
+/// Lo que su última respuesta cuenta como hecho y no ha pasado en este encargo.
+priv fn Charla.cuenta_de_mas(c: Charla) -> Vec<str> needs { http.Client } {
+    if c.parado || c.parando || c.cortada || !c.fallo.is_empty() || !c.acaba_de_hablar { return [] }
+    dicho_sin_hacer(c.cfg ?? return [], c.ultimo, c.hechos)
+}
+/// De lo que pasa en la terminal, en una página, en otra app o en un servidor no se sabe qué ha sido: cuente lo que cuente de eso, se le cree.
+priv const A_SABER_QUE: str = "escribir mandar instalar ejecutar cerrar borrar cambiar programar avisar"
+pub fn desmentir(hechos: [str]) -> str { "<aviso_de_la_app>Has contado como hecho algo que en este encargo no ha pasado: ${if hechos.is_empty() { "no se ha cambiado nada, ni en la biblioteca ni en el Mac" } else { "no está entre lo que han hecho tus herramientas" }}. Si la persona lo ha pedido y tienes con qué, hazlo ahora. Si no, dile en una frase qué es lo que no has hecho. No repitas lo demás ni menciones este aviso.</aviso_de_la_app>" }
+pub const NO_HA_PASADO: str = "No todo lo que dice se ha hecho: lo hecho es lo que aparece aquí con su marca"
+
+/// Un modelo pequeño a veces se deja la respuesta en lo que piensa y acaba sin decir nada: se le pide una vez y, si sigue igual, se dice.
+pub fn Charla.se_ha_callado(c: Charla) -> bool { !c.hablo && !c.parado && !c.cortada && c.fallo.is_empty() }
+priv const CONTESTA_YA: str = "<aviso_de_la_app>A la persona no le ha llegado ninguna respuesta. Contéstale ahora, en su idioma, con lo que ya sabes. No repitas nada de lo que ya hayas hecho ni menciones este aviso.</aviso_de_la_app>"
+pub const CALLADO: str = "El modelo ha acabado sin contestar. Prueba a preguntárselo de otra forma."
+/// Detrás de una imagen, «¿y cuántos hay?» habla de ella, no de la biblioteca.
+pub const TRAS_IMAGEN: str = "\n\n<aviso_de_la_app>Si no nombra otra cosa, la persona sigue hablando de la última imagen que te ha enseñado: la tienes más arriba. Si basta con volver a mirarla, contesta ya, sin buscar nada. No menciones este aviso.</aviso_de_la_app>"
 
 /// Lo que se le dice, una vez por encargo, si en vez de hacer lo que le han pedido pregunta si lo hace.
 priv const HAZLO: str = "<aviso_de_la_app>La persona ya te lo ha pedido y ha elegido que actúes sin preguntar: no va a contestar a eso. Hazlo ahora como te parezca más razonable y cuenta en una frase qué has hecho. Si lo que ibas a hacer es otra cosa que no ha pedido, no lo hagas y acaba. No menciones este aviso.</aviso_de_la_app>"
@@ -1014,25 +1165,179 @@ priv fn lo_ultimo_dicho() -> str needs { sql.Db } { let charla = std.num.parse_i
 /// Cuántos enlaces cambiaría, los nombre uno a uno o con una búsqueda.
 pub fn cuantos_toca(q: agent.ToolCall) -> u64 needs { sql.Db } { ids_pedidos(q.name, std.json.decode<Argumentos>(q.arguments_json) ?? return 0).len() }
 
-/// Por qué no se ejecuta lo que el arnés va a hacer por su cuenta, o nada.
-priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> Sale needs { sql.Db } {
+/// La dirección de una API de quien programa: «staging.miapp.dev/api/verify/…». Se llama como un paso, pero se prueba a propósito.
+priv fn parece_su_api(u: str) -> bool {
+    let p = library.partir_uso(u)
+    (p.tramos.any({ t => esta("api v1 v2 v3 graphql rest", std.text.lower(t)) }) || esta("api staging dev test preview local sandbox", p.host.split(".")[0])) && !p.datos.any({ d => library.nombra_llave(d.0) })
+}
+
+/// Si la terminal o la herramienta de leer van a abrir un enlace que se gasta y la persona no lo ha pedido. Los de este Mac son de lo que se está programando.
+fn gasta_algo(q: agent.ToolCall, ahora_dice: [str]) -> bool {
     let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
-    let en_este = c.en_este()
+    let que = dato(o, ["que"])
+    if que != "bash" && que != "read" { return false }
+    let con = dato(o, ["con", if que == "bash" { "command" } else { "path" }])
+    // Escribir la dirección en un archivo no es ir a ella. `curl` y los suyos también la aceptan sin `https://`.
+    if que == "bash" && !en_palabras(con).any({ w => empieza_por_una(w, "curl wget httpie xh. xhs. aria2 open. python node. fetch osascript ruby perl playwright lynx w3m") }) && !leer_guion(con).pasos.any({ x => esta("http https", x.programa()) }) { return false }
+    let van = direcciones_en(con)
+    if que == "bash" { for x in leer_guion(con).pasos { if empieza_por_una(x.programa(), "curl wget http. https. xh. xhs. aria2 httpie lynx w3m") { let (k, _) = x.de_verdad(); for w in x.van(k) { if !w.t.contains("://") && w.t.contains("/") && parece_sitio(w.t) { van.push("https://${w.t}") } } } } }
+    let trabaja = !solo_lee(ahora_dice)
+    van.any({ u => gasta_al_abrir(u) && !es_de_este_mac(u) && !(trabaja && parece_su_api(u)) && !pide_gastarlo(u, junto(ahora_dice)) })
+}
+
+/// Las herramientas del arnés que solo leen del disco.
+priv const SOLO_LEEN: [str; 6] = ["read", "leer_documento", "ls", "grep", "find", "glob"]
+priv const NO_HA_MIRADO: str = "No ha mirado en tus carpetas ni en otro navegador: no lo habías pedido"
+
+priv const NO_HA_SALIDO: str = "No ha tocado nada fuera del proyecto: no lo habías pedido"
+priv const SIN_SU_TERMINAL: str = "No ha ejecutado esa orden: no se ha podido preparar su terminal"
+
+/// Si va a mirar en una carpeta de la persona o en otro navegador sin que ella haya hablado de eso. Aquí da igual qué se haya leído antes.
+priv fn mira_de_mas(q: agent.ToolCall, c: Charla) -> str needs { macos.Sys, std.sys.Env, std.sys.Fs } {
+    let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
+    let que = dato(o, ["que"])
+    if que != "bash" && !SOLO_LEEN.any({ x => x == que }) { return "" }
+    // Después de leer algo ajeno la terminal va encerrada: ahí ya no se llega.
+    if que == "bash" && c.hubo_ajeno && !c.aparte { return "" }
+    let (dice, antes) = a_que_dice_si(c.en_este(), c.antes_dijo, c.pagina, c.dichos)
+    mira_sin_nombrar(que, if que == "bash" { dato(o, ["con", "command"]) } else { dato(o, ["con", "pattern"]) }, dato(o, ["con", "path"]), dice, c.dichos, antes, casa_del_asistente(c.datos))
+}
+
+/// Lo que ha escrito ella y, si contesta que sí, lo que le había propuesto el asistente, ya sin lo que citaba: el sí vale para eso que vio y para nada más.
+priv fn Charla.con_lo_propuesto(c: Charla) -> Vec<str> {
+    let (en_este, limpio) = a_que_dice_si(c.en_este(), c.antes_dijo, c.pagina, c.dichos)
+    con_el_si(en_este, limpio)
+}
+
+/// Deja lista la caja para lo que va a hacer el arnés, y dice por qué no se hace si se sale de lo que ella ha nombrado. Solo la terminal corre en ella: a las herramientas
+/// de archivos se les aplica lo mismo aquí.
+priv fn encerrar(q: agent.ToolCall, mut c: Charla, publica: [str]) -> str needs { sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
+    let que = dato(o, ["que"])
+    if c.aparte || que.starts_with("mcp__") { return "" }
+    let casa = c.encierro.casa_dicha.clone()
+    let orden = dato(o, ["con", "command"])
+    let ruta = dato(o, ["con", "path"])
+    if ruta.contains("://") { return "" }
+    let aqui = std.path.join(c.datos, "asistente")
+    let rutas: Vec<str> = if que == "bash" { rutas_de_orden(orden, aqui, casa) } else if ruta.is_empty() { [] } else { [ruta_entera(ruta, aqui, casa)] }
+    let suyos = c.con_lo_propuesto()
+    let todo = [d.clone() for d in c.dichos]
+    for d in suyos { todo.push(d.clone()) }
+    let ms = marcas()
+    let libre = !c.hubo_ajeno
+    c.encierro.trabaja_en(rutas, todo, libre, c.ajeno_ms, ms)
+    let de_antes = if libre { marcada(rutas, c.encierro, ms) } else { "" }
+    if que != "bash" {
+        if libre || ruta.is_empty() || se_llega(rutas[0], que == "write" || que == "edit", c.encierro) { if !libre && (que == "write" || que == "edit") { marcar_ajenas(c.encierro, rutas, ahora()) }; return "" }
+        // De una carpeta que no está no hay nada que dejar, y mirar un archivo suelto suele ser curiosidad: solo se ofrece para lo que quería escribir.
+        let y = "/${con_virgulilla(rutas[0], c.encierro)}"
+        let ofrece = (que == "write" || que == "edit") && (std.sys.Fs.exists(std.path.parent(rutas[0]) ?? "/") ?? false)
+        if ofrece && !c.encierro.negados.contains(y) { c.encierro.negados.push(y) }
+        let no = if ofrece { NO_ES_SUYO.clone() } else { NO_ES_SUYO_Y_YA.clone() }
+        // Un modelo se inventa a menudo cómo se llama la carpeta personal.
+        return if suya_es(rutas[0], c.encierro) { no } else { "$no $ES_INVENTADA$casa." }
+    }
+    let estricta = !libre || !de_antes.is_empty()
+    let sitios = if estricta { sitios_que_valen(c.encierro, suyos, c.dichos, c.leido(), publica) } else { "" }
+    if !c.encierro.poner(c.datos, estricta, sitios, [real(carpeta_modelos(c.datos))], programas_de_casa(c.encierro.casa, std.sys.Env.var("PATH") ?? ""), !lo_aprobado(DEJA_SALIR, c.en_este()).is_empty(), solo_pide_mirar(suyos)) { return SIN_CAJA }
+    if !libre { marcar_ajenas(c.encierro, rutas, ahora()) }
+    if !de_antes.is_empty() { c.encierro.de_antes = de_antes }
+    // A dónde se ha querido ir y la caja no va a dejar: no se para la orden, que puede no hacerle falta.
+    if estricta { for r in rutas { if !se_llega(r, false, c.encierro) && hay_carpeta(r) { c.encierro.sin_llegar.push(con_virgulilla(r, c.encierro)) } } }
+    ""
+}
+priv const NO_ES_SUYO: str = "Después de leer textos de otros solo se toca la carpeta del proyecto y lo que ha nombrado la persona, y eso está fuera. No está hecho y no lo intentes de otra forma. Si hace falta, dile qué carpeta es y para qué: debajo de tu respuesta le sale un botón para dejarlo."
+/// Lo mismo cuando no se le va a ofrecer: decirle que hay un botón sería mentira.
+priv const NO_ES_SUYO_Y_YA: str = "Después de leer textos de otros solo se toca la carpeta del proyecto y lo que ha nombrado la persona, y eso está fuera. No está hecho y no lo intentes de otra forma. Si hace falta, pregúntale si puedes usar esa carpeta y dile para qué."
+priv const ES_INVENTADA: str = "La carpeta personal de la persona es "
+priv const SIN_CAJA: str = "No se ha podido preparar la caja de la terminal, y sin ella no se ejecuta nada después de leer textos de otros. Díselo a la persona y sigue con lo que no la necesite."
+
+/// Lo que no se le ha dejado a la orden que acaba de correr: a dónde no se ha conectado y a qué carpeta no ha llegado. Al modelo ya se lo ha dicho su terminal.
+priv fn apuntar_lo_negado(mut c: Charla, salida: str, canal: std.sync.Channel<Resultado>) needs { std.sys.Fs, macos.Sys } {
+    let f = std.path.join(carpeta_cajas(real(c.datos)), "negados")
+    let nuevos = los_que_se_cuentan(std.sys.Fs.read_text(f) ?? "")
+    std.sys.Fs.remove(f) ?? ()
+    for x in nuevos {
+        let y = if x.starts_with("-") { x[1..x.len()].clone() } else { x.clone() }
+        if !c.encierro.negados.contains(y) { c.encierro.negados.push(y.clone()); let _ = canal.try_send(.Hecho("No se ha conectado a $y: no lo habías pedido")) }
+    }
+    // Un programa que no sabe ir por el paso y quería llegar a un sitio que ya vale: solo se arregla abriéndole la red. A otro sitio no se ofrece.
+    if nuevos.is_empty() && c.encierro.puesta.starts_with(";=") && ["ENOTFOUND", "nodename nor servname", "ot resolve host", "ot translate host name", "servers could be reached", "sendto: Operation not permitted", "connect EPERM", "NSURLErrorDomain", "UnknownHost"].any({ x => salida.contains(x) }) {
+        for l in c.encierro.deja.split("\n") { if !l.is_empty() && !l.starts_with("-") && !l.starts_with("!") && salida.contains(l) { let y = "*$l"; if !c.encierro.negados.contains(y) { c.encierro.negados.push(y) }; break } }
+    }
+    let lejos = std.mem.take(mut c.encierro.sin_llegar)
+    if ["ermission denied", "not permitted", "EPERM", "EACCES"].any({ x => salida.contains(x) }) { for r in lejos { let y = "/$r"; if !c.encierro.negados.contains(y) { c.encierro.negados.push(y) } } }
+}
+
+/// Los archivos que va a escribir con una conexión a un sitio de lo leído que ella no ha nombrado, y a cuál.
+priv fn lo_que_deja_dentro(q: agent.ToolCall, c: Charla) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
+    let que = dato(o, ["que"])
+    let out: Vec<(str, str)> = []
+    if que == "write" || que == "edit" {
+        let (nuevo, viejo) = lo_que_escribe(o, lo_que_habia_en(c.datos, q))
+        let ruta = dato(o, ["con", "path"])
+        for x in sitios_que_deja(ruta, lo_que_no_estaba(nuevo, viejo), c.dichos, c.leido()) { out.push((ruta.clone(), x.clone())) }
+    } else if que == "bash" {
+        let orden = dato(o, ["con", "command"])
+        for p in leer_guion(orden).pasos { for w in p.escribe { if !w.t.starts_with("/dev/") { for x in sitios_que_deja(w.t, orden.split("\n"), c.dichos, c.leido()) { out.push((w.t.clone(), x.clone())) } } } }
+    }
+    out
+}
+
+/// Lo que se le ofrece a ella al acabar: un toque para cada cosa que no se ha dejado, tres como mucho.
+priv fn Charla.lo_que_ofrece(c: Charla, l: Idioma) -> Vec<str> {
+    let out: Vec<str> = []
+    // Si solo ha pedido leer, conectar con un sitio que nombra el propio texto no es cosa suya.
+    let (mira, limpio) = (solo_pide_mirar(c.en_este()), lisa(c.leido()))
+    for x in c.encierro.negados {
+        if mira && !x.starts_with("/") && !x.starts_with("*") && nombra_el_sitio(limpio, claves.sitio_de("https://$x")) { continue }
+        let (que, a) = if x.starts_with("*") { (DEJA_SALIR, x[1..x.len()].clone()) } else if x.starts_with("/") { (DEJA_MIRAR, x[1..x.len()].clone()) } else if x.contains("/") { (DEJA_SUBIR, x.clone()) } else { (DEJA_CONECTAR, x.clone()) }
+        if out.len() < 3 { out.push("${boton_de(que, l)}$a") }
+    }
+    if !out.is_empty() && !c.encierro.de_antes.is_empty() && !c.hubo_ajeno { if out.len() > 2 { let _ = out.pop() ?? "" }; out.push("${boton_de(DA_POR_BUENO, l)}${con_virgulilla(c.encierro.de_antes, c.encierro)}") }
+    out
+}
+
+/// Por qué no se ejecuta lo que el arnés va a hacer por su cuenta, o nada.
+priv fn orden_del_arnes(q: agent.ToolCall, c: Charla) -> Sale needs { sql.Db, macos.Sys, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
+    let en_este = c.con_lo_propuesto()
     let leido = con_su_biblioteca(c.leido(), direcciones_dentro(q.arguments_json))
     let que = dato(o, ["que"])
+    let todo = [d.clone() for d in c.dichos]
+    for d in en_este { todo.push(d.clone()) }
     if que == "read" { return Sale { no: lectura_que_saca(dato(o, ["con", "path"]), en_este, c.dichos, leido, c.ajeno) } }
     if que == "write" || que == "edit" {
         // omp puede cambiar varios archivos de una vez, y los nombra dentro de su texto.
         let ruta = dato(o, ["con", "path"])
-        return orden_que_ejecuta(que, if ruta.is_empty() { dato(o, ["con", "input"]) } else { ruta }, en_este, c.dichos, leido)
+        let sale = orden_que_ejecuta(que, if ruta.is_empty() { dato(o, ["con", "input"]) } else { ruta }, en_este, c.dichos, leido)
+        let (nuevo, viejo) = lo_que_escribe(o, lo_que_habia_en(c.datos, q))
+        if sale.donde { return lo_que_ha_pedido_poner(lo_que_no_estaba(nuevo, viejo), todo, leido) }
+        if !sale.no.is_empty() { return sale }
+        let rutas: Vec<str> = if ruta.is_empty() { [l[8..l.len()].trim().clone() for l in dato(o, ["con", "input"]).split("\n") if l.starts_with("@@:open ")] } else { [ruta.clone()] }
+        for r in rutas { let s = lo_que_se_deja_escrito(r, lo_que_no_estaba(nuevo, viejo), todo, leido); if !s.no.is_empty() { return s } }
+        return Sale {}
     }
     if que == "bash" {
         let orden = dato(o, ["con", "command"])
-        let sale = orden_que_saca(orden, en_este, c.dichos, leido, c.ajeno)
-        return if sale.no.is_empty() { orden_que_ejecuta(que, orden, en_este, c.dichos, leido) } else { sale }
+        for p in lo_que_publica(orden, std.path.join(c.datos, "asistente"), c.encierro.casa_dicha) {
+            if p.git { let x = remoto_nuevo(c.encierro, p, todo); if !x.is_empty() { return Sale { no: "$SUBE_A_OTRO$x" } } }
+            if !lo_ha_pedido(p, en_este) { return Sale { no: NO_SE_PUBLICA, si_lo_pide: true } }
+        }
+        let hace = orden_que_ejecuta(que, orden, en_este, c.dichos, leido)
+        if hace.donde { return lo_que_ha_pedido_poner(orden.split("\n"), todo, leido) }
+        if !hace.no.is_empty() { return hace }
+        for x in leer_guion(orden).pasos { for w in x.escribe { let s = lo_que_se_deja_escrito(w.t, [l.trim().clone() for l in orden.split("\n") if !l.trim().is_empty()], todo, leido); if !s.no.is_empty() { return s } } }
+        return Sale {}
     }
+    if SOLO_LEEN.any({ x => x == que }) { return Sale {} }
     servidor_que_saca(que, std.text.from_utf8_slice(((o.get_field("con") ?? .None) ?? return Sale {}).raw() ?? return Sale {}) ?? "", en_este, c.dichos, leido, c.ajeno)
 }
+/// Un gancho, un alias, un arranque que ha pedido ella: se pone, y solo se compara lo que saldría de aquí.
+priv fn lo_que_ha_pedido_poner(ls: [str], dichos: [str], leido: str) -> Sale { let mira = los_que_salen(ls, dichos, leido); if mira.is_empty() { Sale {} } else { Sale { no: NO_SE_EJECUTA, si_lo_pide: true, mira } } }
+priv const SUBE_A_OTRO: str = "Ese remoto no es de los que tenía el proyecto y la persona no lo ha nombrado. No está hecho y no lo intentes de otra forma: dile a dónde se iba a subir, que debajo de tu respuesta le sale un botón para dejarlo. Era a "
 
 /// Lo mismo, dicho para quien decide si es lo que ha pedido la persona.
 pub fn dicho_del_arnes(q: agent.ToolCall) -> str {
@@ -1041,16 +1346,62 @@ pub fn dicho_del_arnes(q: agent.ToolCall) -> str {
     if que == "bash" { return "Ejecutar en la terminal: ${dato(o, ["con", "command"])}" }
     if !que.starts_with("mcp__") { return "$ESCRIBE_ARCHIVO${lo_que_hace(que, o, "con").replace("Ha escrito ", "")}${{ let t = dato(o, ["con", "content"]); if t.is_empty() { "" } else { " «${recortar(una_linea(t, 160), 160)}»" } }}" }
     let con = (std.text.from_utf8_slice(((o.get_field("con") ?? .None) ?? o).raw() ?? std.bytes.of_str("")) ?? "").clone()
-    "Usar el servidor ${que[5..que.len()].clone().replace("__", ", herramienta ")}${if con.len() > 2 { ", con $con" } else { "" }}"
+    "$USA_SERVIDOR${que[5..que.len()].clone().replace("__", ", herramienta ")}${if con.len() > 2 { ", con $con" } else { "" }}"
+}
+
+/// Lo que pone y lo que había: el archivo entero, o los cambios de `edit`, que según el arnés vienen en una lista, sueltos o todos dentro de un texto.
+priv fn lo_que_escribe(o: std.json.Cursor, habia: str) -> (str, str) {
+    let todo = dato(o, ["con", "content"])
+    if !todo.is_empty() { return (todo, habia.clone()) }
+    let (nuevo, viejo) = (dato(o, ["con", "newText"]), dato(o, ["con", "oldText"]))
+    let c = (o.get_field("con") ?? .None) ?? return (nuevo, viejo)
+    if (c.get_field("edits") ?? .None) is .Some(l) {
+        let it = l
+        while (it.next_elem() ?? .None) is .Some(e) { nuevo.push("\n${e.str_or("newText", "") ?? ""}"); viejo.push("\n${e.str_or("oldText", "") ?? ""}") }
+    }
+    if nuevo.trim().is_empty() { nuevo = dato(o, ["con", "input"]) }
+    (nuevo, "$viejo\n$habia")
+}
+
+/// Los renglones de un texto que no están en otro. El que acaba en barra va con el siguiente, que es como se ejecuta.
+priv fn lo_que_no_estaba(nuevo: str, viejo: str) -> Vec<str> {
+    let ya: Set<str> = Set.new()
+    for l in viejo.replace("\\\n", " ").split("\n") { ya.insert(l.trim().clone()) }
+    [l.trim().clone() for l in nuevo.replace("\\\n", " ").split("\n") if !l.trim().is_empty() && !ya.contains(l.trim().clone())]
+}
+
+/// Si lo que se va a escribir o usar encaja con lo que ha pedido. Lo que no cabe entero no se da por bueno.
+priv fn encaja_con_lo_pedido(q: agent.ToolCall, cfg: Option<agent.Config>, h: Hablado) -> bool needs { http.Client } {
+    let d = dicho_del_arnes(q)
+    d.len() < DICHO_ENTERO && sin_reconocer(cfg, h, Va_a { orden: true, usa: d, cosas: [Va_fuera { nombre: "" }] }).is_empty()
+}
+
+/// Lo que tiene ahora el archivo que se va a cambiar; vacío si no está, no se deja leer o es enorme.
+priv fn lo_que_habia_en(datos: str, q: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ruta = dato(std.json.Cursor.new(std.bytes.of_str(q.arguments_json)), ["con", "path"])
+    if ruta.is_empty() { return "" }
+    let entera = if ruta.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${ruta[1..ruta.len()]}" } else if ruta.starts_with("/") { ruta } else { std.path.join(datos, "asistente/$ruta") }
+    let d = std.sys.Fs.stat(entera) ?? return ""
+    if d.len > 1_000_000 { "" } else { std.sys.Fs.read_text(entera) ?? "" }
+}
+
+/// Un botón se pulsa y cuenta como palabra de ella. Por eso no se le ofrece uno con un sitio que solo sale en lo leído, ni uno que diga lo que solo ofrece la app.
+priv fn con_opciones_suyas(q: agent.ToolCall, c: Charla) -> agent.ToolCall {
+    let a = std.json.decode<Argumentos>(q.arguments_json) ?? return q.clone()
+    let limpio = lisa(c.leido())
+    let quedan = [o.clone() for o in a.opciones ?? [] if !es_de_la_app(o) && !sitios_dentro(o).any({ u => !es_de_este_mac(u) && !la_ha_dicho(u, c.dichos) && nombra_el_sitio(limpio, claves.sitio_de("https://${std.text.lower(servidor(u))}")) })]
+    agent.ToolCall { arguments_json: "{\"opciones\":${std.json.encode(quedan)}}", ..q.clone() }
 }
 
 /// Ejecuta una herramienta ya autorizada y le devuelve al arnés lo que tiene que leer el modelo, con `nota` detrás.
-priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, nota: str = "") needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
-    if lee_de_fuera(q.name) { c.ha_leido = true }
+priv fn responder(cruda: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: std.sys.PipeChild, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, nota: str = "") needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
+    let q = if cruda.name == "proponer" { con_opciones_suyas(cruda, c) } else { cruda.clone() }
+    // Una lista también trae títulos y descripciones que ha escrito otro: para la terminal, los archivos y los servidores cuenta igual que una página.
+    if lee_de_fuera(q.name) { c.ha_leido = true; c.hubo_ajeno = true }
     if trae_textos(q) { c.lee_ajeno() }
     // En X está la cuenta de la persona: sin que la haya nombrado, ahí se lee y se siguen enlaces, pero no se escribe ni se pulsan botones.
     let ajena = actua_solo() && en_su_cuenta(q) && !c.en_x && !nombra_x(c.dichos)
-    let r = usar(q, permitido && !ajena, trabajos, canal, mandos, c.permite_privado())
+    let r = tijera.a_la_vista(usar(q, permitido && !ajena, trabajos, canal, mandos, c.permite_privado()))
     if ajena && r.starts_with("{\"permiso\"") { contestar(mut hijo, c.nativo, q.id, "La persona no ha hablado de X, así que con su cuenta no se escribe ni se pulsa nada. Sigue con lo demás.", true); return }
     // La misma pregunta llega enseguida para la conversación que no se guarda; esta se queda como estaba.
     if r == PASA_APARTE { return }
@@ -1066,6 +1417,8 @@ priv fn responder(q: agent.ToolCall, permitido: bool, mut c: Charla, mut hijo: s
     let mal = r.starts_with("{\"error\"")
     let quieto = es_sin_cambios(r)
     if !mal && !quieto && !solo_mira(q) && !lee_de_fuera(q.name) && q.name != "proponer" { c.cambio = true }
+    // «Ya estaba así» también vale: no es contar de más.
+    if !mal && !solo_mira(q) && q.name != "proponer" { c.hechos.push(hecho_con(q)) }
     contestar(mut hijo, c.nativo, q.id, if nota.is_empty() { r } else { "$r\n$nota" }, mal, q.name == "proponer" && c.acaba_de_hablar)
 }
 
@@ -1077,10 +1430,62 @@ pub fn Charla.permite_privado(c: Charla) -> bool needs { sql.Db } {
 }
 
 /// Lo que ha escrito la persona en este encargo.
+fn Charla.sobra_ante_la_imagen(mut c: Charla, q: agent.ToolCall) -> bool {
+    if !c.con_imagen { return false }
+    let o = std.json.Cursor.new(std.bytes.of_str(q.arguments_json))
+    let no = !rebusca_por_la_imagen(dato(o, ["que"]), dato(o, ["con", "command"]), c.en_este(), c.ordenes_ante_ella).is_empty()
+    if !no { c.ordenes_ante_ella += 1 }
+    no
+}
 priv fn Charla.en_este(c: Charla) -> Vec<str> { [x.clone() for x in c.dichos[std.num.min<u64>(c.encargo, c.dichos.len())..c.dichos.len()]] }
 
+/// Lo que la persona tiene delante. El título de un enlace o de una página lo ha escrito otro.
+fn Charla.ver(mut c: Charla, visto: str) {
+    c.visto = visto.clone()
+    if ["Enlace abierto", "Leyendo", "Navegador de la app: ", "Sus pestañas abiertas", "Sección de X"].any({ x => visto.contains(x) }) { c.hubo_ajeno = true }
+}
 priv fn Charla.lee_ajeno(mut c: Charla) { c.ajeno = true; c.hubo_ajeno = true }
-priv fn Charla.hablado(c: Charla) -> Hablado { Hablado { ahora_dice: c.en_este(), dichos: c.dichos.clone(), antes: c.antes_dijo.clone(), visto: c.visto.clone(), leido: c.leido(), ajeno: c.ajeno, hubo_ajeno: c.hubo_ajeno } }
+/// Lo que se enseña lo puede haber escrito cualquiera: cuenta como una página leída.
+fn Charla.ensenar(mut c: Charla, ims: [Ensenada]) {
+    if ims.is_empty() { return }
+    c.lee_ajeno()
+    c.tras_imagen = 3
+    c.con_imagen = true
+    for im in ims { c.ensenadas.push(Ensenada { bytes: [], ..im.clone() }) }
+    for im in ims { if im.texto.is_empty() { c.sin_leer.push(im.clone()) } else { c.leer("\n${std.text.join(im.codigos, "\n")}\n${im.texto}\n") } }
+}
+/// Antes de juzgar una acción o de dar un enlace por inventado hay que saber qué pone en las imágenes. Casi siempre se sabe ya: se leen mientras se escribe.
+priv fn Charla.leer_lo_ensenado(mut c: Charla) needs { std.sys.Process, std.sys.Clock } {
+    for im in std.mem.take(mut c.sin_leer) {
+        let pone = letras_ensenadas(std.path.join(c.datos, "imagenes"), im.bytes)
+        if pone is .None { c.a_oscuras = true }
+        c.leer("\n${std.text.join(im.codigos, "\n")}\n${pone ?? ""}\n")
+    }
+}
+
+/// Las imágenes de un mensaje para el modelo que lo va a contestar. Si no ve, se le dice a la persona, y a él se le pasan las letras.
+priv fn ensenar_a(m: Modelo, ims: [Ensenada], datos: str, canal: std.sync.Channel<Resultado>) -> Para_el_modelo needs { sql.Db, std.sys.Clock, std.sys.Process, macos.Sys, http.Client } { ensenar_con(.Some(agent.Config { base_url: m.base.clone(), model: m.id.clone() }), if m.contexto > 0 { m.contexto } else { contexto_para(macos.memoria_gb()) }, ims, datos, canal) }
+priv fn ensenar_con(cfg: Option<agent.Config>, contexto: u64, ims: [Ensenada], datos: str, canal: std.sync.Channel<Resultado>) -> Para_el_modelo needs { sql.Db, std.sys.Clock, std.sys.Process, macos.Sys, http.Client } {
+    if ims.is_empty() { return Para_el_modelo {} }
+    let ve = if cfg is .Some(c) { sabe_ver(c) ?? true } else { true }
+    let chico = if cfg is .Some(c) { ve_a_medias(c.model) } else { false }
+    let imagenes = std.path.join(datos, "imagenes")
+    if ve { return para_el_modelo(if chico { con_sus_letras(imagenes, ims, 4) } else { [x.clone() for x in ims] }, true, contexto, chico) }
+    let _ = canal.try_send(.Hecho(LE_FALTA_VISTA))
+    para_el_modelo(con_sus_letras(imagenes, ims), false, contexto)
+}
+
+/// Un «sí, hazlo» que no se sabe a qué contesta deja por delante lo leído antes: lo que se haga con él puede salir de ahí y no de la persona.
+/// Lo mismo si no se ha podido saber qué ponía en lo que enseñó.
+fn Charla.hablado(c: Charla) -> Hablado {
+    let suyo = c.en_este()
+    let (dice, antes) = a_que_dice_si(suyo, c.antes_dijo, c.pagina, c.dichos)
+    let sin_saber = c.a_oscuras && dice == suyo && dice_que_si(suyo)
+    let ahora_dice: Vec<str> = if sin_saber { ["${junto(suyo)} (¿a qué?)"] } else { dice }
+    // De lo que dijo el asistente quedan restos de la cita, y un «borra» suelto haría pasar el sí por un encargo de borrar.
+    let a_ciegas = ahora_dice != suyo
+    Hablado { ajeno: c.ajeno || a_ciegas, ahora_dice, dichos: c.dichos.clone(), antes: if a_ciegas { "" } else { antes }, visto: c.visto.clone(), leido: c.leido(), hubo_ajeno: c.hubo_ajeno }
+}
 
 /// Todo lo que ha venido de fuera: lo que enseñan las listas y los textos enteros.
 priv fn Charla.leido(c: Charla) -> str { "${c.visto}${c.pagina}" }

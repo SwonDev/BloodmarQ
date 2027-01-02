@@ -1,0 +1,106 @@
+/// Lo que se acaba de quitar y no está en la biblioteca: una copia permanente, una sesión de pestañas, un buscador, algo que el asistente sabía. Cada cosa se guarda entera su rato, por si se
+/// pulsa «Deshacer» o ⌘Z, y vuelven de la última a la primera. Ninguna se lleva por delante lo que se haya hecho después.
+namespace bloodmarq
+
+pub enum Rescate {
+    /// La fila y su texto; el archivo espera apartado con otro nombre.
+    Copia { c: library.PageCopy, texto: str, apartada: str, ruta: str },
+    /// `puesta` es lo que se guardó encima, si no se borró: mientras siga ahí tal cual, se vuelve a la de antes en su sitio.
+    Sesion { x: Sesion_web, puesta: Option<Dentro_sesion> },
+    /// Los que se fueron, en qué lugar estaban, y los que se pusieron en vez de ellos.
+    Buscadores { fuera: Vec<(u64, Buscador)>, puestos: Vec<Buscador> },
+    Recuerdo { r: Recuerdo, antes: Vec<Antes>, v: Vec<u8> },
+    Visita { url: str, titulo: str, veces: i64, ultima: i64 },
+}
+/// `tras`: el último cambio de la biblioteca cuando se quitó. Si después se ha hecho otra cosa, ⌘Z es de esa.
+pub struct Por_rescatar { pub n: u64, pub que: Rescate, pub tras: i64 }
+
+/// Lo que dura. Pasa de lo que se ve el aviso: quien se da cuenta un poco tarde aún llega con ⌘Z.
+priv const DURA_RESCATE: i64 = 45
+/// Más no se deshacen de una en una; y una copia apartada sigue ocupando.
+priv const NO_VUELVE: str = "No se ha podido deshacer"
+priv const MAX_RESCATES: u64 = 50
+
+/// Lo guarda y lo ofrece en el aviso que se acaba de poner.
+fn ofrecer_rescate(mut s: Estado, move que: Rescate, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Fs } {
+    if s.por_rescatar.len() >= MAX_RESCATES { soltar_rescate(mut s, s.por_rescatar[0].n) }
+    s.rescates += 1
+    s.por_rescatar.push(Por_rescatar { n: s.rescates, que, tras: ultimo_cambio() })
+    cmds.after(std.time.seconds(DURA_RESCATE), .SoltarRescate(s.rescates))
+    ofrecer(mut s, "Deshacer", .Rescatar(s.rescates), mut cmds)
+}
+
+priv fn donde_espera(rs: [Por_rescatar], n: u64) -> Option<u64> { for i in 0..rs.len() { if rs[i].n == n { return .Some(i) } }; .None }
+
+/// Ya no vuelve: lo que esperaba apartado se borra.
+fn soltar_rescate(mut s: Estado, n: u64) needs { std.sys.Fs } {
+    let .Some(i) = donde_espera(s.por_rescatar, n) else { return }
+    let r = s.por_rescatar.try_remove(i) ?? return
+    if r.que is .Copia { apartada, .. } { if !apartada.is_empty() { std.sys.Fs.remove(apartada) ?? () } }
+}
+
+/// Devuelve lo último que se quitó, si no se ha hecho otra cosa después. Dice si había algo que devolver.
+fn rescatar_lo_ultimo(mut s: Estado, mut cmds: ui.Cmds<Msg>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let k = s.por_rescatar.len()
+    if k == 0 || s.por_rescatar[k - 1].tras != ultimo_cambio() { return false }
+    rescatar(mut s, s.por_rescatar[k - 1].n, mut cmds)
+    true
+}
+
+fn rescatar(mut s: Estado, n: u64, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys } {
+    let .Some(i) = donde_espera(s.por_rescatar, n) else { return }
+    let r = s.por_rescatar.try_remove(i) ?? return
+    let (bien, dicho): (bool, str) = match r.que {
+        .Copia { c, texto, apartada, ruta } => devolver_copia(mut s, c, texto, apartada, ruta)
+        .Sesion { x, puesta } => {
+            let hay = sesion_llamada(x.nombre)
+            let en_su_sitio = match hay { .None => true, .Some(y) => match puesta { .Some(d) => y.dentro == d, .None => false } }
+            let nombre = if en_su_sitio { x.nombre.clone() } else { nombre_libre(x.nombre) }
+            let hecho = (guardar_sesion_web(nombre, x.dentro, x.hecha) ?? 0) != 0
+            if hecho && s.web.lista.cual == .Sesiones { s.web.lista.sesiones = sesiones_web(); s.web.filtrar_lista() }
+            (hecho, if hecho { "Sesión «$nombre» recuperada" } else { NO_VUELVE.clone() })
+        }
+        .Buscadores { fuera, puestos } => {
+            let estaban: Vec<Buscador> = [b.clone() for b in s.web.buscadores]
+            s.web.buscadores.retain({ y => !puestos.any({ p => p == y }) })
+            for (lugar, b) in fuera { if !s.web.buscadores.any({ y => y == b }) { s.web.buscadores.insert(std.num.min<u64>(lugar, s.web.buscadores.len()), b.clone()) ?? () } }
+            let hecho = guardar_buscadores(s.web.buscadores)
+            if !hecho { s.web.buscadores = estaban }
+            (hecho, if !hecho { NO_VUELVE.clone() } else if fuera.len() == 1 && puestos.is_empty() { "El buscador ha vuelto" } else { "Tus buscadores han vuelto" })
+        }
+        .Recuerdo { r, antes, v } => {
+            let hecho = (try recuperar_recuerdo(r, antes, v)) is .Ok(_)
+            if hecho && s.sabe is .Some(m) { s.sabe = .Some(Lo_que_se { editando: m.editando, escrito: m.escrito.clone(), ..leer_memoria() }) }
+            (hecho, if hecho { "Vuelvo a saberlo" } else { "No se ha podido deshacer: ya sé otra cosa de lo mismo" })
+        }
+        .Visita { url, titulo, veces, ultima } => {
+            let hecho = (try recuperar_paso(url, titulo, veces, ultima)) is .Ok(_)
+            if hecho && s.web.lista.cual == .Historial && !s.web.privada() { s.web.lista.pasos = pasos_web(); s.web.filtrar_lista() }
+            s.web.por_aqui = frecuentes(8, ahora()) ?? []
+            (hecho, if hecho { "Vuelve a estar en el historial" } else { NO_VUELVE.clone() })
+        }
+    }
+    if bien { hacer_sonar(mut s, .Recupera); avisar(mut s, dicho, mut cmds) } else { fallar(mut s, dicho, mut cmds) }
+}
+
+/// La fila vuelve y deja de constar que no se quería, las dos cosas o ninguna: con la fila puesta y el archivo ya borrado, diría tener lo que no está.
+priv fn reponer_copia(c: library.PageCopy, texto: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { provide { sql.InTx(tx.id()) } { let puesta = library.restore_copy(c, texto)?; if puesta { copia_devuelta(c.bookmark)? }; puesta } })?
+}
+
+priv fn devolver_copia(mut s: Estado, c: library.PageCopy, texto: str, apartada: str, ruta: str) -> (bool, str) needs { sql.Db, std.sys.Fs } {
+    if (try library.get(c.bookmark)) is .Ok(.None) {
+        if !apartada.is_empty() { std.sys.Fs.remove(apartada) ?? () }
+        return (false, "No se ha podido recuperar la copia: su enlace ya no está")
+    }
+    if !apartada.is_empty() && (try std.sys.Fs.rename(apartada, ruta)) is .Err(_) { return (false, NO_VUELVE.clone()) }
+    let puesta = reponer_copia(c, texto) ?? false
+    if !puesta {
+        // Sin fila no sería de nadie: se va como se habría ido sola.
+        if !apartada.is_empty() { std.sys.Fs.remove(ruta) ?? () }
+        return (false, NO_VUELVE.clone())
+    }
+    recargar(mut s)
+    if s.elegido == c.bookmark { s.copias_web = library.copies_of(c.bookmark) ?? [] }
+    (true, "La copia vuelve a estar en su sitio")
+}

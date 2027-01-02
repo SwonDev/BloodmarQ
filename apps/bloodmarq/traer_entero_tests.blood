@@ -1,0 +1,98 @@
+/// Importar no tira nada de lo que trae el archivo, tampoco sobre lo que ya se tenía, y repetirlo no duplica.
+namespace bloodmarq
+
+priv fn de_lista(move items: Vec<exchange.Item>) -> exchange.Summary { exchange.Summary { items, folders: 0, tags: 0, highlights: 0, repeated: 0, skipped: 0 } }
+priv fn traido_de(url: str) -> library.Bookmark needs { sql.Db } fails { sql.Error } { if library.get(library.id_of(url)? ?? 0)? is .Some(b) { b.clone() } else { fail sql.Error.Usage } }
+
+test "la nota de un archivo se suma a la que ya había, sin tope y una sola vez" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno" }, 1)?
+        library.set_note(id, "la mía", 1)?
+        let larga = "párrafo ".repeat(3000).trim().clone()
+        let r = de_lista([exchange.Item { url: "https://a.es/1", note: larga.clone() }])
+        let _ = importar(r, 5000, canal, "/d")
+        let _ = importar(r, 6000, canal, "/d")
+        assert traido_de("https://a.es/1")?.note == "la mía\n$larga"
+    }
+}
+
+test "los subrayados de un libro entero entran todos" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let _ = importar(de_lista([exchange.Item { url: "https://a.es/1", highlights: [exchange.Mark { text: "frase $i" } for i in 0..350] }]), 5000, canal, "/d")
+        assert library.highlights_of(traido_de("https://a.es/1")?.id)?.len() == 350
+    }
+}
+
+test "volver a traer lo que una versión anterior trajo mal lo arregla en vez de duplicarlo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        // Las estrellas de GitHub entraban con la dirección de su API, y lo de Linkwarden sin su colección.
+        let _ = importar(de_lista([exchange.Item { url: "https://api.github.com/repos/anomalyco/blood", title: "blood" }, exchange.Item { url: "https://a.es/1", title: "Uno" }]), 5000, canal, "/d")
+        let _ = library.add(library.NewBookmark { url: "https://a.es/2", title: "En la bandeja" }, 1)?
+        let repo = "[{\"html_url\":\"https://github.com/anomalyco/blood\",\"full_name\":\"anomalyco/blood\",\"url\":\"https://api.github.com/repos/anomalyco/blood\"}]"
+        let _ = importar(exchange.parse("s.json", std.bytes.of_str(repo))?, 6000, canal, "/d")
+        let n = importar(de_lista([exchange.Item { url: "https://a.es/1", folder: ["IA"] }, exchange.Item { url: "https://a.es/2", folder: ["IA"] }]), 7000, canal, "/d")
+        assert n == Importados { estaban: 2 } && library.count(.All)? == 3
+        assert library.id_of("https://api.github.com/repos/anomalyco/blood")? is .None && library.id_of("https://github.com/anomalyco/blood")? is .Some(_)
+        let cs = library.collections()?
+        let uno = traido_de("https://a.es/1")?
+        assert camino(cs, uno.collection) == ["IA"]
+    }
+}
+
+test "de nuestro JSON vuelve todo a una biblioteca vacía" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        std.sys.Fs.make_dir_all("/d")?
+        let x = exchange.Item { url: "https://a.es/1", title: "Uno", description: "Dice", note: "mi nota\n- [ ] algo", folder: ["A", "B"], tags: ["rust", "x y"], created_ms: 1_700_000_000_123, favorite: true, read: true, cover: "https://a.es/c.png", highlights: [exchange.Mark { text: "cita", note: "ojo", color: "azul" }], reminder_ms: 1_900_000_000_000, published_ms: 1_600_000_000_000, also: [["C"]] }
+        let _ = importar(de_lista([x.clone()]), 1_798_500_000_000, canal, "/d")
+        x.other = [exchange.Address { url: "https://github.com/a/a", name: "Su código" }]
+        library.add_address(traido_de("https://a.es/1")?.id, "https://github.com/a/a", "Su código", 1_798_500_000_000)?
+        for f in ["csv", "html"] { assert exportar("/d/todo.$f", Que_exportar { alcance: .All }) is .Nota(n) && n.contains("Las otras direcciones de 1 enlace no caben") }
+        let _ = exportar("/d/todo.json", Que_exportar { alcance: .All })
+        let texto = std.sys.Fs.read_text("/d/todo.json")?
+        let vuelto = exchange.parse("todo.json", std.bytes.of_str(texto))?
+        assert vuelto.items == [x.clone()] && vuelto.left.is_empty()
+        sql.exec_script("DELETE FROM bookmarks; DELETE FROM collections; DELETE FROM highlights; DELETE FROM bookmark_collections; DELETE FROM bookmark_tags; DELETE FROM tags; DELETE FROM bookmark_urls;")?
+        let _ = importar(vuelto, 1_798_500_000_000, canal, "/d")
+        let _ = exportar("/d/otra.json", Que_exportar { alcance: .All })
+        assert std.sys.Fs.read_text("/d/otra.json")? == texto
+    }
+}
+
+test "los adjuntos y las notas de Evernote entran como archivos con su fecha y sus etiquetas, y repetirlo no los duplica" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, macos.Sys } {
+        library.migrate()?
+        memoria_migrar()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/notas.enex", [b for b in std.bytes.of_str("<en-export><note><title>Pan / agua</title><content><![CDATA[<en-note>Harina y agua</en-note>]]></content><created>20240105T000000Z</created><tag>horno</tag></note></en-export>")])?
+        for _ in 0..2 {
+            let .Importable(r) = leer_importacion("/notas.enex", "/d") else { assert false; return }
+            assert r.items.is_empty() && r.files.len() == 1 && r.files[0].data.is_empty()
+            let n = importar(r, 1_798_500_000_000, canal, "/d")
+            assert n.archivos + n.estaban == 1 && n.fuera == 0
+        }
+        let b = library.list(.Files, "", 5, 0)?[0]
+        assert library.count(.Files)? == 1 && b.created_ms == 1_704_412_800_000 && library.tags_of(b.id)? == ["horno"]
+        // Lo que se dejó aparte mientras duraba ya no está, y deshacer se lleva el archivo.
+        assert (std.sys.Fs.list("/d/importando") ?? []).is_empty() && !importacion_a_medias("/d")
+        let _ = library.undo(1_798_500_001_000)?
+        assert library.count(.Files)? == 0
+    }
+}

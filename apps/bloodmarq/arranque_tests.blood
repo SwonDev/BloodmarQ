@@ -42,7 +42,7 @@ test "una biblioteca de otra versión se guarda antes de ponerla al día; una al
             assert abrir_biblioteca(dir) == .Bien && backup.list_upgrades(dir).is_empty()
             let _ = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno" }, 1)?
             assert abrir_biblioteca(dir) == .Bien && backup.list_upgrades(dir).is_empty()
-            sql.exec_script("PRAGMA user_version = 2;")?
+            sql.exec_script("DROP TABLE bookmarks_fts_7; PRAGMA user_version = 2;")?
             assert abrir_biblioteca(dir) == .Bien && library.upgrade_pending()? == .Nada
             let cs = copias_de(dir)
             assert cs.len() == 1 && cs[0].version && cs[0].de.bookmarks == 1
@@ -52,6 +52,99 @@ test "una biblioteca de otra versión se guarda antes de ponerla al día; una al
         std.sys.Fs.write(std.path.join(dir, "biblioteca.sqlite"), std.bytes.of_str("esto ya no es una base de datos"))?
         for cola in ["-wal", "-shm"] { std.sys.Fs.remove("$dir/biblioteca.sqlite$cola") ?? () }
         assert que_pasa(dir, 0) == .Danada
+    }
+}
+
+/// Como la deja la 0.4.3: la búsqueda en su tabla y la versión 3. Si viene de esta, las otras tablas siguen ahí.
+priv fn como_la_043(vuelve: bool = false) needs { sql.Db } fails { sql.Error } {
+    if !vuelve { for i in 0..8u64 { sql.exec_script("DROP TABLE IF EXISTS bookmarks_fts_$i;")? } }
+    sql.exec_script("DROP TABLE IF EXISTS bookmarks_fts; CREATE VIRTUAL TABLE bookmarks_fts USING fts5(title, description, site, note, tags, body, highlights, starts, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'); INSERT INTO bookmarks_fts(rowid, title, note) SELECT id, title, note FROM bookmarks; PRAGMA user_version = 3;")?
+}
+
+test "la de la 0.4.3 se guarda entera antes de cambiarla, y queda de manera que la 0.4.3 la vuelve a abrir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("de-la-043")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            assert abrir_biblioteca(dir) == .Bien
+            let (a, _) = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno", note: "mía" }, 1)?
+            como_la_043()?
+            assert library.upgrade_pending()? == .Ligera && abrir_biblioteca(dir) == .Bien
+            let cs = backup.list_upgrades(dir)
+            assert cs.len() == 1 && backup.verify(cs[0].path) && provide { sql.sqlite.Open(cs[0].path, .{}) } { sql"PRAGMA user_version".scalar<i64>()? } == 3
+            // Ni la 3, que no lo es, ni una mayor, que la 0.4.3 no abriría.
+            assert sql"PRAGMA user_version".scalar<i64>()? == 2 && library.upgrade_pending()? == .Nada
+            // Nadie ha tocado nada: volver a esa copia no quita nada. Con cualquier cambio, sí.
+            assert sin_cambios_desde(dir, cs[0])
+            library.set_favorite(a, true, 5)?
+            assert !sin_cambios_desde(dir, cs[0])
+            library.set_favorite(a, false, 1)?
+            library.tag_many([a], ["t"], [], 1)?
+            assert !sin_cambios_desde(dir, cs[0]) && copia_de_antes(dir) is .Some(c) && c.path == cs[0].path
+            // La 0.4.3 la abre, rehace lo suyo y la deja en la 3. De vuelta aquí se pone al día otra vez, con lo que se haya guardado allí.
+            library.set_note(a, "escrita en la otra", 9)?
+            como_la_043(true)?
+            assert library.upgrade_pending()? == .Ligera && abrir_biblioteca(dir) == .Bien && library.list(.All, "escrita", 5, 0)?.len() == 1
+        }
+    }
+}
+
+test "la copia de antes de la primera vez se queda por muchas idas y vueltas que haya, tiene su nombre y la persona la puede quitar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("primera-copia")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { sql.sqlite.Open(std.path.join(dir, "biblioteca.sqlite"), .{}) } {
+            assert abrir_biblioteca(dir) == .Bien
+            // Quien la estrena con esta versión no tiene nada de antes.
+            assert backup.list_first(dir).is_empty() && !backup.any_lasting(dir)
+            let (a, _) = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno", note: "la primera" }, 1)?
+            como_la_043()?
+            assert abrir_biblioteca(dir) == .Bien
+            let primera = backup.list_first(dir)
+            assert primera.len() == 1 && backup.any_lasting(dir)
+            for k in 0..4i64 {
+                library.set_note(a, "cambiada $k", 10 + k)?
+                std.sys.Clock.sleep(std.time.millis(5))
+                como_la_043(true)?
+                assert abrir_biblioteca(dir) == .Bien
+            }
+            // Ni las idas y vueltas, ni la purga de cada día con el disco justo, ni dejar solo las justas.
+            let _ = backup.make(dir, ahora())?
+            let _ = backup.purge(dir, ahora(), true)
+            assert backup.list_upgrades(dir).len() == 1 && liberar_copias(dir) == ""
+            let cs = [c.clone() for c in copias_de(dir) if c.primera]
+            assert cs.len() == 1 && cs[0].de.path == primera[0].path
+            assert provide { sql.sqlite.Open(cs[0].de.path, .{}) } { sql"SELECT note FROM bookmarks".scalar<str>()? } == "la primera"
+            // Lo borrado para siempre sigue en ella, y se dice.
+            assert copias_que_lo_guardan(dir, Lo_borrado { claves: [library.duplicate_key("https://a.example/1")], urls: ["https://a.example/1"] }).n == 1
+            // Quitada por la persona, no vuelve: la siguiente ya no sería la primera.
+            backup.drop_one(dir, cs[0].de.path)?
+            como_la_043(true)?
+            assert abrir_biblioteca(dir) == .Bien && backup.list_first(dir).is_empty()
+        }
+    }
+}
+
+test "de una versión futura se puede volver a la copia de antes, y lo cambiado después queda aparte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("de-una-futura")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let base = std.path.join(dir, "biblioteca.sqlite")
+        provide { sql.sqlite.Open(base, .{}) } {
+            assert abrir_biblioteca(dir) == .Bien
+            let (a, _) = library.add(library.NewBookmark { url: "https://a.example/1", title: "Uno", note: "antes" }, 1)?
+            backup.make_upgrade(dir, ahora())?
+            sql.exec_script("PRAGMA user_version = 99;")?
+            library.set_note(a, "después", 5)?
+            assert abrir_biblioteca(dir) == .Nueva
+        }
+        let c = copia_de_antes(dir) ?? { assert false; return }
+        assert !sin_cambios_desde(dir, c) && recuperar(dir, c, 77)
+        provide { sql.sqlite.Open(base, .{}) } { assert abrir_biblioteca(dir) == .Bien && library.list(.All, "antes", 5, 0)?.len() == 1 }
+        provide { sql.sqlite.Open("$dir/copias/danada-77.sqlite", .{}) } { assert sql"SELECT note FROM bookmarks".scalar<str>()? == "después" }
     }
 }
 

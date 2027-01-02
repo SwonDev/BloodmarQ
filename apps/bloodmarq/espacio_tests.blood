@@ -1,0 +1,337 @@
+/// «Espacio en disco»: liberar gana sitio de verdad y no se lleva nada que no se pueda volver a traer.
+namespace bloodmarq
+
+priv const DIA_E: i64 = 86_400_000
+
+test "de una página guardada solo se pregunta si sigue ahí cuando soltarla no pierde nada" {
+    assert original_de("", "https://a.es/p", "manual", 0, true) == .Preguntable
+    // Lo que había antes ya no está en internet, aunque la página siga.
+    assert original_de("", "https://a.es/p", "manual", 0, false) == .Vieja
+    assert original_de("rota", "https://a.es/p", "manual", 0, true) == .Ida && original_de("", "https://a.es/p", "manual", 1, true) == .Ida
+    assert original_de("", "https://a.es/p", "manual", 0, true, true) == .Tirada
+    // Lo privado no se pide por fuera, y lo de un solo uso se gastaría.
+    assert original_de("", "https://a.es/p", DE_TOR, 0, true) == .Solo_aqui && original_de("", "https://a.es/x?token=1", "manual", 0, true) == .Solo_aqui && original_de("", "", "", 0, true) == .Solo_aqui
+}
+
+priv fn copia_de_prueba(ruta: str, ms: i64, enlaces: i64) -> backup.Copy { backup.Copy { path: ruta.clone(), day: "", made_ms: ms, bytes: 0, bookmarks: enlaces } }
+
+test "al dejar las copias justas se queda la más nueva, y otra si guarda más; si faltan muchos de golpe, todas" {
+    assert copias_que_quedan([copia_de_prueba("a", 1, 100), copia_de_prueba("b", 2, 101), copia_de_prueba("c", 3, 99)]) == ["c", "b"]
+    assert copias_que_quedan([copia_de_prueba("a", 1, 99), copia_de_prueba("b", 2, 98), copia_de_prueba("c", 3, 99)]) == ["c"]
+    assert copias_que_quedan([copia_de_prueba("a", 1, 900), copia_de_prueba("b", 2, 40)]) == ["b", "a"]
+    assert copias_que_quedan([copia_de_prueba("a", 1, 900), copia_de_prueba("m", 2, 890), copia_de_prueba("b", 3, 40)]) == ["b", "a", "m"]
+    // Si los ha borrado la persona, no es un fallo.
+    assert copias_que_quedan([copia_de_prueba("a", 1, 900), copia_de_prueba("m", 2, 890), backup.Copy { erased: 860, ..copia_de_prueba("b", 3, 40) }]) == ["b", "a"]
+    // Una sin enlaces no es una copia buena.
+    assert copias_que_quedan([copia_de_prueba("a", 1, 5), copia_de_prueba("b", 2, 0)]) == ["a"]
+    assert copias_que_quedan([copia_de_prueba("a", 1, 0)]).is_empty()
+}
+
+/// Algo que no es todo ceros, para que ocupe de verdad.
+priv fn relleno(n: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..n] }
+
+test "soltar páginas gana sitio, deja las de enlaces que ya no existen y no pierde el texto" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", "$datos/casa")
+        for d in ["paginas", "copias/paginas", "motor/leido", "imagenes"] { std.sys.Fs.make_dir_all("$datos/$d")? }
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let ahora_ = ahora()
+            let (viva, _) = library.add(library.NewBookmark { url: "https://a.es/viva", title: "Viva" }, 1)?
+            let (ida, _) = library.add(library.NewBookmark { url: "https://a.es/ida", title: "Ida" }, 2)?
+            for id in [viva, ida] {
+                library.add_copy_of(id, ahora_, "$id-1.html", 400_000, false, "el texto de la copia")?
+                std.sys.Fs.write("$datos/paginas/$id-1.html", hoja_c("$id", 400_000))?
+                assert macos.clonar("$datos/paginas/$id-1.html", "$datos/copias/paginas/$id-1.html")
+            }
+            library.set_health(ida, "rota")?
+            let antes = medir_espacio(datos)
+            assert antes.paginas >= 780_000 && antes.paginas_libera >= 390_000 && antes.paginas_libera < 500_000 && antes.paginas_idas == 1
+            let (dice, despues) = liberar(datos, .Paginas, ahora_)
+            std.test.assert_msg(dice.starts_with("Has ganado"), dice)
+            assert antes.total() - despues.total() >= 390_000
+            assert !std.sys.Fs.exists("$datos/paginas/$viva-1.html")? && !std.sys.Fs.exists("$datos/copias/paginas/$viva-1.html")?
+            assert std.sys.Fs.exists("$datos/paginas/$ida-1.html")? && std.sys.Fs.exists("$datos/copias/paginas/$ida-1.html")?
+            // La copia sigue en la ficha con su texto; solo le falta el archivo, y nadie lo busca.
+            let c = library.copies_of(viva)?
+            let queda = sql"SELECT text FROM page_copies WHERE bookmark = $viva".scalar<str>()?
+            assert c.len() == 1 && c[0].bytes == 0 && queda.contains(letra_c("$viva")) && queda.ends_with("\n\nel texto de la copia")
+            assert !library.kept_files()?.1.contains("$viva-1.html") && library.usage()?.copies == 1
+            assert despues.paginas_soltadas == 1
+            // Volver a bajarlas las pone en la cola.
+            assert reponer(.Paginas)?.is_empty() && copia_pendiente(viva)? is .Some(_) && copia_pendiente(ida)? is .None
+        }
+    }
+}
+
+/// Hace de curl: dice que contestan solo las direcciones que acaban en «1.mp4».
+priv const CURL_DE_ESPACIO: str = "#!/bin/sh\nsed -n 's/^url = \"\\(.*\\)\"$/\\1/p' | while read u; do case \"$$u\" in *1.mp4) printf '200\\tvideo/mp4\\t200000\\t%s\\n' \"$$u\";; *) printf '404\\t\\t\\t%s\\n' \"$$u\";; esac; done\nexit 22\n"
+
+test "un vídeo solo se suelta si su publicación contesta, y los que ya no están no se tocan" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio-v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", "$datos/casa")
+        std.sys.Fs.make_dir_all("$datos/videos")?
+        let con = "$datos/curl"
+        std.sys.Fs.write(con, std.bytes.of_str(CURL_DE_ESPACIO))?
+        assert correr("/bin/chmod", ["+x", con.clone()], 5) is .Some(_)
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let ids: Vec<i64> = []
+            for n in 1..4u64 {
+                let (id, _) = library.add(library.NewBookmark { url: "https://x.com/ana/status/$n", source: "x" }, n.to_i64())?
+                ids.push(id)
+                let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES(${"5000000000$n"}, $id, 1)".exec()?
+                let _ = guardar_publicacion(x.Tuit { id: "5000000000$n", usuario: "ana", texto: "$n", medios: [x.Medio { url: "https://pbs.twimg.com/media/V$n.jpg", video: true, ver: "https://video.twimg.com/$n.mp4" }] })?
+                let a = nombre_video("https://pbs.twimg.com/media/V$n.jpg")
+                std.sys.Fs.write("$datos/videos/$a", relleno(200_000))?
+                apuntar_video("5000000000$n", a, 200_000, 1)?
+            }
+            // La tercera ya no está en X.
+            let _ = sql"UPDATE x_posts SET intentos = 99 WHERE tuit = '50000000003'".exec()?
+            let antes = medir_espacio(datos)
+            assert antes.videos_libera >= 390_000 && antes.videos_libera < 500_000 && antes.videos_idos >= 190_000
+            let (dice, despues) = liberar(datos, .Videos, ahora(), con)
+            let hay = [std.sys.Fs.exists("$datos/videos/${nombre_video("https://pbs.twimg.com/media/V$n.jpg")}")? for n in 1..4u64]
+            std.test.assert_msg(hay == [false, true, true], "$dice · $hay")
+            assert dice.contains("1 no contesta o ya no es lo que guardaste: se queda") && despues.videos_soltados == 1 && cuenta_videos()?.son == 2
+            assert reponer(.Videos)? == [ids[0]]
+            apuntar_video("50000000001", "x.mp4", 1, 1)?
+            assert reponer(.Videos)?.is_empty()
+        }
+    }
+}
+
+test "dejar las copias justas siempre deja una que se abre" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio-c")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", "$datos/casa")
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let _ = library.add(library.NewBookmark { url: "https://a.es/a", title: "A" }, 1)?
+            // Entre copia y copia cambia mucho: cada una guarda algo que las demás no.
+            for k in 1..4i64 {
+                let nota = std.text.join(["$k-$n" for n in 0..100_000u64], " ")
+                let _ = sql"UPDATE bookmarks SET note = $nota".exec()?
+                backup.make_before(datos, ahora() - 10 * DIA_E + k)?
+                backup.make_asked(datos, ahora() + k)?
+            }
+        }
+        // Las copias llevan el clon de lo que sigue en su sitio: ese no ocupa y no resta de lo que se gana.
+        std.sys.Fs.make_dir_all("$datos/paginas")?
+        std.sys.Fs.make_dir_all("$datos/copias/paginas")?
+        std.sys.Fs.write("$datos/paginas/1-1.html", relleno(3_000_000))?
+        assert macos.clonar("$datos/paginas/1-1.html", "$datos/copias/paginas/1-1.html")
+        let todas = backup.all(datos)
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            let e = medir_espacio(datos)
+            std.test.assert_msg(e.copias_libera > 0, "ocupan ${e.copias} y dice ganar ${e.copias_libera}")
+        }
+        assert todas.len() >= 4
+        // La más nueva está estropeada: no cuenta, se queda la siguiente que se abre.
+        let nueva = backup.list_asked(datos)[0].path.clone()
+        std.sys.Fs.write(nueva, std.bytes.of_str("rota"))?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } { let _ = liberar(datos, .Copias, ahora()) }
+        let quedan = backup.all(datos)
+        assert quedan.any({ c => c.bookmarks > 0 && backup.verify(c.path) }) && quedan.len() < todas.len()
+    }
+}
+
+test "ni el modelo elegido ni el que está en marcha se pueden borrar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let chica = RECETAS[RECETAS.len() - 1].id.clone()
+        assert modelo_se_puede_quitar("/nada", chica) && !modelo_se_puede_quitar("/nada", "embeddinggemma-2") && !modelo_se_puede_quitar("/nada", "no-es-nuestro")
+        for clave in ["modelo", "motor_meta", "motor_sano"] {
+            ajustar(clave, chica)?
+            assert !modelo_se_puede_quitar("/nada", chica)
+            ajustar(clave, "")?
+        }
+    }
+}
+
+test "las fotos soltadas no se vuelven a pedir solas, y vuelven al abrir su publicación" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio-f")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", "$datos/casa")
+        std.sys.Fs.make_dir_all("$datos/imagenes")?
+        let con = "$datos/curl"
+        std.sys.Fs.write(con, std.bytes.of_str(CURL_DE_ESPACIO.replace("*1.mp4", "*.jpg").replace("video/mp4", "image/jpeg")))?
+        assert correr("/bin/chmod", ["+x", con.clone()], 5) is .Some(_)
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let (id, _) = library.add(library.NewBookmark { url: "https://x.com/ana/status/1", source: "x" }, 1)?
+            let _ = sql"INSERT INTO x_vistos(tuit, marcador, lote) VALUES('50000000001', $id, 1)".exec()?
+            let foto = "https://pbs.twimg.com/media/F1.jpg"
+            let cara = "https://pbs.twimg.com/profile_images/1/c.jpg"
+            let _ = guardar_publicacion(x.Tuit { id: "50000000001", usuario: "ana", texto: "una foto", foto: cara.clone(), medios: [x.Medio { url: foto.clone(), video: false, ver: "" }] })?
+            let _ = sql"UPDATE x_posts SET falta = 0".exec()?
+            for u in [foto.clone(), cara.clone()] { std.sys.Fs.write(archivo_medio("$datos/imagenes", u), relleno(300_000))? }
+            let (dice, e) = liberar(datos, .Fotos, ahora(), con)
+            std.test.assert_msg(!std.sys.Fs.exists(archivo_medio("$datos/imagenes", foto))?, dice)
+            // La cara se queda.
+            assert std.sys.Fs.exists(archivo_medio("$datos/imagenes", cara))? && e.fotos_soltadas == 1
+            assert repasar_fotos("$datos/imagenes")? == 0
+            reponer_fotos_de(id)?
+            assert sql"SELECT falta FROM x_posts".scalar<i64>()? == 1 && sql"SELECT count(*) FROM liberado".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "si algo no se deja quitar se dice, y no cuenta como liberado" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, std.tasks.PoolTasks, Sin_mirar, Dice_internet(todo_sigue()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-espacio-n")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        std.sys.Env.TestControl.set("HOME", "$datos/casa")
+        std.sys.Fs.make_dir_all("$datos/paginas")?
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let (id, _) = library.add(library.NewBookmark { url: "https://a.es/a", title: "A" }, 1)?
+            library.add_copy_of(id, ahora(), "$id-1.html", 400_000, false, "")?
+            std.sys.Fs.write("$datos/paginas/$id-1.html", hoja_c("$id", 400_000))?
+            // Sin permiso en la carpeta no se puede borrar nada de ella.
+            assert correr("/bin/chmod", ["555", "$datos/paginas"], 5) is .Some(_)
+            defer { let _ = correr("/bin/chmod", ["755", "$datos/paginas"], 5) }
+            let (dice, e) = liberar(datos, .Paginas, ahora())
+            std.test.assert_msg(dice == "1 archivo no se ha podido quitar: sigue en el disco", dice)
+            assert e.paginas_soltadas == 0 && library.copies_of(id)?[0].bytes == 400_000
+        }
+    }
+}
+
+test "las imágenes viejas de las conversaciones se sueltan de la carpeta, de la copia y de lo que recuerda el modelo; lo dicho y las de ahora se quedan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-charlas")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        for d in ["charla", "copias/charla", "asistente/pi/sesiones", "imagenes"] { std.sys.Fs.make_dir_all("$datos/$d")? }
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            library.prepare_history()?
+            let hoy = ahora()
+            let (vieja, nueva, abierta) = ("${hoy - 40 * DIA_E}-100.jpg", "${hoy - DIA_E}-200.jpg", "${hoy - 50 * DIA_E}-300.jpg")
+            let sesion = "0198c000-0000-7000-8000-000000000002"
+            for (c, n) in [(2i64, vieja.clone()), (2, nueva.clone()), (1, abierta.clone())] {
+                std.sys.Fs.write("$datos/charla/$n", relleno(400_000))?
+                std.sys.Fs.write("$datos/copias/charla/$n", relleno(400_000))?
+                tocar_conversacion(c, "Charla $c", hoy)?
+                guardar_turno(Turno { voz: .Persona, texto: "¿qué pone?", imagenes: [Ensenada { archivo: n.clone(), nombre: "foto", w: 10, h: 10 }] }, c, hoy)?
+            }
+            ajustar("charla", "1")?
+            guardar_sesion(2, sesion)?
+            let linea = "{\"timestamp\":\"2020-01-01T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hola\"},{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/jpeg\"}]}}"
+            let hoy_mismo = linea.replace("2020-01-01", "2999-01-01")
+            let ruta = "$datos/asistente/pi/sesiones/2026-01-01_$sesion.jsonl"
+            std.sys.Fs.write(ruta, std.bytes.of_str("$linea\n$hoy_mismo\n"))?
+            let e = medir_espacio(datos)
+            std.test.assert_msg(e.charlas >= 1_200_000 && e.charlas_libera >= 800_000, "pesan ${e.charlas}, se sueltan ${e.charlas_libera}")
+            assert soltar_imagenes_de_charlas(datos, hoy - UN_MES_MS) == 0
+            for d in ["charla", "copias/charla"] { assert !std.sys.Fs.exists("$datos/$d/$vieja")? && std.sys.Fs.exists("$datos/$d/$nueva")? && std.sys.Fs.exists("$datos/$d/$abierta")? }
+            let queda = std.sys.Fs.read_text(ruta)?
+            assert queda.split("\n")[0].contains("ya no se guarda") && !queda.split("\n")[0].contains("QUJD") && queda.split("\n")[1] == hoy_mismo
+            assert (try std.json.Value.parse(queda.split("\n")[0].clone())) is .Ok(_)
+            let ims = imagenes_apuntadas(sql"SELECT imagenes FROM turnos WHERE conversacion = 2 ORDER BY id LIMIT 1".scalar<str>()?)
+            assert ims.len() == 1 && ims[0].ida && ims[0].archivo.is_empty() && sql"SELECT count(*) FROM turnos WHERE texto = '¿qué pone?'".scalar<i64>()? == 3
+            // Con tope, se van las más viejas de las que no se están viendo.
+            acotar_charlas(datos, 500_000)
+            assert !std.sys.Fs.exists("$datos/charla/$nueva")? && std.sys.Fs.exists("$datos/charla/$abierta")?
+        }
+    }
+}
+
+test "una conversación borrada del todo no deja nada, y la borrada con vuelta atrás, tampoco pasado un mes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-deltodo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let datos = std.r#test.TempDir.path(tmp).clone()
+        for d in ["charla", "copias/charla", "asistente/pi/sesiones", "imagenes"] { std.sys.Fs.make_dir_all("$datos/$d")? }
+        provide { sql.sqlite.Open("$datos/biblioteca.sqlite", .{}) } {
+            library.migrate()?
+            memoria_migrar()?
+            let hoy = ahora()
+            for c in 2..4i64 {
+                let n = "${hoy - DIA_E}-$c.jpg"
+                for d in ["charla", "copias/charla"] { std.sys.Fs.write("$datos/$d/$n", relleno(1000))? }
+                tocar_conversacion(c, "Charla $c", hoy)?
+                guardar_turno(Turno { voz: .Persona, texto: "SECRETO$c", imagenes: [Ensenada { archivo: n.clone(), w: 1, h: 1 }] }, c, hoy)?
+                let foto = library.photo_charla(c)?
+                if c == 2 { borrar_charla_del_todo(c)? } else { borrar_conversacion(c)?; assert library.record("Borrar la conversación", foto, 0, "", hoy)? }
+            }
+            limpiar_borrado(datos, "$datos/imagenes")
+            // La que se puede deshacer conserva la suya.
+            assert std.sys.Fs.list("$datos/charla")?.len() == 1 && std.sys.Fs.list("$datos/copias/charla")?.len() == 1 && sql"SELECT count(*) FROM history WHERE instr(changes, 'SECRETO2') > 0".scalar<i64>()? == 0
+            assert !olvidar_charlas_borradas(hoy)? && olvidar_charlas_borradas(hoy + 31 * DIA_E)?
+            limpiar_borrado(datos, "$datos/imagenes")
+            assert std.sys.Fs.list("$datos/charla")?.len() == 0 && std.sys.Fs.list("$datos/copias/charla")?.len() == 0 && sql"SELECT count(*) FROM history WHERE instr(changes, 'SECRETO') > 0".scalar<i64>()? == 0
+        }
+    }
+}
+
+/// Lo que se ve del renglón de las páginas: si ofrece liberarlas y si ofrece volver a bajarlas.
+priv fn renglon_de_paginas(s: Estado) -> (bool, bool) {
+    let w = ui.Scene.open<Msg>(8192, 700.0, 1400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: Estado, mut v: ui.View<Msg>| -> () { ver_espacio(s, Tema.de(0), Pulso { fase: 0.0, tema: 0 }, mut v) })
+    let r = ui.key("esp-paginas")
+    (w.rect_of(r.child("liberar")) is .Some(_), w.rect_of(r.child("reponer")) is .Some(_))
+}
+
+test "liberar las páginas solo se ofrece, y solo se hace, si está encendido; el renglón dice siempre lo que ocupan" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory, std.sys.SystemFs, std.sys.SystemProcess, macos.Cofre, ui.WindowHost } {
+        estrenada()?
+        let (trabajos, ordenes, resultados) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+        defer { std.sync.Channel.release(move trabajos); std.sync.Channel.release(move ordenes); std.sync.Channel.release(move resultados) }
+        assert Estado {}.libera_paginas == SE_LIBERAN_PAGINAS
+        for encendido in [false, true] {
+            let s = Estado { libera_paginas: encendido, espacio: .Some(Espacio { paginas: 9_000_000, paginas_libera: 8_000_000, paginas_viejas: 3, paginas_soltadas: 2, cache: 5_000_000 }) }
+            let (ofrece, repone) = renglon_de_paginas(s)
+            assert ofrece == encendido && repone
+            let c = ui.Cmds.new<Msg>()
+            atender_mensaje(mut s, .Liberar(.Paginas), mut c, trabajos, ordenes, resultados)
+            assert (s.liberando == .Some(.Paginas)) == encendido && s.pide_espacio.contains(.Liberar(.Paginas)) == encendido
+            // Lo demás va igual.
+            s.liberando = .None
+            atender_mensaje(mut s, .Liberar(.Cache), mut c, trabajos, ordenes, resultados)
+            assert s.liberando == .Some(.Cache)
+        }
+    }
+}
+
+test "mientras se libera espacio no se vuelve a una copia" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, sql.sqlite.Memory, std.sys.SystemFs, std.sys.SystemProcess, macos.Cofre, ui.WindowHost } {
+        estrenada()?
+        let (trabajos, ordenes, resultados) = (std.sync.Channel.unbounded<Trabajo>(), std.sync.Channel.unbounded<Orden>(), std.sync.Channel.unbounded<Resultado>())
+        defer { std.sync.Channel.release(move trabajos); std.sync.Channel.release(move ordenes); std.sync.Channel.release(move resultados) }
+        let de = copia_de_prueba("a", 1, 5)
+        for que in [Libre_de.Copias, .Paginas, .Fotos, .Videos] {
+            let s = Estado { liberando: .Some(que), vuelve_a: .Some(Copia { de: de.clone() }) }
+            let c = ui.Cmds.new<Msg>()
+            atender_mensaje(mut s, .PonerCopia, mut c, trabajos, ordenes, resultados)
+            atender_mensaje(mut s, .DejarComoAntes(de.clone()), mut c, trabajos, ordenes, resultados)
+            atender_mensaje(mut s, .PedirCopia(Copia { de: de.clone() }), mut c, trabajos, ordenes, resultados)
+            assert trabajos.len() == 0 && s.aviso is .Some(_)
+        }
+        let s = Estado { vuelve_a: .Some(Copia { de }) }
+        let c = ui.Cmds.new<Msg>()
+        atender_mensaje(mut s, .PonerCopia, mut c, trabajos, ordenes, resultados)
+        assert trabajos.len() == 1
+    }
+}

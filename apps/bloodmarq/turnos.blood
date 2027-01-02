@@ -1,0 +1,345 @@
+/// Quién escribe en la biblioteca, y cuándo. Por aquí pasa todo lo que la app lee y escribe en ella.
+///
+/// Solo hay una conexión que escribe, y la comparten la ventana y cuarenta hilos. Se escribe por turno y la ventana pasa delante de los de fondo; lo suyo
+/// se escribe en el momento y en el orden en que lo pide, como si estuviera sola. Lo que no entra, no entra: se dice, y no queda nada a medias.
+///
+/// La ventana espera lo mismo que los demás, pero una vez por mensaje y no una por cada cosa que escribe. Que no llegue a notarse es cosa de los de fondo:
+/// ninguno retiene el turno más de unas centésimas mientras haya alguien delante.
+namespace bloodmarq
+
+/// Lo que se espera a que otro acabe, de fábrica. La ventana lo reparte entre todo lo que escribe en un mensaje.
+priv const ESPERA_TURNO_NS: u64 = 5_000_000_000
+/// Gastado esto, lo que le queda a la ventana se le dice también a la conexión.
+priv const YA_HA_ESPERADO_NS: u64 = 50_000_000
+/// Desde aquí, en un ensayo se cuenta qué estaba esperando.
+priv const PARON_NS: u64 = 200_000_000
+
+/// Quién escribe ahora. `hilo` es 0 si nadie; `tx`, su transacción si la ha abierto, `corta`, si se acortó la espera de la conexión y hay que devolvérsela, y `sostiene`, si entre una
+/// escritura suya y la siguiente no deja entrar a nadie.
+priv struct Tiene { pub hilo: u64 = 0, pub tx: u64 = 0, pub que: str = "", pub desde: u64 = 0, pub corta: bool = false, pub sostiene: bool = false }
+
+/// Lo que está haciendo la ventana, y a qué ha tenido que esperar.
+@derive(std.Default)
+priv struct Haciendo { pub que: str = "", pub desde: u64 = 0, pub esperas: Vec<str> = [], pub dicho: bool = false }
+
+pub struct Turnos {
+    /// El hilo de la ventana. Mientras es 0 —al abrir, y en los programas sin ventana— nadie pasa delante.
+    priv ventana: std.sync.Atomic<u64>
+    /// Una ficha: quien la tiene, escribe.
+    priv turno: std.sync.Channel<u8>
+    /// Las fichas de los que leen de fondo: una menos que lectores, y así siempre queda uno para la ventana.
+    priv leen: std.sync.Channel<u8>
+    priv tiene: std.sync.Mutex<Tiene>
+    priv urge: std.sync.Atomic<u64>
+    /// Lo que lleva esperado la ventana en este mensaje.
+    priv gastado: std.sync.Atomic<u64>
+    /// Si algo de la ventana no ha entrado en este mensaje.
+    priv no_entro: std.sync.Atomic<u64>
+    /// Hasta cuándo no se repite lo que se dice de lo suelto.
+    priv otra_vez: std.sync.Atomic<u64>
+    priv haciendo: std.sync.Mutex<Haciendo>
+    /// Cuándo escribió la ventana por última vez.
+    priv suyo: std.sync.Atomic<u64>
+    /// Cuándo ha dicho la ventana por última vez que enseña una búsqueda a la que le falta algo.
+    priv busca: std.sync.Atomic<u64>
+    /// Si el diario ha llegado a su tope: los de fondo esperan a que se vacíe.
+    priv lleno: std.sync.Atomic<u64>
+    /// Despierta a quien cuida el diario cuando se ha escrito seguido, y cuántas escrituras había la última vez que lo miró.
+    priv mira: std.sync.Channel<u8>
+    priv mirado: std.sync.Atomic<u64>
+    /// Cuántas veces se ha escrito: con eso se sabe cuándo toca pasar el diario al archivo.
+    priv escritas: std.sync.Atomic<u64>
+    /// Quién ha tenido el turno más de lo debido, sin ser la ventana.
+    priv largas: std.sync.Mutex<Vec<str>>
+}
+
+pub fn Turnos.new(lectores: u64) -> Turnos {
+    let turno = std.sync.Channel.new<u8>(1)
+    let _ = turno.try_send(1)
+    let leen = std.sync.Channel.new<u8>(std.num.max<u64>(1, lectores))
+    for _ in 1..std.num.max<u64>(2, lectores) { let _ = leen.try_send(1) }
+    Turnos { ventana: std.sync.Atomic.new(0u64), turno: move turno, leen: move leen, tiene: std.sync.Mutex.new(Tiene {}), urge: std.sync.Atomic.new(0u64), gastado: std.sync.Atomic.new(0u64), no_entro: std.sync.Atomic.new(0u64), otra_vez: std.sync.Atomic.new(0u64), escritas: std.sync.Atomic.new(0u64), busca: std.sync.Atomic.new(0u64), lleno: std.sync.Atomic.new(0u64), mira: std.sync.Channel.new<u8>(1), mirado: std.sync.Atomic.new(0u64), suyo: std.sync.Atomic.new(0u64), haciendo: std.sync.Mutex.new(Haciendo {}), largas: std.sync.Mutex.new<Vec<str>>([]) }
+}
+
+pub fn Turnos.soltar(move p: Turnos) {
+    let Turnos { turno, leen, mira, tiene, haciendo, largas, .. } = move p
+    std.sync.Channel.release(move turno)
+    std.sync.Channel.release(move leen)
+    std.sync.Channel.release(move mira)
+    let _ = std.sync.Mutex.into_inner<Tiene>(move tiene)
+    let _ = std.sync.Mutex.into_inner<Haciendo>(move haciendo)
+    let _ = std.sync.Mutex.into_inner<Vec<str>>(move largas)
+}
+
+/// Desde aquí, este hilo es el de la ventana.
+pub fn Turnos.soy_la_ventana(p: Turnos) { p.ventana.store(std.tasks.job_id(), .Release) }
+priv fn Turnos.es_la_ventana(p: Turnos) -> bool { let v = p.ventana.load(.Acquire); v != 0 && v == std.tasks.job_id() }
+
+/// La ventana empieza algo: vuelve a tener toda su espera.
+pub fn Turnos.empieza(p: Turnos, que: str) {
+    p.respira()
+    p.haciendo.with { mut h => h = Haciendo { que: que.clone(), desde: std.perf.now_ns() } }
+}
+
+/// Otra vuelta de la ventana, también sin mensaje.
+pub fn Turnos.respira(p: Turnos) { p.gastado.store(0, .Relaxed) }
+
+/// Lo de este mensaje puede ser en otro momento: casi no espera.
+priv fn Turnos.con_prisa(p: Turnos) { p.gastado.store(ESPERA_TURNO_NS - 100_000_000, .Relaxed) }
+
+/// Ha acabado. Dice cuánto ha tardado, en milisegundos, y a qué ha esperado.
+pub fn Turnos.acaba(p: Turnos) -> (u64, str) {
+    let h = p.haciendo.with { mut h => std.mem.take(mut h) }
+    p.respira()
+    ((std.perf.now_ns().saturating_sub(h.desde)) / 1_000_000, h.contado())
+}
+
+/// Lo que la ventana escribe entre mensaje y mensaje, como por dónde va la voz, tampoco falla callando: se dice, una vez por minuto como mucho.
+pub fn Turnos.fallo_suelto(p: Turnos) -> bool {
+    if !p.ha_fallado() { return false }
+    p.no_entro.store(0, .Relaxed)
+    let t = std.perf.now_ns()
+    if t < p.otra_vez.load(.Relaxed) { return false }
+    p.otra_vez.store(t + 60_000_000_000, .Relaxed)
+    true
+}
+
+/// Si algo de lo que ha escrito la ventana desde que empezó no ha entrado.
+pub fn Turnos.ha_fallado(p: Turnos) -> bool { p.no_entro.load(.Relaxed) != 0 }
+
+priv fn Haciendo.contado(h: Haciendo) -> str { "${h.que}${if h.esperas.is_empty() { "" } else { " · ${std.text.join(h.esperas, " · ")}" }}" }
+
+/// Lo que hace la ventana ahora mismo, si lleva parada más de la cuenta. Cada parón se dice una vez.
+pub fn Turnos.parada(p: Turnos) -> Option<str> {
+    p.haciendo.with { mut h =>
+        let va = if h.desde == 0 { 0 } else { std.perf.now_ns().saturating_sub(h.desde) }
+        if h.dicho || va < PARON_NS { .None } else { h.dicho = true; .Some("lleva ${va / 1_000_000} ms en ${h.contado()}") }
+    }
+}
+
+priv fn corto(s: str) -> str { recortar(s.trim(), 90) }
+
+/// Coge el turno. Dice si lo ha cogido ahora: quien ya lo tenía no lo suelta al acabar.
+priv fn Turnos.tomar(p: Turnos, que: str) -> bool fails { sql.Error } {
+    let yo = std.tasks.job_id()
+    let (hilo, tx) = p.tiene.with { mut t => (t.hilo, t.tx) }
+    if hilo != 0 && hilo == yo {
+        // Escribir por fuera de la propia transacción es esperarse a uno mismo: se dice ya, y no a los cinco segundos.
+        if tx != 0 { fail .Busy }
+        return false
+    }
+    let prisa = p.es_la_ventana()
+    if !prisa { p.esperar_al_diario() }
+    if prisa { p.suyo.store(std.perf.now_ns(), .Relaxed) }
+    if !p.turno.try_recv().is_ok() || (!prisa && p.urge.load(.Acquire) > 0 && p.ceder()) {
+        let empieza = std.perf.now_ns()
+        let quien = if prisa { p.tiene.with { mut t => if t.hilo == 0 { "" } else { "${corto(t.que)}» desde hacía ${empieza.saturating_sub(t.desde) / 1_000_000} ms" } } } else { "" }
+        if prisa { let _ = p.urge.fetch_add(1, .AcqRel) }
+        let logra = p.esperar_turno(empieza + (if prisa { ESPERA_TURNO_NS.saturating_sub(p.gastado.load(.Relaxed)) } else { ESPERA_TURNO_NS }), prisa)
+        if prisa {
+            let _ = p.urge.fetch_sub(1, .AcqRel)
+            p.cuenta(empieza, "«${corto(que)}» ha esperado el turno, que tenía «$quien")
+        }
+        if !logra { fail .Busy }
+    }
+    p.tiene.with { mut t => t = Tiene { hilo: yo, que: que.clone(), desde: std.perf.now_ns() } }
+    true
+}
+
+/// Un cambio sobre miles escribe más deprisa de lo que el diario pasa al archivo, y lo dejaría en cientos de megas. Si no se vacía porque alguien sigue leyendo, se
+/// sigue: que ocupe de más es mejor que dejar un trabajo a medias.
+priv fn Turnos.esperar_al_diario(p: Turnos) {
+    if p.lleno.load(.Acquire) == 0 { return }
+    let (hasta, f) = (std.perf.now_ns() + ESPERA_DIARIO_NS, std.sync.WaitFlag.new())
+    while p.lleno.load(.Acquire) != 0 && std.perf.now_ns() < hasta { let _ = f.wait_timeout(5_000_000) }
+    std.sync.WaitFlag.close(move f)
+}
+priv const ESPERA_DIARIO_NS: u64 = 3_000_000_000
+pub fn Turnos.diario_al_tope(p: Turnos, si: bool) { p.lleno.store(if si { 1 } else { 0 }, .Release) }
+
+/// Con la ventana esperando, quien acaba de coger la ficha se la devuelve.
+priv fn Turnos.ceder(p: Turnos) -> bool {
+    let _ = p.turno.try_send(1)
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(500_000)
+    std.sync.WaitFlag.close(move f)
+    true
+}
+
+priv fn Turnos.esperar_turno(p: Turnos, hasta: u64, prisa: bool) -> bool {
+    loop {
+        let t = std.perf.now_ns()
+        if t >= hasta { return p.turno.try_recv().is_ok() }
+        match p.turno.recv_timeout(hasta - t) {
+            .Ok(_) => { if prisa || p.urge.load(.Acquire) == 0 { return true }; let _ = p.ceder() }
+            .Err(_) => return false
+        }
+    }
+}
+
+pub fn Turnos.escritos(p: Turnos) -> u64 { p.escritas.load(.Relaxed) }
+
+/// Hay una búsqueda a la vista a la que le falta algo: no es momento de esperar a que se deje de escribir.
+pub fn Turnos.hace_falta_el_indice(p: Turnos) { p.busca.store(std.perf.now_ns(), .Relaxed) }
+pub fn Turnos.espera_el_indice(p: Turnos) -> bool { std.perf.now_ns().saturating_sub(p.busca.load(.Relaxed)) < 2_000_000_000 }
+
+/// Si la ventana ha escrito hace menos de eso.
+pub fn Turnos.acaba_de_escribir(p: Turnos, ns: u64) -> bool { std.perf.now_ns().saturating_sub(p.suyo.load(.Relaxed)) < ns }
+
+/// Coge el turno y no lo suelta entre una escritura y la siguiente, hasta `deja_de_sostener`. Un cambio de la persona se apunta comparando cómo estaba y cómo ha
+/// quedado: lo que otro escribiera en medio se apuntaría como suyo, y al deshacerlo se iría también. Si no lo consigue se sigue sin él.
+priv fn Turnos.sostener(p: Turnos, que: str) -> bool {
+    if !((try p.tomar(que)) is .Ok(true)) { return false }
+    p.tiene.with { mut t => t.sostiene = true }
+    true
+}
+priv fn Turnos.deja_de_sostener(p: Turnos) { p.tiene.with { mut t => t.sostiene = false }; p.dejar() }
+
+/// Espera a que haya que mirar el diario, como mucho ese rato.
+pub fn Turnos.esperar_escrituras(p: Turnos, ns: u64) { let _ = p.mira.recv_timeout(ns); p.mirado.store(p.escritos(), .Relaxed) }
+pub fn Turnos.que_mire(p: Turnos) { let _ = p.mira.try_send(1) }
+priv const ESCRITAS_SEGUIDAS: u64 = 4
+
+priv fn Turnos.dejar(p: Turnos) {
+    if p.escritas.fetch_add(1, .Relaxed) + 1 - p.mirado.load(.Relaxed) >= ESCRITAS_SEGUIDAS { p.que_mire() }
+    let sigue = p.tiene.with { mut t => if t.sostiene { t.tx = 0; t.corta = false }; t.sostiene }
+    if sigue { return }
+    let era = p.tiene.with { mut t => let x = Tiene { hilo: t.hilo, que: if std.perf.now_ns() - t.desde > DEMASIADO_NS { t.que.clone() } else { "" }, desde: t.desde }; t = Tiene {}; x }
+    let _ = p.turno.try_send(1)
+    let va = std.perf.now_ns() - era.desde
+    if va > DEMASIADO_NS && era.hilo != p.ventana.load(.Acquire) { p.largas.with { mut l => if l.len() < 200 { l.push("${va / 1_000_000} ms «${corto(era.que)}»") } } }
+}
+
+/// Lo más que puede retener la biblioteca un trabajo de fondo con alguien delante.
+priv const DEMASIADO_NS: u64 = 50_000_000
+/// Quién se ha pasado desde la última vez que se preguntó.
+pub fn Turnos.los_que_retienen(p: Turnos) -> Vec<str> { p.largas.with { mut l => std.mem.take(mut l) } }
+
+/// Leer no espera a nadie, pero puede tardar: se apunta, sin restarlo de lo que la ventana puede esperar.
+priv fn Turnos.apunta_lento(p: Turnos, desde: u64, s: str) { let va = std.perf.now_ns() - desde; if va > 5_000_000 { p.haciendo.with { mut h => h.esperas.push("leer «${corto(s)}» · ${va / 1_000_000} ms") } } }
+
+/// Suma a lo esperado en este mensaje y, si se nota, apunta a qué.
+priv fn Turnos.cuenta(p: Turnos, desde: u64, que: str) {
+    let va = std.perf.now_ns() - desde
+    let _ = p.gastado.fetch_add(va, .Relaxed)
+    if va > 5_000_000 { p.haciendo.with { mut h => h.esperas.push("$que · ${va / 1_000_000} ms") } }
+}
+
+/// Lo que se espera a que otro programa suelte el archivo es cosa de la conexión. Si la ventana ya ha esperado en este mensaje, solo le queda el resto.
+priv fn acortar(p: Turnos) -> bool needs { sql.Db } {
+    let va = p.gastado.load(.Relaxed)
+    if va < YA_HA_ESPERADO_NS || !p.es_la_ventana() { return false }
+    (try sql.Db.exec_script("PRAGMA busy_timeout = ${std.num.max<u64>(1, ESPERA_TURNO_NS.saturating_sub(va) / 1_000_000)};")) is .Ok(_)
+}
+priv fn devolver_la_espera() needs { sql.Db } { sql.Db.exec_script("PRAGMA busy_timeout = $ESPERA_ESCRIBIR;") ?? () }
+
+/// Apunta lo que no entra. No cuenta lo que la app anota para sí misma, que no es un cambio de nadie, ni lo que la biblioteca no admite, como dos colecciones
+/// con el mismo nombre: de eso ya habla quien lo pide.
+priv fn Turnos.apuntar_fallo(p: Turnos, e: sql.Error, con: [sql.Val]) { if p.es_la_ventana() && !(e is .Constraint | .UniqueViolation | .ForeignKeyViolation | .Usage | .NotFound | .Decode) && !(con.len() > 0 && PARA_SI.any({ k => con[0] == sql.Val.Text(k.clone()) })) { p.no_entro.store(1, .Relaxed) } }
+/// Si la app está delante, qué enlace está abierto para el asistente y cuál se atiende antes.
+priv const PARA_SI: [str; 4] = ["app_delante", "abierto", "foco", "idioma_en_uso"]
+
+/// Va encima de la conexión de la biblioteca.
+pub layer Con_turnos(p: Turnos): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { atender_orden(p, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if !(tx is .Auto) { return sql.Db.run_batch(tx, ops)? }
+        let suyo = p.tomar("varias")?
+        defer { if suyo { p.dejar() } }
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { atender_guion(p, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let suyo = p.tomar("una transacción") catch { e => { p.apuntar_fallo(e, []); fail e } }
+        let corta = acortar(p)
+        let t = std.perf.now_ns()
+        let r = try sql.Db.begin(mode)
+        if p.es_la_ventana() { p.cuenta(t, "una transacción ha esperado el archivo") }
+        match r {
+            .Ok(id) => { p.tiene.with { mut x => x.tx = id; x.que = ""; x.corta = corta }; id }
+            .Err(e) => { p.apuntar_fallo(e, []); if corta { devolver_la_espera() }; if suyo { p.dejar() }; fail e }
+        }
+    }
+    // Si no se deja acabar, quien la abrió la deshace, y es entonces cuando se suelta.
+    fn commit(tx_id: u64) fails { sql.Error } { let t = std.perf.now_ns(); let r = try sql.Db.commit(tx_id); if p.es_la_ventana() { p.cuenta(t, "el disco ha tardado en cerrar una transacción") }; match r { .Ok(_) => acabar_tx(p, tx_id), .Err(e) => { p.apuntar_fallo(e, []); fail e } } }
+    fn rollback(tx_id: u64) fails { sql.Error } { let r = try sql.Db.rollback(tx_id); acabar_tx(p, tx_id); if r is .Err(e) { fail e } }
+}
+
+priv fn acabar_tx(p: Turnos, tx: u64) needs { sql.Db } {
+    let (suya, corta) = p.tiene.with { mut t => (t.hilo != 0 && t.tx == tx, t.corta) }
+    if !suya { return }
+    if corta { devolver_la_espera() }
+    p.dejar()
+}
+
+priv fn atender_orden(p: Turnos, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { sql.Db } fails { sql.Error } {
+    // Lo primero que hace una transacción es su nombre, para poder decir quién tenía el turno.
+    if !(tx is .Auto) {
+        p.tiene.with { mut t => if t.que.is_empty() { t.que = s.clone() } }
+        let t = std.perf.now_ns()
+        let r = try sql.Db.run(tx, kind, s, params, stmt_id)
+        if p.es_la_ventana() { p.cuenta(t, "«${corto(s)}» ha tardado") }
+        match r { .Ok(x) => return x, .Err(e) => { p.apuntar_fallo(e, []); fail e } }
+    }
+    if kind is .Query {
+        if p.es_la_ventana() { let t = std.perf.now_ns(); let r = try sql.Db.run(tx, kind, s, params, stmt_id); p.apunta_lento(t, s); match r { .Ok(x) => return x, .Err(e) => fail e } }
+        if !p.leen.try_recv().is_ok() && !p.leen.recv_timeout(ESPERA_TURNO_NS).is_ok() { fail .Busy }
+        defer { let _ = p.leen.try_send(1) }
+        return sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    match try escribir_ya(p, kind, s, params, stmt_id) { .Ok(x) => x, .Err(e) => { p.apuntar_fallo(e, params); fail e } }
+}
+
+priv fn escribir_ya(p: Turnos, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { sql.Db } fails { sql.Error } {
+    let suyo = p.tomar(s)?
+    defer { if suyo { p.dejar() } }
+    let corta = acortar(p)
+    defer { if corta { devolver_la_espera() } }
+    let t = std.perf.now_ns()
+    let r = try sql.Db.run(.Auto, kind, s, params, stmt_id)
+    if p.es_la_ventana() { p.cuenta(t, "«${corto(s)}» ha tardado") }
+    match r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+/// Quien pone la espera a cero va a hacer algo que no puede esperar a nadie, y la vuelve a poner al acabar. Hasta entonces el turno es suyo: otro que
+/// escribiera en medio fallaría a la primera.
+priv fn atender_guion(p: Turnos, s: str) needs { sql.Db } fails { sql.Error } {
+    let suyo = p.tomar(s)?
+    let r = try sql.Db.exec_script(s)
+    if r is .Ok(_) && s.trim() == SIN_ESPERA { return }
+    if suyo || s.trim().starts_with("PRAGMA busy_timeout") { p.dejar() }
+    if r is .Err(e) { p.apuntar_fallo(e, []); fail e }
+}
+/// Con esto empieza lo que no espera a nadie; con «PRAGMA busy_timeout» y otra cifra, acaba.
+priv const SIN_ESPERA: str = "PRAGMA busy_timeout = 0;"
+
+/// Atiende un mensaje de la ventana. Si algo no ha entrado y quien lo pidió no lo ha dicho, se dice aquí, y se vuelve a enseñar lo que hay guardado. En un
+/// ensayo apunta el mensaje que la deja parada y qué estaba esperando.
+pub fn al_mensaje(t: Turnos, mut s: Estado, move msg: Msg, mut cmds: ui.Cmds<Msg>, trabajos: std.sync.Channel<Trabajo>, ordenes: std.sync.Channel<Orden>, resultados: std.sync.Channel<Resultado>) needs { macos.Cofre, std.sys.Process, sql.Db, std.sys.Clock, macos.Sys, std.sys.Fs, ui.WindowHost } {
+    t.empieza(msg.name())
+    let dichos = s.siguiente_aviso
+    // Lo que se vuelve a probar solo ya se dijo que no había entrado, y nadie está esperando a que entre.
+    let solo = msg is .ReintentaNotas
+    if solo { t.con_prisa() }
+    let suyo = !solo && t.es_la_ventana() && se_apunta(s, msg) && t.sostener(msg.name())
+    actualizar(mut s, move msg, mut cmds, trabajos, ordenes, resultados)
+    if suyo { t.deja_de_sostener() }
+    if s.notas_firmes.len() > 0 { reponer_pendientes(mut s) }
+    let dicho = s.siguiente_aviso != dichos && s.aviso is .Some(a) && a.fallo
+    if t.ha_fallado() && !dicho && !solo { fallar(mut s, "No se ha podido guardar el cambio", mut cmds); recargar(mut s) }
+    t.no_entro.store(0, .Relaxed)
+    let (ms, que) = t.acaba()
+    if s.ensayando && ms >= ATASCO_MS { s.atascos.push("ATASCO $ms ms · $que") }
+}
+
+/// Si es un cambio que se apunta en el historial para poder deshacerlo.
+priv fn se_apunta(s: Estado, msg: Msg) -> bool needs { sql.Db } { if msg is .DelAsistente(ms, _) { ms.any({ m => cambio_previsto(s, m) is .Some(_) }) } else { cambio_previsto(s, msg) is .Some(_) } }
+
+/// Lo que puede tardar un mensaje sin que se note: dos fotogramas a 120 Hz.
+priv const ATASCO_MS: u64 = 16
+
+/// En un ensayo, mira desde fuera si la ventana se ha quedado parada y lo dice mientras lo está: si no vuelve, al menos se sabe dónde se quedó.
+pub fn vigilar_parones(t: Turnos, fin: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    while fin.recv_timeout(50_000_000) is .Err(.Timeout) { if t.parada() is .Some(x) { std.sys.Stdio.eprintln("PARADA · $x") }; for x in t.los_que_retienen() { std.sys.Stdio.eprintln("RETIENE · $x") } }
+}

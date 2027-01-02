@@ -1,0 +1,90 @@
+/// El diario tiene tope mientras se rehace la búsqueda de cientos de enlaces, y otro programa entra entretanto como siempre.
+namespace bloodmarq
+
+/// Lo más largo que ha llegado a ser el diario, y lo que más ha esperado otro programa a escribir una cosa, en milésimas.
+priv struct Visto_rehaciendo { pub diario: u64 = 0, pub espera: u64 = 0, pub no_entra: u64 = 0, pub veces: u64 = 0 }
+
+priv fn mirar_rehaciendo(base: str, p: Turnos) -> Visto_rehaciendo needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let v = Visto_rehaciendo {}
+    let fin = std.sync.Channel.new<bool>(1)
+    scope {
+        let vuelca = fork { volcar_siempre(base, p, fin) }
+        defer std.tasks.Task.join_ok(move vuelca)
+        let ordena = fork { cuidar_indice(base, p, fin) }
+        defer std.tasks.Task.join_ok(move ordena)
+        defer std.sync.Channel.close(fin)
+        while (library.stale_index() ?? 1) > 0 {
+            v.diario = std.num.max<u64>(v.diario, largo_diario(base))
+            let t = std.perf.now_ns()
+            // Como un ayudante: otra conexión, que se abre cada vez y espera un segundo.
+            let bien: Option<()> = try { provide { sql.sqlite.Open(base, .{ busy_ms: 1000 }) } { let _ = sql"INSERT OR REPLACE INTO ajustes(clave, valor) VALUES('de_fuera', ${"$t"})".exec()? } }
+            if bien is .None { v.no_entra += 1 }
+            v.espera = std.num.max<u64>(v.espera, (std.perf.now_ns() - t) / 1_000_000)
+            v.veces += 1
+            std.sys.Clock.sleep(std.time.millis(60))
+        }
+    }
+    std.sync.Channel.release(move fin)
+    v
+}
+
+/// Otro programa se queda leyendo: mientras no acabe, lo escrito después no se puede pasar al archivo.
+priv fn leer_fuera(base: str, s: i64) needs { std.sys.Process } { let _ = correr("/bin/sh", ["-c", "printf '%s\n' 'BEGIN;' 'SELECT count(*) FROM bookmarks;' \".shell touch '$$1.leyendo'; sleep $$2\" 'COMMIT;' | /usr/bin/sqlite3 \"$$1\"", "sh", base.clone(), "$s"], 60) }
+
+priv fn rehacer_con_tope(base: str, p: Turnos) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    provide { sql.sqlite.Open(base, .{ readers: 3 }), Con_turnos(p) } {
+        sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for k in 0..700i64 { let _ = library.add(library.NewBookmark { url: "https://a.example/$k", title: "Uno $k", body: "${pagina_de_verdad(k)}\n${pagina_de_verdad(k + 7)}\n${pagina_de_verdad(k + 31)}" }, 1)? } } })?
+        sql.tx_write(|mut tx: sql.Tx| -> () { library.queue_reindex(mut tx, library.ids()?, [])? })?
+        let v = Visto_rehaciendo {}
+        scope {
+            let lee = fork { leer_fuera(base, 15) }
+            defer std.tasks.Task.join_ok(move lee)
+            assert esperar_archivo("$base.leyendo")
+            v = mirar_rehaciendo(base, p)
+        }
+        // Entre que se pasa del tope y se para cabe lo de un enlace.
+        std.test.assert_msg(v.diario < TOPE_DIARIO + 8_000_000 && v.no_entra == 0 && v.veces > 20, "el diario llegó a ${v.diario / 1_000_000} MB; en ${v.veces} veces, ${v.no_entra} no entraron y la que más esperó, ${v.espera} ms")
+    }
+}
+
+/// Con el diario al tope, un trabajo de fondo no escribe hasta que se vacía; la ventana, sí. Y el tope lo pone quien lo cuida, por lo que mide el archivo.
+priv fn al_tope_se_espera(base: str, p: Turnos) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    provide { sql.sqlite.Open(base, .{ readers: 3 }), Con_turnos(p) } {
+        p.soy_la_ventana()
+        p.diario_al_tope(true)
+        scope {
+            let fondo = fork { ajustar("de_fondo", "1") ?? () }
+            defer std.tasks.Task.join_ok(move fondo)
+            std.sys.Clock.sleep(std.time.millis(200))
+            ajustar("de_la_ventana", "1")?
+            let (suyo, otro) = (ajuste("de_la_ventana")?, ajuste("de_fondo")?)
+            p.diario_al_tope(false)
+            std.test.assert_msg(suyo == "1" && otro.is_empty(), "ventana «$suyo», fondo «$otro»")
+        }
+        assert ajuste("de_fondo")? == "1"
+    }
+}
+
+test "con el diario al tope esperan los trabajos de fondo, y la ventana no" {
+    provide { De_turnos } {
+        let tmp = std.r#test.TempDir.with_prefix("diario-al-tope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.join(std.r#test.TempDir.path(tmp), "biblioteca.sqlite")
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let p = Turnos.new(3)
+        defer Turnos.soltar(move p)
+        al_tope_se_espera(base, p)?
+    }
+}
+
+test "mientras se rehace la búsqueda de cientos, el diario no pasa de su tope aunque alguien lo retenga, y otro programa entra como siempre" {
+    provide { De_turnos } {
+        let tmp = std.r#test.TempDir.with_prefix("diario-con-tope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.join(std.r#test.TempDir.path(tmp), "biblioteca.sqlite")
+        provide { sql.sqlite.Open(base, .{}) } { library.migrate()?; memoria_migrar()? }
+        let p = Turnos.new(3)
+        defer Turnos.soltar(move p)
+        rehacer_con_tope(base, p)?
+    }
+}

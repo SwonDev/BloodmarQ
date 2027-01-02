@@ -1,0 +1,212 @@
+/// Las notas de Evernote: cada una con lo que se escribió en ella. La que es de una página entra como enlace; la que no, y cada adjunto, como archivo.
+namespace exchange
+
+priv struct Nota_ev { titulo: str = "", url: str = "", fuente: str = "", creada: i64 = 0, etiquetas: Vec<str> = [], texto: str = "", adjuntos: Vec<Adjunto_ev> = [] }
+priv struct Adjunto_ev { nombre: str = "", tipo: str = "", datos: Vec<u8> = [] }
+
+priv fn xml_nombre(buf: [u8], token: xml.Token) -> str { std.text.lower(std.text.from_utf8_slice(token.local(buf)) ?? "") }
+
+priv fn parse_enex(data: [u8]) -> Summary fails { Error } {
+    let _ = texto_utf8(data)?
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 300_000_000 })
+    scanner.push(data)
+    scanner.finish()
+    let resumen = resumen_vacio()
+    let activa = false
+    let campo: str = ""
+    // Dentro de un adjunto o de una tarea hay nombres que son también de la nota: «title», «source-url».
+    let dentro: str = ""
+    let nota = Nota_ev {}
+    let adjunto = Adjunto_ev {}
+    let texto = std.bytes.Bytes.new()
+    let tal_cual = false
+    loop {
+        let paso = try { scanner.next()? } catch { e => fail Error.Malformed("ENEX malformado o truncado") }
+        match paso {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                let nombre = xml_nombre(buf, token)
+                if token.kind is .StartTag && nombre == "note" {
+                    activa = true
+                    campo = ""
+                    dentro = ""
+                    nota = Nota_ev {}
+                    texto.clear()
+                } else if token.kind is .StartTag || token.kind is .EmptyTag {
+                    if activa {
+                        if token.kind is .StartTag && dentro.is_empty() && (nombre == "resource" || nombre == "task") { dentro = nombre.clone(); adjunto = Adjunto_ev {} }
+                        campo = nombre
+                        texto.clear()
+                        tal_cual = false
+                    }
+                } else if token.kind is .Text || token.kind is .Cdata {
+                    if activa && !campo.is_empty() { texto.push_bytes(token.content(buf)); if token.kind is .Cdata { tal_cual = true } }
+                } else if token.kind is .EndTag {
+                    if nombre == "note" && activa {
+                        cerrar_nota(mut resumen, move nota)
+                        nota = Nota_ev {}
+                        activa = false
+                        campo = ""
+                    } else if activa && !dentro.is_empty() && nombre == dentro {
+                        if dentro == "resource" { if !adjunto.datos.is_empty() { nota.adjuntos.push(move adjunto) }; adjunto = Adjunto_ev {} } else { apuntar_resto(mut resumen, "tareas de Evernote") }
+                        dentro = ""
+                        campo = ""
+                    } else if activa && nombre == campo {
+                        let crudo = std.text.from_utf8_slice(texto.view_of()) ?? ""
+                        // Lo que va en CDATA ya es lo que es; lo demás lleva sus signos escritos con «&».
+                        let valor = if tal_cual || nombre == "data" { crudo.clone() } else { xml.decode(texto.view_of()) }
+                        if dentro == "resource" {
+                            match nombre {
+                                "data" => adjunto.datos = std.enc.base64_decode_vec([b for b in std.bytes.of_str(valor) if b > 32], .Standard) ?? []
+                                "mime" => adjunto.tipo = valor.trim().clone()
+                                "file-name" => adjunto.nombre = valor.trim().clone()
+                                _ => {}
+                            }
+                        } else if dentro.is_empty() {
+                            match nombre {
+                                "title" => nota.titulo = valor.trim().clone()
+                                "source-url" => nota.url = valor.trim().clone()
+                                "created" => nota.creada = parse_fecha(valor)
+                                "tag" => if !valor.trim().is_empty() { nota.etiquetas.push(valor.trim().clone()) }
+                                "content" => {
+                                    nota.texto = de_enml(valor)
+                                    // Sin su contraseña solo son letras sin sentido.
+                                    let cifrados = std.text.count(valor, "<en-crypt")
+                                    if cifrados > 0 { apuntar_resto(mut resumen, "textos cifrados de Evernote", cifrados) }
+                                }
+                                _ => {}
+                            }
+                        }
+                        campo = ""
+                        texto.clear()
+                    }
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    resumen.cut = activa
+    terminar_summary(mut resumen)
+    resumen
+}
+
+priv fn cerrar_nota(mut r: Summary, move n: Nota_ev) {
+    let suyo = if n.titulo.is_empty() { "Evernote" } else { n.titulo.clone() }
+    let es_enlace = es_http(sin_huecos(n.url))
+    if es_enlace { agregar_item(mut r, Item { url: n.url.clone(), title: n.titulo.clone(), note: n.texto.clone(), tags: n.etiquetas.clone(), created_ms: n.creada }) }
+    else if !n.texto.trim().is_empty() {
+        let cabeza = if n.titulo.is_empty() { "" } else { "# ${n.titulo}\n\n" }
+        r.files.push(File { name: "$suyo.md", title: n.titulo.clone(), tags: n.etiquetas.clone(), created_ms: n.creada, data: [b for b in std.bytes.of_str("$cabeza${n.texto}\n")] })
+    } else if n.adjuntos.is_empty() { r.skipped += 1 }
+    for i in 0..n.adjuntos.len() {
+        let a = n.adjuntos[i]
+        let nombre = if !a.nombre.is_empty() { a.nombre.clone() } else { "$suyo${if i == 0 { "" } else { " ${i + 1}" }}.${ext_de_tipo(a.tipo)}" }
+        r.files.push(File { name: nombre, note: if es_enlace { markdown_link(n.titulo, n.url) } else { n.titulo.clone() }, tags: n.etiquetas.clone(), created_ms: n.creada, data: a.datos.clone() })
+    }
+}
+
+priv fn ext_de_tipo(tipo: str) -> str {
+    match std.text.lower(tipo) { "image/jpeg" | "image/jpg" => "jpg", "image/png" => "png", "image/gif" => "gif", "image/webp" => "webp", "image/heic" => "heic", "image/tiff" => "tiff", "image/svg+xml" => "svg", "application/pdf" => "pdf", "audio/mpeg" => "mp3", "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a", "audio/wav" | "audio/x-wav" => "wav", "video/mp4" => "mp4", "video/quicktime" => "mov", "text/plain" => "txt", "text/markdown" => "md", "application/msword" => "doc", "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx", "application/epub+zip" => "epub", _ => "dat" }
+}
+
+// Lo escrito en una nota, en texto: sus renglones, sus listas, sus casillas y sus enlaces
+
+priv fn atributo_de(etiqueta: str, nombre: str) -> str {
+    let i = etiqueta.find(" $nombre=") ?? return ""
+    let k = i + nombre.len() + 2
+    if k >= etiqueta.len() { return "" }
+    let comilla = etiqueta.byte(k)
+    if comilla != '"' && comilla != '\'' { return "" }
+    let fin = k + 1
+    while fin < etiqueta.len() && etiqueta.byte(fin) != comilla { fin += 1 }
+    let crudo = etiqueta[k + 1..fin].clone()
+    html.decode_entities_in(crudo, .Attribute).clone()
+}
+
+/// Corta el renglón que se está escribiendo. El que solo lleva su marca de lista sigue abierto: su texto viene dentro de otra etiqueta.
+priv fn cortar_renglon(mut lineas: Vec<str>, mut va: str, marca: str, siempre: bool = false) {
+    let t = va.trim_end().clone()
+    if !siempre && (t.trim().is_empty() || t == marca.trim_end()) { return }
+    lineas.push(t)
+    va = ""
+}
+
+/// Los blancos seguidos cuentan como uno; `ya` es que delante no hace falta ninguno.
+priv fn con_un_hueco(s: str, ya: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hueco = ya
+    for b in std.bytes.of_str(s) { if es_blanco_html(b) { if !hueco { out.push_byte(' ') }; hueco = true } else { out.push_byte(b); hueco = false } }
+    out.into_str_lossy()
+}
+
+pub fn de_enml(crudo: str) -> str {
+    let s = crudo.trim()
+    let lineas: Vec<str> = []
+    let va: str = ""
+    let marca: str = ""
+    // Por cada lista abierta, el número que toca; cero si va sin números.
+    let listas: Vec<u64> = []
+    let (enlace, desde): (str, u64) = ("", 0)
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '<' {
+            let fin = i
+            while fin < s.len() && s.byte(fin) != '<' { fin += 1 }
+            let trozo = s[i..fin].clone()
+            let letras = html.decode_entities(trozo).replace("\u{a0}", " ")
+            va.push(con_un_hueco(letras, va.is_empty() || va.ends_with(" ")))
+            i = fin
+            continue
+        }
+        let fin = i + 1
+        let comilla: u8 = 0
+        while fin < s.len() && (comilla != 0 || s.byte(fin) != '>') { let b = s.byte(fin); if comilla != 0 { if b == comilla { comilla = 0 } } else if b == '"' || b == '\'' { comilla = b }; fin += 1 }
+        let etiqueta = s[i + 1..fin].clone()
+        i = std.num.min<u64>(fin + 1, s.len())
+        let cierra = etiqueta.starts_with("/")
+        let k: u64 = if cierra { 1 } else { 0 }
+        let q = k
+        while q < etiqueta.len() && !es_blanco_html(etiqueta.byte(q)) && etiqueta.byte(q) != '/' { q += 1 }
+        match std.text.lower(etiqueta[k..q]) {
+            "br" => { cortar_renglon(mut lineas, mut va, marca, true); marca = "" }
+            "hr" => { cortar_renglon(mut lineas, mut va, marca); lineas.push("---") }
+            "ul" | "ol" => {
+                cortar_renglon(mut lineas, mut va, marca)
+                if cierra { let _ = listas.pop() ?? 0 } else { listas.push(if std.text.lower(etiqueta[k..q]) == "ol" { 1 } else { 0 }) }
+                marca = ""
+            }
+            "li" => {
+                cortar_renglon(mut lineas, mut va, marca)
+                if cierra { va = ""; marca = "" } else {
+                    let n = listas.len()
+                    let signo = if etiqueta.contains("--en-checked:true") { "- [x] " } else if etiqueta.contains("--en-checked:false") { "- [ ] " } else if n > 0 && listas[n - 1] > 0 { listas[n - 1] += 1; "${listas[n - 1] - 1}. " } else { "- " }
+                    marca = "${"  ".repeat(std.num.min<u64>(n.saturating_sub(1), 8))}$signo"
+                    va = marca.clone()
+                }
+            }
+            "en-crypt" => if !cierra { i = s.find_from("</en-crypt", i) ?? s.len() }
+            "en-todo" => if !cierra { va.push(if atributo_de(etiqueta, "checked") == "true" { "- [x] " } else { "- [ ] " }) }
+            "a" => if !cierra { enlace = atributo_de(etiqueta, "href"); desde = va.len() } else if !enlace.is_empty() {
+                let dice = if desde <= va.len() { va[desde..va.len()].trim().clone() } else { "" }
+                if desde > va.len() { va.push(" $enlace") } else if dice == enlace || dice.is_empty() { va = "${va[0..desde]}$enlace" } else { va = "${va[0..desde]}[$dice]($enlace)" }
+                enlace = ""
+            }
+            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "table" | "blockquote" | "pre" | "en-note" => cortar_renglon(mut lineas, mut va, marca)
+            "td" | "th" => if cierra { va.push(" ") }
+            _ => {}
+        }
+    }
+    cortar_renglon(mut lineas, mut va, marca)
+    // Un renglón en blanco separa; varios seguidos no dicen más.
+    let out: str = ""
+    let blanco = true
+    for l in lineas {
+        let vacia = l.trim().is_empty()
+        if vacia && blanco { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(l)
+        blanco = vacia
+    }
+    out.trim_end().clone()
+}

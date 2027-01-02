@@ -13,9 +13,10 @@ pub struct Photo { cells: Map<str, str>, ids: Vec<i64>, orden: bool = false, pli
 /// publicaciones de X que han vuelto o se han vuelto a tirar sueltas.
 pub struct Undone { pub title: str, pub ids: Vec<i64> = [], pub steps: u64, pub done: u64 = 0, pub skipped: u64 = 0, pub files: Vec<(str, str)> = [], pub posts: Vec<str> = [], pub buscadas: Vec<i64> = [] }
 
-/// Lo que se desharía o reharía ahora: en cuántos apuntes está y cuánto ocupan, que es lo que se tardará.
+/// Lo que se desharía o reharía ahora: en cuántos apuntes está y cuánto ocupan, que es lo que se tardará. `acts`, cuántas cosas son para una persona: lo
+/// que se hizo por partes es una.
 @derive(sql.Row)
-pub struct Pending { pub id: i64, pub batch: i64, pub title: str, pub steps: i64, pub weight: i64 }
+pub struct Pending { pub id: i64, pub batch: i64, pub title: str, pub steps: i64, pub weight: i64, pub acts: i64 }
 
 @derive(std.Json)
 priv struct Cambio { c: str, a: str, d: str }
@@ -25,7 +26,7 @@ priv struct FilaColeccion { pub id: i64, pub name: str, pub parent: i64, pub pos
 @derive(std.Json, sql.Row)
 priv struct FilaCharla { pub id: i64, pub titulo: str, pub sesion: str, pub usada_ms: i64 }
 @derive(std.Json, sql.Row)
-priv struct FilaTurnoHist { pub voz: str, pub texto: str, pub creado_ms: i64 }
+priv struct FilaTurnoHist { pub voz: str, pub texto: str, pub creado_ms: i64, @std.Json(omit_empty) pub imagenes: str = "" }
 /// Los turnos van en su orden y sin número: al borrarlos, el suyo lo coge el siguiente que se escriba en cualquier charla.
 @derive(std.Json)
 priv struct CharlaEntera { fila: FilaCharla, turnos: Vec<FilaTurnoHist> }
@@ -48,6 +49,10 @@ priv struct Ultimo { pub id: i64, pub merge_key: str, pub at_ms: i64, pub change
 
 /// Cuántas acciones se recuerdan; una tanda cuenta como una.
 priv const GUARDADOS: i64 = 200
+/// Lo que la app hace sola y de fondo. Se deshace con su propio botón, por su tanda (`cross_batch`): quien pulsa ⌘Z quiere deshacer lo último que ha hecho
+/// ella, y no lo que la app haya traído entre medias.
+priv const DE_LA_APP: str = "aparte"
+priv const DE_FONDO: i64 = 30
 /// Lo escrito seguido en un mismo campo se deshace de una vez.
 priv const SEGUIDO_MS: i64 = 20_000
 
@@ -55,9 +60,21 @@ pub fn prepare_history() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, batch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, merge_key TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL, undone INTEGER NOT NULL DEFAULT 0, changes TEXT NOT NULL);")?
 }
 
+/// De muchos se mira por trozos: entera tendría la biblioteca para ella sola una décima de segundo por cada cinco mil. Lo que cambie otro entre un trozo y el
+/// siguiente sale en la foto como estaba antes o como quedó, y las dos son de antes de lo que se va a apuntar.
 pub fn photo(ids: [i64]) -> Photo needs { sql.Db } fails { sql.Error } {
-    sql.tx(|mut tx: sql.Tx| -> Photo { foto_en(mut tx, ids)? })?
+    if ids.len() <= TROZO_FOTO { return sql.tx(|mut tx: sql.Tx| -> Photo { foto_en(mut tx, ids)? })? }
+    let out = Photo { cells: Map.new(), ids: [i for i in ids] }
+    let k: u64 = 0
+    while k < ids.len() {
+        let hasta = std.num.min<u64>(k + TROZO_FOTO, ids.len())
+        let f = sql.tx(|mut tx: sql.Tx| -> Photo { foto_en(mut tx, ids[k..hasta])? })?
+        for (c, v) in f.cells.entries() { out.cells.insert(c.clone(), v.clone()) }
+        k = hasta
+    }
+    out
 }
+priv const TROZO_FOTO: u64 = 500
 
 /// La fila de una charla y todos sus turnos, sin mezclarlos con los enlaces de la biblioteca.
 pub fn photo_charla(id: i64) -> Photo needs { sql.Db } fails { sql.Error } {
@@ -163,11 +180,14 @@ priv fn tabla_existe(mut tx: sql.Tx, nombre: str) -> bool needs { sql.Db } fails
     tx.query_opt<Id>(sql"SELECT 1 AS id FROM sqlite_schema WHERE name = $nombre")? is .Some(_)
 }
 
+priv fn con_imagenes(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } { tx.query_opt<Id>(sql"SELECT 1 AS id FROM sqlite_schema WHERE name = 'turnos' AND instr(sql, 'imagenes') > 0")? is .Some(_) }
+
 /// Vuelve a leer solo la charla que la foto señala; las demás tablas no se tocan.
 priv fn foto_charla_en(mut tx: sql.Tx, id: i64, mut f: Photo) needs { sql.Db } fails { sql.Error } {
     if !tabla_existe(mut tx, "conversaciones")? || !tabla_existe(mut tx, "turnos")? { return }
     let c = tx.query_opt<FilaCharla>(sql"SELECT id, titulo, sesion, usada_ms FROM conversaciones WHERE id = $id")? ?? return
-    let turnos = tx.query_as<FilaTurnoHist>(sql"SELECT voz, texto, creado_ms FROM turnos WHERE conversacion = $id ORDER BY id")?
+    // Lo que se enseñó con cada turno, si la app lo apunta. Sin ello se escribe como siempre: lo borrado con una versión anterior se sigue pudiendo recuperar.
+    let turnos = if con_imagenes(mut tx)? { tx.query_as<FilaTurnoHist>(sql"SELECT voz, texto, creado_ms, imagenes FROM turnos WHERE conversacion = $id ORDER BY id")? } else { tx.query_as<FilaTurnoHist>(sql"SELECT voz, texto, creado_ms, '' AS imagenes FROM turnos WHERE conversacion = $id ORDER BY id")? }
     f.cells.insert("v|$id|fila", std.json.encode(CharlaEntera { fila: c, turnos }))
 }
 
@@ -175,33 +195,43 @@ priv fn foto_charla_en(mut tx: sql.Tx, id: i64, mut f: Photo) needs { sql.Db } f
 /// vacío borrarían el que tuviera ese número; un guion no lo entienden y lo dejan.
 priv fn con_guion(c: str) -> bool { c.starts_with("z|") || c.starts_with("v|") }
 
+/// Lo que hay distinto entre dos fotos de lo mismo.
+priv fn lo_que_cambia(before: Photo, ahora_: Photo, now_ms: i64) -> Vec<Cambio> {
+    let cambios: Vec<Cambio> = []
+    // Dos que se mueven juntos siguen seguidos: aun así hay que apuntar a los dos para devolverlos.
+    let movido = before.orden && ahora_.cells.entries().any({ x => x.0.starts_with("o|") && (before.cells.lookup(x.0) ?? "") != x.1 })
+    for (k, v) in ahora_.cells.entries() {
+        match before.cells.lookup(k) {
+            .Some(x) => if (if k.ends_with("|in") { sin_puestos(x) != sin_puestos(v) } else if k.starts_with("c|") { sin_pliegue(x) != sin_pliegue(v) } else { x != v }) || (movido && k.starts_with("o|")) { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
+            // Un enlace nuevo no se borra al deshacer: va a la papelera, de donde se puede sacar.
+            .None => if !k.starts_with("b|") { cambios.push(Cambio { c: k.clone(), a: "", d: v.clone() }) } else if k.ends_with("|deleted_ms") { cambios.push(Cambio { c: k.clone(), a: "$now_ms", d: v.clone() }) }
+        }
+    }
+    for (k, v) in before.cells.entries() { if !k.starts_with("b|") && !ahora_.cells.contains(k) { cambios.push(Cambio { c: k.clone(), a: v.clone(), d: "" }) } }
+    // De los recién creados basta con saber que lo son: deshacer los lleva a la papelera, con todo lo suyo, o los quita sin pasar por ella.
+    for i in before.nuevos { cambios.push(Cambio { c: "b|$i|deleted_ms", a: if before.sin_rastro { "-$now_ms" } else { "$now_ms" }, d: "0" }) }
+    for i in 0..cambios.len() { if con_guion(cambios[i].c) { if cambios[i].a.is_empty() { cambios[i].a = "-" }; if cambios[i].d.is_empty() { cambios[i].d = "-" } } }
+    cambios
+}
+
 /// Apunta lo que ha cambiado desde `before`. `batch` une varias acciones que se deshacen juntas, y si es negativo es una sola hecha por
 /// partes; `merge_key`, lo escrito seguido en un mismo campo. Devuelve falso si no había cambiado nada.
 pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let aparte = merge_key == DE_LA_APP
+    // Con muchos, mirar cómo han quedado y compararlo se hace antes de coger la biblioteca para escribir.
+    let simple = !(before.charla != 0 || before.orden || before.pliegues || before.repetidos || before.textos)
+    let vistos: Option<Vec<Cambio>> = if simple && before.ids.len() > TROZO_FOTO { .Some(lo_que_cambia(before, photo(before.ids)?, now_ms)) } else { .None }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let ahora_ = foto_en(mut tx, before.ids)?
+        let ahora_ = if vistos is .Some(_) { Photo { cells: Map.new(), ids: [] } } else { foto_en(mut tx, before.ids)? }
         if before.charla != 0 { foto_charla_en(mut tx, before.charla, mut ahora_)? }
         if before.orden { foto_orden(mut tx, mut ahora_)? }
         if before.pliegues { foto_pliegues(mut tx, mut ahora_)? }
         if before.repetidos { foto_repetidos(mut tx, mut ahora_)? }
         if before.textos { foto_textos(mut tx, mut ahora_)? }
-        let cambios: Vec<Cambio> = []
-        // Dos que se mueven juntos siguen seguidos: aun así hay que apuntar a los dos para devolverlos.
-        let movido = before.orden && ahora_.cells.entries().any({ x => x.0.starts_with("o|") && (before.cells.lookup(x.0) ?? "") != x.1 })
-        for (k, v) in ahora_.cells.entries() {
-            match before.cells.lookup(k) {
-                .Some(x) => if (if k.ends_with("|in") { sin_puestos(x) != sin_puestos(v) } else if k.starts_with("c|") { sin_pliegue(x) != sin_pliegue(v) } else { x != v }) || (movido && k.starts_with("o|")) { cambios.push(Cambio { c: k.clone(), a: x, d: v.clone() }) }
-                // Un enlace nuevo no se borra al deshacer: va a la papelera, de donde se puede sacar.
-                .None => if !k.starts_with("b|") { cambios.push(Cambio { c: k.clone(), a: "", d: v.clone() }) } else if k.ends_with("|deleted_ms") { cambios.push(Cambio { c: k.clone(), a: "$now_ms", d: v.clone() }) }
-            }
-        }
-        for (k, v) in before.cells.entries() { if !k.starts_with("b|") && !ahora_.cells.contains(k) { cambios.push(Cambio { c: k.clone(), a: v.clone(), d: "" }) } }
-        // De los recién creados basta con saber que lo son: deshacer los lleva a la papelera, con todo lo suyo, o los quita sin pasar por ella.
-        for i in before.nuevos { cambios.push(Cambio { c: "b|$i|deleted_ms", a: if before.sin_rastro { "-$now_ms" } else { "$now_ms" }, d: "0" }) }
+        let cambios = if vistos is .Some(x) { [Cambio { c: y.c.clone(), a: y.a.clone(), d: y.d.clone() } for y in x] } else { lo_que_cambia(before, ahora_, now_ms) }
         if cambios.is_empty() { return false }
-        for i in 0..cambios.len() { if con_guion(cambios[i].c) { if cambios[i].a.is_empty() { cambios[i].a = "-" }; if cambios[i].d.is_empty() { cambios[i].d = "-" } } }
-        let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1")?
-        if !merge_key.is_empty() {
+        if !aparte { let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1 AND merge_key <> $DE_LA_APP")? }
+        if !merge_key.is_empty() && !aparte {
             if tx.query_opt<Ultimo>(sql"SELECT id, merge_key, at_ms, changes FROM history ORDER BY id DESC LIMIT 1")? is .Some(u) {
                 if u.merge_key == merge_key && now_ms - u.at_ms < SEGUIDO_MS {
                     let previos: Vec<Cambio> = std.json.decode<Vec<Cambio>>(u.changes) ?? Vec.new()
@@ -223,6 +253,9 @@ pub fn record(title: str, before: Photo, batch: i64, merge_key: str, now_ms: i64
     })?
 }
 
+/// Le cambia el nombre a lo que se acaba de apuntar con esa hora.
+pub fn retitle(was: str, title: str, at_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE history SET title = $title WHERE at_ms = $at_ms AND title = $was".exec()? }
+
 /// Apunta que se acaba de guardar un enlace: deshacerlo lo lleva a la papelera.
 pub fn record_added(title: str, id: i64, batch: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     record_many(title, photo([])?, [id], batch, now_ms)?
@@ -236,15 +269,23 @@ pub fn record_many(title: str, move before: Photo, added: [i64], batch: i64, now
     record(title, before, batch, "", now_ms)?
 }
 
+/// Lo mismo, para lo que la app hace de fondo: no sale en la pila de ⌘Z, se deshace por su tanda y no deja nada en la papelera.
+pub fn record_aside(title: str, move before: Photo, added: [i64], batch: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for i in added { before.nuevos.push(i) }
+    before.sin_rastro = true
+    record(title, before, batch, DE_LA_APP, now_ms)?
+}
+
 priv fn podar(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"DELETE FROM history WHERE id < (SELECT min(desde) FROM (SELECT min(id) AS desde, max(id) AS hasta FROM history GROUP BY CASE WHEN batch = 0 THEN 'a' || id ELSE batch END ORDER BY hasta DESC LIMIT $GUARDADOS))")?
+    let _ = tx.exec(sql"DELETE FROM history WHERE merge_key <> $DE_LA_APP AND id < (SELECT min(desde) FROM (SELECT min(id) AS desde, max(id) AS hasta FROM history WHERE merge_key <> $DE_LA_APP GROUP BY CASE WHEN batch = 0 THEN 'a' || id ELSE batch END ORDER BY hasta DESC LIMIT $GUARDADOS))")?
+    let _ = tx.exec(sql"DELETE FROM history WHERE merge_key = $DE_LA_APP AND batch NOT IN (SELECT batch FROM history WHERE merge_key = $DE_LA_APP GROUP BY batch ORDER BY max(id) DESC LIMIT $DE_FONDO)")?
 }
 
 /// Apunta que se han escrito archivos del disco. Cada uno va con su copia, que guarda cómo estaba; si la copia no existe, es que el archivo es nuevo.
 pub fn record_files(title: str, files: [(str, str)], batch: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let texto = std.json.encode<Vec<Cambio>>([Cambio { c: "f|${f.0}", a: f.1.clone(), d: "" } for f in files])
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1")?
+        let _ = tx.exec(sql"DELETE FROM history WHERE undone = 1 AND merge_key <> $DE_LA_APP")?
         let _ = tx.exec(sql"INSERT INTO history(batch, title, at_ms, changes) VALUES($batch, $title, $now_ms, $texto)")?
         podar(mut tx)?
     })?
@@ -286,24 +327,25 @@ pub fn cross_batch(batch: i64, back: bool, now_ms: i64) -> Option<Undone> needs 
     let steps = sql"SELECT count(*) FROM history WHERE batch = $batch AND undone = $hecho".scalar<i64>()?
     if steps == 0 { return .None }
     let title = sql"SELECT title FROM history WHERE batch = $batch AND undone = $hecho ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
-    let r = Undone { title: title.clone(), steps: steps.to_u64() }
-    for _ in 0..steps { undo_step(Pending { id: 0, batch, title: title.clone(), steps, weight: 0 }, back, now_ms, mut r)? }
+    let acts = sql"SELECT count(DISTINCT at_ms || title) FROM history WHERE batch = $batch AND undone = $hecho".scalar<i64>()?
+    let r = Undone { title: title.clone(), steps: acts.to_u64() }
+    for _ in 0..steps { undo_step(Pending { id: 0, batch, title: title.clone(), steps, weight: 0, acts }, back, now_ms, mut r)? }
     .Some(r)
 }
 
 /// Cómo se llama lo que se desharía y lo que se reharía; vacío si no hay.
 pub fn history_titles() -> (str, str) needs { sql.Db } fails { sql.Error } {
-    let atras = sql"SELECT title FROM history WHERE undone = 0 ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
-    let alante = sql"SELECT title FROM history WHERE undone = 1 ORDER BY id LIMIT 1".scalar_opt<str>()? ?? ""
+    let atras = sql"SELECT title FROM history WHERE undone = 0 AND merge_key <> $DE_LA_APP ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
+    let alante = sql"SELECT title FROM history WHERE undone = 1 AND merge_key <> $DE_LA_APP ORDER BY id LIMIT 1".scalar_opt<str>()? ?? ""
     (atras, alante)
 }
 
 /// Lo siguiente que se desharía (`back`) o se reharía.
 pub fn pending(back: bool) -> Option<Pending> needs { sql.Db } fails { sql.Error } {
     let hecho = !back
-    let id = if back { sql"SELECT max(id) FROM history WHERE undone = 0".scalar_opt<i64>()? } else { sql"SELECT min(id) FROM history WHERE undone = 1".scalar_opt<i64>()? }
+    let id = if back { sql"SELECT max(id) FROM history WHERE undone = 0 AND merge_key <> $DE_LA_APP".scalar_opt<i64>()? } else { sql"SELECT min(id) FROM history WHERE undone = 1 AND merge_key <> $DE_LA_APP".scalar_opt<i64>()? }
     let .Some(i) = id else { return .None }
-    sql"SELECT p.id AS id, p.batch AS batch, p.title AS title, count(*) AS steps, sum(length(h.changes)) AS weight FROM history p JOIN history h ON h.id = p.id OR (p.batch <> 0 AND h.batch = p.batch AND h.undone = $hecho) WHERE p.id = $i GROUP BY p.id".query_opt<Pending>()?
+    sql"SELECT p.id AS id, p.batch AS batch, p.title AS title, count(*) AS steps, sum(length(h.changes)) AS weight, CASE WHEN p.batch < 0 THEN 1 ELSE count(DISTINCT h.at_ms || h.title) END AS acts FROM history p JOIN history h ON h.id = p.id OR (p.batch <> 0 AND h.batch = p.batch AND h.undone = $hecho) WHERE p.id = $i GROUP BY p.id".query_opt<Pending>()?
 }
 
 /// Un dato que ha cambiado en un enlace: «in», sus colecciones sin sus puestos; «tags», una por renglón; o «favorite», «read» y «deleted_ms».
@@ -329,7 +371,7 @@ pub fn last_step(undone: bool = false) -> Option<Step> needs { sql.Db } fails { 
 
 priv fn recorrer(atras: bool, now_ms: i64) -> Option<Undone> needs { sql.Db } fails { sql.Error } {
     let .Some(p) = pending(atras)? else { return .None }
-    let r = Undone { title: p.title.clone(), steps: if p.batch < 0 { 1 } else { p.steps.to_u64() } }
+    let r = Undone { title: p.title.clone(), steps: p.acts.to_u64() }
     for _ in 0..p.steps { undo_step(p, atras, now_ms, mut r)? }
     .Some(r)
 }
@@ -384,12 +426,17 @@ priv fn enlace_de(x: Cambio) -> i64 {
 
 /// Quita del historial lo que hablaba de unos enlaces que se van a borrar para siempre: no se puede deshacer, y sus números volverán a usarse. El que en el
 /// orden manual iba delante de uno de ellos pasa a ir delante del siguiente; si no, por un vecino borrado no se podría deshacer nada de lo colocado.
-priv fn olvidar_en(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } {
+priv fn olvidar_en(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Error } { let _ = olvidar_desde(mut tx, ids, 0, std.i64.MAX, std.i64.MAX)? }
+
+/// Lo mismo en unos cuantos apuntes, los que van detrás de `desde` y no pasan de `hasta`. Devuelve el último que ha mirado; 0 si no quedaban.
+priv fn olvidar_desde(mut tx: sql.Tx, ids: [i64], desde: i64, hasta: i64, cuantos: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let ultimo: i64 = 0
     let fuera: Set<i64> = Set.new()
     for i in ids { fuera.insert(i) }
     // Quién va detrás de cada uno de los que se van. Se mira solo si hace falta: recorre la biblioteca entera.
     let detras: Option<Map<str, str>> = .None
-    for x in tx.query_as<Apunte>(sql"SELECT id, changes FROM history")? {
+    for x in tx.query_as<Apunte>(sql"SELECT id, changes FROM history WHERE id > $desde AND id <= $hasta ORDER BY id LIMIT $cuantos")? {
+        ultimo = x.id
         let cambios: Vec<Cambio> = std.json.decode<Vec<Cambio>>(x.changes) ?? continue
         // Juntar repetidos copia en uno lo del otro: sin el otro, deshacerlo se lo quitaría al que queda y se perdería del todo.
         if cambios.any({ y => es_de_repetido(y.c) }) && cambios.any({ y => fuera.contains(enlace_de(y)) }) { let _ = tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")?; continue }
@@ -406,6 +453,25 @@ priv fn olvidar_en(mut tx: sql.Tx, ids: [i64]) needs { sql.Db } fails { sql.Erro
         if quedan.len() == cambios.len() && !vecino { continue }
         let texto = std.json.encode(quedan)
         let _ = if quedan.is_empty() { tx.exec(sql"DELETE FROM history WHERE id = ${x.id}")? } else { tx.exec(sql"UPDATE history SET changes = $texto WHERE id = ${x.id}")? }
+    }
+    ultimo
+}
+
+/// El último apunte que hay; 0 si no hay ninguno.
+pub fn last_change() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce(max(id), 0) FROM history".scalar<i64>()? }
+
+/// Lo que se apuntó, hasta `upto`, de unos enlaces que van a irse, de veinte en veinte apuntes: cada uno puede hablar de cien. Lo que se apunte mientras
+/// tanto no se toca: puede ser que alguno se acaba de sacar de la papelera. Devuelve desde dónde es nuevo lo que haya, para `empty_part`.
+pub fn forget_changes_of(ids: [i64], upto: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let desde: i64 = 0
+    loop {
+        let (visto, ultimo) = sql.tx_write(|mut tx: sql.Tx| -> (i64, i64) {
+            let va = olvidar_desde(mut tx, ids, desde, upto, 20)?
+            // Si se ha quitado el último apunte, el siguiente se lleva su número: por eso se mira en el mismo paso.
+            (va, std.num.min<i64>(upto, tx.scalar<i64>(sql"SELECT coalesce(max(id), 0) FROM history")?))
+        })?
+        if visto == 0 || visto >= upto { return ultimo }
+        desde = visto
     }
 }
 
@@ -480,7 +546,8 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
             } else {
                 let c = std.json.decode<CharlaEntera>(pone) ?? { r.skipped += 1; continue }
                 let _ = tx.exec(sql"INSERT INTO conversaciones(id, titulo, sesion, usada_ms) VALUES($id, ${c.fila.titulo}, ${c.fila.sesion}, ${c.fila.usada_ms})")?
-                for t in c.turnos { let _ = tx.exec(sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion) VALUES(${t.voz}, ${t.texto}, ${t.creado_ms}, $id)")? }
+                let ensenan = con_imagenes(mut tx)?
+                for t in c.turnos { let _ = if ensenan { tx.exec(sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion, imagenes) VALUES(${t.voz}, ${t.texto}, ${t.creado_ms}, $id, ${t.imagenes})")? } else { tx.exec(sql"INSERT INTO turnos(voz, texto, creado_ms, conversacion) VALUES(${t.voz}, ${t.texto}, ${t.creado_ms}, $id)")? } }
             }
             r.done += 1
             continue
@@ -549,7 +616,7 @@ priv fn aplicar(mut tx: sql.Tx, cambios: [Cambio], atras: bool, now_ms: i64, mut
         }
         r.done += 1
     }
-    for id in textos.items_view() { reindexar(mut tx, id)? }
+    reindexar_varios(mut tx, [id for id in textos.items_view()])?
     for id in ids { if hay.cells.contains("b|$id|url") && !r.ids.contains(id) { r.ids.push(id) } }
 }
 

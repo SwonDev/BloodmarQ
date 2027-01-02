@@ -1,0 +1,171 @@
+/// Poner la biblioteca como en una copia cambiando solo lo que es distinto. Borrarlo todo y escribirlo otra vez tenía a todos esperando medio minuto con una
+/// biblioteca grande, y casi siempre lo distinto son unas pocas filas.
+namespace bloodmarq
+
+/// Una tabla, con las columnas que tienen la copia y la de ahora. `clave`, las que nombran una fila; vacía si no tiene. `de`, la que dice de qué enlace es.
+priv struct Tabla_de { nombre: str, columnas: Vec<str>, clave: Vec<str>, de: str }
+/// Una fila: la condición que la nombra, que es su clave, y lo que dice; las dos escritas como para el SQL.
+@derive(sql.Row)
+priv struct Fila_de { k: str, v: str, de: i64 }
+
+/// Lo que hay que saber de la copia, leído antes de coger la biblioteca. De los enlaces, que llevan su página entera, solo la huella.
+pub struct Como_era { ruta: str, tablas: Vec<Tabla_de>, filas: Map<str, Map<str, Fila_de>>, enlaces: Map<i64, Huella> }
+
+/// La de un enlace, aparte la de su página: casi nunca cambia, y escribirla otra vez es casi todo lo que cuesta.
+@derive(Eq)
+priv struct Huella { suya: str, pagina: str }
+
+/// Los enlaces que hay que cambiar: los que sobran y, de los demás, cómo tienen que quedar, y si también su página.
+priv struct Por_cambiar { sobran: Vec<i64>, quedan: Vec<(i64, str, bool)> }
+priv const PAGINA_ENTERA: str = "body"
+
+/// Al quitar una fila de estas, los disparadores se llevan lo que cuelga de ella: se cambian en su sitio, y antes que las demás.
+priv const CON_COLGANTES: [str; 2] = ["collections", "highlights"]
+/// Con qué se hace la fila de un enlace en el índice de búsqueda.
+priv const EN_EL_INDICE: [str; 6] = ["bookmark_urls", "enrichments", "transcript_lines", "media_text", "highlights", "bookmark_tags"]
+
+priv fn entre_comas(cs: [str]) -> str { std.text.join([c.clone() for c in cs], ",") }
+priv fn citadas(cs: [str]) -> str { std.text.join(["quote($c)" for c in cs], " || ',' || ") }
+
+/// Columna a columna y no como una pareja: así el motor la busca por su índice, y de la otra manera recorre la tabla por cada fila.
+priv fn que_la_nombra(cs: [str]) -> str { std.text.join(["'$c = ' || quote($c)" for c in cs], " || ' AND ' || ") }
+/// El número de una fila que se nombra por él.
+priv fn numero_de_fila(k: str) -> i64 { let p = k.split(" = "); std.num.parse_i64(p[p.len() - 1]) ?? 0 }
+
+priv fn Tabla_de.leer(t: Tabla_de) -> Map<str, Fila_de> needs { sql.Db } fails { sql.Error } {
+    let (out, suya): (Map<str, Fila_de>, Vec<str>) = (Map.new(), if t.clave.is_empty() { ["rowid"] } else { t.clave.clone() })
+    for f in sql.frag("SELECT ${que_la_nombra(suya)} AS k, ${citadas(t.columnas)} AS v, ${if t.de.is_empty() { "0" } else { t.de }} AS de FROM ${t.nombre}").query_as<Fila_de>()? { out.insert(f.k.clone(), f.clone()) }
+    out
+}
+priv fn Tabla_de.quitar(t: Tabla_de, k: str) needs { sql.Db } fails { sql.Error } { let _ = sql.frag("DELETE FROM ${t.nombre} WHERE $k").exec()? }
+/// `encima`, si la fila ya está y solo cambia.
+priv fn Tabla_de.poner(t: Tabla_de, v: str, encima: bool) needs { sql.Db } fails { sql.Error } {
+    let cambia = [c.clone() for c in t.columnas if !t.clave.contains(c)]
+    let cola = if encima && !cambia.is_empty() { " ON CONFLICT(${entre_comas(t.clave)}) DO UPDATE SET ${std.text.join(["$c = excluded.$c" for c in cambia], ",")}" } else { "" }
+    let _ = sql.frag("INSERT INTO ${t.nombre}(${entre_comas(t.columnas)}) VALUES($v)$cola").exec()?
+}
+
+priv fn huella_corta(x: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(x))) }
+
+/// La huella de cada enlace, de doscientos en doscientos: con sus textos no cabrían todos a la vez sin que se notara.
+priv fn huellas(columnas: [str]) -> Map<i64, Huella> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Huella> = Map.new()
+    let cortas = [c.clone() for c in columnas if c != PAGINA_ENTERA]
+    let va: i64 = std.i64.MIN
+    loop {
+        let unos = sql.frag("SELECT quote($PAGINA_ENTERA) AS k, ${citadas(cortas)} AS v, id AS de FROM bookmarks WHERE id > $va ORDER BY id LIMIT 200").query_as<Fila_de>()?
+        if unos.is_empty() { break }
+        for f in unos { out.insert(f.de, Huella { suya: huella_corta(f.v), pagina: huella_corta(f.k) }); va = f.de }
+    }
+    out
+}
+
+/// Lee una copia que ya esté al día. Sin la tabla de los enlaces, o sin ninguno, falla: se ha borrado a mitad y SQLite ha creado una vacía, y ponerla dejaría
+/// la biblioteca sin nada.
+pub fn leer_como_era(ruta: str) -> Como_era needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, backup.Error } {
+    let out = Como_era { ruta: ruta.clone(), tablas: [], filas: Map.new(), enlaces: Map.new() }
+    for n in tablas_propias()? {
+        // Lo que le falta al índice es del de ahora, que no viaja en la copia.
+        if n == "por_indexar" { continue }
+        let cs = library.columns_of(n)?
+        out.tablas.push(Tabla_de { nombre: n.clone(), columnas: cs, clave: library.key_columns_of(n)?, de: if cs.contains("bookmark") { "bookmark" } else if cs.contains("bookmark_id") { "bookmark_id" } else { "" } })
+    }
+    provide { sql.sqlite.Open(ruta, .{}) } {
+        let hay = tablas_propias()?
+        if !hay.contains("bookmarks") || sql"SELECT count(*) FROM bookmarks".scalar<i64>()? == 0 { fail backup.Error.Damaged(ruta.clone()) }
+        for i in 0..out.tablas.len() {
+            let suyas = if hay.contains(out.tablas[i].nombre) { library.columns_of(out.tablas[i].nombre)? } else { [] }
+            // De una tabla que entonces no había no queda nada.
+            if suyas.is_empty() { out.filas.insert(out.tablas[i].nombre.clone(), Map.new()); continue }
+            out.tablas[i].columnas = [c.clone() for c in out.tablas[i].columnas if suyas.contains(c)]
+            if out.tablas[i].nombre == "bookmarks" { out.enlaces = huellas(out.tablas[i].columnas)? } else { out.filas.insert(out.tablas[i].nombre.clone(), out.tablas[i].leer()?) }
+        }
+    }
+    out
+}
+
+/// Qué enlaces son distintos ahora.
+priv fn enlaces_distintos(c: Como_era) -> Por_cambiar needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let columnas: Vec<str> = []
+    for t in c.tablas { if t.nombre == "bookmarks" { columnas = t.columnas.clone() } }
+    let hoy = huellas(columnas)?
+    let out = Por_cambiar { sobran: [i for i in hoy.keys_view() if !c.enlaces.contains(i)], quedan: [] }
+    let van: Vec<i64> = [i for i in c.enlaces.keys_view() if hoy.lookup(i) != c.enlaces.lookup(i)]
+    if van.is_empty() { return out }
+    // Abrir una que ya no está crearía una vacía en su lugar.
+    if !(std.sys.Fs.exists(c.ruta) ?? false) { fail sql.Error.NotFound }
+    let cortas = [x.clone() for x in columnas if x != PAGINA_ENTERA]
+    provide { sql.sqlite.Open(c.ruta, .{}) } { for i in van {
+        let entera = if hoy.lookup(i) is .Some(x) && c.enlaces.lookup(i) is .Some(y) { x.pagina != y.pagina } else { true }
+        for f in sql.frag("SELECT '' AS k, ${citadas(if entera { columnas } else { cortas })} AS v, id AS de FROM bookmarks WHERE id = $i").query_as<Fila_de>()? { out.quedan.push((i, f.v.clone(), entera)) }
+    } }
+    out
+}
+
+/// Cambia en cuanto alguien escribe en la biblioteca, sea de este programa o de otro: lo que se guarda va siempre al final del diario.
+priv fn sello_del_diario(base: str) -> (u64, i64) needs { std.sys.Fs } { let x = std.sys.Fs.stat("$base-wal") ?? return (0, 0); (x.len, x.modified.ns) }
+
+/// Lo último que ha hecho la persona.
+priv fn ultimo_del_historial() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce(max(id), 0) FROM history".scalar<i64>()? }
+
+priv const A_LA_ULTIMA: u64 = 3
+
+/// Deja la biblioteca como en la copia, o como estaba. Lo que se pueda mirar sin coger la biblioteca se mira antes; si mientras tanto alguien escribe, se mira
+/// otra vez, y a la cuarta se hace con ella cogida. `guarda` pone a salvo la de ahora: se repite si la persona ha cambiado algo desde entonces.
+pub fn poner_como_era(base: str, c: Como_era, guarda: || -> bool, remate: |u64| -> Result<(), sql.Error>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let salvo: i64 = -1
+    for vez in 0..A_LA_ULTIMA + 1 {
+        let suyo = ultimo_del_historial()?
+        if suyo != salvo { if !guarda() { return false }; salvo = suyo }
+        let sello = sello_del_diario(base)
+        let d = if vez < A_LA_ULTIMA { enlaces_distintos(c)? } else { Por_cambiar { sobran: [], quedan: [] } }
+        let hecho = sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                if ultimo_del_historial()? != salvo { return false }
+                if vez < A_LA_ULTIMA && sello_del_diario(base) != sello { return false }
+                if vez == A_LA_ULTIMA { d = enlaces_distintos(c)? }
+                library.sync_pause(mut tx)?
+                let (ids, frases) = cambiar_filas(c, d)?
+                library.queue_reindex(mut tx, ids, frases)?
+            }
+            remate(tx.id())?
+            true
+        })?
+        if hecho { return true }
+    }
+    false
+}
+
+/// Devuelve los enlaces y las frases cuyo índice ya no vale.
+priv fn cambiar_filas(c: Como_era, d: Por_cambiar) -> (Vec<i64>, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let (ids, frases, nombres): (Set<i64>, Vec<i64>, Vec<str>) = (Set.new(), [], [])
+    for t in c.tablas { if t.nombre == "bookmarks" {
+        for i in d.sobran { ids.insert(i); t.quitar("id = $i")? }
+        let corta = Tabla_de { nombre: t.nombre.clone(), columnas: [x.clone() for x in t.columnas if x != PAGINA_ENTERA], clave: t.clave.clone(), de: "" }
+        for (i, v, entera) in d.quedan { ids.insert(i); if entera { t.poner(v, true)? } else { corta.poner(v, true)? } }
+    } }
+    let orden: Vec<str> = [x.clone() for x in CON_COLGANTES]
+    for t in c.tablas { if t.nombre != "bookmarks" && !orden.contains(t.nombre) { orden.push(t.nombre.clone()) } }
+    // Cambiar una tabla puede mover otra por los disparadores: se repasa hasta que no quede nada distinto.
+    for _ in 0..4u64 {
+        let quieto = true
+        for n in orden { for t in c.tablas { if t.nombre == n {
+            let (era, hoy) = (c.filas.lookup(n) ?? Map.new(), t.leer()?)
+            let (encima, cuenta) = (CON_COLGANTES.any({ x => x == n }), EN_EL_INDICE.any({ x => x == n }))
+            let (fuera, dentro): (Vec<Fila_de>, Vec<(Fila_de, bool)>) = ([], [])
+            for f in hoy.values_view() { if era.lookup(f.k) is .Some(x) { if x.v != f.v && !encima { fuera.push(f.clone()) } } else { fuera.push(f.clone()) } }
+            for f in era.values_view() { if hoy.lookup(f.k) is .Some(x) { if x.v != f.v { dentro.push((f.clone(), encima)) } } else { dentro.push((f.clone(), false)) } }
+            if fuera.is_empty() && dentro.is_empty() { continue }
+            quieto = false
+            for f in fuera { t.quitar(f.k)? }
+            for (f, ya) in dentro { t.poner(f.v, ya)? }
+            if cuenta { for f in fuera { ids.insert(f.de) }; for (f, _) in dentro { ids.insert(f.de) } }
+            if n == "transcript_lines" { for f in fuera { frases.push(numero_de_fila(f.k)) }; for (f, _) in dentro { frases.push(numero_de_fila(f.k)) } }
+            if n == "tags" { for (f, _) in dentro { nombres.push("${numero_de_fila(f.k)}") } }
+        } } }
+        if quieto { break }
+    }
+    // Una etiqueta que se llama de otra manera cambia en todos los que la llevan.
+    for k in nombres { for x in sql.frag("SELECT bookmark_id AS id, '' AS texto FROM bookmark_tags WHERE tag_id = $k").query_as<Con_direccion>()? { ids.insert(x.id) } }
+    ([i for i in ids.items_view()], frases)
+}

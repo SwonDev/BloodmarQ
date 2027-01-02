@@ -19,8 +19,7 @@ for f in $I apps/bloodmarq-compartir/Info.plist; do
   [ "$(plutil -extract CFBundleVersion raw $f)" = "$N" ] || { echo "No he podido cambiar la compilación en $f" >&2; exit 1; }
 done
 for f in apps/*/package.blood; do poner "$f" "s|^( *version: \")[^\"]*|\1$V|" "version: \"$V\""; done
-poner apps/bloodmarq-mcp/main.blood "s|(Config\.new\(\"bloodmarq\.mcp\", \")[^\"]*|\1$V|" "\"bloodmarq.mcp\", \"$V\""
-poner apps/bloodmarq/novedades.blood "s|(pub const VERSION: str = \")[^\"]*|\1$V|" "pub const VERSION: str = \"$V\""
+for f in apps/bloodmarq-mcp/main.blood apps/bloodmarq/novedades.blood; do poner $f "s|(const VERSION: str = \")[^\"]*|\1$V|" "const VERSION: str = \"$V\""; done
 for f in README.md README.en.md README.zh.md; do
   [ -z "$DMG" ] || poner $f "/BloodmarQ\\.dmg\"><b>DMG/s/(\\(|（)[0-9]+ MB/\\1$DMG MB/" "$DMG MB"
   [ -z "$APP" ] || poner $f "s/(ocupa|takes|本身占) [0-9]+ MB/\\1 $APP MB/" "$APP MB"

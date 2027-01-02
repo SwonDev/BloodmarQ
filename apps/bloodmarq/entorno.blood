@@ -10,9 +10,24 @@ priv const AJUSTES_SABIDOS: str = " registry strictssl cafile noproxy proxy http
 /// Y cómo empiezan las claves más corrientes, estén donde estén.
 priv const CLAVES_SUELTAS: [str; 16] = ["sk-", "sk_live", "sk_test", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza", "hf_", "npm_", "eyJ", "Bearer ", "-----BEGIN"]
 
+priv fn separa(b: u8) -> bool { b == ' ' || b == '\t' || b == '"' || b == '\'' || b == '=' || b == '/' || b == ',' || b == '(' }
+/// «usuario:clave@servidor», con protocolo delante o sin él. «git@github.com:ana/x» no lleva ninguna, ni «node:20@sha256:…».
+priv fn lleva_usuario_y_clave(v: str) -> bool {
+    let b = std.bytes.of_str(v)
+    for i in 1..b.len() {
+        if b[i] != '@' || i + 1 == b.len() || !std.text.is_ascii_alnum(b[i + 1]) || v[i + 1..b.len()].starts_with("sha256:") { continue }
+        let a = i
+        while a > 0 && !separa(b[a - 1]) { a -= 1; if b[a] == ':' && a > 0 && a + 1 < i && std.text.is_ascii_alnum(b[a - 1]) { return true } }
+    }
+    false
+}
+
+/// Un proxy puede llevar solo la clave delante de la arroba, sin usuario.
+priv fn es_proxy_con_clave(nombre: str, valor: str) -> bool { std.text.lower(nombre).contains("proxy") && valor.contains("@") }
+
 /// Si un valor puede enseñarse: ni una clave de las que se reconocen, ni una dirección con usuario o con parámetros, ni nada con un tramo que parece una clave.
 priv fn valor_a_la_vista(v: str) -> bool {
-    if CLAVES_SUELTAS.any({ x => v.contains(x) }) { return false }
+    if CLAVES_SUELTAS.any({ x => v.contains(x) }) || lleva_usuario_y_clave(v) { return false }
     let resto = v.clone()
     if (try v.find("://")) is .Ok(i) { resto = v[i + 3..v.len()].clone(); if resto.contains("@") || resto.contains("?") { return false } }
     else if !v.starts_with("/") { return true }
@@ -38,7 +53,7 @@ pub fn sin_claves(texto: str) -> str {
         if l.byte(0) == ' ' || l.byte(0) == '\t' { if pasa && valor_a_la_vista(t) { out.push(l.clone()) }; continue }
         let i = l.find("=") ?? (l.find(": ") ?? { if l.ends_with(":") { l.len() - 1 } else { pasa = false; continue } })
         // Lo que cuelga de un ajuste de yarn lleva sus propias claves dentro.
-        pasa = ajuste_sabido(l[0..i].clone()) && valor_a_la_vista(l[i..l.len()].clone())
+        pasa = ajuste_sabido(l[0..i].clone()) && valor_a_la_vista(l[i..l.len()].clone()) && !es_proxy_con_clave(l[0..i], l[i..l.len()])
         if pasa { out.push(l.clone()) }
         if l.ends_with(":") { pasa = false }
     }
@@ -69,7 +84,7 @@ priv const VARIABLES_SABIDAS: str = " PATH HOME USER LOGNAME SHELL PWD OLDPWD SH
 
 /// Si una variable puede pasarle al asistente: es de las que se saben, o su valor es solo una ruta de este Mac, un número, sí o no.
 pub fn variable_sabida(nombre: str, valor: str) -> bool {
-    if !valor_a_la_vista(valor) { return false }
+    if !valor_a_la_vista(valor) || es_proxy_con_clave(nombre, valor) { return false }
     if VARIABLES_SABIDAS.contains(" $nombre ") || nombre.starts_with("LC_") || nombre.starts_with("BLOODMARQ_") { return true }
     if nombre_de_clave(nombre) { return false }
     let v = valor.trim().replace("\"", "").replace("'", "").clone()
@@ -94,7 +109,7 @@ priv fn renglon_con_clave(l: str) -> bool {
         if b[i] != '=' { continue }
         let a = i
         while a > 0 && (std.text.is_ascii_alnum(b[a - 1]) || b[a - 1] == '_') { a -= 1 }
-        if a < i && nombre_de_clave(l[a..i]) { return true }
+        if a < i && (nombre_de_clave(l[a..i]) || (std.text.lower(l[a..i]).contains("proxy") && (lleva_usuario_y_clave(l[i..l.len()]) || solo_el_valor(l[i + 1..l.len()]).split(" ")[0].contains("@")))) { return true }
     }
     let ps: Vec<str> = [p.clone() for p in l.trim().split(" ") if !p.is_empty()]
     // Lo que se exporta lo hereda todo lo que se arranque: solo pasa lo que se sabe.
@@ -188,6 +203,17 @@ priv fn variables_de_instalar(e: str, camino: str) -> Vec<str> {
         "UV_TOOL_DIR=$e/uv", "UV_TOOL_BIN_DIR=$e/bin", "PIPX_HOME=$e/pipx", "PIPX_BIN_DIR=$e/bin", "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1"]
 }
 
+/// `ssh` no mira las variables de proxy. Delante del suyo va uno que sale por el paso cuando lo hay; `git`, `rsync`, `scp` y `sftp` lo usan sin saberlo.
+priv fn ssh_por_el_paso(e: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let dir = "$e/paso"
+    let ssh = "#!/bin/sh\n[ -n \"$$BLOODMARQ_PASO\" ] && exec /usr/bin/ssh -o ProxyCommand=\"/usr/bin/nc -X connect -x 127.0.0.1:$$BLOODMARQ_PASO %h %p\" \"$$@\"\nexec /usr/bin/ssh \"$$@\"\n"
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write_atomic("$dir/ssh", std.bytes.of_str(ssh)) ?? ()
+    for x in ["scp", "sftp"] { std.sys.Fs.write_atomic("$dir/$x", std.bytes.of_str("#!/bin/sh\nexec /usr/bin/$x -S \"$dir/ssh\" \"$$@\"\n")) ?? () }
+    let _ = correr("/bin/chmod", ["755", "$dir/ssh", "$dir/scp", "$dir/sftp"], 5)
+    dir
+}
+
 /// Las variables con que arranca el arnés. Las de instalar solo valen en su terminal (`BASH_ENV`): los servidores MCP de la persona siguen con lo suyo.
 pub fn entorno(datos: str, nativo: bool) -> Vec<str> needs { macos.Sys, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let e = sin_enlace(datos, "asistente/entorno")
@@ -197,7 +223,7 @@ pub fn entorno(datos: str, nativo: bool) -> Vec<str> needs { macos.Sys, sql.Db, 
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "$casa/.local/bin"] { if !":$camino:".contains(":$d:") { camino.push(":$d") } }
     let out = configuracion_limpia(datos)
     if en_ensayo() { out.push("HOME=${casa_del_asistente(datos)}"); out.push("TMPDIR=${sin_enlace(datos, "asistente/tmp")}") }
-    let instalar = variables_de_instalar(e, camino)
+    let instalar = variables_de_instalar(e, "${ssh_por_el_paso(e)}:$camino")
     if !nativo { for v in instalar { out.push(v.clone()) }; return out }
     let guion = "$e/terminal.sh"
     let lineas: Vec<str> = []
@@ -227,20 +253,21 @@ pub fn programas_puestos(casa: str) -> Vec<str> needs { macos.Sys, std.sys.Fs } 
 pub const REPASO: str = r##"
 use strict; use Fcntl ':mode'; use Cwd 'realpath'; use File::Glob 'bsd_glob'; use File::Copy 'copy'; use Time::HiRes 'lstat';
 my ($modo, $antes, $id, $cwd, $casa, $ent, $orden) = @ARGV;
-my ($nota, $TOPE) = ("$antes/$id.orden", 400);
+# De una carpeta que solo se nombra, hasta 400 archivos; de lo que se sabe que se va a tocar, hasta 2000: clonarlos es cosa de un momento.
+my ($nota, $TOPE, $CABEN) = ("$antes/$id.orden", 400, 2000);
 my %fuera = map { $_ => 1 } qw(node_modules .git .venv venv __pycache__ target .next .blood DerivedData .DS_Store);
 sub huella { my @s = lstat($_[0]); @s && S_ISREG($s[2]) ? "$s[1]-$s[7]-$s[9]" : '' }
 # Lo del sistema, lo de los programas y lo suyo no son archivos de la persona.
 my $suyo = $ent; $suyo =~ s{/entorno$}{}; $_ = realpath($_) // $_ for $suyo, $casa;
 sub ajeno { $_[0] =~ m{^/(System|usr|bin|sbin|dev|opt|Library|Applications|cores|private/(var|etc))(/|$)} || $_[0] =~ m{^\Q$casa\E/(Library|\.[^/]+)(/|$)} || $_[0] =~ m{^\Q$suyo\E(/|$)} }
 sub dentro {
-  my ($d, $hondo) = @_; my @cola = ($d); my @out;
+  my ($d, $hondo, $tope) = @_; $tope ||= $TOPE; my @cola = ($d); my @out;
   while (defined(my $x = shift @cola)) {
     opendir(my $h, $x) or next;
     for my $n (readdir $h) {
       next if $n eq '.' || $n eq '..' || $fuera{$n} || $n =~ /\n/;
       my @s = lstat("$x/$n") or next;
-      if (S_ISREG($s[2])) { push @out, "$x/$n"; return if @out > $TOPE } elsif (S_ISDIR($s[2]) && $hondo) { push @cola, "$x/$n"; return if @cola > $TOPE }
+      if (S_ISREG($s[2])) { push @out, "$x/$n"; return if @out > $tope } elsif (S_ISDIR($s[2]) && $hondo) { push @cola, "$x/$n"; return if @cola > $tope }
     }
     closedir $h;
   }
@@ -258,6 +285,10 @@ sub instalado {
 
 if ($modo eq 'antes') {
   mkdir $antes; my (%f, %d, %n, @bases, %vista);
+  # Sin copia, lo que borra no se hace; lo demás sí, y se dice. Tarda demasiado, no cabe o no deja escribir: da igual por qué.
+  my $pierde = $orden =~ /\b(?:rm|srm|shred|unlink|rmdir|rmtree|rmSync|truncate)\b|-delete\b|--del\b|\bgit\s[^;&|\n]*(?:\bclean\b|--hard)/ ? 'lo que nombra la orden' : '';
+  my $sin_copia = sub { unlink $nota, bsd_glob("$antes/$id.c*"); print $pierde ? "SIN VUELTA: $pierde" : 'SIN COPIA'; exit };
+  local $SIG{ALRM} = $sin_copia; alarm 15;
   my $trozos = sub {
     my $t = shift; my @r; my %u;
     $t =~ s/\\\n//g; $t =~ s/\$\{?HOME\}?/$casa/g;
@@ -288,16 +319,62 @@ if ($modo eq 'antes') {
   # Un programa que él mismo ha escrito nombra dentro los archivos que toca.
   my @programas = grep { -s $_ < 262144 && -T $_ } keys %f;
   { my $x = $orden; while ($x =~ /([^\s"';|&<>()=]+\.(?:py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash))\b/g) { for my $b ('', map { "$_/" } @bases) { my $p = "$b$1"; $p =~ s{^~/}{$casa/}; push @programas, $p if $p =~ m{^/} && -f $p && -s $p < 262144 } } }
-  for my $p (@programas) { next unless $p =~ /\.(py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash)$/; next if $vista{"programa$p"}++; open(my $h, '<', $p) or next; local $/; my $x = <$h>; $programado .= "\n$x"; my @u = $trozos->($x); (my $b = $p) =~ s{/[^/]*$}{}; push @bases, $b; $mirar->(1, @u); $mirar->(0, @u) }
+  for my $p (@programas) { next unless $p =~ /\.(py|sh|js|mjs|ts|rb|pl|swift|php|zsh|bash)$/; next if $p =~ m{/(?:node_modules|site-packages|\.venv|venv|\.npm)/}; next if $vista{"programa$p"}++; open(my $h, '<', $p) or next; local $/; my $x = <$h>; $programado .= "\n$x"; my @u = $trozos->($x); (my $b = $p) =~ s{/[^/]*$}{}; push @bases, $b; $mirar->(1, @u); $mirar->(0, @u) }
   # Lo que una orden borra tiene que poder volver. Si de una carpeta que va a borrar no cabe la copia, se dice y la orden no se hace.
   my @borra; my $todo = "$orden\n$programado"; $todo =~ s/\\\n//g;
+  # «x=rm; $x -rf …»: con su valor puesto.
+  { my %v = (PWD => $bases[-1]); $v{$1} = $2 while $todo =~ /(?:^|[\s;&|(])([A-Za-z_]\w*)=["']?([^\s"';&|)]+)/g; $todo =~ s/\$\{?(\w+)\}?/exists $v{$1} ? $v{$1} : "\$$1"/ge }
+  # De lo que se sabe exactamente qué archivos son, se guardan esos y no hace falta que quepa la carpeta entera.
+  my $guarda = sub { my $b = shift; my @l = grep { length && !m{(^|/)(node_modules|\.git)(/|$)} } @_; my @r = map { m{^/} ? $_ : "$b/$_" } @l; my @todos; for my $x (@r) { $x =~ s{/$}{}; if (-d $x && !-l $x) { my $l = dentro($x, 1, $CABEN) or return 0; push @todos, @$l } elsif (-f $x) { push @todos, $x } } return 0 if @todos > $CABEN; for (@todos) { my $y = realpath($_); return 0 if !defined $y; $f{$y} = 1 } 1 };
+  my $dice = sub { open(my $h, '-|', @_) or return; my @l = <$h>; close($h) or return; chomp @l; \@l };
+  my $de_git = 0;
+  while ($todo =~ /\bgit\s+(?:-C\s+(\S+)\s+)?(clean\b[^;&|\n]*|reset\s+--hard[^;&|\n]*|checkout\s+(?:(?:--\s+)?\.|-f\b|--force\b)[^;&|\n]*|restore\s[^;&|\n]*)/g) {
+    my ($c, $q) = ($1, $2); my $bien = 0;
+    for my $b (reverse grep { -d } (defined $c ? ($c =~ m{^/} ? $c : map { "$_/$c" } @bases) : @bases)) {
+      my $top = $dice->('/usr/bin/git', '-C', $b, 'rev-parse', '--show-toplevel') or next; $top = $top->[0] // next;
+      if ($q =~ /^clean/) { my $con = 'n' . join '', map { $q =~ /\s-\w*$_/ ? $_ : () } qw(d x X); my $l = $dice->('/usr/bin/git', '-C', $b, '-c', 'core.quotePath=false', 'clean', "-$con") or last; $bien = $guarda->($b, grep { !m{(^|/)(node_modules|dist|build|target|coverage|out|\.next|\.turbo)/?$} } map { s/^Would remove //r } grep { /^Would remove / } @$l) }
+      else { my $l = $dice->('/usr/bin/git', '-C', $top, '-c', 'core.quotePath=false', 'diff', '--name-only', $q =~ /^(?:reset|checkout\s+-(?:f|-force))/ ? 'HEAD' : ()) or last; $bien = $guarda->($top, @$l) }
+      last;
+    }
+    $de_git = $bien ? 1 : -1; last if !$bien;
+  }
+  # Un `find` que borra por el nombre: se le pregunta primero a él mismo cuáles son.
+  $todo =~ s{\bfind\s+([^;&|<>`\$\n()]*?)\s+(?:-delete\b|-exec\w*\s+(?:/bin/)?rm\b[^;&|\n]*(?:\\;|\+|;)?)}{
+    my ($todo_, $que) = ($&, $1); my $l = $que =~ /-(?:exec|ok|fprint|fls|delete)/ || $que !~ /-i?(?:name|path)\b/ ? undef : $dice->('/bin/sh', '-c', "cd \"\$1\" && find $que -type f -print 2>/dev/null; true", 'sh', $bases[-1]);
+    defined $l && $guarda->($bases[-1], @$l) ? 'true' : $todo_ }ge;
+  # Lo que se copia o se mueve encima de otros con el mismo nombre los pisa.
+  my $sobra = $todo =~ /\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\bgit\s+stash\s+(?:drop|clear)\b/ ? 1 : 0;
+  while ($todo =~ /(?:^|[\s;&|(])(mv|cp|ditto|rsync)\s+((?:"[^"\n]*"|'[^'\n]*'|\\.|[^;&|\n"'\\])*)/g) {
+    my ($q, $x) = ($1, $2); my @van; push @van, $1 while $x =~ /((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)/g;
+    @van = map { s/^(["'])(.*)\1$/$2/r =~ s/\\(.)/$1/gr } grep { !/^-/ } @van; next if @van < 2;
+    my @abre = map { my $y = $_; $y =~ s{^~(?=/|$)}{$casa}; $y =~ s{^\$\{?HOME\}?}{$casa}; my @r; for my $p ($y =~ m{^/} ? ($y) : map { "$_/$y" } @bases) { my @g = $p =~ /[*?\[]/ ? bsd_glob($p =~ s/ /\\ /gr) : ($p); @g = grep { -e } @g; if (@g) { @r = @g; last } } [@r, $y =~ m{/$} ? '/' : ''] } @van;
+    my $a = pop @abre; pop @$a; my ($d) = grep { -d } @$a; next unless defined $d; $d = realpath($d);
+    my @pisa; for my $o (@abre) { my $barra = pop @$o; for my $s (@$o) { if (-d $s) { my $base = ($q eq 'ditto' || $q eq 'rsync' && $barra) ? '' : '/' . ($s =~ m{([^/]+)/?$})[0]; my $l = dentro($s, 1, $CABEN); if (!$l) { $sobra = 1; next } (my $raiz = $s) =~ s{/$}{}; push @pisa, map { $d . $base . substr($_, length $raiz) } @$l } else { push @pisa, "$d/" . ($s =~ m{([^/]+)$})[0] } } }
+    @pisa = grep { -f } @pisa; if (@pisa > $CABEN) { $sobra = 1 } else { $f{realpath($_)} = 1 for @pisa }
+  }
+  # Lo que se saca de un `tar` también pisa. Lo que trae lo dice él o, si le llega de otro, la carpeta de la que sale.
+  my $de_tar; while ($todo =~ /\btar\s+((?:"[^"\n]*"|'[^'\n]*'|\\.|[^;&|\n"'\\])*)/g) {
+    my @van; my $x = $1; push @van, $1 =~ s/^(["'])(.*)\1$/$2/r while $x =~ /((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)/g;
+    my ($c, $que) = ($bases[-1], ''); for my $i (0 .. $#van) { $c = $van[$i + 1] if $van[$i] eq '-C' && defined $van[$i + 1] } $c =~ s{^~(?=/|$)}{$casa}; $c = "$bases[-1]/$c" if $c !~ m{^/};
+    $que = $1 if ($van[0] // '') =~ /^-?([a-zA-Z]+)$/; $que .= $_ for grep { /^-[a-zA-Z]+$/ && $_ ne '-C' } @van; next if $que !~ /[cx]/;
+    if ($que =~ /c/ && $que !~ /x/) { my $l = -d $c ? dentro($c, 1, $CABEN) : undef; $de_tar = $l ? [map { substr $_, length($c) + 1 } @$l] : undef; next }
+    my ($de) = grep { /\.(?:tar|tgz|tbz|txz|tar\.\w+|zip)$/ } @van; $de = "$bases[-1]/$de" if defined $de && $de !~ m{^[/~]}; $de =~ s{^~(?=/)}{$casa} if defined $de;
+    my $trae = defined $de ? $dice->('/usr/bin/tar', '-tf', $de) : $de_tar; if (!$trae) { $sobra = 1; next }
+    my @pisa = grep { -f } map { "$c/" . s{^\./}{}r } @$trae; if (@pisa > $CABEN) { $sobra = 1 } else { $f{realpath($_)} = 1 for @pisa }
+  }
   push @borra, $1 while $todo =~ /(?:^|[\s;&|(`])(?:sudo\s+)?(?:\/bin\/)?(?:rm|srm|shred|unlink|rmdir)\s+([^;&|\n]+)/g;
   push @borra, $1 while $todo =~ /\bfind\s+([^;&|\n]+?)\s+-[^;&|\n]*(?:-delete|-exec\w*\s+(?:\/bin\/)?rm)\b/g;
   push @borra, $1 while $todo =~ /(?:rmtree|rmSync|rm_rf|rm_r|remove_dir_all|removeItem|rimraf|remove_tree)\s*\(?([^)\n]*)/g;
-  push @borra, $1 while $todo =~ /\brsync\s[^;&|\n]*--delete[^;&|\n]*\s(\S+)\s*(?:$|[;&|\n])/gm;
+  # De `rsync` solo pierde la carpeta de destino, que es lo último que no es una opción, vayan donde vayan las opciones.
+  while ($todo =~ /\brsync\s+((?:"[^"\n]*"|'[^'\n]*'|\\.|[^;&|\n"'\\])*)/g) {
+    my $x = $1; next unless $x =~ /(?:^|\s)--del(?:ete(?:-\w+)*)?(?=\s|$)/;
+    my ($salta, @van) = (0); push @van, $1 while $x =~ /((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)/g;
+    my @sitios; for my $y (@van) { if ($salta) { $salta = 0; next } if ($y =~ /^-/) { $salta = $y =~ /^(?:-[a-zA-Z]*[efTBM@]|--(?:rsh|exclude|include|filter|exclude-from|include-from|files-from|log-file|backup-dir|suffix|link-dest|copy-dest|compare-dest|partial-dir|temp-dir|port|timeout|max-size|min-size|max-delete|bwlimit|rsync-path|password-file|chmod|chown|info|out-format))$/; next } last if $y =~ /^(?:\d*>|#)/; push @sitios, $y }
+    push @borra, $sitios[-1] if @sitios > 1;
+  }
   # Cuando no se puede saber desde aquí qué archivos son, tiene que haber copia de todas las carpetas que nombra.
-  my $a_ciegas = $todo =~ /\bxargs\b[^;\n]*\b(?:rm|unlink|shred)\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\(|\b(?:unlinkSync|rmSync|rmdirSync|unlink)\s*\(|\bFile\.(?:delete|unlink)|\bFileUtils\.|\bremoveItem|\brmtree|\bremove_file|\bremove_dir|-delete\b|-exec\w*\s+(?:\/bin\/)?rm\b|\brm\s[^;&|\n]*(?:\$|`)/;
-  my @sueltos; my @enteras; my $git = $todo =~ /\bgit\s+(?:-C\s+\S+\s+)?(?:clean\b|reset\s+--hard|checkout\s+(?:--\s|\.)|restore\s)/;
+  my $a_ciegas = $todo =~ /\bxargs\b[^;\n]*\b(?:rm|unlink|shred)\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\(|\b(?:unlinkSync|rmSync|rmdirSync|unlink)\s*\(|\bFile\.(?:delete|unlink)|\bFileUtils\.|\bremoveItem|\brmtree|\bremove_file|\bremove_dir|\b(?:perl|ruby|python[\d.]*)\b[^\n]*\bunlink\b|(?<!-)-delete\b|-exec\w*\s+(?:\/bin\/)?rm\b|\brm\s[^;&|\n]*(?:\$|`)|\brsync\s(?=[^;&|\n]*--del)[^;&|\n]*(?:\$(?!\{?HOME\b)|`)/;
+  my @sueltos; my @enteras; my $git = $de_git < 1 && $todo =~ /\bgit\s+(?:-C\s+\S+\s+)?(?:clean\b|reset\s+--hard|checkout\s+(?:--\s|\.|-f\b|--force\b)|restore\s)/;
   for my $x (map { $trozos->($_) } map { my $b = $_; my $antes_ = "$orden\n$programado"; my %v; $v{$1} = $2 while $antes_ =~ /\b([A-Za-z_]\w*)\s*=\s*["']?([^\s"';&|)]+)/g; $b =~ s/\$\{?(\w+)\}?/exists $v{$1} ? $v{$1} : "\$$1"/ge; $b =~ s/\b(\w+)\b/my $w = $1; exists $v{$w} && $v{$w} =~ m{^[~\/]} ? $v{$w} : $w/ge; $b } @borra) {
     $x =~ s{^~(?=/|$)}{$casa};
     for my $p ($x =~ m{^/} ? ($x) : map { "$_/$x" } @bases) { for my $g ($p =~ /[*?\[{]/ ? bsd_glob($p) : ($p)) { next if !-e $g || -l $g; my $r = realpath($g); -d $r ? push @enteras, $r : push @sueltos, $r } }
@@ -305,7 +382,7 @@ if ($modo eq 'antes') {
   push @enteras, @bases[1 .. $#bases] if $git;
   push @enteras, grep { $_ ne $cwd } keys %d if $a_ciegas;
   my $no_se = $a_ciegas && !@enteras && !@sueltos && !%f;
-  my %regenera = map { $_ => 1 } qw(node_modules __pycache__ .venv venv target .next dist build .blood DerivedData .cache);
+  my %regenera = map { $_ => 1 } qw(node_modules __pycache__ .venv venv target .next dist build out coverage .turbo .svelte-kit .pytest_cache .blood DerivedData .cache);
   my %dichas;
   for my $r (@enteras) {
     (my $n = $r) =~ s{.*/}{}; next if $regenera{$n} || $r =~ m{^\Q$suyo\E(/|$)};
@@ -317,14 +394,15 @@ if ($modo eq 'antes') {
   # Un archivo suelto que no entra en el repaso, como los del sistema, tampoco vuelve.
   for my $r (@sueltos) { $dichas{$r} = 1 if !$f{$r} && $r !~ m{^\Q$suyo\E/} }
   $dichas{'algo que no se puede saber de antemano'} = 1 if $no_se;
+  $pierde = join ', ', @sueltos, grep { (my $n = $_) =~ s{.*/}{}; !$regenera{$n} } @enteras;
   if (%dichas || $todo =~ /\bdiskutil\s+(?:erase|partition|secureErase|apfs\s+delete)|\bnewfs_|\bmkfs|\bdd\s[^\n]*of=\/dev\//i) { print "SIN VUELTA: ", join(', ', sort keys %dichas) || 'un disco'; exit }
-  open(my $s, '>', $nota) or exit; my $k = 0;
+  open(my $s, '>', $nota) or $sin_copia->(); my $k = 0;
   for my $x (sort keys %d) {
     next if $x =~ m{^(/|/Users|/Volumes|/Volumes/[^/]+|/private|/private/tmp|\Q$casa\E)$} || ajeno($x);
     for my $hondo (1, 0) { my $l = dentro($x, $hondo) or next; print $s "D\t$hondo\t$x\n"; $f{$_} = 1 for @$l; last }
   }
   for my $x (sort keys %f) {
-    next if $x =~ /[\n\t]/; last if ++$k > 2 * $TOPE;
+    next if $x =~ /[\n\t]/; if (++$k > $CABEN) { $sobra = 1; last }
     my ($c, $h) = ("$antes/$id.c$k", huella($x)); next if !$h;
     my $bien = syscall(462, -2, $x, -2, $c, 0) == 0;
     # En otro disco no se clona: se copia si no es grande.
@@ -336,12 +414,15 @@ if ($modo eq 'antes') {
   }
   for (sort keys %n) { print $s "N\t$_\n" unless /[\n\t]/ }
   print $s "I\t$_\n" for sort keys %{ instalado() };
-  close $s;
+  # Con el disco lleno, la lista se queda a medias sin que nada falle antes.
+  alarm 0; close $s or $sin_copia->();
+  # Lo demás queda guardado; de esto hay una parte que no.
+  print 'SIN COPIA' if $sobra;
 } else {
   open(my $s, '<', $nota) or exit; my (%f, @d, @n, %i, @salen);
   while (<$s>) { chomp; my ($q, @x) = split /\t/; if ($q eq 'F') { $f{$x[2]} = [@x] } elsif ($q eq 'D') { push @d, [@x] } elsif ($q eq 'N') { push @n, $x[0] } else { $i{$x[0]} = 1 } }
   close $s; unlink $nota;
-  for my $x (sort keys %f) { my ($h, $c) = @{ $f{$x} }; next if $c eq '-'; if (huella($x) eq $h) { unlink $c } else { push @salen, [$x, $c] } }
+  for my $x (sort keys %f) { my ($h, $c) = @{ $f{$x} }; if ($c eq '-') { print "SIN COPIA\t$x\n" if huella($x) ne $h; next } if (huella($x) eq $h) { unlink $c } else { push @salen, [$x, $c] } }
   my %nuevo;
   for (@d) { my $l = dentro($_->[1], $_->[0]) || dentro($_->[1], 0) || []; $f{$_} || $nuevo{$_}++ for @$l }
   for my $x (@n) { my $r = -e $x ? realpath($x) : next; my @l = -d $r ? @{ dentro($r, 1) || [] } : huella($r) ? ($r) : (); $f{$_} || $nuevo{$_}++ for @l }

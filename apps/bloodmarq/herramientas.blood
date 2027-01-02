@@ -151,7 +151,7 @@ pub fn herramientas() -> Vec<agent.ToolSpec> {
         }
         agent.ToolSpec {
             name: "guardar_enlace"
-            description: "Guarda una dirección que la persona ha dado, o un archivo suyo del Mac con `archivo`; con `nota`, le apunta lo que pida. Nunca inventes direcciones."
+            description: "Guarda una dirección que la persona ha dado, o un archivo suyo del Mac con `archivo`; con `nota`, le apunta lo que pida. Una lista de reproducción de YouTube entra entera, con todos sus vídeos. Nunca inventes direcciones."
             parameters_json: r#"{"type":"object","properties":{"url":{"type":"string"},"archivo":{"type":"string","description":"Ruta absoluta"},"coleccion":{"type":"string"},"etiquetas":{"type":"array","items":{"type":"string"}},"nota":{"type":"string"},"privado":{"type":"boolean","description":"Solo si la persona lo pide en este mensaje: cambiar la que ya tiene guardada en privado."}}}"#
         }
         agent.ToolSpec {
@@ -370,6 +370,11 @@ pub fn herramientas() -> Vec<agent.ToolSpec> {
             parameters_json: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}}}"#
         }
         agent.ToolSpec {
+            name: "guardar_los_de_dentro"
+            description: "Guarda todos los enlaces que lleva una publicación de X y aún no se tienen, en su misma colección."
+            parameters_json: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"privado":{"type":"boolean"}},"required":["ids"]}"#
+        }
+        agent.ToolSpec {
             name: "dejar_asi"
             description: "Saca de «A medias» los que no tienen arreglo; su ficha sigue diciendo qué les pasó. Sin `ids`, todos ellos."
             parameters_json: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}}}"#
@@ -484,10 +489,24 @@ priv struct Bien { hecho: str, tipo: str = TIPO_HECHO }
 /// El error va primero: así `{"error":...}` sigue sirviendo para saber que algo no se ha hecho.
 priv fn fallida_tipo(q: str, tipo: str) -> str { std.json.encode(Fallida { error: q.clone(), tipo: tipo.clone() }) }
 priv fn fallida(q: str) -> str { fallida_tipo(q, TIPO_FALLO) }
+priv const NOTA_LARGA: str = "La nota no cabe de una vez: no se ha guardado nada. Guárdalo con una primera parte y llama otra vez a esta misma herramienta con el resto: se añade debajo."
 priv fn mal_argumento(q: str) -> str { fallida_tipo(q, TIPO_ARGUMENTOS) }
 priv fn no_existe_eso(q: str) -> str { fallida_tipo(q, TIPO_NO_EXISTE) }
 priv fn no_permitido_eso(q: str) -> str { fallida_tipo(q, TIPO_NO_PERMITIDO) }
 priv fn fallo_pasajero(q: str) -> str { fallida_tipo(q, TIPO_PASAJERO) }
+/// Las que pueden tocar cientos de enlaces y rehacer su índice. Van por partes, cada una con su apunte: de una vez tendrían la ventana esperando.
+priv const EN_PARTES: [str; 7] = ["tirar_enlaces", "quitar_etiquetas", "renombrar_etiqueta", "borrar_etiqueta", "etiquetar_enlaces", "fusionar_coleccion", "borrar_coleccion"]
+
+/// Lo que ha quedado a medias, para el modelo y para la persona. Nada si se ha hecho entero. `remate`, lo que se hace al acabar con los enlaces.
+priv fn por_tandas(ids: [i64], dicho: str, ahora_ms: i64, each: |[i64], u64| -> Result<(), sql.Error>, remate: |[i64], u64| -> Result<(), sql.Error>, repetidos: bool = false) -> Option<(str, Option<str>)> needs { sql.Db } {
+    let encargo = encargo_actual()
+    let log = library.Log { title: dicho.clone(), batch: if encargo != 0 { encargo } else { library.new_batch(ahora_ms) ?? 0 - ahora_ms }, now_ms: ahora_ms, repeats: repetidos }
+    let n = library.in_parts(ids, log, each)
+    if n == ids.len() && (try library.one_part([], log, remate)) is .Ok(_) { return .None }
+    if n == 0 { return .Some((fallo_pasajero(NO_HA_PODIDO), .None)) }
+    .Some((fallo_pasajero("Se ha quedado a medias: hechos $n de ${ids.len()}, porque la biblioteca estaba ocupada. Lo hecho está guardado y se puede deshacer. Díselo a la persona y, si quiere, repite lo mismo para acabar."), .Some("$dicho. Se ha quedado a medias: $n de ${ids.len()}")))
+}
+
 priv fn sin_cambios(q: str) -> str { std.json.encode(Quieta { sin_cambios: q.clone() }) }
 
 pub fn tipo_del_resultado(r: str) -> str { std.json.Cursor.new(std.bytes.of_str(r)).str_or("tipo", "") ?? "" }
@@ -573,7 +592,8 @@ priv fn como_se_guarda(url: str, titulo: str, a: Argumentos, deja: bool) -> Como
     let (ya, callada) = quien_la_guarda(url, deja)?
     if callada { return .No(no_permitido_eso(YA_EN_PRIVADO)) }
     if destino_callado(a.coleccion ?? "", deja)? { return .No(no_permitido_eso(COLECCION_CALLADA)) }
-    let nota = recortar((a.nota ?? "").trim(), MAX_SUMA)
+    let nota = (a.nota ?? "").trim().clone()
+    if nota.len() > MAX_SUMA { return .No(mal_argumento(NOTA_LARGA)) }
     // Repetir la misma nota no es un cambio.
     let suma = !nota.is_empty() && !(ya is .Some(b) && lleva_nota(b.note, nota))
     let colocar = !es_bandeja(a.coleccion ?? "") && !(ya is .Some(b) && b.collection != 0)
@@ -652,7 +672,7 @@ priv fn ejecutar_con(nombre: str, a: Argumentos, ahora_ms: i64, privado: bool = 
             let (id, nuevo) = library.add(library.NewBookmark { url: url.clone(), collection: p.coleccion, source: "agente", tags: a.etiquetas.clone() ?? [], note: p.nota.clone() }, ahora_ms, p.secretos)?
             // Si el disco niega la nota, se dice que el enlace ya estaba guardado, como en el archivo y en la página.
             if !nuevo && p.suma { let _ = anadir_nota(id, p.nota, ahora_ms) catch { e => return (fallida("Ya estaba guardado, con id $id, pero no se ha podido apuntar la nota. Díselo a la persona."), .None) } }
-            (std.json.encode(Bien { hecho: if nuevo { "Guardado con id $id" } else { "Ya estaba guardado con id $id${dicha_su_coleccion(id, deja)?}${if p.suma { ", con la nota puesta" } else { "" }}" } }), .Some("Ha guardado ${library.site_of(url)}"))
+            (std.json.encode(Bien { hecho: if nuevo && un_solo_uso(url) { "Guardado con id $id, sin abrirlo: es de un solo uso y visitarlo lo gastaría. Díselo a la persona" } else if nuevo { "Guardado con id $id" } else { "Ya estaba guardado con id $id${dicha_su_coleccion(id, deja)?}${if p.suma { ", con la nota puesta" } else { "" }}" } }), .Some("Ha guardado ${library.site_of(url)}"))
         }
         "mover_enlaces" => {
             let c = a.coleccion.clone() ?? ""
@@ -702,8 +722,9 @@ priv fn ejecutar_con(nombre: str, a: Argumentos, ahora_ms: i64, privado: bool = 
                 if limpias.any({ e => !todas.any({ t => library.same_tag(t, e) }) }) { suyos.push(id) }
             }
             if suyos.is_empty() { return (sin_cambios("No se ha cambiado nada: esas etiquetas ya estaban."), .None) }
-            library.tag_many(suyos, nuevas, [], ahora_ms)?
-            (std.json.encode(Bien { hecho: "Etiquetados ${suyos.len()}" }), .Some("Ha etiquetado ${cuantos(suyos.len())} con ${std.text.join(nuevas, ", ")}"))
+            let dicho = "Ha etiquetado ${cuantos(suyos.len())} con ${std.text.join(nuevas, ", ")}"
+            if por_tandas(suyos, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, nuevas, [], ahora_ms) } }, { _, _ => .Ok(()) }) is .Some(x) { return x }
+            (std.json.encode(Bien { hecho: "Etiquetados ${suyos.len()}" }), .Some(dicho))
         }
         "marcar_enlaces" => {
             if ids.is_empty() || (a.favorito is .None && a.leido is .None) { return (mal_argumento("Faltan los enlaces o la marca."), .None) }
@@ -753,7 +774,11 @@ priv fn ejecutar_con(nombre: str, a: Argumentos, ahora_ms: i64, privado: bool = 
             let nombres: Vec<str> = []
             // De los repetidos, lo suyo pasa al que se queda; si son varios, los que perderían algo no se tiran.
             let hereda = library.legacies(vivos)?.len()
-            let tirados = library.trash_repeats(vivos, ahora_ms, vivos.len() > 1)?
+            let previsto = "Ha llevado ${cuantos(vivos.len())} a la papelera"
+            if por_tandas(vivos, previsto, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try { let _ = library.trash_repeats(t, ahora_ms, vivos.len() > 1)? } } }, { _, _ => .Ok(()) }, true) is .Some(x) { return x }
+            let tirados: Vec<i64> = [id for id in vivos if library.get(id)? is .Some(b) && b.deleted_ms != 0]
+            // Cuántos se quedan no se sabe hasta que se han mirado todos.
+            if tirados.len() != vivos.len() { library.retitle(previsto, "Ha llevado ${cuantos(tirados.len())} a la papelera", ahora_ms)? }
             for id in tirados { if nombres.len() < 20 { if library.get(id)? is .Some(b) { nombres.push(recortar(titulo_de(b), 80)) } } }
             let quedan = vivos.len() - tirados.len()
             if tirados.is_empty() {
@@ -765,8 +790,9 @@ priv fn ejecutar_con(nombre: str, a: Argumentos, ahora_ms: i64, privado: bool = 
             let buscada = (a.coleccion ?? "").trim()
             if coleccion_visible(buscada, deja)? is .Some(id) {
                 let ruta = ruta_coleccion(id, library.collections()?)
-                library.delete_collection(id)?
-                return (std.json.encode(Bien { hecho: "Borrada «$ruta». Sus enlaces siguen en las demás en que estuvieran; los que no, en la Bandeja" }), .Some("Ha borrado la colección «$ruta»"))
+                let dicho = "Ha borrado la colección «$ruta»"
+                if por_tandas(library.ids_directly_in(id)?, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try library.remove_from_collection(t, id, ahora_ms) } }, { _, tx => provide { sql.InTx(tx) } { try library.delete_collection(id) } }) is .Some(x) { return x }
+                return (std.json.encode(Bien { hecho: "Borrada «$ruta». Sus enlaces siguen en las demás en que estuvieran; los que no, en la Bandeja" }), .Some(dicho))
             }
             (no_existe_eso("No existe esa colección."), .None)
         }
@@ -940,6 +966,7 @@ priv fn buscar_para_modelo(a: Argumentos, afines: [i64], ahora_ms: i64, privado:
         if !dicen.is_empty() { for b in library.list_sorted(alcance, std.text.join(dicen, " OR "), .Relevance, true, 8, 0, privado)? { if !lista.parecidos.any({ x => x.id == b.id }) { lista.sueltos.push(en_json(b, colecciones, ahora_ms)?) } } }
     }
     let otros = lista.parecidos.len() + lista.sueltos.len()
+    let atrasados = if q.is_empty() { 0 } else { library.stale_links()? }
     lista.aviso = if n == 0 && cada.is_empty() && !q.is_empty() && (q.contains(":") || q.contains("#")) { "No hay nada con esos filtros. Prueba una vez sin ellos." }
         else if n == 0 && otros == 0 { "Con esas palabras no sale nada: ni juntas, ni cada una por su lado, ni por lo que significan. Si se puede llamar de otra manera, pruébala una vez. Si tampoco, di que no has encontrado eso, y solo eso." }
         else if n == 0 { "Ninguno tiene todas esas palabras${if por_palabra.is_empty() { "" } else { "; cada una por su lado: $por_palabra" }}. Mira los de abajo antes de decir que no hay nada." }
@@ -951,6 +978,7 @@ priv fn buscar_para_modelo(a: Argumentos, afines: [i64], ahora_ms: i64, privado:
     let ademas = if vistas.is_empty() { "" } else { "sin guardar, pero en el historial del navegador:\ncuándo | título | dirección\n${std.text.join([decir_paso(p, ahora_ms, zona) for p in vistas], "")}" }
     // Lo que se está preguntando a GitHub no se puede dar por vivo ni por muerto.
     if ["vida:", "actualizado:", "nacido:"].any({ x => q.contains(x) }) { let n = library.sources_unknown(DE_TOR)?; if n > 0 { lista.aviso = "${if lista.aviso.is_empty() { "" } else { "${lista.aviso} " }}De $n repositorios y modelos aún no se sabe cuándo cambiaron: se están mirando poco a poco. Dilo si das la lista por completa." } }
+    if atrasados > 0 { lista.aviso = "${if lista.aviso.is_empty() { "" } else { "${lista.aviso} " }}La búsqueda se está poniendo al día tras un cambio y le ${if atrasados == 1 { "falta 1 enlace" } else { "faltan $atrasados enlaces" }}: puede no salir todo. No digas que algo no está; dilo así, o prueba dentro de un minuto." }
     if !vistas.is_empty() { lista.aviso = "Guardado no hay nada con eso, pero la persona ha visto ${if vistas.len() == 1 { "una página" } else { "${vistas.len()} páginas" }} que lo dice: abajo, y más en pestanas, historial." }
     ("${en_tabla(lista, dicho_orden)}$ademas", .Some(if q.is_empty() { if palabra.is_empty() { "Ha consultado ${cuantos(n)}" } else { "Ha mirado en «$palabra»: ${cuantos(n)}" } } else { "Ha buscado ${decir_buscado(q)}: ${if n == 0 && otros > 0 { if otros == 1 { "1 parecido" } else { "$otros parecidos" } } else { cuantos(n) }}" }))
 }
@@ -977,7 +1005,7 @@ priv fn en_json(crudo: library.Bookmark, colecciones: [library.Collection], ahor
     let f = library.enrichment_of(crudo.id, idioma_en_uso())?
     let b = en_idioma([crudo.clone()], idioma_en_uso())[0].clone()
     EnlaceJson {
-        id: b.id, titulo: recortar(titulo_de(b), 110), url: b.url.clone(), sitio: b.site.clone(), coleccion: colecciones_de(b, colecciones)?
+        id: b.id, titulo: recortar(titulo_de(b), 110), url: library.direccion_sin_llave(b.url), sitio: b.site.clone(), coleccion: colecciones_de(b, colecciones)?
         etiquetas: library.tags_of(b.id)?, leido: b.read, favorito: b.favorite, publicado: fechas_para_el_modelo(b, library.sources_of([b.id])?.lookup(b.id) ?? library.Source { id: b.id }, ahora_ms), lectura: if (b.kind == "audio" || b.kind == "video") && library.transcript_of(b.id)?.is_empty() { "sin transcribir: usa leer_enlace" } else { tiempo_de_lectura(library.words_in(b.id)?) }
         descripcion: recortar(b.description, 170), de_paso: false
         // Sin decirlo aquí, un modelo se pone a buscar el archivo por el disco.
@@ -1041,8 +1069,9 @@ priv fn ejecutar_mas(nombre: str, a: Argumentos, ids: Vec<i64>, validos: Vec<i64
                 if limpias.any({ e => todas.any({ t => library.same_tag(t, e) }) }) { suyos.push(id) }
             }
             if suyos.is_empty() { return (sin_cambios("No se ha cambiado nada: esas etiquetas no estaban."), .None) }
-            library.tag_many(suyos, [], fuera, ahora_ms)?
-            (std.json.encode(Bien { hecho: "Quitadas de ${suyos.len()}" }), .Some("Ha quitado ${std.text.join(fuera, ", ")} de ${cuantos(suyos.len())}"))
+            let dicho = "Ha quitado ${std.text.join(fuera, ", ")} de ${cuantos(suyos.len())}"
+            if por_tandas(suyos, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [], fuera, ahora_ms) } }, { _, _ => .Ok(()) }) is .Some(x) { return x }
+            (std.json.encode(Bien { hecho: "Quitadas de ${suyos.len()}" }), .Some(dicho))
         }
         "renombrar_etiqueta" => {
             let vieja = library.normalize_tags([(a.etiqueta ?? "").clone()])
@@ -1052,8 +1081,9 @@ priv fn ejecutar_mas(nombre: str, a: Argumentos, ids: Vec<i64>, validos: Vec<i64
             if puestas.is_empty() { return (no_existe_eso("No existe esa etiqueta."), .None) }
             // «cafe» y «café» son la misma, pero se pide que se escriba de otra manera: solo no hay nada que hacer si ya se escribe así.
             if puestas[0] == nueva[0] { return (sin_cambios("No se ha cambiado nada: la etiqueta ya se llama así."), .None) }
-            library.rename_tag(vieja[0], nuevo)?
-            (std.json.encode(Bien { hecho: "Renombrada" }), .Some("Ha cambiado la etiqueta «${vieja[0]}» por «${nueva[0]}»"))
+            let dicho = "Ha cambiado la etiqueta «${vieja[0]}» por «${nueva[0]}»"
+            if por_tandas(library.ids_with_tag(vieja[0])?, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [nueva[0].clone()], [vieja[0].clone()], ahora_ms) } }, { _, tx => provide { sql.InTx(tx) } { try library.rename_tag(vieja[0], nuevo) } }) is .Some(x) { return x }
+            (std.json.encode(Bien { hecho: "Renombrada" }), .Some(dicho))
         }
         "fusionar_coleccion" => {
             let .Some(id) = coleccion_visible(a.coleccion ?? "", deja)? else { return (no_existe_eso("No existe la colección «${(a.coleccion ?? "").trim()}»."), .None) }
@@ -1061,16 +1091,18 @@ priv fn ejecutar_mas(nombre: str, a: Argumentos, ids: Vec<i64>, validos: Vec<i64
             if id == en { return (mal_argumento("Son la misma colección."), .None) }
             let cs = library.collections()?
             let (ruta, final) = (ruta_coleccion(id, cs), ruta_coleccion(en, cs))
-            library.merge_collections([id], en, ahora_ms)?
-            (std.json.encode(Bien { hecho: "«$ruta» ya no está: «${ruta_coleccion(en, library.collections()?)}» tiene ahora ${cuantos(library.count_matching(.Collection(en), "", false, deja)?.to_u64())}" }), .Some("Ha juntado «$ruta» con «$final»"))
+            let dicho = "Ha juntado «$ruta» con «$final»"
+            if por_tandas(library.ids_directly_in(id)?, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try { library.add_to_collection(t, en, ahora_ms)?; library.remove_from_collection(t, id, ahora_ms)? } } }, { _, tx => provide { sql.InTx(tx) } { try library.merge_collections([id], en, ahora_ms) } }) is .Some(x) { return x }
+            (std.json.encode(Bien { hecho: "«$ruta» ya no está: «${ruta_coleccion(en, library.collections()?)}» tiene ahora ${cuantos(library.count_matching(.Collection(en), "", false, deja)?.to_u64())}" }), .Some(dicho))
         }
         "borrar_etiqueta" => {
             let e = library.normalize_tags([(a.etiqueta ?? "").clone()])
             let todos = if e.is_empty() { [] } else { library.ids_with_tag(e[0])? }
             let suyos: Vec<i64> = [id for id in todos if (enlace_visible(id, deja) ?? .None) is .Some(_)]
             if e.is_empty() || !library.all_tags(deja)?.any({ t => t.name == e[0] }) { return (no_existe_eso("No existe esa etiqueta."), .None) }
-            library.delete_tag(e[0])?
-            (std.json.encode(Bien { hecho: "Borrada la etiqueta «${e[0]}» de ${cuantos(suyos.len())}, que siguen en la biblioteca" }), .Some("Ha borrado la etiqueta «${e[0]}»"))
+            let dicho = "Ha borrado la etiqueta «${e[0]}»"
+            if por_tandas(todos, dicho, ahora_ms, { t, tx => provide { sql.InTx(tx) } { try library.tag_many(t, [], [e[0].clone()], ahora_ms) } }, { _, tx => provide { sql.InTx(tx) } { try library.delete_tag(e[0]) } }) is .Some(x) { return x }
+            (std.json.encode(Bien { hecho: "Borrada la etiqueta «${e[0]}» de ${cuantos(suyos.len())}, que siguen en la biblioteca" }), .Some(dicho))
         }
         "colocar_coleccion" => {
             let .Some(id) = coleccion_visible(a.coleccion ?? "", deja)? else { return (no_existe_eso("No existe esa colección."), .None) }
@@ -1117,6 +1149,20 @@ priv fn ejecutar_mas(nombre: str, a: Argumentos, ids: Vec<i64>, validos: Vec<i64
             if van.is_empty() { return (sin_cambios("No se ha cambiado nada: ninguno de los que están a medias se da por perdido. Prueba antes con completar."), .None) }
             library.leave_many(van, true)?
             (std.json.encode(Bien { hecho: "${van.len()} fuera de «A medias». En su ficha sigue diciendo qué les pasó, los rotos siguen en «Limpiar», y se deshace" }), .Some("Ha dejado así ${cuantos(van.len())}"))
+        }
+        "guardar_los_de_dentro" => {
+            if validos.is_empty() { return (mal_argumento("Di el id de la publicación."), .None) }
+            let (n, estaban) = (0u64, 0u64)
+            let nuevos: Vec<i64> = []
+            for id in validos {
+                let g = guardar_los_de(id, [], ahora_ms)?
+                n += g.nuevos.len()
+                estaban += g.estaban
+                for i in g.nuevos { nuevos.push(i) }
+            }
+            if n == 0 { return (sin_cambios(if estaban > 0 { "No se ha cambiado nada: los $estaban enlaces que lleva ya estaban guardados." } else { "No se ha cambiado nada: esa no es una publicación de X con enlaces dentro." }), .None) }
+            let _ = library.record_many("Guardar los enlaces de una publicación", library.photo([])?, nuevos, encargo_actual(), ahora_ms)?
+            (std.json.encode(Bien { hecho: "Guardados $n, en la misma colección que la publicación${if estaban > 0 { "; $estaban ya estaban" } else { "" }}. Sus páginas se están leyendo ahora: aún no tienen título ni explicación" }), .Some("Ha guardado ${cuantos(n)} de una publicación"))
         }
         "elegir_repetido" => {
             if validos.len() != 1 { return (mal_argumento("Di uno solo: el que se queda."), .None) }
@@ -1265,21 +1311,16 @@ priv fn guardado_ya(a: Argumentos, deja: bool) -> Option<i64> needs { sql.Db } {
 
 /// Como `ejecutar`, dejando apuntado cómo estaba todo para que la persona pueda deshacer el encargo entero.
 priv fn ejecutar_apuntando(q: agent.ToolCall, a: Argumentos, ahora_ms: i64, privado: bool = false) -> (str, Option<str>) needs { sql.Db } {
+    if EN_PARTES.any({ x => x == q.name }) { return ejecutar_entera(q, ahora_ms, privado) catch { e => return (fallida_por_sql(e, NO_HA_PODIDO), .None) } }
     // La foto tiene que cubrir todo lo que la acción toca: si se hizo por consulta y la persona pidió lo privado, los ids salen con el privado incluido.
     let ids = ids_pedidos(q.name, a, privado && (a.privado ?? false))
     if a.id is .Some(i) { ids.push(i) }
     if q.name == "dejar_asi" && ids.is_empty() { ids = ids_sin_arreglo() ?? [] }
-    if q.name == "renombrar_etiqueta" { for e in library.normalize_tags([(a.etiqueta ?? "").clone()]) { for i in library.ids_with_tag(e) ?? [] { ids.push(i) } } }
-    if q.name == "borrar_coleccion" { if (buscar_coleccion(a.coleccion ?? "", privado && (a.privado ?? false)) ?? .None) is .Some(c) { for i in dentro_de(c) { ids.push(i) } } }
-    if q.name == "borrar_etiqueta" || (q.name == "quitar_etiquetas" && ids.is_empty()) {
-        let cuales: Vec<str> = if q.name == "borrar_etiqueta" { [(a.etiqueta ?? "").clone()] } else { a.etiquetas.clone() ?? [] }
-        for e in library.normalize_tags(cuales) { for i in library.ids_with_tag(e) ?? [] { ids.push(i) } } }
-    if q.name == "fusionar_coleccion" { for n in [(a.coleccion ?? "").clone(), (a.en ?? "").clone()] { if (buscar_coleccion(n, privado && (a.privado ?? false)) ?? .None) is .Some(c) { for i in dentro_de(c) { ids.push(i) } } } }
     if q.name == "elegir_repetido" { for id in ids.clone() { for i in copias_del_mismo(id, privado && (a.privado ?? false)) ?? [] { ids.push(i) } } }
     // Guardar uno que ya estaba le suma una nota o unas etiquetas, o lo saca de la papelera: se apunta cómo estaba para poder deshacerlo.
     let ya_guardado: Option<i64> = if q.name == "guardar_enlace" { guardado_ya(a, privado && (a.privado ?? false)) } else { .None }
     // Titular con otra dirección se lleva lo dicho y lo leído: la foto los lleva para que el deshacer los devuelva.
-    let foto = if q.name == "tirar_enlaces" || q.name == "elegir_repetido" { try library.photo_repeats(ids) } else if q.name == "titular_enlace" && !(a.url ?? "").trim().is_empty() { try library.photo_texts(ids) } else if ya_guardado is .Some(i) { try library.photo([i]) } else { try library.photo(ids) }
+    let foto = if q.name == "elegir_repetido" { try library.photo_repeats(ids) } else if q.name == "titular_enlace" && !(a.url ?? "").trim().is_empty() { try library.photo_texts(ids) } else if ya_guardado is .Some(i) { try library.photo([i]) } else { try library.photo(ids) }
     // Todo o nada: si falla en el tercero, los dos primeros vuelven a como estaban. Lo que solo mira no necesita apartar a nadie.
     let (r, dicho): (str, Option<str>) = if solo_mira(q) { ejecutar(q, ahora_ms, privado) } else { sql.tx_write(|mut tx: sql.Tx| -> (str, Option<str>) { provide { sql.InTx(tx.id()) } { ejecutar_entera(q, ahora_ms, privado)? } }) catch { e => return (fallida_por_sql(e, NO_HA_PODIDO), .None) } }
     if foto is .Ok(f) {
@@ -1304,6 +1345,19 @@ pub fn usar(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Channel<Traba
     let r = usar_una_vez(q.clone(), permitido, trabajos, canal, mandos, privado)
     if es_pasajero(r.clone()) && puede_repetirse(q.clone()) { return usar_una_vez(q, permitido, trabajos, canal, mandos, privado) }
     r
+}
+
+fn programar(a: Argumentos, canal: std.sync.Channel<Resultado>) -> str needs { sql.Db, std.sys.Clock, macos.Sys } {
+    let hora = minutos_escritos(a.hora ?? "") ?? return mal_argumento("La hora se escribe así: 9:00.")
+    let dia: i64 = if (a.dia ?? "todos") == "todos" { -1 } else { dia_por_nombre(a.dia ?? "") ?? return mal_argumento("Ese día no existe.") }
+    let texto = (a.texto ?? "").trim().clone()
+    if texto.is_empty() { return mal_argumento("Falta el encargo.") }
+    // Cortado haría otra cosa de la que se ha pedido, y nadie se enteraría.
+    if texto.len() > MAX_SUMA { return mal_argumento("El encargo es demasiado largo para una rutina: no se ha programado. Resúmelo sin dejarte nada y vuelve a probar.") }
+    crear_rutina(texto, dia, hora, ahora() + macos.desfase(ahora()) * 1000) catch { e => return fallida_por_sql(e, "No se ha podido guardar.") }
+    let dicha = decir_rutina(Rutina { id: 0, texto: "", dia, hora, hecha: 0 })
+    let _ = canal.try_send(.Hecho("Lo hará solo $dicha: «${recortar(texto, 70)}»"))
+    return std.json.encode(Bien { hecho: "Programada $dicha. Se ejecuta con la app abierta." })
 }
 
 priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Channel<Trabajo>, canal: std.sync.Channel<Resultado>, mandos: std.sync.Channel<str>, privado: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
@@ -1341,6 +1395,7 @@ priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Chan
         "borrar_coleccion" => if actua_solo() && !puede_borrar_coleccion(a.coleccion ?? "") { return no_permitido_eso(NO_BORRA_COLECCION) }
         "tirar_enlaces" => if actua_solo() && !lo_dijo(a.pedido ?? "", lo_dicho()) { return no_permitido_eso(NO_TIRA) }
         "guardar_enlace" => if !(a.archivo ?? "").trim().is_empty() { return guardar_suyo(a, canal, deja) }
+            else if youtube.es_solo_lista((a.url ?? "").trim()) && !(a.privado ?? false) { return lista_del_asistente(youtube.lista_en((a.url ?? "").trim()), a.coleccion ?? "", canal) }
         "completar_a_medias" => return completar_del_asistente(a, canal)
         "poner_portada" => return portada_del_asistente(a, canal, deja)
         "pestanas" => return pestanas_del_asistente(a, canal, mandos, deja)
@@ -1360,6 +1415,7 @@ priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Chan
                 else if (a.id ?? 0) != 0 { if (enlace_visible(a.id ?? 0, deja) ?? .None) is .Some(b) { b.url.clone() } else { return no_existe_eso("Ese enlace no existe.") } }
                 else if (a.url ?? "").trim().is_empty() { if x { "https://x.com/home" } else { INICIO_WEB.clone() } } else { direccion_o_busqueda(a.url ?? "") }
             if guardada_en_privado(url) { return no_permitido_eso("$SOLO_POR_TOR. La persona puede abrirlo en una pestaña privada desde su ficha.") }
+            if un_solo_uso(url) && !pide_gastarlo(url, lo_pedido()) { return no_permitido_eso(SE_GASTA) }
             if !x && es_de_x(url) { x = true; url = url.replace("://www.twitter.com", "://x.com").replace("://twitter.com", "://x.com").clone() }
             if hace_algo_en_x(url) { return no_permitido_eso(SOLO_MIRAR) }
             // Sin cuenta X solo enseña la puerta de entrar; una publicación suelta, por su dirección, sí se deja ver.
@@ -1487,16 +1543,7 @@ priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Chan
             let _ = canal.try_send(.Hecho("Ha abierto $que"))
             return std.json.encode(Bien { hecho: "Abierto en el Mac de la persona" })
         }
-        "programar_rutina" => {
-            let hora = minutos_escritos(a.hora ?? "") ?? return mal_argumento("La hora se escribe así: 9:00.")
-            let dia: i64 = if (a.dia ?? "todos") == "todos" { -1 } else { dia_por_nombre(a.dia ?? "") ?? return mal_argumento("Ese día no existe.") }
-            let texto = recortar((a.texto ?? "").trim(), 1500)
-            if texto.is_empty() { return mal_argumento("Falta el encargo.") }
-            crear_rutina(texto, dia, hora, ahora() + macos.desfase(ahora()) * 1000) catch { e => return fallida_por_sql(e, "No se ha podido guardar.") }
-            let dicha = decir_rutina(Rutina { id: 0, texto: "", dia, hora, hecha: 0 })
-            let _ = canal.try_send(.Hecho("Lo hará solo $dicha: «${recortar(texto, 70)}»"))
-            return std.json.encode(Bien { hecho: "Programada $dicha. Se ejecuta con la app abierta." })
-        }
+        "programar_rutina" => return programar(a, canal)
         "quitar_rutina" => {
             let era = ""
             for r in rutinas() ?? [] { if r.id == (a.id ?? 0) { era = "${decir_rutina(r)}, «${recortar(r.texto, 300)}»" } }
@@ -1526,8 +1573,7 @@ priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Chan
                 let motivo_nuevo = una_linea(a.texto ?? "", 140)
                 if b.reminder_ms == ms && (motivo_nuevo.is_empty() || motivo_nuevo == motivo_actual) && (ajuste("avisos_macos") ?? "") != "no" { return sin_cambios("No se ha cambiado nada: el aviso ya era para ese momento y decía lo mismo.") }
                 let foto = try library.photo([b.id])
-                apuntar_motivo(b.id, ms, a.texto ?? "") catch { e => return fallida_por_sql(e, "No se ha podido guardar.") }
-                library.set_reminder(b.id, ms, ahora()) catch { e => return fallida_por_sql(e, "No se ha podido guardar.") }
+                mover_recordatorio(b.id, ms, a.texto ?? "", ahora()) catch { e => return fallida_por_sql(e, "No se ha podido guardar.") }
                 if foto is .Ok(f) { let _ = library.record("Poner un recordatorio", f, encargo_actual(), "", ahora()) ?? false }
                 let _ = macos.programar_aviso(clave, titulo_de_recordatorio(), detalle_del_aviso(b, ms), (ms - ahora()).to_f64() / 1000.0)
                 let _ = canal.try_send(.Hecho("Te avisará ${decir_fecha(local, ahora() + desfase * 1000)}: «${recortar(titulo_de(b), 40)}»"))
@@ -1551,7 +1597,7 @@ priv fn usar_una_vez(q: agent.ToolCall, permitido: bool, trabajos: std.sync.Chan
             apuntar_visita(id) ?? ()
             if ya_enlace is .None { let _ = library.record_added("Guardar ${library.site_of(url)}", id, encargo_actual(), ahora()) ?? false }
             let _ = canal.try_send(.Haz([.TitularDeWeb(id)]))
-            if trabajos.try_send(.Visitar { id, url }) is .Ok(_) { let _ = canal.try_send(.Encargado) }
+            if !un_solo_uso(url) && trabajos.try_send(.Visitar { id, url }) is .Ok(_) { let _ = canal.try_send(.Encargado) }
         } }
     }
     para_el_modelo
@@ -1565,19 +1611,29 @@ priv fn vaciar_del_asistente(canal: std.sync.Channel<Resultado>) -> str needs { 
     let datos = carpeta()
     copiar_guardado(datos, ahora())
     backup.make_before(datos, ahora()) ?? return fallida_tipo("No se ha podido guardar antes una copia, así que la papelera sigue como estaba. Díselo a la persona: puede que falte sitio en el disco.", TIPO_FALLO)
+    let que = lo_de_la_papelera() ?? Lo_borrado {}
     let n = vaciar_papelera() catch { e => return fallida_por_sql(e, "No se ha podido vaciar la papelera.") }
-    let _ = canal.try_send(.Haz([.Vaciado(n)]))
+    let siguen = que_siguen_para_el_modelo(copias_que_lo_guardan(datos, que))
+    let _ = canal.try_send(.Haz([.Vaciado(n, que)]))
     let _ = canal.try_send(.Hecho("Ha vaciado la papelera: ${cuantos(n.to_u64())}. Antes ha guardado una copia"))
-    std.json.encode(Bien { hecho: "Borrados para siempre $n enlaces. Cuéntalo, y di que antes se ha guardado una copia de la biblioteca: se vuelve a ella en Ajustes › Datos." })
+    std.json.encode(Bien { hecho: "Borrados para siempre $n enlaces. Cuéntalo, y di que antes se ha guardado una copia de la biblioteca: se vuelve a ella en Ajustes › Datos.$siguen" })
+}
+
+/// Lo que tiene que contar si lo borrado no se ha ido del todo.
+priv fn que_siguen_para_el_modelo(g: Guardan) -> str {
+    let n = g.n
+    if n == 0 { if g.sin_mirar == 0 { "" } else { " Dilo también: hay copias de seguridad que no se han podido mirar, así que puede que algo siga en ellas." } } else { " Dilo también: algo de lo borrado sigue en ${if n == 1 { "1 copia" } else { "$n copias" }} de seguridad que no se van solas, y ahí se queda hasta que la persona las borre en Ajustes › Datos." }
 }
 
 /// Borra para siempre lo que ya está en la papelera, con lo mismo que su menú. Antes de llegar aquí la persona ha dicho que sí.
-priv fn borrar_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>, deja: bool = false) -> str needs { sql.Db, std.sys.Clock } {
+priv fn borrar_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>, deja: bool = false) -> str needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let van: Vec<i64> = []
     let fuera: u64 = 0
     for id in a.ids.clone() ?? [] { if (enlace_visible(id, deja) ?? .None) is .Some(b) { if b.deleted_ms > 0 { van.push(id) } else { fuera += 1 } } }
     if van.is_empty() { return if fuera > 0 { mal_argumento("No está en la papelera. Para siempre solo se borra desde ella: primero se tira.") } else { no_existe_eso("Ninguno de esos identificadores existe.") } }
     let nombres = nombrar(van)
+    let que = Lo_borrado {}
+    for i in van { if (library.get(i) ?? .None) is .Some(b) { que.claves.push(library.duplicate_key(b.url)); que.urls.push(b.url.clone()) } }
     let _ = canal.try_send(.Haz([.BorrarUna(i) for i in van]))
     let quedan = van.len()
     for _ in 0..40u64 {
@@ -1586,15 +1642,17 @@ priv fn borrar_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>, 
         if quedan == 0 { break }
     }
     if quedan == van.len() { return fallida_tipo("No se ha podido borrar.", TIPO_FALLO) }
-    let _ = canal.try_send(.Hecho("Ha borrado para siempre ${cuantos(van.len() - quedan)}"))
-    std.json.encode(Bien { hecho: "Borrados para siempre ${van.len() - quedan}: $nombres${if fuera > 0 { " Sin borrar, porque no estaban en la papelera: $fuera" } else { "" }}" })
+    let guardan = copias_que_lo_guardan(carpeta(), que)
+    let borrados = cuantos(van.len() - quedan)
+    let _ = canal.try_send(.Hecho(if guardan.n + guardan.sin_mirar > 0 { "Ha borrado $borrados de la papelera" } else { "Ha borrado para siempre $borrados" }))
+    std.json.encode(Bien { hecho: "Borrados para siempre ${van.len() - quedan}: $nombres${if fuera > 0 { " Sin borrar, porque no estaban en la papelera: $fuera" } else { "" }}${que_siguen_para_el_modelo(guardan)}" })
 }
 
 /// Las copias a las que se puede volver, de la más nueva a la más antigua.
 priv fn decir_copias(cs: [Copia]) -> str needs { std.sys.Clock, macos.Sys } {
     let local = ahora() + macos.desfase(ahora()) * 1000
     let s = "total: ${cs.len()} copias de seguridad\nid | cuándo | enlaces | de qué es\n"
-    for i in 0..std.num.min<u64>(cs.len(), 40) { let c = cs[i]; s.push("${i + 1} | ${decir_fecha(c.de.made_ms + macos.desfase(c.de.made_ms) * 1000, local)} | ${if c.de.bookmarks < 0 { "" } else { "${c.de.bookmarks}" }} | ${if c.antes { "cómo estaba antes de volver a otra copia" } else if c.cambio { "antes de un cambio grande" } else if c.pareja { "antes de juntarla con la de otro Mac" } else if c.version { "antes de actualizar la app" } else if c.pedida { "la que pidió la persona" } else { "la del día" }}\n") }
+    for i in 0..std.num.min<u64>(cs.len(), 40) { let c = cs[i]; s.push("${i + 1} | ${decir_fecha(c.de.made_ms + macos.desfase(c.de.made_ms) * 1000, local)} | ${if c.de.bookmarks < 0 { "" } else { "${c.de.bookmarks}" }} | ${if c.antes { "cómo estaba antes de volver a otra copia" } else if c.cambio { "antes de un cambio grande" } else if c.pareja { "antes de juntarla con la de otro Mac" } else if c.version { "antes de actualizar la app" } else if c.primera { "antes de la versión 0.5.0; se queda hasta que la persona la borre" } else if c.pedida { "la que pidió la persona" } else { "la del día" }}\n") }
     s
 }
 
@@ -1702,6 +1760,11 @@ priv fn pestanas_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>
                     let _ = canal.try_send(.Haz([.ListaWeb(.AbrirColeccion(c))])); let _ = canal.try_send(.Hecho("Ha abierto las pestañas de «$nombre»")); std.sys.Clock.sleep(std.time.millis(600)); return pedir_web(.Pestanas(.Ver), canal, mandos) }
                 return no_existe_eso("No hay unas pestañas guardadas con ese nombre, ni una colección. Guardadas: ${std.text.join([x.nombre.clone() for x in sesiones_web()], "; ")}")
             }
+            // De varias se abren las demás; si solo había de esas, se dice.
+            let pedido = lo_pedido()
+            let van: Vec<str> = [u.clone() for u in urls if !un_solo_uso(u) || pide_gastarlo(u, pedido)]
+            if van.is_empty() && !urls.is_empty() { return no_permitido_eso(SE_GASTA) }
+            urls = van
             if urls.is_empty() { urls.push("") }
             let n = urls.len()
             (.Abrir { urls: urls.clone(), privada: (a.privada ?? false) || (a.tor ?? false), tor: pide_tor(a.tor, urls) }, if (a.privada ?? false) || (a.tor ?? false) { "Ha abierto una pestaña privada" } else if n == 1 { "Ha abierto una pestaña" } else { "Ha abierto $n pestañas" })
@@ -1713,7 +1776,7 @@ priv fn pestanas_del_asistente(a: Argumentos, canal: std.sync.Channel<Resultado>
         "desagrupar" => (.Desagrupar(ids), "Ha sacado pestañas de su grupo")
         "guardar" => (.Guardar { ids, nombre, coleccion: a.en_coleccion ?? false }, "Ha guardado tus pestañas")
         "buscar" => { if std.text.char_count(texto) < 2 { return mal_argumento("Falta qué buscar, en `texto`.") }; (.Buscar(texto.clone()), "Ha buscado «${recortar(texto, 60)}» en tus pestañas") }
-        "privada" => { let urls: Vec<str> = [if (a.url ?? "").trim().is_empty() { "" } else { direccion_o_busqueda(a.url ?? "") }]; let tor = pide_tor(a.tor, urls); (.Abrir { urls, privada: true, tor }, "Ha abierto una pestaña privada") }
+        "privada" => { if un_solo_uso(a.url ?? "") && !pide_gastarlo(a.url ?? "", lo_pedido()) { return no_permitido_eso(SE_GASTA) }; let urls: Vec<str> = [if (a.url ?? "").trim().is_empty() { "" } else { direccion_o_busqueda(a.url ?? "") }]; let tor = pide_tor(a.tor, urls); (.Abrir { urls, privada: true, tor }, "Ha abierto una pestaña privada") }
         "leer_privada" => return pedir_web(.Pestanas(.Privada), canal, mandos)
         "descargas" => (.Descargas, "Ha mirado las descargas")
         "parar" => (.Parar(if ids.is_empty() { 0 } else { ids[0] }), "Ha parado una descarga")
@@ -1756,7 +1819,8 @@ priv fn suma_en_caja(ruta: str) -> Option<str> needs { macos.Sys, sql.Db, std.sy
 priv fn guardar_suyo(a: Argumentos, canal: std.sync.Channel<Resultado>, deja: bool = false) -> str needs { macos.Sys, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (r, suma) = suyo_legible(a.archivo ?? "") ?? return no_existe_eso("Ese archivo no existe o no se puede leer.")
     if destino_callado(a.coleccion ?? "", deja) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) } { return no_permitido_eso(COLECCION_CALLADA) }
-    let nota = recortar((a.nota ?? "").trim(), MAX_SUMA)
+    let nota = (a.nota ?? "").trim().clone()
+    if nota.len() > MAX_SUMA { return mal_argumento(NOTA_LARGA) }
     let etiquetas = library.normalize_tags(a.etiquetas.clone() ?? [])
     let previo = library.file_with(suma) catch { e => return fallida_por_sql(e, NO_HA_PODIDO) }
     if previo is .Some(b) {
@@ -1944,7 +2008,7 @@ priv fn manejar(a: Argumentos, deja: bool = false) -> (Vec<Msg>, str) needs { sq
         }
         "ver_ajustes" => ([.AbrirAjustes(match v { "temas" => .Temas, "aspecto" => .Aspecto, "captura" => .Captura, "navegador" => .Navegador, "idioma" => .Idioma, "asistente" => .Asistente, "datos" => .Datos, _ => fail std.NotFound {} })], "Ha abierto los ajustes")
         "revisitar" => if id == 0 { fail std.NotFound {} } else { apuntar_visita(id) ?? (); ([], "Va a visitar otra vez la página") }
-        "guardar_pestanas" => ([.GuardarPestanas], "Está guardando tus pestañas abiertas")
+        "guardar_pestanas" => ([.GuardarPestanas], "Ha pedido tus pestañas abiertas. Si son de Safari y no se sabe cuáles son privadas, la app te lo pregunta y no guarda ninguna hasta que contestes")
         "idioma" => {
             let c = match v { "es" | "espanol" | "castellano" | "spanish" | "西班牙语" => "es", "en" | "ingles" | "english" | "英语" | "英文" => "en", "zh" | "chino" | "chinese" | "mandarin" | "中文" | "汉语" => "zh", _ => fail std.NotFound {} }
             ([.CambiarIdioma(c.clone())], "Ha puesto la app en ${nombre_idioma(c)}")
@@ -1981,7 +2045,7 @@ pub fn pide_con_privado(q: agent.ToolCall) -> bool { std.json.Cursor.new(std.byt
 /// Las herramientas conectadas a la biblioteca; `canal` cuenta a la persona cada cosa que el asistente hace, en cuanto la hace.
 pub layer Caja(canal: std.sync.Channel<Resultado>, trabajos: std.sync.Channel<Trabajo>, mandos: std.sync.Channel<str>, encargo: i64, privado: bool): agent.Toolbox needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, macos.Sys, http.Client, http.HostLookup } {
     fn prepare(call: agent.ToolCall) -> agent.ToolCall { por_dentro(call) }
-    fn run(call: agent.ToolCall) -> str { usar(por_dentro(call), false, trabajos, canal, mandos, privado) }
+    fn run(call: agent.ToolCall) -> str { tijera.a_la_vista(usar(por_dentro(call), false, trabajos, canal, mandos, privado)) }
     fn stopped() -> bool { han_parado("$encargo") }
     // Aunque actúe solo, lo que duraría para siempre y puede venir de una página se le pregunta a ella: aquí no hay quien lo rechace por el camino.
     fn needs_approval(call: agent.ToolCall, history: [agent.Message]) -> bool {

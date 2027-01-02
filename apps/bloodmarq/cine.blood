@@ -1,0 +1,705 @@
+/// Un vídeo de YouTube dentro de la app, con el reproductor de macOS: imagen, sonido, velocidad, subtítulos, pantalla completa e imagen en imagen son los suyos. Sin
+/// cuenta, y con la memoria y el procesador de un vídeo, no los de un navegador.
+///
+/// Si YouTube no lo da, o no arranca en unos segundos, se abre su página en el navegador de la app por el mismo minuto: nadie se queda delante de un hueco.
+namespace bloodmarq
+
+/// Lo que se pide sobre un vídeo o una lista. En `Ver`, `ms` es por dónde empezar; -1, por donde se dejó.
+pub enum Que_youtube {
+    Ver { id: i64, ms: i64 }
+    /// Lo que ha contestado YouTube de ese vídeo.
+    Emite(str, Emitido)
+    Cerrar
+    Ir(i64)
+    /// Lo para o lo sigue, y salta unos segundos desde donde va.
+    Pausa
+    Salta(i64)
+    /// El tamaño por su puesto en la lista; 0, que elija macOS.
+    Tamano(u64)
+    /// Volver a intentarlo, por donde iba.
+    Reintenta
+    /// El siguiente o el anterior de su colección; y si al acabar uno se pasa solo al siguiente.
+    Pasa(i64)
+    Seguido(bool)
+    /// Que no se pase solo al que viene, esta vez.
+    NoPases
+    Cola(str, Cola_cine)
+    /// Su página, por donde se va.
+    Pagina
+    /// No hay manera de verlo aquí, y por qué.
+    NoSale(str)
+    /// La ventanita se ha cerrado con su botón de volver.
+    Vuelve
+    Traer { lista: str, en: i64 }
+    /// El vídeo que se está viendo en la página del navegador, por el milisegundo por el que va; y guardarlo desde aquí.
+    DeLaPagina(i64)
+    Guardar
+    Mirar(i64)
+    /// Una lista que se cortó y se retoma sola; por dónde va; que se ha parado porque la persona ya no la quiere, y la colección de una que ha acabado.
+    Retoma
+    Avanza(str)
+    Parada
+    Llego(i64)
+}
+
+/// Lo que se está viendo. `tamano` es el elegido, por su nombre: «720p» mide de alto una cosa en un vídeo ancho y otra en uno de pie. `ir`, a dónde hay que saltar;
+/// `pausa`, que se ha pedido pararlo o seguir; `se_ve`, el alto de lo que llega ahora; `puesto`, que el reproductor ya enseña algo y hay que dejarle su hueco. `dice`, lo
+/// que pasa si se ha cortado; `roto`, por qué no se puede seguir; `seguido`, que viene de otro de su colección y se ve en el mismo reproductor; `pasa_ms`, cuándo se
+/// pasa solo al siguiente; `busca_ms`, cuándo se pregunta por él, si se está pasando de uno a otro.
+pub struct Cine { pub b: library.Bookmark, pub video: str, pub desde_ms: i64 = 0, pub emision: Option<Emision_vista> = .None, pub capitulos: Vec<youtube.Capitulo> = [], pub tamano: str = "", pub ir: Option<i64> = .None, pub puesto: bool = false, pub capitulo: i64 = -1, pub va_ms: i64 = 0, pub pausa: bool = false, pub se_ve: i64 = 0, pub dice: str = "", pub roto: str = "", pub seguido: bool = false, pub pasa_ms: i64 = 0, pub busca_ms: i64 = 0 }
+
+/// Los vídeos de la colección desde la que se ve, en su orden, y cuál es el de ahora. `saltados`: los que se han tenido que pasar seguidos por no poder verse.
+pub struct Cola_cine { pub de: i64 = 0, pub van: Vec<En_cine> = [], pub en: u64 = 0, pub saltados: u64 = 0 }
+pub struct En_cine { pub id: i64, pub video: str, pub titulo: str }
+/// El que está a `paso` del de ahora, si lo hay.
+pub fn Cola_cine.a(c: Cola_cine, paso: i64) -> Option<En_cine> { let k = c.en.to_i64() + paso; if c.van.is_empty() || k < 0 || k >= c.van.len().to_i64() { .None } else { .Some(c.van[k.to_u64()].clone()) } }
+
+/// `hasta`: pasada esa hora la dirección ya no vale, y si se corta hay que pedir otra.
+pub struct Emision_vista { pub donde: str, pub hasta: i64, pub directo: bool, pub tamanos: Vec<youtube.Calidad> }
+
+/// Lo que se le encarga al hilo del cine: buscar dónde está un vídeo, o apuntar por dónde se va, que escribir en la biblioteca puede hacer esperar.
+/// `Cuenta`: cuántos vídeos tiene la lista que se acaba de copiar. `Cola`: los de su colección, o los de la primera en que esté si `de` es 0; con `orden`, el que se tiene a la vista.
+pub enum Pide_cine { Busca(str), Apunta { video: str, va_ms: i64, dura_ms: i64, cierra: bool }, Cuenta(str), Cola { id: i64, video: str, de: i64, orden: Option<library.Sort> } }
+
+/// Todo lo que se pide de vídeos, los de X y los de YouTube. Cada cosa va en su hilo: traer una lista de miles no hace esperar a quien quiere ver uno.
+pub enum Pide_video { Guarda(i64), Cine(Pide_cine), Lista(Pide_lista) }
+
+pub fn videos_siempre(datos: str, imagenes: str, pedidos: std.sync.Channel<Pide_video>, espacio: std.sync.Channel<Pedido_espacio>, canal: std.sync.Channel<Resultado>, oido: std.sync.Channel<bool>) needs { sql.Db, macos.Sys, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, http.HostLookup, std.tasks.Tasks } {
+    let cine = std.sync.Channel.unbounded<Pide_cine>()
+    defer std.sync.Channel.release(move cine)
+    let listas = std.sync.Channel.unbounded<Pide_lista>()
+    defer std.sync.Channel.release(move listas)
+    let guarda = std.sync.Channel.unbounded<i64>()
+    defer std.sync.Channel.release(move guarda)
+    scope {
+        let a = fork { cine_siempre(cine, canal) }
+        defer { std.sync.Channel.close(cine); std.tasks.Task.join_ok(move a) }
+        let b = fork { listas_yt_siempre(datos, listas, canal) }
+        defer { std.sync.Channel.close(listas); std.tasks.Task.join_ok(move b) }
+        let c = fork { grabar_y_ocupar(datos, guarda, espacio, canal) }
+        defer { std.sync.Channel.close(guarda); std.tasks.Task.join_ok(move c) }
+        let d = fork { visitar_siempre(imagenes, canal, oido, .Videos) }
+        defer std.tasks.Task.join_ok(move d)
+        while true {
+            match move (pedidos.recv() ?? break) {
+                .Guarda(id) => { let _ = guarda.try_send(id) }
+                .Cine(x) => { let _ = cine.try_send(move x) }
+                .Lista(x) => { let _ = listas.try_send(move x) }
+            }
+        }
+    }
+}
+
+pub fn cine_siempre(pedidos: std.sync.Channel<Pide_cine>, canal: std.sync.Channel<Resultado>) needs { sql.Db, macos.Sys, std.sys.Clock, http.HostLookup } {
+    let espera: Vec<Pide_cine> = []
+    while true {
+        if espera.is_empty() { espera.push(pedidos.recv() ?? return) }
+        while pedidos.try_recv() is .Ok(x) { espera.push(x) }
+        let pide = espera.remove(0) ?? return
+        // Si ya se ha pedido otro, este no lo espera nadie.
+        if pide is .Busca(_) && espera.any({ x => x is .Busca(_) }) { continue }
+        match pide {
+            .Busca(v) => { let e = buscar_emision(v); let _ = canal.try_send(.Haz([.DeYoutube(.Emite(v, e))])); macos.despertar() }
+            .Cola { id, video, de, orden } => { let c = cola_del_cine(id, video, de, orden) ?? Cola_cine {}; let _ = canal.try_send(.Haz([.DeYoutube(.Cola(video, c))])); macos.despertar() }
+            .Cuenta(url) => if cuantos_son(url) { let _ = canal.try_send(.Haz([.DeGota(.Mirar)])); macos.despertar() }
+            .Apunta { video, va_ms, dura_ms, cierra } => apuntar_por_donde(video, va_ms, dura_ms, ahora(), cierra) ?? ()
+        }
+    }
+}
+
+/// Más de esto en una colección son miles de vídeos que nadie va a ver seguidos, y leerlos ocupa.
+priv const MAX_COLA: u64 = 5000
+
+pub fn cola_del_cine(id: i64, video: str, de: i64, orden: Option<library.Sort>) -> Cola_cine needs { sql.Db } fails { sql.Error } {
+    let c = de
+    if c == 0 {
+        // Si viene de una lista de YouTube, esa manda: es la que tiene un orden para verla.
+        for x in library.collections_of(id)? { if c == 0 || lista_de_coleccion(x) is .Some(_) { c = x; if lista_de_coleccion(x) is .Some(_) { break } } }
+        if c == 0 { return Cola_cine {} }
+    }
+    let suyo = orden ?? { let o = library.Sort.Newest; for x in library.collections()? { if x.id == c && !x.sort.is_empty() { o = orden_de(x.sort) } }; o }
+    let q = Cola_cine { de: c }
+    for b in library.list_sorted(.Collection(c), "", suyo, true, MAX_COLA, 0, false)? {
+        let v = if b.file.is_empty() && b.source != DE_TOR { youtube.video_en(b.url) } else { "" }
+        if v.is_empty() || q.van.any({ x => x.video == v }) { continue }
+        if v == video { q.en = q.van.len() }
+        q.van.push(En_cine { id: b.id, video: v, titulo: titulo_de(b) })
+    }
+    if q.van.len() < 2 || !q.van.any({ x => x.video == video }) { Cola_cine {} } else { q }
+}
+
+/// Si al abrir este enlace se ve aquí, y no en una pestaña.
+pub fn Estado.se_ve_aqui(s: Estado, b: library.Bookmark) -> bool { b.file.is_empty() && b.source != DE_TOR && !s.abre_fuera && !youtube.video_en(b.url).is_empty() }
+
+pub fn atender_youtube(mut s: Estado, move que: Que_youtube, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, macos.Sys } {
+    match move que {
+        .Ver { id, ms } => {
+            let b = (library.get_localized(id, s.idioma) ?? .None) ?? return
+            let v = youtube.video_en(b.url)
+            if v.is_empty() || b.source == DE_TOR { cmds.send(.VerAqui(id)); return }
+            s.ha_abierto([id])
+            let _ = cambiar(mut s, mut cmds, try library.set_read(id, true, ahora()))
+            // Ya se está viendo, aquí o en su ventanita: solo hay que llevarlo al sitio.
+            if s.cine is .Some(x) && x.video == v { if ms >= 0 { s.cine = .Some(Cine { ir: .Some(ms), ..x.clone() }) }; return }
+            abrir_en_cine(mut s, b, v, ms, false)
+        }
+        .Emite(v, e) => {
+            // La que se pidió porque se había cortado la recoge quien tiene el reproductor.
+            if s.renueva == v { s.recambio = .Some(e.clone()); return }
+            let x = s.cine.clone() ?? return
+            // Si ya lo tiene es que ha vuelto de la ventanita: cambiarle la dirección lo empezaría otra vez.
+            if x.video != v || x.emision is .Some(_) { return }
+            match e {
+                .Aqui(y) => s.cine = .Some(Cine { emision: .Some(emision_vista(y, ahora())), ..x })
+                .No(n) => if !x.seguido { cmds.send(.DeYoutube(.NoSale(dicho_negativa(n)))) } else if n is .Robot | .Mucho | .Cambio | .Entrar { s.cine = .Some(romper(x, dicho_negativa(n))) } else { saltar_este(mut s, x, dicho_negativa(n), mut cmds) }
+                .SinRed => if x.seguido { s.cine = .Some(romper(x, "Sin conexión: este vídeo se ve cuando vuelva")) } else { s.cine = .None; fallar(mut s, "Sin conexión: este vídeo se ve cuando vuelva", mut cmds) }
+            }
+        }
+        .Cerrar => s.cine = .None
+        .Ir(ms) => if s.cine is .Some(x) { s.cine = .Some(Cine { ir: .Some(ms), ..x.clone() }) }
+        // Con la cuenta atrás en marcha, pararlo es que no pase al siguiente.
+        .Pausa => if s.cine is .Some(x) { s.cine = .Some(if x.pasa_ms > 0 { Cine { pasa_ms: 0, ..x.clone() } } else { Cine { pausa: true, ..x.clone() } }) }
+        .Salta(ms) => if s.cine is .Some(x) && x.puesto { s.cine = .Some(Cine { ir: .Some(std.num.max<i64>(0, x.va_ms + ms)), ..x.clone() }) }
+        .Tamano(i) => if s.cine is .Some(x) { let q = if x.emision is .Some(e) && i > 0 && i <= e.tamanos.len() { e.tamanos[i - 1].nombre.clone() } else { "" }; ajustar("yt_tamano", q) ?? (); s.cine = .Some(Cine { tamano: q, ..x.clone() }) }
+        .Reintenta => if s.cine is .Some(x) && !x.roto.is_empty() { let x = x.clone(); s.pide_videos.push(.Cine(.Busca(x.video.clone()))); s.cine = .Some(Cine { roto: "", dice: "", desde_ms: x.va_ms, emision: .None, ..x }) }
+        .Cola(v, c) => if s.cine is .Some(x) && x.video == v { s.cola_cine = Cola_cine { saltados: s.cola_cine.saltados, ..c.clone() } }
+        .Pasa(paso) => { s.cola_cine.saltados = 0; let _ = pasar_cine(mut s, paso) }
+        .Seguido(si) => { s.yt_seguido = si; ajustar("yt_seguido", if si { "" } else { "no" }) ?? (); if !si && s.cine is .Some(x) { s.cine = .Some(Cine { pasa_ms: 0, ..x.clone() }) } }
+        .NoPases => if s.cine is .Some(x) { s.cine = .Some(Cine { pasa_ms: 0, ..x.clone() }) }
+        .Pagina => if s.cine is .Some(x) { let x = x.clone(); s.cine = .None; abrir_su_pagina(x, mut cmds) }
+        .NoSale(motivo) => if s.cine is .Some(x) {
+            let x = x.clone()
+            if x.seguido { s.cine = .Some(romper(x, motivo)); return }
+            s.cine = .None
+            abrir_su_pagina(x, mut cmds)
+            avisar(mut s, "$motivo. Abro su página", mut cmds)
+        }
+        .Vuelve => {}
+        .DeLaPagina(ms) => {
+            let v = youtube.video_en(s.web.url)
+            if v.is_empty() { return }
+            // El cine está en la ventana de la app, y la página puede estar en la suya.
+            if s.web.suya { if macos.Ventana.de(s.lienzo) is .Some(w) { w.delante() } }
+            if (library.id_of(s.web.url, s.web.privada()) ?? .None) is .Some(i) && (library.get(i) ?? .None) is .Some(b) && b.deleted_ms == 0 { cmds.send(.DeYoutube(.Ver { id: i, ms })); return }
+            abrir_en_cine(mut s, sin_guardar(v, sin_cola(s.web.titulo)), v, ms, false)
+        }
+        .Guardar => { cmds.send(.GuardarWeb) }
+        .Traer { lista, en } => pedir_lista(mut s, lista, en, mut cmds)
+        .Mirar(c) => { s.por_partes += 1; s.aviso = .Some(Aviso { id: 0, texto: "Mirando si hay algo nuevo en la lista", vuelta: .Nada }); s.pide_videos.push(.Lista(.Mirar(c))) }
+        .Retoma => s.por_partes += 1
+        // Solo si no hay otra cosa que leer: el «Deshacer» de quien la para no se tapa.
+        .Avanza(x) => if !(s.aviso is .Some(a) && (a.fallo || !(a.vuelta is .Nada) || a.hacer is .Some(_))) { s.aviso = .Some(Aviso { id: 0, texto: x, vuelta: .Nada }) }
+        .Parada => { if s.por_partes > 0 { s.por_partes -= 1 }; recargar(mut s); if s.aviso is .Some(a) && a.texto.starts_with("Trayendo ") { s.aviso = .None } }
+        .Llego(c) => if c != 0 && !(s.alcance is .Collection(x) && x == c) { ofrecer(mut s, "Verla", .Ir(.Collection(c)), mut cmds) }
+    }
+}
+
+fn pedir_lista(mut s: Estado, lista: str, en: i64, mut cmds: ui.Cmds<Msg>) needs { macos.Sys } {
+    if youtube.es_propia(lista) { fallar(mut s, LISTA_PROPIA, mut cmds); return }
+    s.por_partes += 1
+    s.aviso = .Some(Aviso { id: 0, texto: "Trayendo la lista de YouTube", vuelta: .Nada })
+    s.pide_videos.push(.Lista(.Traer { lista: lista.clone(), en }))
+}
+
+/// El minuto va en la dirección: la página sigue por donde se iba.
+priv fn abrir_su_pagina(x: Cine, mut cmds: ui.Cmds<Msg>) { if x.b.id == 0 { cmds.send(.MandoWeb(.Ir(direccion_en(x.b.url, "", x.va_ms)))); return }; if x.va_ms < 5_000 { cmds.send(.VerAqui(x.b.id)) } else { cmds.send(.AbrirAqui(direccion_en(x.b.url, "", x.va_ms))) } }
+
+/// El que se veía sin tenerlo ya está guardado, se haya hecho desde donde se haya hecho.
+fn atar_cine(mut s: Estado) needs { sql.Db } { if s.cine is .Some(x) && x.b.id == 0 && (library.id_of(x.b.url, false) ?? .None) is .Some(i) && (library.get(i) ?? .None) is .Some(b) && b.deleted_ms == 0 && b.source != DE_TOR { s.cine = .Some(Cine { b, ..x.clone() }) } }
+
+/// Un vídeo que se ve sin tenerlo en la biblioteca.
+priv fn sin_guardar(v: str, titulo: str) -> library.Bookmark { library.Bookmark { id: 0, url: youtube.direccion_video(v), title: titulo.clone(), description: "", site: "youtube.com", cover: "", collection: 0, favorite: false, read: false, source: "", note: "", created_ms: 0, updated_ms: 0, deleted_ms: 0, kind: "video", file: "", position: 0, reminder_ms: 0, health: "", archive: "" } }
+
+priv fn emision_vista(y: youtube.Emision, t: i64) -> Emision_vista { Emision_vista { donde: y.donde.clone(), hasta: t + y.vale_ms - 300_000, directo: y.directo, tamanos: [youtube.Calidad { nombre: q.nombre.clone(), w: q.w, h: q.h } for q in y.tamanos] } }
+
+/// Lo que se está viendo no puede seguir: se quita el reproductor, se dice por qué y se ofrece qué hacer.
+priv fn romper(x: Cine, motivo: str) -> Cine { Cine { roto: motivo.clone(), dice: "", emision: .None, puesto: false, pasa_ms: 0, ir: .None, pausa: false, ..x.clone() } }
+
+/// Pasando deprisa de uno a otro solo se pregunta por el último: preguntar por todos sería la mejor manera de que YouTube dejara de contestar.
+priv const ENTRE_PASOS: i64 = 300
+/// Abre un vídeo en el cine. Con `seguido`, en el reproductor que ya está puesto.
+priv fn abrir_en_cine(mut s: Estado, b: library.Bookmark, v: str, ms: i64, seguido: bool) needs { sql.Db, std.sys.Clock } {
+    let suyo = if b.id == 0 { Video_yt { id: 0, video: v.clone(), va_ms: por_donde_iba(v) } } else { video_yt_de(b) ?? return }
+    let de = if ms >= 0 { ms } else if suyo.va_ms > 0 { suyo.va_ms } else { youtube.empieza_en(b.url) }
+    let (puesto, habia) = if s.cine is .Some(x) { (seguido && x.puesto, true) } else { (false, false) }
+    s.cine = .Some(Cine { b: b.clone(), video: v.clone(), desde_ms: de, va_ms: de, capitulos: suyo.capitulos.clone(), tamano: ajuste("yt_tamano") ?? "", seguido, puesto, busca_ms: if seguido { ahora() + ENTRE_PASOS } else { 0 } })
+    s.yt_seguido = (ajuste("yt_seguido") ?? "").is_empty()
+    if !seguido { s.pide_videos.push(.Cine(.Busca(v.clone()))) }
+    // Los de su colección ya se saben si se pasa de uno a otro.
+    if s.cola_cine.de != 0 && seguido { return }
+    s.cola_cine = Cola_cine {}
+    let (de, orden): (i64, Option<library.Sort>) = if s.alcance is .Collection(c) && !habia { (c, .Some(s.orden)) } else { (0, .None) }
+    if b.id != 0 { s.pide_videos.push(.Cine(.Cola { id: b.id, video: v.clone(), de, orden })) }
+    callar_lo_demas(mut s, .Cine)
+}
+
+// Una cosa sonando
+
+@derive(Copy, Eq) pub enum Que_suena { Cine, Visor, Voz }
+/// Lo que suena por su cuenta ahora mismo.
+@derive(Eq) pub struct Suenan { pub cine: str, pub visor: str, pub voz: bool }
+pub fn Estado.suenan(s: Estado) -> Suenan { Suenan { cine: if s.cine is .Some(x) { x.video.clone() } else { "" }, visor: s.video_del_visor(), voz: s.escucha.suena } }
+/// El vídeo que enseña el visor; vacío si es una foto o una animación, que no suenan.
+priv fn Estado.video_del_visor(s: Estado) -> str { if s.visor is .Some(x) { let m = x.hay[x.i].1; if m.video && m.dura_ms > 0 { m.url.clone() } else { "" } } else { "" } }
+
+/// Dos cosas sonando a la vez no las quiere nadie: al empezar una se callan las demás, se haya empezado desde donde se haya empezado.
+pub fn callar_lo_de_antes(mut s: Estado, antes: Suenan) {
+    let hoy = s.suenan()
+    if hoy == antes { return }
+    if !hoy.visor.is_empty() && hoy.visor != antes.visor { callar_lo_demas(mut s, .Visor) }
+    else if !hoy.cine.is_empty() && hoy.cine != antes.cine { callar_lo_demas(mut s, .Cine) }
+    else if hoy.voz && !antes.voz { callar_lo_demas(mut s, .Voz) }
+}
+priv fn callar_lo_demas(mut s: Estado, menos: Que_suena) {
+    s.web.pides.push(.PararMedios)
+    // El de la ventanita, si es otro, ya se cierra al abrir el cine.
+    if menos != .Cine { s.cine = .None; s.calla_ventanita = true }
+    if menos != .Visor && !s.video_del_visor().is_empty() { s.visor = .None }
+    if menos != .Voz && s.escucha.suena { s.escucha.suena = false; s.escucha.pausa = true }
+}
+
+/// Al de al lado en su colección. Falso si no hay.
+priv fn pasar_cine(mut s: Estado, paso: i64) -> bool needs { sql.Db, std.sys.Clock } {
+    let y = s.cola_cine.a(paso) ?? return false
+    let b = (library.get_localized(y.id, s.idioma) ?? .None) ?? return false
+    s.cola_cine.en = (s.cola_cine.en.to_i64() + paso).to_u64()
+    s.ha_abierto([y.id])
+    let _ = library.set_read(y.id, true, ahora()) ?? ()
+    abrir_en_cine(mut s, b, y.video, -1, true)
+    true
+}
+
+/// Uno de su colección no se deja ver: se dice, y se sigue con el que viene. Tres seguidos ya no es cosa de un vídeo, y se para.
+priv const MAX_SALTADOS: u64 = 3
+priv fn saltar_este(mut s: Estado, x: Cine, motivo: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    s.cola_cine.saltados += 1
+    let n = s.cola_cine.saltados
+    if n >= MAX_SALTADOS || !s.yt_seguido || s.cola_cine.a(1) is .None { s.cine = .Some(romper(x, motivo)); return }
+    avisar(mut s, "«${una_linea(titulo_de(x.b), 50)}» se salta: $motivo", mut cmds)
+    let _ = pasar_cine(mut s, 1)
+}
+
+// El reproductor
+
+/// Uno solo, mientras se ve un vídeo aquí o en su ventanita. `fuera` es lo que se estaba viendo al llevárselo a ella. `ido`: ya ha enseñado algo; `acabo`: ha llegado al
+/// final, y ya se ha decidido qué hacer.
+pub struct Sala { pub video: Option<macos.Video> = .None, pub de: str = "", pub cual: str = "", pub fuera: Option<Cine> = .None, pub en: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, pub delante: bool = false, pub desde: i64 = 0, pub tope: str = "", pub apunta: i64 = 0, pub empezado: bool = false, pub ido: bool = false, pub acabo: bool = false, pub pulso: Pulso_cine = Pulso_cine {}, pub letrero: str = "" }
+
+/// Lo que se espera a que arranque antes de ir a su página, y cada cuánto se apunta por dónde va.
+priv const PACIENCIA_CINE: i64 = 12_000
+priv const CADA_APUNTE: i64 = 5_000
+/// El tiempo que hay para pararlo antes de que pase al siguiente.
+priv const CUENTA_ATRAS: i64 = 8_000
+/// Lo que se espera a que YouTube dé otra dirección. La petición tiene su plazo, y esto es por si aun así no llega nada.
+priv const PACIENCIA_RECAMBIO: i64 = 40_000
+pub const SIN_RED_CINE: str = "Sin conexión. Sigue solo cuando vuelva"
+pub const CORTADO_CINE: str = "Se ha cortado. Lo retomo por donde iba"
+pub const PERDIDO_CINE: str = "El vídeo se ha cortado y no llega más"
+
+pub fn Sala.suena(g: Sala) -> bool needs { macos.Sys } { g.video is .Some(v) && v.suena() }
+
+priv fn apuntar_sala(g: Sala, mut s: Estado, cierra: bool = false) needs { macos.Sys } {
+    let .Some(v) = g.video else { return }
+    if !g.ido || g.cual.is_empty() { return }
+    let dura = v.dura()
+    if dura <= 0 { return }
+    let va = v.va_por()
+    s.pide_videos.push(.Cine(.Apunta { video: g.cual.clone(), va_ms: va, dura_ms: dura, cierra }))
+    // Su ficha dice ya por dónde seguir.
+    if s.video_ficha is .Some(f) { if f.video == g.cual { s.video_ficha = .Some(Video_yt { va_ms: if queda_a_medias(va, dura) { va } else { 0 }, ..f.clone() }) } }
+}
+
+priv fn recoger_sala(mut g: Sala, mut s: Estado) needs { macos.Sys } {
+    apuntar_sala(g, mut s, true)
+    if g.video is .Some(v) { v.cerrar() }
+    g = Sala {}
+    s.renueva = ""
+    s.recambio = .None
+}
+
+/// Qué ha pasado con lo que llega: nada nuevo, algo que decir —vacío, que ya va bien— o que no hay remedio.
+enum Va_sala { Igual, Dice(str), Acaba(str) }
+
+/// Mira si el vídeo sigue llegando y, si no, le busca otra dirección sin quitar el reproductor. Vale igual en la ventanita y a pantalla completa.
+priv fn cuidar_sala(mut g: Sala, mut s: Estado, v: macos.Video, x: Cine, t: i64) -> Va_sala needs { macos.Sys, std.sys.Clock } {
+    if g.pulso.pidiendo {
+        if std.mem.take(mut s.recambio) is .Some(e) {
+            s.renueva = ""
+            match e {
+                .Aqui(y) => {
+                    let (va, parado) = (v.va_por(), v.parado() && !v.falla() && (g.pulso.estaba_parado || !v.cortado()))
+                    let nueva = emision_vista(y, t)
+                    if !v.cambiar(nueva.donde, if nueva.directo { 0 } else { std.num.max<i64>(va, if va == 0 { x.va_ms } else { 0 }) }, !parado) { return .Acaba(PERDIDO_CINE) }
+                    g.de = nueva.donde.clone()
+                    g.tope = ""
+                    g.pulso.estrena(t, nueva.hasta)
+                    if s.cine is .Some(c) { s.cine = .Some(Cine { emision: .Some(nueva), ..c.clone() }) } else if g.fuera is .Some(c) { g.fuera = .Some(Cine { emision: .Some(nueva), ..c.clone() }) }
+                    return .Igual
+                }
+                .SinRed => { g.pulso.sin_red(t); return .Dice(SIN_RED_CINE) }
+                .No(n) => return .Acaba(dicho_negativa(n))
+            }
+        }
+        if t - g.pulso.desde > PACIENCIA_RECAMBIO { s.renueva = ""; return .Acaba("YouTube no contesta") }
+        return .Igual
+    }
+    match g.pulso.late(Latido { t, va: v.va_por(), parado: v.parado(), roto: v.falla(), cortado: v.cortado(), suena: v.suena(), hay_red: !(macos.red_ahora() is .Nada) }) {
+        .Nada => .Igual
+        .Va => if x.dice.is_empty() { .Igual } else { .Dice("") }
+        .Otra => { s.recambio = .None; s.renueva = x.video.clone(); s.pide_videos.push(.Cine(.Busca(x.video.clone()))); .Dice(CORTADO_CINE) }
+        .Espera => .Dice(SIN_RED_CINE)
+        .SinRemedio => .Acaba(PERDIDO_CINE)
+    }
+}
+
+/// Si hay alguien delante para ver el siguiente: la ventana asoma, o se está a pantalla completa.
+priv fn hay_quien_lo_vea(s: Estado, v: macos.Video) -> bool needs { macos.Sys } { v.a_pantalla() || s.ensayando || (macos.Ventana.de(s.lienzo) is .Some(w) && w.asoma() && !w.minimizada()) }
+
+/// En cada vuelta de la ventana: pone el reproductor, lo coloca, mira si llega y lo quita. Dice si hay que volver a pintar; lo demás que haya que hacer lo deja en
+/// `manda`.
+pub fn mover_sala(mut g: Sala, mut s: Estado, mut manda: Vec<Msg>) -> bool needs { macos.Sys, std.sys.Clock } {
+    let t = ahora()
+    s.ahora_cine = t
+    if g.fuera is .Some(x) { return mover_ventanita(mut g, mut s, x.clone(), t) }
+    s.calla_ventanita = false
+    let .Some(x) = s.cine else { if !g.cual.is_empty() { recoger_sala(mut g, mut s) }; return false }
+    let x = x.clone()
+    // Sin nada que enseñar, el reproductor no se queda ocupando.
+    if !x.roto.is_empty() { if g.cual.is_empty() { return false }; recoger_sala(mut g, mut s); return true }
+    if g.cual != x.video {
+        if x.seguido && g.video is .Some(v) {
+            apuntar_sala(g, mut s, true)
+            v.parar()
+            s.renueva = ""
+            s.recambio = .None
+            g = Sala { video: .Some(v), en: g.en, delante: g.delante, cual: x.video.clone(), desde: t, letrero: g.letrero.clone() }
+        } else { recoger_sala(mut g, mut s); g.cual = x.video.clone(); g.desde = t; if x.puesto { s.cine = .Some(Cine { puesto: false, ..x.clone() }); return true } }
+    }
+    let .Some(e) = x.emision else {
+        if x.busca_ms > 0 {
+            g.desde = t
+            if t < x.busca_ms && x.busca_ms - t <= ENTRE_PASOS { return false }
+            s.cine = .Some(Cine { busca_ms: 0, ..x.clone() })
+            s.pide_videos.push(.Cine(.Busca(x.video.clone())))
+        }
+        // YouTube no contesta: la petición tiene su plazo, y esto es por si aun así no llega nada.
+        if t - g.desde > PACIENCIA_CINE * 2 { manda.push(.DeYoutube(.NoSale("YouTube no contesta"))); g.desde = t }
+        return !x.puesto
+    }
+    if g.de != e.donde {
+        if g.video is .Some(v) {
+            if !v.cambiar(e.donde, if e.directo { 0 } else { x.desde_ms }, true) { manda.push(.DeYoutube(.NoSale("macOS no puede con este vídeo"))); return false }
+            g = Sala { video: .Some(v), en: g.en, delante: g.delante, letrero: g.letrero.clone(), empezado: true }
+        } else { g = Sala {} }
+        g.de = e.donde.clone()
+        g.cual = x.video.clone()
+        g.desde = t
+    }
+    if g.video is .None {
+        // Crearlo la primera vez detiene la ventana un instante: se espera a que se haya acabado de abrir.
+        if t - g.desde < 260 { return true }
+        let .Some(v) = macos.Video.nuevo(e.donde, false) else { manda.push(.DeYoutube(.NoSale("macOS no puede con este vídeo"))); return false }
+        v.vigilar()
+        v.a_lo_ancho()
+        // Un ensayo no suena en los altavoces de nadie.
+        if s.ensayando { v.callar() }
+        g.video = .Some(v)
+    }
+    let .Some(v) = g.video else { return false }
+    if !g.ido && v.falla() { manda.push(.DeYoutube(.NoSale("El vídeo no se deja ver aquí"))); return true }
+    if v.aparte() == .Fuera { g.fuera = .Some(Cine { pasa_ms: 0, ..x.clone() }); v.esconder(true); g.delante = false; s.cine = .None; return true }
+    let suyo = sitio_cine(s, x)
+    let k = s.escala.to_f32()
+    let r = ui.Rect.new(suyo.x * k, suyo.y * k, suyo.w * k, suyo.h * k)
+    // A pantalla completa manda macOS: se vuelve a colocar al salir.
+    if !v.a_pantalla() && (!g.delante || g.en.x != r.x || g.en.y != r.y || g.en.w != r.w || g.en.h != r.h) {
+        v.colocar(macos.Marco { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }, true, s.alto_en_puntos())
+        g.delante = true
+        g.en = r
+    }
+    if !g.empezado { g.empezado = true; if x.desde_ms > 0 && !e.directo { v.ir(x.desde_ms) }; v.tocar() }
+    if g.tope != "${g.de}|${x.tamano}" { g.tope = "${g.de}|${x.tamano}"; let (w, h) = tope_de_tamano(e.tamanos, x.tamano); v.tope(w, h) }
+    if x.pausa { if v.suena() { v.parar() } else { v.tocar() }; s.cine = .Some(Cine { pausa: false, ..x.clone() }); return false }
+    if x.ir is .Some(ms) { v.ir(ms); v.tocar(); g.acabo = false; g.pulso.estrena(t, g.pulso.hasta); s.cine = .Some(Cine { ir: .None, pasa_ms: 0, va_ms: ms, capitulo: capitulo_en(x.capitulos, ms), ..x.clone() }); return true }
+    // La portada se queda delante hasta que hay imagen que enseñar.
+    if !g.ido {
+        if v.suena() { g.ido = true; g.apunta = t; g.pulso.estrena(t, e.hasta); s.cola_cine.saltados = 0; s.cine = .Some(Cine { puesto: true, ..x.clone() }) } else if t - g.desde > PACIENCIA_CINE { manda.push(.DeYoutube(.NoSale("El vídeo tarda demasiado en llegar"))); g.desde = t }
+        return true
+    }
+    let (va, dura) = (v.va_por(), v.dura())
+    if t - g.apunta > CADA_APUNTE { g.apunta = t; apuntar_sala(g, mut s) }
+    let al_final = !e.directo && dura > 0 && va >= dura - 1_200 && v.parado() && !v.falla()
+    let y = s.cine.clone() ?? return false
+    if al_final {
+        if !g.acabo {
+            g.acabo = true
+            apuntar_sala(g, mut s, true)
+            if s.yt_seguido && s.cola_cine.a(1) is .Some(_) && hay_quien_lo_vea(s, v) { s.cine = .Some(Cine { pasa_ms: t + CUENTA_ATRAS, va_ms: va, ..y }); decir_en_pantalla(mut g, s, v, t); return true }
+        }
+        if y.pasa_ms > 0 {
+            // Si entre medias la ventana se ha tapado, no arranca a espaldas de nadie. Y salir de la pantalla completa es lo que allí se ofrece para quedarse.
+            if !hay_quien_lo_vea(s, v) || (!g.letrero.is_empty() && !v.a_pantalla()) { s.cine = .Some(Cine { pasa_ms: 0, ..y }); decir_en_pantalla(mut g, s, v, t); return true }
+            if t >= y.pasa_ms { manda.push(.DeYoutube(.Pasa(1))); s.cine = .Some(Cine { pasa_ms: 0, ..y }) }
+            decir_en_pantalla(mut g, s, v, t)
+            return true
+        }
+        decir_en_pantalla(mut g, s, v, t)
+        return false
+    }
+    // Lo ha puesto otra vez la persona.
+    if g.acabo { g.acabo = false; g.pulso.estrena(t, g.pulso.hasta); if y.pasa_ms > 0 { y.pasa_ms = 0; s.cine = .Some(y.clone()) } }
+    let pinta = false
+    match cuidar_sala(mut g, mut s, v, y, t) {
+        .Igual => {}
+        .Dice(d) => if d != y.dice { let z = s.cine.clone() ?? return false; s.cine = .Some(Cine { dice: d, ..z }); pinta = true }
+        .Acaba(m) => { let z = s.cine.clone() ?? return false; s.cine = .Some(romper(Cine { va_ms: std.num.max<i64>(va, if va == 0 { z.va_ms } else { 0 }), ..z }, m)); return true }
+    }
+    decir_en_pantalla(mut g, s, v, t)
+    let z = s.cine.clone() ?? return pinta
+    let c = capitulo_en(z.capitulos, va)
+    let se_ve = v.mide().1
+    // Solo se pinta al cambiar de capítulo o de tamaño: la imagen y la barra son del reproductor.
+    if va > 0 && (va != z.va_ms || se_ve != z.se_ve) { s.cine = .Some(Cine { se_ve: if se_ve > 0 { se_ve } else { z.se_ve }, va_ms: va, capitulo: c, ..z }) }
+    pinta || c != x.capitulo || (se_ve > 0 && se_ve != x.se_ve)
+}
+
+/// Lo que va en el pie de la ventana, a pantalla completa va sobre la imagen: el pie está debajo, y no se ve.
+priv fn decir_en_pantalla(mut g: Sala, s: Estado, v: macos.Video, t: i64) needs { macos.Sys } {
+    let x = s.cine.clone() ?? return
+    let l = Idioma.de(s.idioma)
+    let dice = if !v.a_pantalla() { "" } else if x.pasa_ms > 0 { if s.cola_cine.a(1) is .Some(y) { "${decir_en(l, dicho_cuenta(y.titulo, x.pasa_ms, t))}. ${decir_en(l, "Esc para quedarte")}" } else { "" } } else { decir_en(l, x.dice) }
+    if dice == g.letrero { return }
+    g.letrero = dice.clone()
+    v.letrero(dice)
+}
+pub fn dicho_cuenta(titulo: str, pasa_ms: i64, t: i64) -> str { "«${una_linea(titulo, 60)}» empieza en ${std.num.max<i64>(1, (pasa_ms - t + 999) / 1000)}" }
+
+/// En su ventanita se cuida igual. Al acabar no pasa al siguiente: la cuenta atrás está en la ventana de la app, y ahí no se puede parar.
+priv fn mover_ventanita(mut g: Sala, mut s: Estado, x: Cine, t: i64) -> bool needs { macos.Sys, std.sys.Clock } {
+    let .Some(v) = g.video else { g = Sala {}; return false }
+    if std.mem.take(mut s.calla_ventanita) && !v.parado() { v.parar() }
+    match v.aparte() {
+        .Fuera => {
+            // Al abrir otro, la ventanita se cierra: dos vídeos a la vez no los quiere nadie. Si es el mismo, vuelve aquí.
+            if s.cine is .Some(y) { if y.video != x.video { recoger_sala(mut g, mut s); return true }; s.cine = .Some(Cine { emision: x.emision.clone(), puesto: true, ..y.clone() }); volver_a_su_sitio(mut g, v); return true }
+            if t - g.apunta > CADA_APUNTE { g.apunta = t; apuntar_sala(g, mut s) }
+            match cuidar_sala(mut g, mut s, v, x, t) {
+                .Igual => return false
+                .Dice(d) => { if g.fuera is .Some(y) { g.fuera = .Some(Cine { dice: d, ..y.clone() }) }; return false }
+                // No llega más: vuelve a la ventana, que es donde se puede decir y hacer algo.
+                .Acaba(m) => { let va = v.va_por(); recoger_sala(mut g, mut s); s.cine = .Some(romper(Cine { va_ms: if va > 0 { va } else { x.va_ms }, ..x.clone() }, m)); return true }
+            }
+        }
+        .Cerrado => { recoger_sala(mut g, mut s); false }
+        _ => { let va = v.va_por(); volver_a_su_sitio(mut g, v); if s.cine is .None { s.cine = .Some(Cine { va_ms: va, ..x.clone() }) }; true }
+    }
+}
+
+priv fn volver_a_su_sitio(mut g: Sala, v: macos.Video) needs { macos.Sys } { v.en_su_sitio(); v.esconder(false); g.fuera = .None; g.delante = false }
+
+/// Cada cuánto hay que mirar el reproductor mientras está: al arrancar, a menudo, para quitar la portada en cuanto haya imagen. 0 si no está.
+pub fn Sala.prisa(g: Sala, s: Estado) -> u64 { if g.video is .None && s.cine is .None { 0 } else if s.cine is .Some(x) && (!x.puesto || x.busca_ms > 0) { 30 } else { 500 } }
+
+/// El límite que se le pone a macOS para que no pase del tamaño elegido: ese, o el mayor de los que no lo pasan si este vídeo no lo trae. Vacío, sin límite.
+pub fn tope_de_tamano(tamanos: [youtube.Calidad], elegido: str) -> (f64, f64) { if tamano_puesto(tamanos, elegido) is .Some(i) { (tamanos[i].w.to_f64(), tamanos[i].h.to_f64()) } else { (0.0, 0.0) } }
+/// Cuál de los que trae es el elegido. Van de mayor a menor.
+pub fn tamano_puesto(tamanos: [youtube.Calidad], elegido: str) -> Option<u64> {
+    let quiere = lineas_del_tamano(elegido) ?? return .None
+    if tamanos.is_empty() { return .None }
+    for i in 0..tamanos.len() { if (lineas_del_tamano(tamanos[i].nombre) ?? 0) <= quiere { return .Some(i) } }
+    .Some(tamanos.len() - 1)
+}
+priv fn lineas_del_tamano(nombre: str) -> Option<i64> { if nombre.ends_with("p") && nombre.len() > 1 { .Some(std.num.parse_i64(nombre[0..nombre.len() - 1]) ?? return .None) } else { .None } }
+
+/// El capítulo en que cae un momento; -1 si no hay.
+pub fn capitulo_en(cs: [youtube.Capitulo], ms: i64) -> i64 { let out = -1i64; for i in 0..cs.len() { if cs[i].en_ms <= ms + 400 { out = i.to_i64() } }; out }
+
+// Lo que se ve
+
+priv const MARGEN_CINE: f32 = 22.0
+priv const CABEZA_CINE: f32 = 56.0
+priv const PIE_CINE: f32 = 50.0
+priv const ANCHO_CAPITULOS: f32 = 290.0
+
+/// En una ventana estrecha los capítulos no caben al lado: siguen en la ficha.
+priv fn capitulos_al_lado(s: Estado, x: Cine) -> bool { !x.capitulos.is_empty() && s.ancho >= 980.0 }
+
+fn sitio_cine(s: Estado, x: Cine) -> ui.Rect {
+    let lado = if capitulos_al_lado(s, x) { ANCHO_CAPITULOS + 14.0 } else { 0.0 }
+    let (w, h) = (std.num.max<f32>(120.0, s.ancho - MARGEN_CINE * 2.0 - lado), std.num.max<f32>(80.0, s.alto - CORNISA - CABEZA_CINE - PIE_CINE))
+    let (mw, mh): (f32, f32) = if x.emision is .Some(e) && !e.tamanos.is_empty() { (e.tamanos[0].w.to_f32(), e.tamanos[0].h.to_f32()) } else { (16.0, 9.0) }
+    let k = std.num.min<f32>(w / mw, h / mh)
+    let (a, b) = (std.f32.floor(mw * k), std.f32.floor(mh * k))
+    ui.Rect.new(std.f32.floor(MARGEN_CINE + (w - a) / 2.0), CORNISA + CABEZA_CINE + std.f32.floor((h - b) / 2.0), a, b)
+}
+
+fn ver_cine(s: Estado, t: Tema, p: Pulso, mut v: ui.View<Msg>) {
+    let abierto = ui.clamp01(v.spring("cine", if s.cine is .Some(_) { 1.0 } else { 0.0 }, motion.SETTLE))
+    let .Some(x) = s.cine else { return }
+    // Un vídeo se ve a oscuras, sea cual sea el tema.
+    let t = t.a_oscuras()
+    let claro = ui.Color { r: 0.96, g: 0.94, b: 0.94, a: 1.0 }
+    let r = sitio_cine(s, x)
+    // Lo que flota se pinta por encima de las vistas de macOS: donde va el reproductor no puede haber nada.
+    let franjas: [ui.Rect; 4] = if x.puesto { [ui.Rect.new(0.0, 0.0, s.ancho, r.y), ui.Rect.new(0.0, r.y + r.h, s.ancho, s.alto - r.y - r.h), ui.Rect.new(0.0, r.y, r.x, r.h), ui.Rect.new(r.x + r.w, r.y, s.ancho - r.x - r.w, r.h)] } else { [ui.Rect.new(0.0, 0.0, s.ancho, s.alto), ui.Rect.new(0.0, 0.0, 0.0, 0.0), ui.Rect.new(0.0, 0.0, 0.0, 0.0), ui.Rect.new(0.0, 0.0, 0.0, 0.0)] }
+    for i in 0..4u64 {
+        let f = franjas[i]
+        if f.w < 0.5 || f.h < 0.5 { continue }
+        v.col("cine$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: f.x, top: f.y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.rect("tapa", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.h }, style: v.style(ui.Style { bg: .Some(rgb(0x0b0809).with_alpha(abierto)) }) })
+            v.on_click(.Nada)
+            v.on_input { move e => match e.kind { .Wheel { .. } => .Take, _ => .Pass } }
+            v.decorative()
+        }
+    }
+    v.stack("cine-dentro", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, opacity: abierto }) }) { mut v =>
+        for (k, que) in [(ui.KeyIn.Escape, Que_youtube.Cerrar), (.Space, .Pausa), (.Left, .Salta(-10_000)), (.Right, .Salta(10_000)), (.Char('k'), .Pausa), (.Char('j'), .Salta(-10_000)), (.Char('l'), .Salta(10_000)), (.Char('n'), .Pasa(1)), (.Char('p'), .Pasa(-1))] { v.key(k, ui.Mods {}, .DeYoutube(que.clone())) }
+        // Como en YouTube, donde van con la mayúscula.
+        v.key(.Char('n'), ui.Mods { shift: true }, .DeYoutube(.Pasa(1)))
+        v.key(.Char('p'), ui.Mods { shift: true }, .DeYoutube(.Pasa(-1)))
+        v.row("cabeza", ui.Box { h: .Fixed { pt: CORNISA + CABEZA_CINE }, gap: 10.0, align: .Center, pad: ui.Insets { left: MARGEN_CINE, top: CORNISA, right: MARGEN_CINE - 8.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.col("textos", ui.Box { gap: 1.0 }) { mut v =>
+                v.text_box("titulo", una_linea(titulo_de(x.b), 140), .Fill, .Fixed { pt: 20.0 }, v.style(t.texto(15.0, ui.FACE_SEMIBOLD, claro)))
+                let canal = if s.interiores.lookup(x.b.id) is .Some(i) { i.autor.clone() } else { "" }
+                let en = if x.capitulo >= 0 && x.capitulo.to_u64() < x.capitulos.len() { x.capitulos[x.capitulo.to_u64()].nombre.clone() } else { "" }
+                v.text_box("canal", una_linea(std.text.join([y.clone() for y in [canal, en] if !y.is_empty()], " · "), 140), .Fill, .Fixed { pt: 16.0 }, v.style(t.texto(12.5, 0u8, claro.with_alpha(0.72))))
+            }
+            if x.b.id == 0 { boton(mut v, t, p, "guardar", .Bandeja, di(t, "Guardar"), .DeYoutube(.Guardar)) }
+            boton(mut v, t, p, "pagina", .Mundo, di(t, "Ver su página"), .DeYoutube(.Pagina))
+            boton_icono(mut v, t, p, "cerrar", .Cerrar, di(t, "Cerrar"), false, .DeYoutube(.Cerrar))
+        }
+        if capitulos_al_lado(s, x) { capitulos_del_cine(s, t, x, r, claro, mut v) }
+        pie_del_cine(s, t, x, claro, mut v)
+        if x.puesto { return }
+        v.col("marco", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.stack("hueco", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { radius: 10.0, squircle: true, clip_children: true, bg: .Some(rgb(0x171113)), scale: 0.97 + 0.03 * abierto }) }) { mut v =>
+                if s.mejor_lamina(x.b.id) is .Some(l) { imagen(s, mut v, t, "portada", l, r.w, r.h, 10.0) }
+                if x.roto.is_empty() { v.row("carga", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v => icono(mut v, p, "icono", .Pensando, 54.0, 0.9) } }
+                else { no_sigue(s, t, p, x, claro, mut v) }
+            }
+            if x.roto.is_empty() { al_oido(mut v, di(t, "Preparando el vídeo")); v.describe_live_polite() }
+        }
+    }
+}
+
+/// Por qué no se puede seguir y qué hacer, donde estaba la imagen.
+priv fn no_sigue(s: Estado, t: Tema, p: Pulso, x: Cine, claro: ui.Color, mut v: ui.View<Msg>) {
+    v.col("no-sigue", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 16.0), style: v.style(ui.Style { bg: .Some(rgb(0x0b0809).with_alpha(0.84)), blocks_input: false }) }) { mut v =>
+        icono(mut v, p, "icono", .Roto, 40.0, 0.6)
+        v.text_box("motivo", di(t, x.roto), .Hug, .Hug, v.style(t.texto(15.0, ui.FACE_SEMIBOLD, claro)))
+        v.describe_live_polite()
+        v.row("hacer", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            boton(mut v, t, p, "otra", .Restaurar, di(t, "Probar otra vez"), .DeYoutube(.Reintenta))
+            boton(mut v, t, p, "pagina", .Mundo, di(t, "Ver su página"), .DeYoutube(.Pagina))
+            if s.cola_cine.a(1) is .Some(_) && s.ancho > 620.0 { boton(mut v, t, p, "siguiente", .Avanzar, di(t, "Siguiente"), .DeYoutube(.Pasa(1))) }
+        }
+    }
+}
+
+/// Lo que se elige de un toque en el pie.
+priv fn pastilla_cine(mut v: ui.View<Msg>, t: Tema, key: str, dice: str, puesta: bool, claro: ui.Color, move msg: Msg, oye: str, letra: f32 = 12.5) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: if puesta { .Some(claro.with_alpha(0.16)) } else { .None }, hover_bg: .Some(claro.with_alpha(if puesta { 0.20 } else { 0.10 })), pressed_bg: .Some(claro.with_alpha(0.24)), radius: 9.0, squircle: true }) }) { mut v => v.text("texto", dice, v.style(t.texto(letra, if puesta { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, claro.with_alpha(if puesta { 1.0 } else { 0.78 })))) }
+    v.on_click(move msg)
+    al_oido(mut v, oye)
+}
+
+/// Lo que se dice en el pie: primero lo que pasa con el vídeo, después lo que viene y, si no, lo que tenga que decir la app. De lo que ofrezca, solo lo de aquí: las
+/// demás hojas se abren debajo del vídeo.
+priv fn dice_el_pie(s: Estado, t: Tema, x: Cine, claro: ui.Color, mut v: ui.View<Msg>) -> bool {
+    let texto = if !x.dice.is_empty() { di(t, x.dice) } else if x.pasa_ms > 0 { if s.cola_cine.a(1) is .Some(y) { di(t, dicho_cuenta(y.titulo, x.pasa_ms, s.ahora_cine)) } else { "" } } else if s.aviso is .Some(a) { di(t, a.texto) } else { "" }
+    if texto.is_empty() { return false }
+    v.row("dice", ui.Box { w: .Fill, gap: 6.0, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.text_box("texto", una_linea(texto, 110), .Hug, .Fixed { pt: 17.0 }, v.style(t.texto(12.5, ui.FACE_SEMIBOLD, claro)))
+        v.describe_live_polite()
+        if x.dice.is_empty() && x.pasa_ms > 0 {
+            pastilla_cine(mut v, t, "quedarme", di(t, "Quedarme aquí"), true, claro, .DeYoutube(.NoPases), di(t, "Quedarme aquí"))
+            pastilla_cine(mut v, t, "ya", di(t, "Verlo ya"), false, claro, .DeYoutube(.Pasa(1)), di(t, "Verlo ya"))
+        } else if x.dice.is_empty() && s.aviso is .Some(a) && a.hacer is .Some((nombre, que)) && que is .DeYoutube(_) { pastilla_cine(mut v, t, "hacer", di(t, nombre), true, claro, que.clone(), di(t, nombre)) }
+    }
+    true
+}
+
+/// El pie: los de al lado en su colección, los tamaños y si al acabar se sigue. La velocidad, los subtítulos, la pantalla completa y la ventanita están en el propio
+/// reproductor.
+priv fn pie_del_cine(s: Estado, t: Tema, x: Cine, claro: ui.Color, mut v: ui.View<Msg>) {
+    let q = s.cola_cine
+    let hay_cola = q.van.len() > 1
+    v.col("pie", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.row("fila", ui.Box { h: .Fixed { pt: PIE_CINE }, gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.xy(MARGEN_CINE - 8.0, 0.0), style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            if hay_cola {
+                v.row("vecinos", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    for (key, paso, dice) in [("antes", -1i64, "Anterior"), ("despues", 1, "Siguiente")] {
+                        let y = q.a(paso)
+                        if y is .None { v.spacer(key, .Fixed { pt: 30.0 }, .Fixed { pt: 28.0 }); continue }
+                        pastilla_cine(mut v, t, key, if paso < 0 { "‹" } else { "›" }, false, claro, .DeYoutube(.Pasa(paso)), "${di(t, dice)}: ${if y is .Some(z) { z.titulo } else { "" }}", 20.0)
+                    }
+                    if s.ancho >= 760.0 { v.text("van", di(t, "${q.en + 1} de ${q.van.len()}"), v.style(t.texto(12.5, 0u8, claro.with_alpha(0.74)))) }
+                }
+            }
+            if !dice_el_pie(s, t, x, claro, mut v) { tamanos_del_cine(s, t, x, claro, hay_cola, mut v) }
+            if hay_cola { pastilla_cine(mut v, t, "seguido", di(t, if s.ancho < 760.0 { "Seguido" } else { "Seguir al acabar" }), s.yt_seguido, claro, .DeYoutube(.Seguido(!s.yt_seguido)), di(t, if s.yt_seguido { "Al acabar se pasa al siguiente. Pulsa para quitarlo" } else { "Al acabar se queda en este. Pulsa para que pase al siguiente" })) }
+        }
+    }
+}
+
+priv fn tamanos_del_cine(s: Estado, t: Tema, x: Cine, claro: ui.Color, hay_cola: bool, mut v: ui.View<Msg>) {
+    let tamanos: Vec<youtube.Calidad> = if x.emision is .Some(e) { [youtube.Calidad { nombre: q.nombre.clone(), w: q.w, h: q.h } for q in e.tamanos] } else { [] }
+    v.row("tamanos", ui.Box { w: .Fill, h: .Fixed { pt: PIE_CINE }, gap: 4.0, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        if tamanos.len() < 2 { return }
+        if s.ancho >= 760.0 { v.text("epigrafe", di(t, "Calidad"), v.style(t.texto(12.5, 0u8, claro.with_alpha(0.74)))) }
+        v.spacer("aire", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        // Los más pequeños solo sirven con muy mala red, y de eso ya se ocupa la automática.
+        let caben = std.num.min<u64>(tamanos.len(), if s.ancho < 760.0 { if hay_cola { 3 } else { 4 } } else { 6 })
+        let elegido = tamano_puesto(tamanos, x.tamano)
+        for i in 0..caben + 1 {
+            let puesto = if i == 0 { elegido is .None } else { elegido == .Some(i - 1) }
+            let dice = if i == 0 { let va: Vec<str> = [q.nombre.clone() for q in tamanos if q.h == x.se_ve]; if puesto && !va.is_empty() { "${di(t, "Automática")} · ${va[0]}" } else { di(t, "Automática") } } else { tamanos[i - 1].nombre.clone() }
+            pastilla_cine(mut v, t, "t$i", dice, puesto, claro, .DeYoutube(.Tamano(i)), if puesto { di(t, "Calidad $dice, puesta") } else { di(t, "Calidad $dice") })
+        }
+    }
+}
+
+priv fn capitulos_del_cine(s: Estado, t: Tema, x: Cine, r: ui.Rect, claro: ui.Color, mut v: ui.View<Msg>) {
+    v.col("capitulos", ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: s.ancho - MARGEN_CINE - ANCHO_CAPITULOS, top: r.y, right: MARGEN_CINE, bottom: std.num.max<f32>(PIE_CINE, s.alto - r.y - r.h) }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.scroll("lista", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..x.capitulos.len() {
+                let c = x.capitulos[i]
+                let va = x.capitulo == i.to_i64()
+                renglon_capitulo(mut v, t, i, c, va, claro, claro.with_alpha(0.74), claro.with_alpha(0.12), .DeYoutube(.Ir(c.en_ms)))
+            }
+        }
+    }
+}
+
+fn renglon_capitulo(mut v: ui.View<Msg>, t: Tema, i: u64, c: youtube.Capitulo, va: bool, tinta: ui.Color, floja: ui.Color, velo: ui.Color, move msg: Msg) {
+    v.row_ix(i, ui.Box { gap: 9.0, pad: ui.Insets.xy(9.0, 6.0), style: v.style(ui.Style { bg: if va { .Some(velo) } else { .None }, hover_bg: .Some(velo), radius: 9.0, squircle: true }) }) { mut v =>
+        v.text_box("minuto", minuto(c.en_ms), .Fixed { pt: 48.0 }, .Fixed { pt: 17.0 }, v.style(t.texto(12.5, ui.FACE_MEDIUM, floja)))
+        v.text_box("nombre", recortar_vista(c.nombre, 120), .Fill, .Hug, v.style(t.texto(13.0, if va { ui.FACE_SEMIBOLD } else { 0u8 }, tinta)))
+    }
+    v.on_click(move msg)
+    al_oido(mut v, "${minuto(c.en_ms)}. ${c.nombre}")
+}
+
+// En la ficha
+
+/// El botón que manda en la ficha de un vídeo y, debajo de los demás datos, sus capítulos.
+fn dice_ver_video(s: Estado, t: Tema) -> str { if s.video_ficha is .Some(x) && x.va_ms > 0 { di(t, "Seguir · ${minuto(x.va_ms)}") } else { di(t, "Ver el vídeo") } }
+
+fn ver_capitulos_yt(s: Estado, t: Tema, b: library.Bookmark, mut v: ui.View<Msg>) {
+    let .Some(x) = s.video_ficha else { return }
+    if x.id != b.id || x.capitulos.is_empty() { return }
+    let todos = s.capitulos_enteros == b.id
+    let n = if todos { x.capitulos.len() } else { std.num.min<u64>(6, x.capitulos.len()) }
+    v.col("capitulos-yt", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("epigrafe", di(t, "${x.capitulos.len()} capítulos"), v.style(t.texto(12.0, ui.FACE_SEMIBOLD, t.suave)))
+        for i in 0..n { let c = x.capitulos[i]; renglon_capitulo(mut v, t, i, c, x.va_ms > 0 && capitulo_en(x.capitulos, x.va_ms) == i.to_i64(), t.tinta, t.suave, t.velo(0.08), .DeYoutube(.Ver { id: b.id, ms: c.en_ms })) }
+        if n < x.capitulos.len() { enlace_texto(mut v, t, "todos", di(t, "Ver todos"), t.media, .CapitulosEnteros(b.id)) }
+    }
+}
+
+/// El enlace de una lista que se guardó suelto: desde su ficha se trae entera.
+fn traer_su_lista(s: Estado, t: Tema, p: Pulso, b: library.Bookmark, mut v: ui.View<Msg>) {
+    if !b.file.is_empty() || b.source == DE_TOR || !youtube.es_solo_lista(b.url) || b.deleted_ms != 0 { return }
+    v.row("su-lista", ui.Box { gap: 8.0 }) { mut v => boton(mut v, t, p, "traer", .Video, di(t, "Traer los vídeos de la lista"), .DeYoutube(.Traer { lista: youtube.lista_en(b.url), en: b.collection })) }
+    let _ = s
+}

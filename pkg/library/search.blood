@@ -195,6 +195,10 @@ pub fn parse_query(query: str) -> ParsedQuery {
     }
     let valen: Vec<Vec<(str, str)>> = [p.clone() for p in partes if !p.is_empty()]
     if valen.len() > 1 { q.alternativas = valen } else { for p in valen { for (c, v) in p { if !c.is_empty() { q.exige.push((c.clone(), v.clone())) } } } }
+    // Dicha dos veces, «the model and the data», es la misma: preguntarla otra vez solo cuesta tiempo.
+    let una_vez: Vec<str> = []
+    for p in q.palabras { if !una_vez.contains(p) { una_vez.push(p.clone()) } }
+    q.palabras = una_vez
     q.texto = std.text.join(q.palabras, " ")
     q
 }
@@ -368,7 +372,7 @@ priv fn clave_escrita(v: str) -> str { duplicate_key(if v.contains("://") { v } 
 priv fn carpeta_pedida(v: str) -> (str, str) { let i = v.find("|") ?? return ("-1", v.clone()); (v[0..i].clone(), v[i + 1..v.len()].clone()) }
 
 /// Lo que debe cumplir un enlace. `columna` sale siempre de la lista cerrada de `operador`.
-priv fn condicion(columna: str, v: str) -> sql.Query {
+priv fn condicion(columna: str, v: str, en: [str]) -> sql.Query {
     let si = v != "false" && v != "no"
     match columna {
         "created" | "lastUpdate" | "published" => condicion_fecha(columna, v)
@@ -384,7 +388,7 @@ priv fn condicion(columna: str, v: str) -> sql.Query {
         // Ya son números nuestros: los pone `con_colecciones`.
         "en" => sql"(collection IN (${sql.frag(v)}) OR id IN (SELECT bookmark FROM bookmark_collections WHERE collection IN (${sql.frag(v)})))"
         // Una carpeta de X es también la colección que se hizo con ella: vale estar en cualquiera de las dos.
-        "folder" => { let (ids, nombre) = carpeta_pedida(v); sql"(${condicion("en", ids)} OR id IN (SELECT bookmark FROM ${sql.frag(VIVAS)} AND folder = $nombre COLLATE NOCASE))" }
+        "folder" => { let (ids, nombre) = carpeta_pedida(v); sql"(${condicion("en", ids, en)} OR id IN (SELECT bookmark FROM ${sql.frag(VIVAS)} AND folder = $nombre COLLATE NOCASE))" }
         "file" => if si { sql"file <> ''" } else { sql"file = ''" }
         "notag" => if si { sql"id NOT IN (SELECT bookmark_id FROM bookmark_tags)" } else { sql"id IN (SELECT bookmark_id FROM bookmark_tags)" }
         "reminder" => if si { sql"reminder_ms <> 0" } else { sql"reminder_ms = 0" }
@@ -396,25 +400,26 @@ priv fn condicion(columna: str, v: str) -> sql.Query {
         "type" => sql"kind = ${clase(v)}"
         "link" => condicion_direccion(v)
         // También los que la nombran en su texto.
-        "url" => sql"(${condicion_direccion(v)} OR id IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ${termino(v)}))"
-        "tal cual" => sql"(instr(lower(title || ' ' || description || ' ' || note || ' ' || body), ${minusculas(v)}) > 0 OR ${condicion("etiqueta", v)})"
+        "url" => sql"(${condicion_direccion(v)} OR id IN (${casan(termino(v), en)}))"
+        // También lo de dentro de un PDF, de un vídeo o de un subrayado, que es donde las palabras sin signos sí se buscan.
+        "tal cual" => { let p = "%${minusculas(v).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"; sql"(instr(lower(title || ' ' || description || ' ' || note || ' ' || body), ${minusculas(v)}) > 0 OR ${condicion("etiqueta", v, en)} OR id IN (SELECT bookmark FROM media_text WHERE text LIKE $p ESCAPE '\\') OR id IN (SELECT bookmark FROM transcript_lines WHERE text LIKE $p ESCAPE '\\') OR id IN (SELECT bookmark FROM highlights WHERE text LIKE $p ESCAPE '\\' OR note LIKE $p ESCAPE '\\'))" }
         "etiqueta" => sql"id IN (SELECT bt.bookmark_id FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id WHERE t.clave = ${sin_tildes(v)})"
-        "title" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE title MATCH $v)"
-        "description" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE description MATCH $v)"
-        "site" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE site MATCH $v)"
-        "note" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE note MATCH $v)"
-        "tags" => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE tags MATCH $v)"
-        _ => sql"id IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ${atajo(v)})"
+        "title" => sql"id IN (${casan(v, en, "title")})"
+        "description" => sql"id IN (${casan(v, en, "description")})"
+        "site" => sql"id IN (${casan(v, en, "site")})"
+        "note" => sql"id IN (${casan(v, en, "note")})"
+        "tags" => sql"id IN (${casan(v, en, "tags")})"
+        _ => sql"id IN (${casan(atajo(v), en)})"
     }
 }
 
 /// Como `condicion`, pero en los textos vale también el singular o el plural. Al excluir no: quitaría enlaces que nadie ha nombrado.
-priv fn condicion_amplia(columna: str, v: str) -> sql.Query {
-    let todas: Vec<sql.Query> = [condicion(columna, v)]
+priv fn condicion_amplia(columna: str, v: str, en: [str]) -> sql.Query {
+    let todas: Vec<sql.Query> = [condicion(columna, v, en)]
     if columna == "" || columna == "title" || columna == "description" || columna == "note" || columna == "tags" {
-        for x in variantes(v) { todas.push(condicion(columna, x)) }
+        for x in variantes(v) { todas.push(condicion(columna, x, en)) }
     }
-    if todas.len() == 1 { condicion(columna, v) } else { sql.or_all(todas) }
+    if todas.len() == 1 { condicion(columna, v, en) } else { sql.or_all(todas) }
 }
 
 /// Si las condiciones de una consulta se pueden mirar en `breves`, la tabla estrecha. No se pueden las que leen columnas que solo están en `bookmarks`:
@@ -424,18 +429,18 @@ pub fn cabe_en_breves(q: ParsedQuery) -> bool {
     [q.exige.clone(), q.excluye.clone()].all({ g => g.all({ x => cabe_condicion_en_breves(x) }) }) && q.alternativas.all({ g => g.all({ x => cabe_condicion_en_breves(x) }) })
 }
 
-/// Una consulta escrita, como condición de SQL.
-priv fn filtro(q: ParsedQuery) -> sql.Query {
+/// Una consulta escrita, como condición de SQL. `en`, las tablas del índice a las que se pregunta.
+priv fn filtro(q: ParsedQuery, en: [str]) -> sql.Query {
     if !q.dudas.is_empty() { return sql"1 = 0" }
-    let exige: Vec<sql.Query> = [condicion_amplia(c, v) for (c, v) in q.exige]
+    let exige: Vec<sql.Query> = [condicion_amplia(c, v, en) for (c, v) in q.exige]
     // Las que no tienen otras formas van en una sola pregunta al índice, que es más barato.
     let simples: Vec<str> = []
-    if !q.alternativas.is_empty() { exige.push(sql.or_all([sql.and_all([condicion_amplia(c, v) for (c, v) in g]) for g in q.alternativas])) }
-    else { for t in q.palabras { if q.or_mode || !variantes(t).is_empty() { exige.push(condicion_amplia("", t)) } else { simples.push(atajo(t)) } } }
-    if !simples.is_empty() { let juntas = std.text.join(simples, " "); exige.push(sql"id IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH $juntas)") }
+    if !q.alternativas.is_empty() { exige.push(sql.or_all([sql.and_all([condicion_amplia(c, v, en) for (c, v) in g]) for g in q.alternativas])) }
+    else { for t in q.palabras { if q.or_mode || !variantes(t).is_empty() { exige.push(condicion_amplia("", t, en)) } else { simples.push(atajo(t)) } } }
+    if !simples.is_empty() { let juntas = std.text.join(simples, " "); exige.push(sql"id IN (${casan(juntas, en)})") }
     let todo: Vec<sql.Query> = []
     if !exige.is_empty() { todo.push(if q.or_mode { sql.or_all(exige) } else { sql.and_all(exige) }) }
-    for (c, v) in q.excluye { todo.push(sql"NOT (${condicion(c, v)})") }
+    for (c, v) in q.excluye { todo.push(sql"NOT (${condicion(c, v, en)})") }
     if todo.is_empty() { sql"1 = 1" } else { sql.and_all(todo) }
 }
 
@@ -450,26 +455,82 @@ pub fn words_scattered(query: str, rows: [Bookmark]) -> Vec<i64> needs { sql.Db 
     for w in solo_palabras(query) { let x = sin_tildes(w); buscadas.push(if x.len() > 4 && x.ends_with("s") { x[0..x.len() - 1].clone() } else { x }) }
     if buscadas.len() < 2 { return [] }
     let out: Vec<i64> = []
-    for b in rows {
-        let cabeza = solo_palabras("${b.title} ${b.site} ${std.text.join(tags_of(b.id)?, " ")} ${std.text.join([e.name.clone() for e in sql"SELECT title AS name FROM enrichments WHERE bookmark = ${b.id}".query_as<Nombre>()?], " ")}")
-        let faltan: Vec<str> = [w.clone() for w in buscadas if !cabeza.any({ c => sin_tildes(c).starts_with(w) })]
-        if faltan.len() < 2 { continue }
-        let textos: Vec<str> = [b.description.clone(), b.note.clone()]
-        for r in sql"SELECT body AS name FROM bookmarks WHERE id = ${b.id} UNION ALL SELECT text AS name FROM media_text WHERE bookmark = ${b.id} UNION ALL SELECT text AS name FROM transcript_lines WHERE bookmark = ${b.id} UNION ALL SELECT text AS name FROM highlights WHERE bookmark = ${b.id} UNION ALL SELECT summary || ' ' || uses AS name FROM enrichments WHERE bookmark = ${b.id}".query_as<Nombre>()? { textos.push(r.name.clone()) }
-        if !textos.any({ t => estan_juntas(t, faltan) }) { out.push(b.id) }
+    let i: u64 = 0
+    // De pocos en pocos, para no tener a la vez el texto de muchos libros.
+    while i < rows.len() {
+        let hasta = std.num.min<u64>(i + 50, rows.len())
+        sueltas_en(buscadas, rows[i..hasta], mut out)?
+        i = hasta
     }
     out
 }
 
-/// Recorre el texto sin copiar sus palabras: puede ser un libro, y se mira uno por cada enlace que las tiene.
+@derive(sql.Row)
+priv struct Texto_de { pub id: i64, pub texto: str }
+
+priv fn sueltas_en(buscadas: [str], rows: [Bookmark], mut out: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = [b.id for b in rows]
+    let etiquetas = tags_by_id(ids)?
+    let fichas: Map<i64, str> = Map.new()
+    for r in sql"SELECT bookmark AS id, title AS texto FROM enrichments WHERE bookmark IN (${lista_ids(ids)})".query_as<Texto_de>()? { fichas.insert(r.id, "${fichas.lookup(r.id) ?? ""} ${r.texto}") }
+    let faltan: Map<i64, Vec<str>> = Map.new()
+    for b in rows {
+        let cabeza: Vec<str> = [sin_tildes(c) for c in solo_palabras("${b.title} ${b.site} ${std.text.join(etiquetas.lookup(b.id) ?? [], " ")}${fichas.lookup(b.id) ?? ""}")]
+        let suyas: Vec<str> = [w.clone() for w in buscadas if !cabeza.any({ c => c.starts_with(w) })]
+        if suyas.len() >= 2 && !estan_juntas(b.description, suyas) && !estan_juntas(b.note, suyas) { faltan.insert(b.id, suyas) }
+    }
+    for de in ["SELECT bookmark AS id, text AS texto FROM media_text", "SELECT bookmark AS id, text AS texto FROM transcript_lines", "SELECT bookmark AS id, text AS texto FROM highlights", "SELECT bookmark AS id, summary || ' ' || uses AS texto FROM enrichments", "SELECT id, body AS texto FROM bookmarks"] {
+        if faltan.is_empty() { return }
+        let quedan = lista_ids([k for (k, _) in faltan.entries()])
+        for r in sql"${sql.frag(de)} WHERE ${sql.frag(if de.ends_with("bookmarks") { "id" } else { "bookmark" })} IN ($quedan)".query_as<Texto_de>()? { if faltan.lookup(r.id) is .Some(suyas) && estan_juntas(r.texto, suyas) { let _ = faltan.remove(r.id) } }
+    }
+    for b in rows { if faltan.contains(b.id) { out.push(b.id) } }
+}
+
+/// Si en algún sitio del texto salen todas cerca. Puede ser un libro, y se mira uno por cada enlace que las tiene: se va de una en otra de las veces que sale la más
+/// larga, que suele ser la que menos sale, y se cuentan solo las palabras de alrededor.
 priv fn estan_juntas(texto: str, buscadas: [str]) -> bool {
     let t = sin_tildes(texto)
     if !buscadas.all({ b => t.contains(b) }) { return false }
+    let guia: u64 = 0
+    for k in 1..buscadas.len() { if buscadas[k].len() > buscadas[guia].len() { guia = k } }
+    let desde: u64 = 0
+    loop {
+        let i = t.find_from(buscadas[guia], desde) ?? return false
+        desde = i + 1
+        while desde < t.len() && !t.is_char_boundary(desde) { desde += 1 }
+        // A mitad de una palabra no es ella.
+        if letra_antes(t, i) { continue }
+        if juntas_entre(t, atras(t, i, JUNTAS - 1), i, buscadas) { return true }
+    }
+}
+
+priv fn letra_antes(t: str, i: u64) -> bool {
+    if i == 0 { return false }
+    let b = t.byte(i - 1)
+    if b < 128 { return std.text.is_ascii_alnum(b) }
+    std.text.is_alphanumeric(std.text.decode_char(t, t.floor_char_boundary(i - 1)).c)
+}
+
+/// Dónde empieza la palabra que va `n` antes de la que empieza en `i`, sin contar las muy cortas.
+priv fn atras(t: str, i: u64, n: u64) -> u64 {
+    let (a, quedan) = (i, n)
+    while a > 0 && quedan > 0 {
+        while a > 0 && !letra_antes(t, a) { a = t.floor_char_boundary(a - 1) }
+        let fin = a
+        while letra_antes(t, a) { a = t.floor_char_boundary(a - 1) }
+        if fin - a >= 4 { quedan -= 1 }
+    }
+    a
+}
+
+/// Lo mismo, contando desde `a` y sin pasar de las que caben detrás de la que empieza en `guia`.
+priv fn juntas_entre(t: str, a: u64, guia: u64, buscadas: [str]) -> bool {
     // Dónde se ha visto cada una por última vez, contando palabras.
     let vistas: Vec<u64> = [0 for _ in buscadas]
-    let n: u64 = 0
-    let i: u64 = 0
-    while i < t.len() {
+    let (n, tope): (u64, u64) = (0, std.u64.MAX)
+    let i = a
+    while i < t.len() && n < tope {
         let desde = i
         while i < t.len() {
             let b = t.byte(i)
@@ -481,6 +542,7 @@ priv fn estan_juntas(texto: str, buscadas: [str]) -> bool {
         if i == desde { i += if t.byte(i) < 128 { 1 } else { std.text.decode_char(t, i).len }; continue }
         if i - desde < 4 { continue }
         n += 1
+        if desde == guia { tope = n + JUNTAS - 1 }
         let toca = false
         for k in 0..buscadas.len() { if empieza_en(t, desde, buscadas[k]) { vistas[k] = n; toca = true } }
         if toca && vistas.all({ v => v > 0 && v + JUNTAS > n }) { return true }
@@ -497,13 +559,13 @@ priv fn empieza_en(t: str, i: u64, con: str) -> bool {
 /// Otra forma de escribir una consulta que no encuentra nada: cada palabra que no está se cambia por la que más se le parece de los títulos y
 /// las etiquetas. Vacío si no hay ninguna parecida.
 pub fn did_you_mean(query: str) -> str needs { sql.Db } fails { sql.Error } {
-    let palabras: Vec<str> = trozos(query)
+    let (palabras, en): (Vec<str>, Vec<str>) = (trozos(query), donde_buscar()?)
     let mejores: Vec<(str, u64, u64)> = []
     for p in palabras {
         for b in std.bytes.of_str(p) { if b < 128 && !std.text.is_ascii_alnum(b) { return "" } }
         let t = termino(p)
         if t.is_empty() { return "" }
-        let esta = sql"SELECT 1 AS id FROM bookmarks_fts WHERE bookmarks_fts MATCH ${atajo(t)} LIMIT 1".query_opt<Id>()? is .Some(_)
+        let esta = sql"SELECT id FROM (${casan(atajo(t), en)}) LIMIT 1".query_opt<Id>()? is .Some(_)
         // Las cortas se parecen a demasiadas. La distancia 9 dice que aún no hay ninguna.
         mejores.push((p.clone(), if esta || p.len() < 4 { 0 } else { 9 }, 0))
     }

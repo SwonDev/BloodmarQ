@@ -1,0 +1,664 @@
+/// Cuánto ocupa de verdad cada parte de la app y cómo liberarla sin perder nada que no se pueda volver a traer. Se mide lo reservado en el disco, no el
+/// tamaño aparente, y cada archivo y sus clones se cuentan una vez.
+namespace bloodmarq
+
+/// Si se ofrece liberar las páginas guardadas. Apagado, su renglón dice lo que ocupan y nada más; lo demás no cambia.
+pub const SE_LIBERAN_PAGINAS: bool = true
+
+/// Lo que se puede liberar.
+@derive(Copy, Eq, Show)
+pub enum Libre_de { Copias, Paginas, Fotos, Videos, Cache, Charlas }
+
+/// Un modelo que ha bajado la app. Sin `id` es de una versión anterior: se cuenta y no se toca. `de_otro`: otro programa también usa sus archivos.
+@derive(Eq, Show)
+pub struct Modelo_en_disco { pub id: str, pub nombre: str, pub pesa: i64, pub en_uso: bool = false, pub de_otro: bool = false }
+
+/// Lo de cada parte, en bytes reservados. `*_libera` es lo que se ganaría al liberarla; `*_idos`, lo que ya no existe en internet y no se toca.
+@derive(Eq, Show)
+pub struct Espacio {
+    pub copias: i64 = 0,
+    pub copias_libera: i64 = 0,
+    pub paginas: i64 = 0,
+    pub paginas_libera: i64 = 0,
+    /// Las que no se tocan: de enlaces que ya no existen, versiones anteriores de una página, que no están en ningún otro sitio, y las que no se podrían volver a bajar.
+    pub paginas_idas: u64 = 0,
+    pub paginas_viejas: u64 = 0,
+    pub paginas_solo_aqui: u64 = 0,
+    /// Las que hace poco no contestaron bien o ya no eran las mismas, y las de enlaces que están en la papelera.
+    pub paginas_dudosas: u64 = 0,
+    pub paginas_tiradas: u64 = 0,
+    /// Enlaces cuya copia se liberó y se puede volver a bajar.
+    pub paginas_soltadas: u64 = 0,
+    pub imagenes: i64 = 0,
+    pub fotos_libera: i64 = 0,
+    pub fotos_soltadas: u64 = 0,
+    pub videos: i64 = 0,
+    pub videos_libera: i64 = 0,
+    pub videos_idos: i64 = 0,
+    pub videos_soltados: u64 = 0,
+    pub archivos: i64 = 0,
+    pub modelos: Vec<Modelo_en_disco> = [],
+    /// Lo de otros programas, como LM Studio u Ollama: se dice, y aquí no se toca.
+    pub modelos_ajenos: i64 = 0,
+    pub modelos_disco_fuera: bool = false,
+    pub cache: i64 = 0,
+    /// Las conversaciones: sus imágenes y lo que el modelo recuerda de ellas.
+    pub charlas: i64 = 0,
+    pub charlas_libera: i64 = 0,
+    /// La biblioteca, el motor y lo demás que necesita la app.
+    pub resto: i64 = 0,
+    pub libre: i64 = 0,
+    /// Alguna carpeta de dentro no se ha dejado mirar: lo que se dice es lo menos que ocupa.
+    pub a_medias: bool = false,
+    /// No se ha podido mirar la carpeta.
+    pub mal: bool = false,
+}
+
+pub fn Espacio.total(e: Espacio) -> i64 {
+    let n = e.copias + e.paginas + e.imagenes + e.videos + e.archivos + e.cache + e.charlas + e.resto
+    for m in e.modelos { n += m.pesa }
+    n
+}
+
+pub fn Espacio.de(e: Espacio, x: Libre_de) -> i64 { match x { .Copias => e.copias_libera, .Paginas => e.paginas_libera, .Fotos => e.fotos_libera, .Videos => e.videos_libera, .Cache => e.cache, .Charlas => e.charlas_libera } }
+
+/// Una lectura de esa tabla. La crea quien guarda las publicaciones, que la consulta al repasar sus fotos.
+pub fn liberado_migrar() needs { sql.Db } fails { sql.Error } { sql.exec_script("CREATE TABLE IF NOT EXISTS liberado(clase TEXT NOT NULL, nombre TEXT NOT NULL, PRIMARY KEY(clase, nombre)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS sin_soltar(archivo TEXT PRIMARY KEY, hasta INTEGER NOT NULL) WITHOUT ROWID;")? }
+
+// Medir
+
+/// Lo que ya se ha contado, para no contar dos veces lo que comparten dos clones, y si ha habido alguna carpeta que no se ha dejado mirar.
+pub struct Contados { pub clones: Set<u64> = Set.new(), pub sin_mirar: bool = false }
+
+/// Lo que hay en una carpeta. Que aún no exista es que no ocupa nada; que no se deje mirar, no, y se apunta.
+priv fn lo_de_dentro(dir: str, mut vistos: Contados) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let hay = try std.sys.Fs.list(dir)
+    if hay is .Ok(l) { return [x.clone() for x in l] }
+    if (try std.sys.Fs.stat(dir)) is .Ok(_) { vistos.sin_mirar = true }
+    []
+}
+
+/// Lo que ocupa un archivo, y cero si es clon de otro ya contado.
+priv fn pesa_de(ruta: str, mut vistos: Contados) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let .Some((n, clon)) = macos.reservado(ruta) else { return if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.len.to_i64() } else { 0 } }
+    if clon == 0 { return n }
+    if vistos.clones.contains(clon) { return 0 }
+    vistos.clones.insert(clon)
+    n
+}
+
+/// Lo de una carpeta, sin seguir enlaces.
+priv fn pesa_carpeta(dir: str, mut vistos: Contados, hondo: u64 = 0) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let n: i64 = 0
+    for x in lo_de_dentro(dir, mut vistos) {
+        let ruta = std.path.join(dir, x.name)
+        if x.kind is .Dir { if hondo < 40 { n += pesa_carpeta(ruta, mut vistos, hondo + 1) } }
+        else if x.kind is .File { n += pesa_de(ruta, mut vistos) }
+    }
+    n
+}
+
+/// Lo que se gana al quitar un archivo y su clon de las copias, que guarda los mismos bloques. Cero si hay otro ejemplar fuera de la app, como el que hace el
+/// Finder al duplicar: mientras siga, el disco no gana nada. `vistos` evita contar dos veces lo que comparten varios.
+priv fn con_su_clon(datos: str, dir: str, nombre: str, mut vistos: Contados) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let (ruta, clon) = ("$datos/$dir/$nombre", "$datos/copias/$dir/$nombre")
+    let suyo = (macos.reservado(ruta) ?? (0, 0)).1
+    let mios: u64 = if suyo != 0 && (macos.reservado(clon) ?? (0, 0)).1 == suyo { 2 } else { 1 }
+    if macos.clones(ruta) > mios || (if (try std.sys.Fs.stat(ruta)) is .Ok(x) { x.nlink > 1 } else { true }) { return 0 }
+    pesa_de(ruta, mut vistos) + pesa_de(clon, mut vistos)
+}
+
+// Las páginas
+
+/// Qué se puede hacer con una página guardada sin haber preguntado todavía. Solo se suelta una `Preguntable`, y si al preguntar contesta bien.
+@derive(Copy, Eq, Show)
+pub enum Original { Preguntable, Ida, Vieja, Solo_aqui, Tirada, Dudosa }
+
+/// `fallos` son las veces seguidas que el sitio ha dicho que no existe, y `ultima`, si es la versión más nueva que se guardó: las anteriores ya no están en
+/// internet. Lo guardado en privado y lo que la app no copiaría no se podrían volver a bajar. Lo de la papelera ya lo tiró la persona: no se pregunta por ello.
+pub fn original_de(salud: str, direccion: str, origen: str, fallos: i64, ultima: bool, tirada: bool = false) -> Original {
+    if salud == "rota" || fallos > 0 { return .Ida }
+    if origen == DE_TOR || !no_copiable(direccion).is_empty() { return .Solo_aqui }
+    if !ultima { .Vieja } else if tirada { .Tirada } else { .Preguntable }
+}
+
+@derive(sql.Row)
+priv struct Pagina_guardada { pub archivo: str, pub pesa: i64, pub salud: str, pub direccion: str, pub origen: str, pub fallos: i64, pub ultima: bool, pub tirada: bool, pub hasta: i64 }
+
+priv struct Por_paginas { pub sueltas: Vec<Por_soltar> = [], pub idas: u64 = 0, pub viejas: u64 = 0, pub solo_aqui: u64 = 0, pub tiradas: u64 = 0, pub dudosas: u64 = 0 }
+
+/// Cada página guardada, con lo que hace falta para decidir. La última de su enlace lo es aunque de otra más vieja siga el archivo y de ella solo el texto.
+priv const PAGINAS: str = "SELECT c.file AS archivo, c.bytes AS pesa, coalesce(b.health, '') AS salud, coalesce(b.url, '') AS direccion, coalesce(b.source, '') AS origen, coalesce(s.fallos, 0) AS fallos, c.id = (SELECT d.id FROM page_copies d WHERE d.bookmark = c.bookmark ORDER BY d.made_ms DESC, d.id DESC LIMIT 1) AS ultima, coalesce(b.deleted_ms, 0) <> 0 AS tirada, coalesce(q.hasta, 0) AS hasta FROM page_copies c LEFT JOIN bookmarks b ON b.id = c.bookmark LEFT JOIN salud s ON s.id = c.bookmark LEFT JOIN sin_soltar q ON q.archivo = c.file WHERE c.bytes > 0"
+priv fn Pagina_guardada.como(f: Pagina_guardada) -> Original { original_de(f.salud, f.direccion, f.origen, f.fallos, f.ultima, f.tirada) }
+
+/// Un archivo puede ser de varios enlaces, si se juntaron repetidos: cuenta una vez, y basta con que uno no lo deje soltar. El que esté en la papelera ni lo
+/// impide ni se pregunta, mientras lo use otro que no.
+priv fn paginas_que_hay(ahora_ms: i64) -> Por_paginas needs { sql.Db } {
+    let out = Por_paginas {}
+    let filas = sql"${sql.frag(PAGINAS)} ORDER BY c.file".query_as<Pagina_guardada>() ?? return out
+    let i: u64 = 0
+    while i < filas.len() {
+        let va = Por_soltar { archivo: filas[i].archivo.clone(), pesa: filas[i].pesa, urls: [] }
+        let como = Original.Tirada
+        while i < filas.len() && filas[i].archivo == va.archivo {
+            let f = filas[i]
+            let suyo = f.como()
+            if suyo == .Ida || como == .Tirada || (como == .Preguntable && suyo != .Tirada) { como = suyo }
+            if suyo == .Preguntable && !va.urls.contains(f.direccion) { va.urls.push(f.direccion.clone()) }
+            if como == .Preguntable && f.hasta > ahora_ms { como = .Dudosa }
+            i += 1
+        }
+        match como { .Preguntable => out.sueltas.push(move va), .Ida => out.idas += 1, .Vieja => out.viejas += 1, .Solo_aqui => out.solo_aqui += 1, .Tirada => out.tiradas += 1, .Dudosa => out.dudosas += 1 }
+    }
+    out
+}
+
+/// Enlaces cuya copia se liberó y no se ha vuelto a hacer.
+priv fn paginas_por_reponer() -> Vec<i64> needs { sql.Db } {
+    [x.id for x in sql"SELECT DISTINCT bookmark AS id FROM page_copies c WHERE bytes = 0 AND NOT EXISTS(SELECT 1 FROM page_copies d WHERE d.bookmark = c.bookmark AND d.bytes > 0)".query_as<Un_numero>() ?? []]
+}
+
+// Las fotos y los vídeos de X
+
+/// Un archivo de X que se puede volver a traer de donde vino.
+priv struct Soltable { pub archivo: str, pub url: str, pub tuits: Vec<str> = [], pub enlaces: Vec<i64> = [], pub ida: bool = false, pub propia: bool = false }
+
+priv struct Archivos_de_x { pub fotos: Map<str, Soltable>, pub videos: Map<str, Soltable> }
+
+@derive(sql.Row)
+priv struct Fila_de_x { pub tuit: str, pub enlace: i64, pub portada: str, pub datos: str, pub hilo: str, pub ida: bool, pub origen: str }
+
+/// Qué trae cada publicación. Un archivo que comparten varias solo se suelta si todas siguen publicadas. Las caras, las portadas de la lista y lo guardado en
+/// privado se quedan siempre.
+priv fn lo_de_x() -> Archivos_de_x needs { sql.Db } {
+    let out = Archivos_de_x { fotos: Map.new(), videos: Map.new() }
+    let privados = tuits_privados() ?? return out
+    let filas = sql"SELECT p.tuit AS tuit, b.id AS enlace, b.cover AS portada, p.datos AS datos, p.hilo AS hilo, (p.intentos >= 99 OR coalesce(q.gone, '') <> '' OR p.tuit IN (SELECT tuit FROM x_ausentes)) AS ida, b.source AS origen FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador LEFT JOIN posts q ON q.post = p.tuit".query_as<Fila_de_x>() ?? return out
+    for f in filas {
+        let post = std.json.decode<x.Tuit>(f.datos) ?? continue
+        let hilo: Vec<x.Tuit> = if f.hilo.is_empty() { [] } else { std.json.decode<Vec<x.Tuit>>(f.hilo) ?? [] }
+        let p = Publicacion { marcador: f.enlace, post, hilo }
+        let propia = f.origen == DE_TOR || privados.contains(f.tuit)
+        for u in p.imagenes() { if !es_cara(u) && u != f.portada { sumar_soltable(mut out.fotos, "x-${numero_medio(u)}.jpg", u, f, propia) } }
+        for m in p.videos() { sumar_soltable(mut out.videos, nombre_video(m.url), m.ver, f, propia) }
+    }
+    out
+}
+
+priv fn sumar_soltable(mut de: Map<str, Soltable>, archivo: str, url: str, f: Fila_de_x, propia: bool) {
+    let s = de.lookup(archivo) ?? Soltable { archivo: archivo.clone(), url: url.clone() }
+    // El mismo vídeo puede estar en varios enlaces, y todos lo pierden a la vez.
+    if f.enlace != 0 && !s.enlaces.contains(f.enlace) { s.enlaces.push(f.enlace) }
+    s.tuits.push(f.tuit.clone())
+    s.ida = s.ida || f.ida
+    s.propia = s.propia || propia
+    de.insert(archivo.clone(), s)
+}
+
+// La cuenta entera
+
+/// De las copias de este Mac, las que se quedan al dejar lo justo: la más nueva que tenga enlaces y, si otra guarda más, la que más. Si de una a otra faltan de
+/// golpe muchos que la persona no ha borrado, puede ser un fallo y se quedan todas.
+pub fn copias_que_quedan(todas: [backup.Copy]) -> Vec<str> {
+    let (nueva, llena): (Option<backup.Copy>, Option<backup.Copy>) = (.None, .None)
+    for c in todas {
+        if c.bookmarks <= 0 { continue }
+        if if nueva is .Some(x) { c.made_ms > x.made_ms } else { true } { nueva = .Some(c.clone()) }
+        if if llena is .Some(x) { c.bookmarks > x.bookmarks || (c.bookmarks == x.bookmarks && c.made_ms > x.made_ms) } else { true } { llena = .Some(c.clone()) }
+    }
+    let .Some(n) = nueva else { return [] }
+    let out: Vec<str> = [n.path.clone()]
+    if llena is .Some(l) {
+        if l.path != n.path && l.bookmarks > n.bookmarks { out.push(l.path.clone()) }
+        if backup.fell(l, n) { for c in todas { if c.bookmarks > 0 && !out.contains(c.path) { out.push(c.path.clone()) } } }
+    }
+    out
+}
+
+/// Lo de una carpeta que no comparte con nada, como lo cuentan las copias: el clon de algo que sigue en su sitio no ocupa.
+priv fn solo_suyo(dir: str, hondo: u64 = 0) -> i64 needs { std.sys.Fs, macos.Sys } {
+    let n: i64 = 0
+    for x in std.sys.Fs.list(dir) ?? [] {
+        let ruta = std.path.join(dir, x.name)
+        if x.kind is .Dir { if hondo < 3 { n += solo_suyo(ruta, hondo + 1) } } else if x.kind is .File { n += macos.propio(ruta) ?? 0 }
+    }
+    n
+}
+
+/// Lo que ocupan las copias y lo que se ganaría dejando solo las que quedan.
+priv fn medir_copias(datos: str) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, macos.Sys } {
+    let peso = backup.weight(datos)
+    let todas = backup.all(datos)
+    let nuevas = [c.path.clone() for c in todas if es_mas_nueva(c.path)]
+    let quedan = copias_que_quedan([c.clone() for c in todas if !nuevas.contains(c.path)])
+    if quedan.is_empty() { return (peso, 0) }
+    for c in backup.list_first(datos) { if !quedan.contains(c.path) { quedan.push(c.path.clone()) } }
+    // A las de una versión más nueva de la app ahora no se puede volver, pero puede que guarden lo último: ni cuentan como buenas ni se quitan.
+    for n in nuevas { quedan.push(n.clone()) }
+    if todas.len() <= quedan.len() { return (peso, 0) }
+    let comparten = todas.any({ c => (macos.propio(c.path) ?? 0) < c.bytes.to_i64() })
+    let despues: i64 = 0
+    for c in todas { if quedan.contains(c.path) { despues += if comparten { c.bytes.to_i64() } else { macos.propio(c.path) ?? c.bytes.to_i64() } } }
+    for c in std.sys.Fs.list("$datos/copias") ?? [] { if c.kind is .Dir { despues += solo_suyo("$datos/copias/${c.name}") } }
+    (peso, std.num.max<i64>(0, peso - despues))
+}
+
+/// La del navegador es de la app instalada: una prueba o una copia con sus datos en otro sitio no la mira ni la toca.
+priv fn carpeta_cache_web(datos: str) -> Option<str> needs { std.sys.Env } {
+    let casa = std.sys.Env.var("HOME") ?? return .None
+    if casa.len() < 2 || datos != "$casa/Library/Application Support/BloodmarQ" { .None } else { .Some("$casa/Library/Caches/es.bloodmarq.app") }
+}
+
+/// Lo que se vuelve a crear solo: lo que el modelo tenía leído, las portadas que se ofrecieron y lo que el navegador trajo para no pedirlo otra vez.
+priv fn carpetas_de_cache(datos: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["$datos/motor/leido", "$datos/imagenes/opciones"]
+    if carpeta_cache_web(datos) is .Some(c) { out.push(c.clone()) }
+    out
+}
+
+/// Si la app puede quitar uno de los suyos: ni el que está en marcha, ni el que ha elegido la persona, ni el que toca, ni al que habría que volver.
+pub fn modelo_se_puede_quitar(dir: str, id: str) -> bool needs { sql.Db, std.sys.Fs } {
+    receta(id) is .Some(_) && !hace_de_reserva(dir, id) && id != (ajuste("motor_meta") ?? "") && id != (ajuste("motor_sano") ?? "") && id != (ajuste("modelo") ?? "")
+}
+
+/// Adónde llevan los enlaces que hay en las carpetas de modelos del Mac, también los de otros programas: quién los puso y el archivo de verdad.
+fn enlaces_a_modelos(sitios: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let por_ver: Vec<(str, u64)> = []
+    let vistos: Set<str> = Set.new()
+    for s in sitios { let r = std.sys.Fs.resolve(s) ?? continue; if !vistos.contains(r) { vistos.insert(r.clone()); por_ver.push((r, 0u64)) } }
+    let n: u64 = 0
+    while (try por_ver.pop()) is .Ok((dir, hondo)) {
+        for x in std.sys.Fs.list(dir) ?? [] {
+            n += 1
+            if n > MUCHOS { return out }
+            let ruta = "$dir/${x.name}"
+            if x.kind is .Dir { if hondo < 8 { por_ver.push((ruta, hondo + 1)) } }
+            else if x.kind is .Symlink { if (try std.sys.Fs.resolve(ruta)) is .Ok(a) { out.push((ruta, a)) } }
+        }
+    }
+    out
+}
+
+/// Si fuera de la carpeta de un modelo hay algo que usa sus archivos: un enlace que lleva a ellos u otro nombre del mismo. Borrarlo lo dejaría roto, o no ganaría sitio.
+fn lo_usa_otro(carpeta: str, enlaces: [(str, str)], hondo: u64 = 0) -> bool needs { std.sys.Fs } {
+    let mia = std.sys.Fs.resolve(carpeta) ?? return false
+    if hondo == 0 && enlaces.any({ e => (e.1 == mia || e.1.starts_with("$mia/")) && !e.0.starts_with("$mia/") }) { return true }
+    for x in std.sys.Fs.list(mia) ?? [] {
+        if x.kind is .Dir { if hondo < 3 && lo_usa_otro("$mia/${x.name}", enlaces, hondo + 1) { return true } }
+        else if x.kind is .File { if (try std.sys.Fs.stat("$mia/${x.name}")) is .Ok(e) { if e.nlink > 1 { return true } } }
+    }
+    false
+}
+
+priv fn medir_modelos(datos: str, mut vistos: Contados) -> Vec<Modelo_en_disco> needs { sql.Db, std.sys.Fs, std.sys.Env, macos.Sys } {
+    let dir = carpeta_modelos(datos)
+    let out: Vec<Modelo_en_disco> = []
+    let enlaces = enlaces_a_modelos(sitios_de_modelos(datos))
+    for x in lo_de_dentro(dir, mut vistos) {
+        if !(x.kind is .Dir) { continue }
+        let pesa = pesa_carpeta("$dir/${x.name}", mut vistos)
+        if pesa < 1_000_000 { continue }
+        let (id, nombre) = if x.name == RECETA_SENTIDO.id { (x.name.clone(), RECETA_SENTIDO.nombre.clone()) } else if receta(x.name) is .Some(r) { (x.name.clone(), nombre_de_receta(r)) } else { ("", x.name.clone()) }
+        let de_otro = !id.is_empty() && lo_usa_otro("$dir/${x.name}", enlaces)
+        let en_uso_ = !id.is_empty() && (de_otro || !modelo_se_puede_quitar(dir, id))
+        out.push(Modelo_en_disco { id, nombre, pesa, en_uso: en_uso_, de_otro })
+    }
+    let voz = pesa_carpeta(carpeta_lenguas(datos), mut vistos)
+    if voz >= 1_000_000 { out.push(Modelo_en_disco { id: "", nombre: "Voz", pesa: voz, en_uso: true }) }
+    out.sort_by { a, b => if a.pesa > b.pesa { .Less } else if a.pesa < b.pesa { .Greater } else { .Equal } }
+    out
+}
+
+/// Lo grande que guardan otros programas en sus carpetas de modelos. Solo se mide.
+priv fn medir_ajenos(datos: str) -> i64 needs { std.sys.Fs, std.sys.Env, macos.Sys } {
+    let dir = carpeta_modelos(datos)
+    let mio = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let vistos = Contados {}
+    let n: i64 = 0
+    for h in parecidas(sitios_de_modelos(datos), [], 500_000_000) { if !h.ruta.starts_with("$mio/") { n += pesa_de(h.ruta, mut vistos) } }
+    n
+}
+
+pub fn medir_espacio(datos: str) -> Espacio needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, macos.Sys } {
+    let e = Espacio {}
+    let .Ok(entradas) = try std.sys.Fs.list(datos) else { e.mal = true; return e }
+    e.libre = macos.libre(datos) ?? 0
+    // Cada archivo se cuenta en la primera parte que lo tiene: los clones de las copias no vuelven a sumar.
+    let vistos = Contados {}
+    e.archivos = pesa_carpeta(carpeta_archivos(datos), mut vistos) + pesa_carpeta(carpeta_portadas(datos), mut vistos)
+    e.paginas = pesa_carpeta(carpeta_paginas(datos), mut vistos)
+    e.videos = pesa_carpeta(carpeta_videos(datos), mut vistos)
+    let imagenes = std.path.join(datos, "imagenes")
+    for x in lo_de_dentro(imagenes, mut vistos) {
+        let ruta = std.path.join(imagenes, x.name)
+        if x.kind is .File { e.imagenes += pesa_de(ruta, mut vistos) } else if x.kind is .Dir && x.name != "opciones" { e.imagenes += pesa_carpeta(ruta, mut vistos) }
+    }
+    for c in carpetas_de_cache(datos) { e.cache += pesa_carpeta(c, mut vistos) }
+    let (pesan, sueltan) = medir_charlas(datos, ahora(), mut vistos)
+    e.charlas = pesan
+    e.charlas_libera = sueltan
+    e.modelos = medir_modelos(datos, mut vistos)
+    for x in entradas {
+        if ["archivos", "portadas", "paginas", "videos", "imagenes", "copias", "modelos", "lenguas"].any({ n => n == x.name }) { continue }
+        let ruta = std.path.join(datos, x.name)
+        if x.kind is .File { e.resto += pesa_de(ruta, mut vistos) } else if x.kind is .Dir { e.resto += pesa_carpeta(ruta, mut vistos) }
+    }
+    // Lo que pesan las copias se mide aparte; aquí, solo si se han dejado mirar.
+    let _ = pesa_carpeta("$datos/copias", mut vistos)
+    e.a_medias = vistos.sin_mirar
+    let (peso, gana) = medir_copias(datos)
+    e.copias = peso
+    e.copias_libera = gana
+    let paginas = paginas_que_hay(ahora())
+    let sueltas = Contados {}
+    for p in paginas.sueltas { e.paginas_libera += con_su_clon(datos, "paginas", p.archivo, mut sueltas) }
+    e.paginas_idas = paginas.idas
+    e.paginas_viejas = paginas.viejas
+    e.paginas_solo_aqui = paginas.solo_aqui
+    e.paginas_dudosas = paginas.dudosas
+    e.paginas_tiradas = paginas.tiradas
+    e.paginas_soltadas = paginas_por_reponer().len()
+    let de_x = lo_de_x()
+    for s in de_x.fotos.values() { if !s.ida && !s.propia { e.fotos_libera += con_su_clon(datos, "imagenes", s.archivo, mut sueltas) } }
+    for s in de_x.videos.values() {
+        if s.ida { e.videos_idos += con_su_clon(datos, "videos", s.archivo, mut sueltas) } else if !s.propia { e.videos_libera += con_su_clon(datos, "videos", s.archivo, mut sueltas) }
+    }
+    e.fotos_soltadas = std.num.max<i64>(0, sql"SELECT count(*) FROM liberado WHERE clase = 'foto'".scalar<i64>() ?? 0).to_u64()
+    e.videos_soltados = cuantos_videos_vuelven() ?? 0
+    e.modelos_disco_fuera = falta_el_disco(carpeta_modelos(datos), macos.discos())
+    e.modelos_ajenos = medir_ajenos(datos)
+    e
+}
+
+// Liberar
+
+/// Cuáles de estos archivos de X siguen donde estaban y son los mismos: se pregunta sin traerlos. Un vídeo tiene que medir lo que mide el guardado; una foto se
+/// guardó reducida, así que basta con que lo que hay sea una imagen. Nada si ni siquiera se ha podido preguntar.
+priv fn contestan(con: str, van: [Soltable], videos: bool, dir: str) -> Option<Set<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let dicho = std.bytes.Bytes.new()
+    for s in van { dicho.push_bytes(std.bytes.of_str("${para_curl(s.url)}output = \"/dev/null\"\n")) }
+    // Con una que falle, curl sale mal: lo que vale es lo que dice de cada una.
+    let sale = correr_dicho("/bin/sh", ["-c", "\"$$0\" \"$$@\"; exit 0", con.clone(), "-s", "-I", "--parallel", "--parallel-max", "4", "--proto", "=https", "--max-redirs", "0", "--max-time", "20", "-w", "%{http_code}\\t%{content_type}\\t%header{content-length}\\t%{url_effective}\\n", "-K", "-"], dicho.to_str() ?? return .None, 300) ?? return .None
+    let alguno = false
+    for l in sale.split("\n") {
+        let c = l.split("\t")
+        if c.len() != 4 { continue }
+        if c[0] != "000" { alguno = true }
+        if c[0] != "200" { continue }
+        for s in van {
+            if s.url != c[3].trim() { continue }
+            let mide = if (try std.sys.Fs.stat("$dir/${s.archivo}")) is .Ok(x) { x.len.to_i64() } else { -1 }
+            if if videos { c[1].starts_with("video/") && (std.num.parse_i64(c[2].trim()) ?? 0) == mide } else { c[1].starts_with("image/") } { out.insert(s.archivo.clone()) }
+        }
+    }
+    if alguno { .Some(out) } else { .None }
+}
+
+/// Quita un archivo y su clon de las copias, y dice lo que ha ganado el disco. Si el clon no se deja, el archivo se queda. Nada si no se ha podido.
+priv fn quitar_suyo(datos: str, dir: str, nombre: str) -> Option<i64> needs { std.sys.Fs, macos.Sys } {
+    let (ruta, clon) = ("$datos/$dir/$nombre", "$datos/copias/$dir/$nombre")
+    let n = if (macos.reservado(clon) ?? (0, 0)).1 == (macos.reservado(ruta) ?? (0, 1)).1 { 0 } else { macos.propio(clon) ?? 0 }
+    std.sys.Fs.remove(clon) ?? ()
+    if std.sys.Fs.exists(clon) ?? true { return .None }
+    // Sin el clon, lo que tiene como propio es justo lo que se va a ganar.
+    n += macos.propio(ruta) ?? 0
+    std.sys.Fs.remove(ruta) ?? ()
+    if std.sys.Fs.exists(ruta) ?? true { .None } else { .Some(n) }
+}
+
+/// Lo que no se ha dejado quitar, dicho; vacío si todo ha ido.
+priv fn no_quitados(n: u64) -> str { if n == 0 { "" } else if n == 1 { "1 archivo no se ha podido quitar: sigue en el disco" } else { "${cifra(n.to_i64())} archivos no se han podido quitar: siguen en el disco" } }
+
+/// Deja las copias justas. Solo quita si la que se queda se abre de verdad y se puede volver a ella con esta versión.
+priv fn liberar_copias(datos: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let nuestras: Vec<backup.Copy> = [c.clone() for c in backup.all(datos) if !es_mas_nueva(c.path)]
+    // Las que no se abren no cuentan como buenas: la que se queda es la siguiente.
+    let buenas: Vec<backup.Copy> = [c.clone() for c in nuestras]
+    let quedan = copias_que_quedan(buenas)
+    while !quedan.is_empty() && !quedan.all({ p => backup.verify(p) }) {
+        buenas = [c.clone() for c in buenas if !quedan.contains(c.path) || backup.verify(c.path)]
+        quedan = copias_que_quedan(buenas)
+    }
+    if quedan.is_empty() { return "Ninguna copia se abre bien: no se borra nada" }
+    // La de antes de la 0.5.0 la quita la persona, por su nombre.
+    for c in backup.list_first(datos) { quedan.push(c.path.clone()) }
+    for c in nuestras { if !quedan.contains(c.path) { if (try backup.drop_one(datos, c.path)) is .Err(_) { return "No se ha podido borrar una copia" } } }
+    ""
+}
+
+/// Lo que va saliendo: lo ganado, lo que se ha quedado porque no contesta o ya no es lo mismo, lo que no se ha dejado quitar y, si algo lo ha cortado, qué.
+priv struct Soltado { pub gana: i64 = 0, pub quedan: u64 = 0, pub fallan: u64 = 0, pub corte: str = "" }
+
+/// Quita el archivo de las páginas que siguen en su sitio diciendo lo mismo, preguntándolo en el momento. Su texto se queda, así que se siguen leyendo y buscando.
+priv fn liberar_paginas(datos: str, ahora_ms: i64) -> Soltado needs { sql.Db, std.sys.Fs, std.sys.Clock, macos.Sys, Comprobador, Cuenta_de_espacio, std.tasks.Tasks } {
+    let out = Soltado {}
+    let vistos = Contados {}
+    let van: Vec<Por_soltar> = []
+    for p in paginas_que_hay(ahora_ms).sueltas { if con_su_clon(datos, "paginas", p.archivo, mut vistos) > 0 { van.push(Por_soltar { archivo: p.archivo.clone(), pesa: p.pesa, urls: p.urls.clone() }) } }
+    if van.is_empty() { return out }
+    comprobar_paginas(datos, van, ahora_ms, mut out)
+    out
+}
+
+@derive(sql.Row)
+priv struct Texto_de_copia { id: i64, texto: str }
+
+/// Primero se apunta que no están, con lo que decían, y luego se quitan: si algo se corta en medio, lo que sobra es un archivo, que al abrir la app vuelve a contar,
+/// y nunca falta uno que la app diga tener. Al apuntarlo se mira otra vez que nada lo impida, que entre tanto ha podido llegar otra versión o volverse a una copia.
+priv fn soltar_tanda(datos: str, ps: [Por_soltar], mut out: Soltado) needs { sql.Db, std.sys.Fs, macos.Sys } {
+    let van: Vec<Por_soltar> = []
+    let nombres: Vec<str> = [p.archivo.clone() for p in ps]
+    let apuntado: Option<()> = try { sql.tx_write(|mut tx: sql.Tx| -> () {
+        let filas = tx.query_as<Pagina_guardada>(sql"${sql.frag(PAGINAS)} AND c.file IN (SELECT value FROM json_each(${std.json.encode(nombres)}))")?
+        for p in ps {
+            if !filas.any({ f => f.archivo == p.archivo && f.como() == .Preguntable }) || filas.any({ f => f.archivo == p.archivo && f.como() != .Preguntable && f.como() != .Tirada }) { continue }
+            if !apuntar_lo_que_decia(mut tx, p)? { out.fallan += 1; continue }
+            if tx.exec(sql"UPDATE page_copies SET bytes = 0 WHERE file = ${p.archivo} AND bytes > 0")? == 0 { continue }
+            // Aunque luego se vuelva a una copia de antes, se sabrá que esta se quitó a propósito.
+            let _ = tx.exec(sql"INSERT INTO liberado(clase, nombre) VALUES('pagina', ${p.archivo}) ON CONFLICT DO NOTHING")?
+            van.push(Por_soltar { archivo: p.archivo.clone(), pesa: p.pesa })
+        }
+    })? }
+    if apuntado is .None { out.corte = "No se ha podido apuntar lo liberado: no se quita nada más"; return }
+    for p in van {
+        if quitar_suyo(datos, "paginas", p.archivo) is .Some(n) { out.gana += n; continue }
+        out.fallan += 1
+        let _ = sql"UPDATE page_copies SET bytes = ${p.pesa} WHERE file = ${p.archivo}".exec() ?? 0
+        let _ = sql"DELETE FROM liberado WHERE clase = 'pagina' AND nombre = ${p.archivo}".exec() ?? 0
+    }
+    // Si en medio se ha vuelto a una copia, sus filas dicen otra vez que están.
+    let _: Option<()> = try { sql.tx_write(|mut tx: sql.Tx| -> () { for p in van { if !(std.sys.Fs.exists("$datos/paginas/${p.archivo}") ?? true) { let _ = tx.exec(sql"UPDATE page_copies SET bytes = 0 WHERE file = ${p.archivo} AND bytes > 0")? } } })? }
+}
+
+/// Deja en la biblioteca todo lo que decía el archivo que se va a quitar, y lo vuelve a leer para saber que está. Lo que ya constara y no viniera en él se conserva
+/// detrás. Falso si no ha quedado.
+priv fn apuntar_lo_que_decia(mut tx: sql.Tx, p: Por_soltar) -> bool needs { sql.Db } fails { sql.Error } {
+    if p.texto.is_empty() { return library.extension(p.archivo) != "html" && library.extension(p.archivo) != "pdf" }
+    for f in tx.query_as<Texto_de_copia>(sql"SELECT id, text AS texto FROM page_copies WHERE file = ${p.archivo} AND bytes > 0")? {
+        if f.texto == p.texto { continue }
+        let todo = if f.texto.is_empty() || p.texto.contains(f.texto) { "${p.texto}" } else { "${p.texto}\n\n${f.texto}" }
+        let _ = tx.exec(sql"UPDATE page_copies SET text = $todo WHERE id = ${f.id}")?
+        if tx.scalar<str>(sql"SELECT text FROM page_copies WHERE id = ${f.id}")? != todo { return false }
+    }
+    true
+}
+
+priv fn liberar_de_x(datos: str, videos: bool, con: str) -> Soltado needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, macos.Sys, Cuenta_de_espacio } {
+    let out = Soltado {}
+    let de_x = lo_de_x()
+    let todos = if videos { de_x.videos } else { de_x.fotos }
+    let dir = if videos { "videos" } else { "imagenes" }
+    let vistos = Contados {}
+    let van: Vec<Soltable> = [s.clone() for s in todos.values() if !s.ida && !s.propia && con_su_clon(datos, dir, s.archivo, mut vistos) > 0]
+    let i: u64 = 0
+    while i < van.len() {
+        if Cuenta_de_espacio.parar() { out.corte = "Parado: lo demás se queda"; break }
+        let hasta = std.num.min<u64>(i + TANDA_X, van.len())
+        let vivas = contestan(con, van[i..hasta], videos, "$datos/$dir") ?? { out.corte = "Sin conexión no se quita nada más"; break }
+        for s in van[i..hasta] {
+            if !vivas.contains(s.archivo) { out.quedan += 1; continue }
+            // Se apunta antes de quitarlo: si se corta en medio sobra un archivo, que se reconoce solo, y no falta ninguno.
+            let eran = sql"SELECT tuit, archivo, pesa, ms FROM x_videos WHERE archivo = ${s.archivo}".query_as<Video_suyo>() ?? continue
+            let bien: Option<()> = try { sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } {
+                if videos {
+                    for e in s.enlaces { let _ = sql"INSERT INTO liberado(clase, nombre) VALUES('video', ${"$e"}) ON CONFLICT DO NOTHING".exec()? }
+                    // Aunque luego se vuelva a una copia de antes, se sabrá que este se quitó a propósito.
+                    let _ = sql"INSERT INTO liberado(clase, nombre) VALUES('archivo-video', ${s.archivo}) ON CONFLICT DO NOTHING".exec()?
+                    soltar_video(s.archivo)?
+                } else { for t in s.tuits { let _ = sql"INSERT INTO liberado(clase, nombre) VALUES('foto', $t) ON CONFLICT DO NOTHING".exec()? } }
+            } })? }
+            if bien is .None { out.corte = "No se ha podido apuntar lo liberado: no se quita nada más"; return out }
+            if quitar_suyo(datos, dir, s.archivo) is .Some(n) { out.gana += n; continue }
+            out.fallan += 1
+            if videos { for w in eran { apuntar_video(w.tuit, w.archivo, w.pesa, w.ms) ?? () } }
+            else { for t in s.tuits { let _ = sql"DELETE FROM liberado WHERE clase = 'foto' AND nombre = $t".exec() ?? 0 } }
+        }
+        i = hasta
+        Cuenta_de_espacio.va(i, van.len())
+    }
+    out
+}
+priv const TANDA_X: u64 = 40
+
+priv fn liberar_cache(datos: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let fallan: u64 = 0
+    for c in carpetas_de_cache(datos) {
+        let vistos = Contados {}
+        let dentro = lo_de_dentro(c, mut vistos)
+        if vistos.sin_mirar { fallan += 1 }
+        for x in dentro {
+            let ruta = std.path.join(c, x.name)
+            if x.kind is .Dir { std.sys.Fs.remove_tree(ruta) ?? () } else { std.sys.Fs.remove(ruta) ?? () }
+            if std.sys.Fs.exists(ruta) ?? true { fallan += 1 }
+        }
+    }
+    no_quitados(fallan)
+}
+
+/// Libera una parte y dice cuánto ha ganado el disco de verdad.
+pub fn liberar(datos: str, que: Libre_de, ahora_ms: i64, con: str = "/usr/bin/curl") -> (str, Espacio) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, macos.Sys, Comprobador, Cuenta_de_espacio, std.tasks.Tasks } {
+    match que {
+        .Copias => liberar_las_copias(datos)
+        .Cache => { let antes = medir_espacio(datos); let pega = liberar_cache(datos); let e = medir_espacio(datos); (decir_ganado(antes.cache - e.cache, pega), e) }
+        .Charlas => { let antes = medir_espacio(datos); let fallan = soltar_imagenes_de_charlas(datos, ahora_ms - UN_MES_MS); let e = medir_espacio(datos); (decir_ganado(antes.charlas - e.charlas, no_quitados(fallan)), e) }
+        .Paginas => {
+            let s = liberar_paginas(datos, ahora_ms)
+            // Otro hilo ha podido volver a una copia o cuadrarlas mientras tanto.
+            cuadrar_paginas(datos)
+            tras_soltar(datos, s)
+        }
+        .Fotos => tras_soltar(datos, liberar_de_x(datos, false, con))
+        .Videos => { let s = liberar_de_x(datos, true, con); cuadrar_videos(datos); tras_soltar(datos, s) }
+    }
+}
+
+/// Las copias, aparte: esto va en el mismo hilo que vuelve a una de ellas, para que nunca se quite la que se está poniendo.
+pub fn liberar_las_copias(datos: str) -> (str, Espacio) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, macos.Sys } {
+    let antes = backup.weight(datos)
+    let pega = liberar_copias(datos)
+    (decir_ganado(antes - backup.weight(datos), pega), medir_espacio(datos))
+}
+
+priv fn tras_soltar(datos: str, s: Soltado) -> (str, Espacio) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, macos.Sys } {
+    let quedan = if s.quedan == 0 { "" } else if s.quedan == 1 { "1 no contesta o ya no es lo que guardaste: se queda" } else { "${cifra(s.quedan.to_i64())} no contestan o ya no son lo que guardaste: se quedan" }
+    (decir_ganado(s.gana, std.text.join([x.clone() for x in [s.corte.clone(), no_quitados(s.fallan), quedan] if !x.is_empty()], ". ")), medir_espacio(datos))
+}
+
+pub fn decir_ganado(n: i64, pega: str) -> str needs { sql.Db } {
+    let dice = if n >= 100_000 { "Has ganado ${decir_bytes(n, Idioma.de(idioma_en_uso()))}" } else if pega.is_empty() { "No había nada que liberar" } else { "" }
+    if pega.is_empty() { dice } else if dice.is_empty() { pega } else { "$dice. $pega" }
+}
+
+/// Cuántos vídeos liberados se pueden volver a bajar: los de enlaces que siguen aquí, y cada uno una vez aunque salga en varios.
+priv fn cuantos_videos_vuelven() -> u64 needs { sql.Db } fails { sql.Error } {
+    let sueltos: Set<str> = Set.new()
+    for x in sql"SELECT nombre AS texto FROM liberado WHERE clase = 'archivo-video'".query_as<Texto_suelto>()? { sueltos.insert(x.texto.clone()) }
+    let out: Set<str> = Set.new()
+    if sueltos.is_empty() { return 0 }
+    for id in reponer(.Videos)? { for p in publicaciones_de(id)? { for m in p.videos() { let n = nombre_video(m.url); if sueltos.contains(n) { out.insert(n) } } } }
+    out.len()
+}
+
+/// Lo liberado que se puede volver a traer. Las páginas y las fotos las traen sus hilos de siempre; los vídeos se devuelven para pedirlos.
+pub fn reponer(que: Libre_de) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    match que {
+        // La de un sitio que ya no la tiene solo puede volver de otro Mac.
+        .Paginas => for id in paginas_por_reponer() { encargar_copia(id, true)?; if sql"SELECT health = 'rota' FROM bookmarks WHERE id = $id".scalar_opt<bool>()? ?? false { library.sync_ask_freed(id)? } }
+        .Fotos => {
+            let _ = sql"UPDATE x_posts SET falta = 1, intentos = 0, despues = 0 WHERE intentos < 99 AND tuit IN (SELECT nombre FROM liberado WHERE clase = 'foto')".exec()?
+            let _ = sql"DELETE FROM liberado WHERE clase = 'foto'".exec()?
+        }
+        .Videos => return [x.id for x in sql"SELECT CAST(nombre AS INTEGER) AS id FROM liberado WHERE clase = 'video' AND CAST(nombre AS INTEGER) IN (SELECT id FROM bookmarks WHERE deleted_ms = 0)".query_as<Un_numero>()?]
+        _ => {}
+    }
+    []
+}
+
+/// Al abrir una publicación cuyas fotos se soltaron, vuelven solas. Si ya se sabe que no está en X, pedirlas otra vez haría olvidarlo.
+pub fn reponer_fotos_de(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE x_posts SET falta = 1, intentos = 0, despues = 0 WHERE intentos < 99 AND tuit IN (SELECT tuit FROM x_vistos WHERE marcador = $id AND tuit IN (SELECT nombre FROM liberado WHERE clase = 'foto'))".exec()?
+    let _ = sql"DELETE FROM liberado WHERE clase = 'foto' AND nombre IN (SELECT tuit FROM x_vistos WHERE marcador = $id)".exec()?
+}
+
+// El hilo
+
+/// Lo que se le pide desde la ventana. `Parar` corta lo que se esté comprobando; lo ya soltado, soltado está.
+@derive(Copy, Eq, Show)
+pub enum Pedido_espacio { Medir, Liberar(Libre_de), Reponer(Libre_de), Parar }
+
+/// Cuenta a la ventana cuántas lleva, y oye si dice que pare. Lo demás que se pida mientras tanto sobra: al acabar se mide todo.
+layer En_la_hoja(pedidos: std.sync.Channel<Pedido_espacio>, canal: std.sync.Channel<Resultado>): Cuenta_de_espacio needs { macos.Sys } {
+    fn va(hechas: u64, de: u64) { let _ = canal.try_send(.Haz([.Liberando(hechas, de)])); macos.despertar() }
+    fn parar() -> bool {
+        while pedidos.try_recv() is .Ok(p) { if p == .Parar { return true } }
+        pedidos.is_closed()
+    }
+}
+
+/// Para mirar la pantalla sin salir a internet: contesta que todo sigue, tardando lo que tardaría.
+layer De_ensayo(tarda: i64): Comprobador needs { std.sys.Clock } { fn sigue(_url: str, _ruta: str, _g: Guardada) -> Presencia { std.sys.Clock.sleep(std.time.millis(tarda)); .Sigue } }
+
+/// En su hilo: medir recorre muchos archivos y preguntar por lo que se va a quitar puede tardar.
+pub fn espacio_siempre(datos: str, pedidos: std.sync.Channel<Pedido_espacio>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, macos.Sys, http.HostLookup, std.tasks.Tasks } {
+    // Un ensayo no pregunta a nadie ni tarda lo que tarda un Mac lleno: las dos cosas se le pueden fingir para mirarlas en pantalla.
+    let falso = if en_ensayo() { std.sys.Env.var("BLOODMARQ_CURL") ?? "" } else { "" }
+    let con: str = if falso.is_empty() { "/usr/bin/curl" } else { falso.clone() }
+    let tarda = if en_ensayo() { std.num.parse_u64(std.sys.Env.var("BLOODMARQ_ESPACIO_TARDA") ?? "") ?? 0 } else { 0 }
+    while true {
+        let p = pedidos.recv() ?? return
+        if p == .Parar { continue }
+        if tarda > 0 { std.sys.Clock.sleep(std.time.millis(tarda.to_i64())) }
+        let msgs = atender_espacio(datos, p, pedidos, canal, con, tarda)
+        let _ = canal.try_send(.Haz(msgs))
+        macos.despertar()
+    }
+}
+
+priv fn atender_espacio(datos: str, p: Pedido_espacio, pedidos: std.sync.Channel<Pedido_espacio>, canal: std.sync.Channel<Resultado>, con: str, tarda: u64) -> Vec<Msg> needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, macos.Sys, http.HostLookup, std.tasks.Tasks } {
+    match p {
+        .Parar => []
+        .Medir => [.EspacioVisto(medir_espacio(datos))]
+        .Liberar(x) => {
+            let (dice, e) = provide { En_la_hoja(pedidos, canal) } {
+                if en_ensayo() { provide { De_ensayo(tarda.to_i64()) } { liberar(datos, x, ahora(), con) } } else { provide { Por_internet } { liberar(datos, x, ahora()) } }
+            }
+            [.EspacioVisto(e), .Liberado(dice)]
+        }
+        .Reponer(x) => { let videos = reponer(x) ?? []; [.Repuesto(x, move videos), .EspacioVisto(medir_espacio(datos))] }
+    }
+}
+
+/// Los vídeos que se piden y, a su lado, «Espacio en disco»: dos hilos que solo trabajan cuando se les pide.
+pub fn grabar_y_ocupar(datos: str, videos: std.sync.Channel<i64>, pedidos: std.sync.Channel<Pedido_espacio>, canal: std.sync.Channel<Resultado>) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, macos.Sys, http.HostLookup, std.tasks.Tasks } {
+    scope {
+        let ocupa = fork { espacio_siempre(datos, pedidos, canal) }
+        defer std.tasks.Task.join_ok(move ocupa)
+        while true {
+            let id = videos.recv() ?? break
+            let _ = canal.try_send(.Haz([.VideoGuardado(id, guardar_videos(datos, id, macos.libre(datos) ?? std.i64.MAX))]))
+            macos.despertar()
+        }
+    }
+}

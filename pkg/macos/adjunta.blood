@@ -1,0 +1,299 @@
+/// Lo que se le enseña al asistente: medir una imagen, dejarla como la va a ver, sacarla del portapapeles y tomarla de la pantalla. Como en `imagen.blood`, la
+/// descodifica ImageIO, que entiende también HEIC, TIFF y GIF.
+namespace macos
+
+/// Lo que se deja medir a una que se enseña a propósito: una página entera capturada en una pantalla Retina pasa de los cuarenta millones de `MAX_PUNTOS`.
+priv const MAX_ENSENADA: i64 = 110_000_000
+/// Cuánto se aprieta: con menos, las letras pequeñas de una captura se ensucian.
+priv const FINURA: f64 = 0.86
+
+/// Cómo se ve, ya girada, y cuántas lleva dentro: un GIF trae varias. `cortada`, si al archivo le falta el final; `doble`, si es de una pantalla Retina, que macOS apunta con 144 puntos por pulgada: su letra va al doble.
+@derive(Copy, Eq, Show) pub struct Medida_imagen { pub w: u64, pub h: u64, pub cuantas: u64 = 1, pub cortada: bool = false, pub doble: bool = false }
+
+/// El lado mayor al que se dibuja un SVG, que se puede hacer de cualquier tamaño.
+priv const LADO_SVG: f64 = 2000.0
+
+/// Con la forma que dice su marco o, si no lo trae, sus medidas. Sin nada de eso no se sabe, y va en un cuadrado.
+priv fn medida_svg(b: [u8]) -> Medida_imagen {
+    let nada = Medida_imagen { w: 512, h: 512 }
+    let t = std.text.from_utf8_slice(b) ?? return nada
+    let i = t.find("<svg") ?? return nada
+    let cabeza = t[i + 4..t.find_from(">", i) ?? return nada].clone()
+    let (w, h) = (std.num.parse_f64(atributo_svg(mut cabeza, "width").replace("px", "").trim().clone()) ?? 0.0, std.num.parse_f64(atributo_svg(mut cabeza, "height").replace("px", "").trim().clone()) ?? 0.0)
+    let marco: Vec<f64> = [std.num.parse_f64(x.clone()) ?? 0.0 for x in atributo_svg(mut cabeza, "viewBox").replace(",", " ").split(" ") if !x.is_empty()]
+    if marco.len() == 4 && marco[2] > 0.0 && marco[3] > 0.0 { w = marco[2]; h = marco[3] }
+    if !(w > 0.0 && h > 0.0) { return nada }
+    let k = LADO_SVG / std.num.max<f64>(w, h)
+    Medida_imagen { w: std.num.max<u64>(1, (w * k + 0.5).to_u64()), h: std.num.max<u64>(1, (h * k + 0.5).to_u64()) }
+}
+/// Si un JPEG o un PNG se acaba antes de tiempo. macOS lo dibuja igual, con lo que falta en gris, y dice que está bien: se mira si llega su marca de fin.
+priv fn le_falta_el_final(b: [u8]) -> bool {
+    if b.len() > 8 && b[0] == 0x89 && b[1..4] == b"PNG" { return !acaba_en(b, 8, b"IEND") }
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return false }
+    // Las marcas de delante se saltan enteras: una puede llevar dentro una miniatura, con su propio final.
+    let i: u64 = 2
+    while i + 4 < b.len() && b[i] == 0xff && b[i + 1] != 0xda { i += 2 + b[i + 2].to_u64() * 256 + b[i + 3].to_u64() }
+    i + 4 >= b.len() || !acaba_en(b, i, [0xffu8, 0xd9])
+}
+priv fn acaba_en(b: [u8], desde: u64, marca: [u8]) -> bool {
+    let k = b.len()
+    while k >= desde + marca.len() { if b[k - marca.len()..k] == marca { return true }; k -= 1 }
+    false
+}
+/// Dibujado de `w` por `h`.
+priv fn pintar_svg(b: [u8], w: u64, h: u64) -> Option<Obj> needs { Sys } {
+    if !svg_llano(b) { return .None }
+    // Con las medidas que se quieren escritas dentro: AppKit hace caso de las suyas.
+    let t = std.text.from_utf8_slice(agrandar_svg(b, 1)) ?? return .None
+    let suyo: [u8] = std.bytes.of_str(t.replace("<svg width=\"1\" height=\"1\"", "<svg width=\"$w\" height=\"$h\""))
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    if suyo.is_empty() { Sys.datos_poner(datos, b, b.len()) } else { Sys.datos_poner(datos, suyo, suyo.len()) }
+    let o = Sys.autorelease(Sys.dibujo_init(Sys.alloc(Sys.dibujo_clase()), datos) ?? return .None)
+    Sys.figura_medida(o, Sys.selector(c"setSize:"), w.to_f64(), h.to_f64())
+    reducir_datos(Sys.dibujo_tiff(o) ?? return .None, std.num.max<u64>(w, h), 1)
+}
+
+/// Nada si no es una imagen o si es tan grande que abrirla dejaría el Mac sin memoria.
+pub fn medir_imagen(bytes: [u8]) -> Option<Medida_imagen> needs { Sys } {
+    if es_svg(bytes) { return .Some(medida_svg(bytes)) }
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(datos, bytes, bytes.len())
+    let fuente = Sys.imagen_fuente(datos, sin_cache()) ?? return .None
+    defer Sys.cf_soltar(fuente)
+    let n = Sys.imagen_cuantas(fuente)
+    if n == 0 || !cabe(fuente, 0, MAX_ENSENADA) { return .None }
+    let d = Sys.imagen_datos(fuente, 0, .None) ?? return .None
+    defer Sys.cf_soltar(d)
+    let w = Sys.numero_valor(Sys.mapa_dato(d, texto("PixelWidth") ?? return .None) ?? return .None).to_u64()
+    let h = Sys.numero_valor(Sys.mapa_dato(d, texto("PixelHeight") ?? return .None) ?? return .None).to_u64()
+    // De la quinta a la octava, la foto se hizo con el teléfono de lado.
+    let gira = if Sys.mapa_dato(d, texto("Orientation") ?? return .None) is .Some(o) { Sys.numero_valor(o) >= 5 } else { false }
+    let cortada = le_falta_el_final(bytes)
+    let doble = if Sys.mapa_dato(d, texto("DPIWidth") ?? return .None) is .Some(o) { Sys.numero_valor(o) >= 130 } else { false }
+    .Some(if gira { Medida_imagen { w: h, h: w, cuantas: n, cortada, doble } } else { Medida_imagen { w, h, cuantas: n, cortada, doble } })
+}
+
+/// Un JPEG sobre blanco con su lado mayor reducido a `lado`, sin los datos que llevara dentro: ni dónde se hizo la foto ni con qué.
+pub fn encoger_imagen(bytes: [u8], lado: u64) -> Option<(Vec<u8>, u64, u64)> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let m = if es_svg(bytes) { medida_svg(bytes) } else { Medida_imagen { w: 0, h: 0 } }
+    let cg = (if m.w > 0 { pintar_svg(bytes, m.w, m.h) } else { reducir(bytes, lado, MAX_ENSENADA) }) ?? return .None
+    defer Sys.cf_soltar(cg)
+    let (w, h) = if m.w > 0 { (m.w, m.h) } else { (Sys.imagen_ancho(cg), Sys.imagen_alto(cg)) }
+    let c = lienzo_blanco(w, h) ?? return .None
+    defer Sys.cf_soltar(c)
+    Sys.lienzo_pintar(c, 0.0, 0.0, w.to_f64(), h.to_f64(), cg)
+    .Some((en_jpeg(c) ?? return .None, w, h))
+}
+
+/// Un trozo de una imagen, a `aw` por `ah`. Se cuenta desde la esquina de arriba.
+@derive(Copy)
+pub struct Recorte { pub x: u64, pub y: u64, pub w: u64, pub h: u64, pub aw: u64, pub ah: u64 }
+pub fn recortar_imagen(bytes: [u8], q: Recorte) -> Option<Vec<u8>> needs { Sys } {
+    let salen = trocear_imagen(bytes, [q])
+    if salen.is_empty() { .None } else { .Some(std.mem.take(mut salen[0])) }
+}
+/// Varios de la misma, que solo se descomprime una vez: una captura de trece mil puntos de alto son 56 MB. El que no se pueda sacar no sale.
+pub fn trocear_imagen(bytes: [u8], cuales: [Recorte]) -> Vec<Vec<u8>> needs { Sys } {
+    let out: Vec<Vec<u8>> = []
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let m = medir_imagen(bytes) ?? return out
+    let cg = reducir(bytes, std.num.max<u64>(m.w, m.h), MAX_ENSENADA) ?? return out
+    defer Sys.cf_soltar(cg)
+    for q in cuales { if un_trozo(cg, q) is .Some(b) { out.push(b.clone()) } }
+    out
+}
+priv fn un_trozo(cg: Obj, q: Recorte) -> Option<Vec<u8>> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let (aw, ah) = (q.aw, q.ah)
+    let trozo = Sys.imagen_trozo(cg, q.x.to_f64(), q.y.to_f64(), q.w.to_f64(), q.h.to_f64()) ?? return .None
+    defer Sys.cf_soltar(trozo)
+    let c = lienzo_blanco(aw, ah) ?? return .None
+    defer Sys.cf_soltar(c)
+    Sys.lienzo_pintar(c, 0.0, 0.0, aw.to_f64(), ah.to_f64(), trozo)
+    en_jpeg(c)
+}
+
+/// Varios momentos de una animación en una sola imagen, de izquierda a derecha y de arriba abajo, con una raya entre ellos.
+pub fn tira_de_imagen(bytes: [u8], cuales: [u64], lado: u64) -> Option<(Vec<u8>, u64, u64)> needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(datos, bytes, bytes.len())
+    let fotos: Vec<Obj> = []
+    for i in cuales { if reducir_datos(datos, lado, 1, MAX_ENSENADA, i) is .Some(f) { fotos.push(f) } }
+    let hecha = juntar_fotos(fotos)
+    for f in fotos { Sys.cf_soltar(f) }
+    hecha
+}
+
+priv fn juntar_fotos(fotos: [Obj]) -> Option<(Vec<u8>, u64, u64)> needs { Sys } {
+    if fotos.is_empty() { return .None }
+    let (w, h) = (Sys.imagen_ancho(fotos[0]), Sys.imagen_alto(fotos[0]))
+    let (columnas, filas) = (std.num.min<u64>(2, fotos.len()), (fotos.len() + 1) / 2)
+    let (todo_w, todo_h) = (w * columnas + RAYA * (columnas - 1), h * filas + RAYA * (filas - 1))
+    let c = lienzo_blanco(todo_w, todo_h) ?? return .None
+    defer Sys.cf_soltar(c)
+    for k in 0..fotos.len() {
+        // CoreGraphics cuenta desde abajo.
+        let (x, y) = ((k % 2) * (w + RAYA), (filas - 1 - k / 2) * (h + RAYA))
+        Sys.lienzo_pintar(c, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64(), fotos[k])
+    }
+    .Some((en_jpeg(c) ?? return .None, todo_w, todo_h))
+}
+priv const RAYA: u64 = 8
+
+/// Con la memoria de CoreGraphics, que no tiene el tope de cuatro mil puntos de lado de `pintar`.
+priv fn lienzo_blanco(w: u64, h: u64) -> Option<Obj> needs { Sys } {
+    if w == 0 || h == 0 { return .None }
+    let espacio = Sys.espacio_rgb(texto("kCGColorSpaceSRGB") ?? return .None) ?? return .None
+    defer Sys.cf_soltar(espacio)
+    let c = Sys.lienzo_suyo(0, w, h, 8, w * 4, espacio, RGBA) ?? return .None
+    Sys.lienzo_finura(c, 3)
+    Sys.lienzo_color(c, 1.0, 1.0, 1.0, 1.0)
+    Sys.lienzo_llenar(c, 0.0, 0.0, w.to_f64(), h.to_f64())
+    .Some(c)
+}
+
+priv fn en_jpeg(c: Obj) -> Option<Vec<u8>> needs { Sys } { jpeg_de(Sys.lienzo_imagen(c) ?? return .None) }
+
+/// Suelta la imagen que se le da.
+priv fn jpeg_de(hecha: Obj) -> Option<Vec<u8>> needs { Sys } {
+    defer Sys.cf_soltar(hecha)
+    let datos = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    let d = Sys.salida(datos, texto("public.jpeg") ?? return .None, 1, .None) ?? return .None
+    defer Sys.cf_soltar(d)
+    let opciones = Sys.autorelease(Sys.nuevo(Sys.mapa_clase()))
+    Sys.mapa_poner(opciones, Sys.decimal(Sys.numero_clase(), FINURA), texto("kCGImageDestinationLossyCompressionQuality") ?? return .None)
+    Sys.salida_sumar(d, hecha, .Some(opciones))
+    if !Sys.salida_cerrar(d) { return .None }
+    let out = a_bytes(datos)
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+// Del portapapeles y de lo que se arrastra
+
+/// Por orden: la primera que haya es la que trae menos perdido.
+priv const DE_IMAGEN: [str; 6] = ["public.png", "public.heic", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "public.tiff"]
+
+/// Lo que hay copiado que se pueda enseñar: archivos, o una imagen suelta.
+pub struct Imagen_copiada { pub rutas: Vec<str> = [], pub imagen: Vec<u8> = [] }
+
+/// Para los ensayos: como si se hubiera copiado esa imagen, en su portapapeles aparte. Sin él no hace nada: en el de la persona no se escribe.
+pub fn fingir_copiada(bytes: [u8], tipo: str = "public.png") -> bool needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let p = Sys.asociado(Sys.app(Sys.app_clase()), clave_pizarra()) ?? return false
+    let d = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(d, bytes, bytes.len())
+    let _ = Sys.pizarra_vaciar(p)
+    Sys.pizarra_poner_datos(p, d, texto(tipo) ?? return false)
+}
+
+/// Si lo copiado es una imagen o son archivos, mirando solo de qué clase es: no lee nada, y macOS no avisa. Con texto al lado manda el texto, como en una
+/// celda de una hoja de cálculo, que se copia de las dos maneras.
+pub fn hay_imagen_copiada() -> bool needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let tipos = Sys.pizarra_tipos(la_pizarra())
+    lleva(tipos, DE_ARCHIVO) || (!lleva(tipos, DE_TEXTO) && DE_IMAGEN.any({ t => lleva(tipos, t) }))
+}
+
+pub fn imagen_copiada() -> Imagen_copiada needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let p = la_pizarra()
+    for t in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] { if lleva(Sys.pizarra_tipos(p), t) { return Imagen_copiada {} } }
+    // De un archivo copiado en el Finder macOS da también su icono: lo que se quiere es el archivo.
+    let rutas: Vec<str> = []
+    if Sys.pizarra_cosas(p) is .Some(todas) { for i in 0..std.num.min<u64>(Sys.cuantos(todas), MAX_SOLTADO) { let x = ruta_de_cosa(Sys.en(todas, i)); if !x.is_empty() { rutas.push(x) } } }
+    if !rutas.is_empty() { return Imagen_copiada { rutas } }
+    Imagen_copiada { imagen: imagen_en(p) }
+}
+
+/// La imagen que lleva una pizarra o una de sus cosas; vacía si no lleva.
+priv fn imagen_en(p: Obj) -> Vec<u8> needs { Sys } {
+    for t in DE_IMAGEN { if Sys.pizarra_datos(p, texto(t) ?? continue) is .Some(d) { if Sys.datos_largo(d) > 0 && Sys.datos_largo(d) < MAX_PESO_IMAGEN { return a_bytes(d) } } }
+    []
+}
+/// Lo que se admite a una imagen antes de abrirla.
+pub const MAX_PESO_IMAGEN: u64 = 120_000_000
+
+// De la pantalla
+
+priv fn clave_toma() -> Selector needs { Sys } { Sys.selector(c"bloodmarqToma") }
+priv const SIN_TOMA: i64 = 1
+priv const TOMA_FALLA: i64 = 2
+
+/// Deja en la app lo que ha salido: una imagen, o un número si no la hay.
+priv fn dejar_toma(x: Obj) needs { Sys } { Sys.asociar(Sys.app(Sys.app_clase()), clave_toma(), .Some(x), RETENER); despertar() }
+
+@export("bloodmarq_elegida") pub fn elegida(_yo: Obj, _s: Selector, _quien: Obj, filtro: Obj, _de: Option<Obj>) needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let config = Sys.autorelease(Sys.nuevo(Sys.clase(c"SCStreamConfiguration") ?? return))
+    let (m, k) = (Sys.elegido_marco(filtro), std.num.max<f64>(1.0, Sys.elegido_escala(filtro).to_f64()))
+    Sys.toma_ancho(config, std.num.clamp<u64>((m.w * k).to_u64(), 1, 16_384))
+    Sys.toma_alto(config, std.num.clamp<u64>((m.h * k).to_u64(), 1, 16_384))
+    Sys.toma_puntero(config, false)
+    Sys.tomar_pantalla(Sys.clase(c"SCScreenshotManager") ?? return, filtro, config, bloque_de(Sys.tomada_code().raw()))
+}
+@export("bloodmarq_no_elegida") pub fn no_elegida(_yo: Obj, _s: Selector, _quien: Obj, _de: Option<Obj>) needs { Sys } { dejar_toma(Sys.numero(Sys.numero_clase(), SIN_TOMA)) }
+@export("bloodmarq_elector_falla") pub fn elector_falla(_yo: Obj, _s: Selector, _error: Obj) needs { Sys } { dejar_toma(Sys.numero(Sys.numero_clase(), TOMA_FALLA)) }
+/// Llega en un hilo de macOS: se deja hecha JPEG, que son datos corrientes.
+@export("bloodmarq_tomada") pub fn tomada(_bloque: u64, imagen: Option<Obj>, _error: Option<Obj>) needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let bytes = if imagen is .Some(i) { jpeg_de(Sys.cf_retener(i)) ?? [] } else { [] }
+    if bytes.is_empty() { dejar_toma(Sys.numero(Sys.numero_clase(), TOMA_FALLA)); return }
+    let d = Sys.autorelease(Sys.nuevo(Sys.datos_clase()))
+    Sys.datos_poner(d, bytes, bytes.len())
+    dejar_toma(d)
+}
+
+/// Abre el selector de macOS, el mismo que el de compartir la pantalla en una llamada: la persona elige una ventana, una app o una pantalla. Falso si no se
+/// puede. Lo que salga se recoge con `toma_lista`.
+pub fn elegir_de_la_pantalla() -> bool needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    if !cargar(c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit") { return false }
+    let elector = Sys.elector(Sys.clase(c"SCContentSharingPicker") ?? return false) ?? return false
+    let app = Sys.app(Sys.app_clase())
+    Sys.asociar(app, clave_toma(), .None, RETENER)
+    if Sys.clase(c"BloodmarqElector") is .None {
+        let c = Sys.clase_nueva(Sys.objeto_clase(), c"BloodmarqElector", 0) ?? return false
+        let _ = Sys.metodo(c, Sys.selector(c"contentSharingPicker:didUpdateWithFilter:forStream:"), Sys.elegida_code().raw(), c"v@:@@@")
+        let _ = Sys.metodo(c, Sys.selector(c"contentSharingPicker:didCancelForStream:"), Sys.no_elegida_code().raw(), c"v@:@@")
+        let _ = Sys.metodo(c, Sys.selector(c"contentSharingPickerStartDidFailWithError:"), Sys.elector_falla_code().raw(), c"v@:@")
+        Sys.registrar(c)
+        // Uno para toda la vida de la app: el selector no retiene a quien le escucha.
+        Sys.elector_oye(elector, Sys.nuevo(c))
+    }
+    let gusto = Sys.autorelease(Sys.nuevo(Sys.clase(c"SCContentSharingPickerConfiguration") ?? return false))
+    // Una ventana, una app o una pantalla.
+    Sys.elector_modos(gusto, 1 | 4 | 16)
+    Sys.elector_cambia(gusto, false)
+    Sys.elector_gusto(elector, gusto)
+    Sys.elector_activo(elector, true)
+    Sys.elector_sale(elector)
+    true
+}
+
+pub enum Toma { Espera, Nada, Falla, Imagen(Vec<u8>) }
+
+/// Lo que ha salido del selector. Una vez recogido, se cierra: mientras esté activo, macOS enseña su icono en la barra de menús.
+pub fn toma_lista() -> Toma needs { Sys } {
+    let r = Sys.reserva_abrir()
+    defer Reserva.cerrar(move r)
+    let app = Sys.app(Sys.app_clase())
+    let o = Sys.asociado(app, clave_toma()) ?? return .Espera
+    defer Sys.asociar(app, clave_toma(), .None, RETENER)
+    if Sys.clase(c"SCContentSharingPicker") is .Some(c) { if Sys.elector(c) is .Some(e) { Sys.elector_activo(e, false) } }
+    if Sys.es_de(o, Sys.numero_clase()) { return if Sys.numero_valor(o) == SIN_TOMA { .Nada } else { .Falla } }
+    .Imagen(a_bytes(o))
+}

@@ -1,0 +1,168 @@
+/// El índice repartido: se pasa a él sin dejar de encontrar nada, y no le toca juntar de golpe a quien guarda.
+namespace library
+
+/// Deja el índice como lo tenía la 0.4.3: en una tabla y con la biblioteca en la 3.
+fn como_la_de_una_tabla() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for t in tablas_del_indice() { let _ = tx.exec(sql.frag("DROP TABLE $t"))? }
+        crear_indice(mut tx, LA_DE_ANTES)?
+        for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks")? { indexar_en(mut tx, r.id, [LA_DE_ANTES.clone()])? }
+        let _ = tx.exec(sql"DELETE FROM por_indexar")?
+        let _ = tx.exec(sql"PRAGMA user_version = 3")?
+    })?
+}
+/// Lo que encuentra un programa de la 0.4.3 que siguiera abierto; nada si la búsqueda le falla.
+fn con_el_de_antes(v: str) -> Option<i64> needs { sql.Db } { (try sql"SELECT count(*) FROM bookmarks_fts JOIN bookmarks ON bookmarks.id = bookmarks_fts.rowid WHERE bookmarks_fts MATCH $v".scalar<i64>()).ok() }
+/// Lo que hace ese programa al cambiar un enlace: solo conoce su tabla.
+fn escribe_el_de_antes(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } { let _ = tx.exec(sql"DELETE FROM bookmarks_fts WHERE rowid = $id")?; indexar_en(mut tx, id, [LA_DE_ANTES.clone()])? }
+
+test "el índice de una sola tabla se reparte poco a poco, y mientras tanto lo encuentran todo esta app y la de antes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for k in 0..60i64 { let _ = add(NewBookmark { url: "https://a.example/$k", title: "Artículo sobre compiladores $k" }, k + 1)? }
+        como_la_de_una_tabla()?
+        assert upgrade_pending()? == .Ligera
+        migrate()?
+        assert upgrade_pending()? == .Nada && to_reindex()? == 60 && stale_index()? == 0
+        for k in 0..4i64 {
+            let n = 60 + k
+            assert list(.All, "compiladores", 100, 0)?.len() == n.to_u64() && count_matching(.All, "title:compiladores", true)? == n && con_el_de_antes("compiladores") == .Some(n)
+            // Lo que se guarda y se cambia entretanto, también.
+            let (i, _) = add(NewBookmark { url: "https://b.example/$k", title: "Más compiladores" }, 100 + k)?
+            set_title(i, "Otros compiladores $k", 200 + k)?
+            let _ = reindex_some(20)?
+        }
+        while reindex_some(20)? {}
+        // Lo que se ha escrito en las dos se mira otra vez antes de quitar la de antes.
+        while !retire_old_index()? { while reindex_some(20)? {} }
+        assert list(.All, "compiladores", 100, 0)?.len() == 64 && sql"SELECT count(*) FROM bookmarks_fts_0_docsize".scalar<i64>()? == 64 && to_reindex()? == 0
+        // Ese programa ya no puede decir que no hay nada: le falla, y lo dice.
+        assert con_el_de_antes("compiladores") is .None && !moving()? && upgrade_pending()? == .Nada
+    }
+}
+
+test "lo que otro escribe justo al acabar de repartirlo no se queda sin índice" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.example/1", title: "Uno", note: "antigua" }, 1)?
+        como_la_de_una_tabla()?
+        migrate()?
+        while reindex_some(20)? {}
+        sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE bookmarks SET note = 'moderna' WHERE id = $a")?; escribe_el_de_antes(mut tx, a)? })?
+        assert !retire_old_index()? && to_reindex()? == 1
+        while reindex_some(20)? {}
+        assert retire_old_index()? && list(.All, "moderna", 9, 0)?.len() == 1 && list(.All, "antigua", 9, 0)?.is_empty()
+    }
+}
+
+test "si a la tabla de antes le toca juntarlo todo de golpe, se deja ya y se dice lo que falta" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.example/1", title: "Uno" }, 1)?
+        for k in 2..8i64 { let _ = add(NewBookmark { url: "https://a.example/$k", title: "Otro $k" }, k)? }
+        como_la_de_una_tabla()?
+        for k in 0..4_095i64 - 7 { let _ = sql"INSERT INTO bookmarks_fts(rowid, title) VALUES(${k + 1_000_000}, 'x')".exec()? }
+        migrate()?
+        assert le_toca_juntar()? && moving()?
+        set_title(a, "Otra cosa", 9)?
+        assert !moving()? && stale_index()? == 7 && list(.All, "cosa", 9, 0)?.len() == 1
+        refresh_stale({ => true })
+        assert list(.All, "otro", 9, 0)?.len() == 6 && to_reindex()? == 0
+    }
+}
+
+test "lo que le falta por juntar al índice se junta cuando se le dice, y deja lo mismo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for k in 0..150i64 { let _ = add(NewBookmark { url: "https://a.example/$k", title: "Uno $k" }, k + 1)? }
+        let antes = trozos_de("bookmarks_fts_0")?
+        std.test.assert_msg(antes.len() == 2 && antes[0] + antes[1] * 16 == 150, "${antes.len()} niveles")
+        settle_index({ => false })?
+        assert trozos_de("bookmarks_fts_0")? == antes
+        settle_index({ => true })?
+        let n = trozos_de("bookmarks_fts_0")?
+        assert n.len() == 3 && n[1] < 8 && n[2] == 1
+        assert list(.All, "uno", 200, 0)?.len() == 150 && list(.All, "x", 9, 0)?.is_empty() && sql"SELECT count(*) FROM bookmarks_fts_0_docsize".scalar<i64>()? == 150
+    }
+}
+
+test "con el índice en varias tablas, una palabra rara en una no pone delante a los suyos" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        // Cien en la primera tabla que la llevan todos, y dos en la segunda: uno la dice una vez en un texto largo.
+        for k in 1..101i64 { let _ = sql"INSERT INTO bookmarks(id, url, clave, title, created_ms, updated_ms) VALUES($k, ${"https://a.example/$k"}, ${"k$k"}, ${if k == 7 { "pan pan pan pan" } else { "pan de molde blanco" }}, $k, $k)".exec()? }
+        for k in 1100..1160i64 { let _ = sql"INSERT INTO bookmarks(id, url, clave, title, created_ms, updated_ms) VALUES($k, ${"https://b.example/$k"}, ${"k$k"}, ${if k == 1100 { "un rato largo hablando de otra cosa y de pan" } else { "nada que ver" }}, $k, $k)".exec()? }
+        sql.tx_write(|mut tx: sql.Tx| -> () { for r in tx.query_as<Id>(sql"SELECT id FROM bookmarks")? { reindexar(mut tx, r.id)? } })?
+        let ids = mas_dicen(["pan"])?
+        assert ids.len() == 101 && ids[0] == 7 && ids[100] == 1100
+    }
+}
+
+test "lo que escribe un programa de la 0.4.3 que seguía abierto se recoge, y lo que borra del todo no deja restos" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (a, _) = add(NewBookmark { url: "https://a.example/1", title: "Uno", note: "antigua" }, 1)?
+        let (b, _) = add(NewBookmark { url: "https://a.example/2", title: "Dos" }, 2)?
+        assert adopt_strays()? == 0
+        como_la_de_una_tabla()?
+        migrate()?
+        while reindex_some(20)? {}
+        assert adopt_strays()? == 0
+        // La otra solo conoce la tabla de antes: cambia una nota, guarda uno nuevo y borra otro para siempre.
+        let c = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"UPDATE bookmarks SET note = 'moderna' WHERE id = $a")?
+            escribe_el_de_antes(mut tx, a)?
+            let n = tx.returning_one<Id>(sql"INSERT INTO bookmarks(url, clave, title, created_ms, updated_ms) VALUES('https://a.example/3', 'a.example/3', 'Tres', 3, 3) RETURNING id")?.id
+            escribe_el_de_antes(mut tx, n)?
+            let _ = tx.exec(sql"DELETE FROM bookmarks WHERE id = $b")?
+            escribe_el_de_antes(mut tx, b)?
+            n
+        })?
+        // Aún sin recogerlo ya se encuentra como está, y una sola vez.
+        assert [x.id for x in list(.All, "moderna", 9, 0)?] == [a] && [x.id for x in list(.All, "tres", 9, 0)?] == [c] && list(.All, "antigua", 9, 0)?.is_empty()
+        assert adopt_strays()? == 3 && adopt_strays()? == 0 && stale_index()? == 0
+        while reindex_some(20)? {}
+        assert retire_old_index()?
+        assert list(.All, "antigua", 9, 0)?.is_empty() && list(.All, "moderna", 9, 0)?.len() == 1 && list(.All, "dos", 9, 0)?.is_empty() && count_matching(.All, "uno", false)? == 1
+        assert sql"SELECT count(*) FROM bookmarks_fts_0_docsize".scalar<i64>()? == 2
+        // Y si la otra llega a ponerla al día a su manera con esta abierta, se reparte otra vez y no falta nada.
+        sql.tx_write(|mut tx: sql.Tx| -> () { crear_indice(mut tx, LA_DE_ANTES)?; for i in [a, c] { escribe_el_de_antes(mut tx, i)? }; let _ = tx.exec(sql"PRAGMA user_version = 3")? })?
+        assert list(.All, "moderna", 9, 0)?.len() == 1 && adopt_strays()? == 2 && upgrade_pending()? == .Nada && list(.All, "tres", 9, 0)?.len() == 1
+    }
+}
+
+test "lo dicho en un vídeo largo cuenta como un enlace al decir cuántos faltan" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let (id, _) = add(NewBookmark { url: "https://a.example/v", title: "Vídeo" }, 1)?
+        let (otro, _) = add(NewBookmark { url: "https://a.example/w", title: "Otro" }, 1)?
+        begin_transcript(id, "", "es")?
+        add_lines(id, [Line { start_ms: i, text: "frase" } for i in 0..1401i64])?
+        let suyas = [r.id for r in sql"SELECT id FROM transcript_lines".query_as<Id>()?]
+        sql.tx_write(|mut tx: sql.Tx| -> () { queue_reindex(mut tx, [], suyas)? })?
+        assert stale_index()? >= 7 && stale_links()? == 1
+        sql.tx_write(|mut tx: sql.Tx| -> () { queue_reindex(mut tx, [id, otro], [])? })?
+        assert stale_links()? == 2
+    }
+}
+
+test "dos tandas que empiezan en la misma milésima no comparten número" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let van = [new_batch(1_798_000_000_000)? for _ in 0..50u64]
+        let s: Set<i64> = Set.new()
+        for x in van { s.insert(x) }
+        std.test.assert_msg(s.len() == 50 && van.all({ x => x < 0 }), "${s.len()} de 50")
+    }
+}
+
+test "buscar no escribe, aunque falten unos pocos por repasar" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ids = [add(NewBookmark { url: "https://a.example/$k", title: "Uno $k" }, k + 1)?.0 for k in 0..3i64]
+        sql.tx_write(|mut tx: sql.Tx| -> () { queue_reindex(mut tx, ids, [])? })?
+        let _ = create_saved_search("uno", "uno")?
+        assert list(.All, "uno", 9, 0)?.len() == 3 && found_by_title("uno")?.len() == 3 && saved_search_counts()?.len() == 1
+        assert stale_index()? == 3
+    }
+}

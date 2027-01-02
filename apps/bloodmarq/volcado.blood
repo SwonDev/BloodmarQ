@@ -1,0 +1,79 @@
+/// El diario de la biblioteca: lo que se guarda va primero a él y cada cierto rato se pasa al archivo.
+///
+/// Por su cuenta, el motor lo pasa cada mil hojas, dentro de la escritura que llega a esa cifra: una letra de cada veintitantas de una nota se encontraba con
+/// el disco y daba un tirón, y con el Mac cargado un cambio de veinte milésimas retenía la biblioteca segundos. Aquí lo hace otra conexión, que no quita el
+/// turno a nadie: mientras ella pasa hojas, los demás siguen escribiendo detrás. Y no lo hace mientras la persona escribe: con el diario pasado entero, la
+/// escritura siguiente lo empieza de nuevo y espera a que el disco lo confirme, que son dos o tres imágenes. Esa también la hace este hilo.
+///
+/// Rehacer la búsqueda de miles de enlaces escribe más deprisa de lo que se pasa: el diario llegaba a cuatrocientos megas, y leerlo retrasaba segundos a quien
+/// abriera la biblioteca. Un cambio sobre miles, igual. Con `TOPE_DIARIO` escrito, los trabajos de fondo esperan a que se vacíe; la ventana, no.
+namespace bloodmarq
+
+/// Cada cuánto se mira si hay que pasarlo.
+priv const MIRAR_DIARIO_NS: u64 = 1_000_000_000
+/// Con esto escrito se pasa ya; con menos, cuando lleve un rato esperando, para no despertar al disco por cada cosa.
+priv const MUCHO_ESCRITO: u64 = 60
+/// Un programa que se abra mientras tanto lo lee entero varias veces: cuanto más corto, antes arranca.
+priv const DIARIO_LARGO: u64 = 8_000_000
+pub const TOPE_DIARIO: u64 = 16_000_000
+/// Cada cuánto se mira mientras está largo.
+priv const MIRAR_LARGO_NS: u64 = 100_000_000
+priv const RATO_DIARIO_NS: u64 = 20_000_000_000
+
+/// Lo pasa mientras `fin` siga abierto. Si no puede abrir la suya, se queda como venía: cada mil hojas, en la que escribe.
+pub fn volcar_siempre(base: str, p: Turnos, fin: std.sync.Channel<bool>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = sql"PRAGMA wal_autocheckpoint = 0".returning_opt<Hojas>() ?? { return }
+    let bien = try { provide { sql.sqlite.Open(base, .{ readers: 1, busy_ms: 50 }) } { volcar_mientras(base, p, fin, { => ajustar("diario_nuevo", "1") ?? () }) } }
+    if bien is .Err(_) { let _ = sql"PRAGMA wal_autocheckpoint = 1000".returning_opt<Hojas>() ?? .None }
+}
+
+priv fn volcar_mientras(base: str, p: Turnos, fin: std.sync.Channel<bool>, estrena: || -> ()) needs { sql.Db, std.sys.Fs } {
+    let (visto, desde, largo) = (p.escritos(), std.perf.now_ns(), 0u64)
+    defer p.diario_al_tope(false)
+    loop {
+        p.esperar_escrituras(if largo >= DIARIO_LARGO { MIRAR_LARGO_NS } else { MIRAR_DIARIO_NS })
+        if fin.is_closed() { break }
+        let van = p.escritos()
+        largo = largo_diario(base)
+        p.diario_al_tope(largo >= TOPE_DIARIO)
+        if van == visto && largo < DIARIO_LARGO { desde = std.perf.now_ns(); continue }
+        if p.acaba_de_escribir(CON_LA_MANO_NS) && largo < TOPE_DIARIO { continue }
+        if van - visto < MUCHO_ESCRITO && std.perf.now_ns() - desde < RATO_DIARIO_NS && largo < DIARIO_LARGO { continue }
+        // Si alguien está leyendo lo de antes, pasa lo que puede y lo demás queda para la próxima.
+        let _ = sql"PRAGMA wal_checkpoint(PASSIVE)".returning_opt<Diario>() ?? .None
+        // Pasar hojas no lo acorta: si era largo, se corta ahora, que ya queda poco por pasar y quien escriba no llega a esperar.
+        if largo >= DIARIO_LARGO { let _ = sql"PRAGMA wal_checkpoint(TRUNCATE)".returning_opt<Diario>() ?? .None; largo = largo_diario(base); p.diario_al_tope(largo >= TOPE_DIARIO) }
+        // Si sigue lleno es que alguien lee y no se ha podido: esta escritura esperaría a lo que solo este hilo arregla.
+        if largo < TOPE_DIARIO { estrena() }
+        visto = p.escritos()
+        desde = std.perf.now_ns()
+    }
+}
+
+/// Rehace lo que la búsqueda dejó de decir bien tras un cambio, de enlace en enlace y desde donde se quedara si se cerró la app. Lo de una nota espera a que se
+/// deje de escribir: cada letra la cambia entera.
+pub fn cuidar_indice(base: str, p: Turnos, fin: std.sync.Channel<bool>) needs { sql.Db, std.sys.Fs } {
+    let vueltas = 0u64
+    while fin.recv_timeout(MIRAR_INDICE_NS) is .Err(.Timeout) {
+        if vueltas % CADA_CUANTAS == 0 { let _ = library.adopt_strays() ?? 0 }
+        vueltas += 1
+        let faltan = library.stale_index() ?? 0
+        if faltan == 0 { let _ = library.retire_old_index() ?? false; continue }
+        if faltan <= library.POCOS_ATRASADOS && p.acaba_de_escribir(CON_LA_MANO_NS) && !p.espera_el_indice() { continue }
+        library.refresh_stale({ => !fin.is_closed() && !diario_lleno(base) }, HUECO_DEL_INDICE_NS)
+    }
+}
+/// Cada cuántas vueltas se mira si ha escrito alguien de otra versión: cada diez segundos.
+priv const CADA_CUANTAS: u64 = 20
+priv const MIRAR_INDICE_NS: u64 = 500_000_000
+/// Otro programa prueba a entrar cada veinticinco milésimas, o menos.
+priv const HUECO_DEL_INDICE_NS: u64 = 30_000_000
+/// Quien ha escrito algo hace menos de esto probablemente siga.
+priv const CON_LA_MANO_NS: u64 = 1_500_000_000
+
+/// Si hay que dejar de rehacer la búsqueda hasta que el diario se vacíe.
+pub fn diario_lleno(base: str) -> bool needs { std.sys.Fs } { largo_diario(base) >= TOPE_DIARIO }
+priv fn largo_diario(base: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.stat("$base-wal") ?? return 0).len }
+
+@derive(sql.Row, Copy)
+priv struct Hojas { pub wal_autocheckpoint: i64 }

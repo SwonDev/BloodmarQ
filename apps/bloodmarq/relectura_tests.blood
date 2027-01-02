@@ -1,0 +1,286 @@
+/// Releer en otro hilo tiene que dejar la ventana igual que releer en ella, y no pisar nunca lo que la persona hace entretanto.
+namespace bloodmarq
+
+/// Una vuelta de la ventana y del hilo que lee, uno detrás de otro. Dice si ha cambiado lo que se ve.
+priv fn una_vuelta(mut r: Relectura, mut s: Estado, en_medio: |mut Estado| -> ()) -> bool needs { sql.Db, std.sys.Clock, macos.Sys, ui.WindowHost } {
+    let (pedidos, lecturas) = (std.sync.Channel.unbounded<Aparte>(), std.sync.Channel.unbounded<De_aparte>())
+    let cambia = r.atender(mut s, pedidos, lecturas)
+    while pedidos.try_recv() is .Ok(p) { match move p {
+        .Lee(n) => { leer_para_la_ventana(mut n); let _ = lecturas.try_send(.Leida(move n)) }
+        .Mira => { let _ = lecturas.try_send(.Visto(echar_vistazo() ?? Vistazo { recados: 0, gotas: 0, huella: "" })) }
+        .Sigue(n) => { leer_mas(mut n); let _ = lecturas.try_send(.Mas(move n)) }
+        .Avisos => {}
+        .Apunta(clave, valor) => ajustar(clave, valor) ?? ()
+    } }
+    en_medio(mut s)
+    if r.atender(mut s, pedidos, lecturas) { cambia = true }
+    std.sync.Channel.release(move pedidos)
+    std.sync.Channel.release(move lecturas)
+    cambia
+}
+priv fn nada_entretanto(mut _s: Estado) {}
+
+/// Lo que enseña la lista, dicho entero.
+priv fn lo_que_ensena(s: Estado) -> str {
+    let filas = [
+        "${b.row()}|${b.title}|${b.note}|${b.favorite}|${s.portadas.lookup(b.id) ?? (0, 0)}|${std.text.join(s.etiquetas_de.lookup(b.id) ?? [], ",")}|${if s.firmas.lookup(b.row()) is .Some(f) { f.usuario } else { "" }}|${if s.publicadas.lookup(b.row()) is .Some(p) { "${p.sello} ${p.x.texto}" } else { "" }}|${sello_trozo(s.trozos.lookup(b.id))}|${s.en_media.contains(b.id)}" for b in s.filas
+    ]
+    "${s.total} ${s.hay_mas} ${s.por_sentido} ${s.frases} ${s.subrayadas} ${s.colecciones.len()} ${clave_alcance(s.alcance)} ${s.pasajes.len()}\n${std.text.join(filas, "\n")}"
+}
+
+priv fn biblioteca_variada() needs { sql.Db } fails { sql.Error } {
+    estrenada()?
+    let c = library.ensure_collection("Rust", 0)?
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { for i in 1..261i64 {
+        let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$i", title: "Enlace $i", body: "La memoria del compilador número $i se mide aquí.", tags: if i % 3 == 0 { ["rust", "ópera"] } else { [] }, collection: if i % 2 == 0 { c } else { 0 } }, i)?
+        if i % 10 == 0 { let _ = library.add_highlight(id, "Frase $i", "", "", i)? }
+        if i % 4 == 0 { anotar_portada(id, 400, 300)? }
+    } } })?
+    let _ = guardar_tuits([x.Tuit { id: "${1900000000000000000 + n}", usuario: "ana$n", nombre: "Ana $n", texto: "Hola $n, mide la memoria" } for n in 1..41i64], "", 500)?
+}
+
+test "releer en otro hilo deja la lista igual que releerla en la ventana, en cada sitio" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        for (alcance, consulta) in [(library.Scope.All, ""), (.All, "memoria compilador"), (.Posts, ""), (.Posts, "memoria"), (.WithHighlights, ""), (.Collection(1), ""), (.Inbox, "enlace"), (.Trash, "")] {
+            let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: alcance.clone() }
+            s.consulta = consulta.clone()
+            recargar(mut s)
+            while traer_mas_trozos(mut s) {}
+            // Algo cambia por su cuenta: una ficha con otro título, una portada y un enlace que se guarda desde fuera.
+            library.set_title(7, "Otro título $consulta ${clave_alcance(alcance)}", 900)?
+            anotar_portada(9, 800, 600)?
+            library.set_favorite(11, consulta.is_empty(), 900)?
+            let _ = library.add(library.NewBookmark { url: "https://b.es/${clave_alcance(alcance)}/${consulta.len()}", title: "De fuera", body: "memoria compilador enlace", collection: 1 }, 901)?
+            s.pide_lectura = true
+            let r = Relectura {}
+            let _ = una_vuelta(mut r, mut s, nada_entretanto)
+            let otra = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: alcance.clone() }
+            otra.consulta = consulta.clone()
+            recargar(mut otra)
+            traer_trozos(mut otra, s.con_trozo)?
+            std.test.assert_msg(lo_que_ensena(s) == lo_que_ensena(otra), "${clave_alcance(alcance)} «$consulta»\n${lo_que_ensena(s)}\n---\n${lo_que_ensena(otra)}")
+            assert !r.espera && !s.pide_lectura && !s.novedades && s.error is .None
+        }
+    }
+}
+
+test "lo que hace la persona mientras se lee aparte no se pierde: lo leído se tira y se vuelve a pedir" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All }
+        recargar(mut s)
+        let suyo = s.filas[3].id
+        let r = Relectura {}
+        s.pide_lectura = true
+        // Con la lectura ya hecha y sin poner, marca un favorito: se ve al momento y sigue puesto.
+        assert !una_vuelta(mut r, mut s, { mut s => al_tocar(mut s, .Favorito(suyo)) })
+        assert s.fila(suyo) is .Some(b) && b.favorite && s.novedades
+        s.novedades = false
+        s.pide_lectura = true
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.fila(suyo) is .Some(c) && c.favorite && !s.novedades
+        // Irse a otra sección tampoco se deshace.
+        s.pide_lectura = true
+        let _ = una_vuelta(mut r, mut s, { mut s => al_tocar(mut s, .Ir(.WithHighlights)) })
+        assert s.alcance is .WithHighlights && s.filas.len() == 26 && s.novedades
+        // Ni lo que se acaba de teclear en el buscador.
+        al_tocar(mut s, .Ir(.All))
+        s.novedades = false
+        s.pide_lectura = true
+        let _ = una_vuelta(mut r, mut s, { mut s => al_tocar(mut s, .EscribirBusqueda("enlace 25")) })
+        while buscar_a_su_vez(mut s) {}
+        assert s.consulta == "enlace 25" && s.total < 30
+    }
+}
+
+test "lo elegido, lo marcado, la nota a medias y el sitio siguen como estaban cuando llega lo leído" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All, vista_comun: .Lista, lienzo: 1 }
+        recargar(mut s)
+        let (elegido, a, b) = (s.filas[20].id, s.filas[30].row(), s.filas[190].row())
+        library.set_note(elegido, "uno\ndos", 950)?
+        recargar(mut s)
+        elegir(mut s, elegido)
+        s.linea_nota = 1
+        s.marcados = [a, b]
+        s.desplazado = 900.0
+        let y = (donde_cae(s, elegido) ?? { std.test.fail_msg("no está"); return }) - s.desplazado
+        // Entran veinte por delante: nada de lo que se mira puede moverse, ni caerse lo marcado del final.
+        for i in 0..20i64 { let _ = library.add(library.NewBookmark { url: "https://c.es/$i", title: "Nuevo $i" }, 1_000 + i)? }
+        let _ = library.set_note(elegido, "cero\nuno\ndos", 2_000)?
+        s.pide_lectura = true
+        let r = Relectura {}
+        assert una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.elegido == elegido && s.marcados == [a, b] && s.filas.len() >= 220
+        // La línea que se escribe es la misma, aunque ahora vaya una más abajo.
+        std.test.assert_msg(s.linea_nota == 2, "la línea es la ${s.linea_nota}")
+        let ya = (donde_cae(s, elegido) ?? { std.test.fail_msg("no está"); return }) - s.desplazado
+        std.test.assert_msg(std.f32.abs(ya - y) < 1.0, "de $y a $ya")
+    }
+}
+/// A qué altura de la lista entera está un enlace.
+priv fn donde_cae(s: Estado, id: i64) -> Option<f32> { for col in repartir(s) { for x in col { if s.filas[x.i].id == id { return .Some(x.y) } } }; .None }
+
+/// La biblioteca no se deja leer a mitad.
+priv layer No_se_deja(): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { if s.contains("bookmark_tags") || s.contains("enrichments") { fail .Busy }; sql.Db.run(tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+priv fn leer_sin_poder(mut n: Estado) needs { sql.Db } { provide { No_se_deja() } { leer_para_la_ventana(mut n) } }
+
+test "si al leer aparte no se puede, no se dice un fallo ni se vacía la lista: se vuelve a intentar" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All }
+        recargar(mut s)
+        let n = s.para_leer()
+        leer_sin_poder(mut n)
+        assert !n.bien_leida && !poner_lo_leido(mut s, move n)
+        assert s.filas.len() == PAGINA && s.error is .None && s.novedades
+    }
+}
+
+test "las firmas de varias publicaciones que llevan al mismo enlace son las de siempre" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let _ = guardar_tuits([x.Tuit { id: "${1900000000000000000 + n}", usuario: "ana$n", nombre: "Ana $n", texto: "Mirad", enlaces: ["https://z.es/comun"] } for n in 1..4i64], "", 5)?
+        let _ = guardar_tuits([x.Tuit { id: "${1900000000000000100 + n}", usuario: "eva$n", nombre: "Eva $n", texto: "Hola $n" } for n in 1..4i64], "", 5)?
+        let ids = library.ids()?
+        let pocas = firmas(ids)?
+        assert pocas.len() == ids.len()
+        // Con más de los que se miran uno a uno se leen todas de una vez, por el otro camino: tiene que salir lo mismo.
+        let muchas: Vec<i64> = [i for i in ids]
+        for k in 0..library.DE_UNA_EN_UNA.to_i64() { muchas.push(100_000 + k) }
+        for (id, f) in firmas(muchas)?.entries() { assert pocas.lookup(id) is .Some(g) && g == f }
+        let comun = library.id_of("https://z.es/comun")? ?? { std.test.fail_msg("no está"); return }
+        for (nota, quien) in [("@ana1: Mirad", "ana1"), ("@ana2: Mirad", "ana2"), ("mía", "ana3")] { library.set_note(comun, nota, 9)?; assert firmas([comun])?.lookup(comun) is .Some(f) && f.usuario == quien }
+    }
+}
+
+test "si entra algo mientras se baja, la lista sigue sin repetir ninguno, y al parar queda como tiene que ser" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        con_textos(700)?
+        for quita in [false, true] {
+            let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All, vista_comun: .Lista }
+            recargar(mut s)
+            let abajo = s.filas[199].id
+            if quita { library.trash_many([s.filas[2].id, s.filas[3].id, s.filas[4].id], 2_000)? } else { for i in 0..70i64 { let _ = library.add(library.NewBookmark { url: "https://d.es/$i", title: "Nuevo $i" }, 5_000 + i)? } }
+            for _ in 0..3u64 { alargar(mut s) }
+            let vistos: Set<i64> = Set.new()
+            for b in s.filas { assert vistos.insert(b.row()) }
+            // No se ha vuelto a leer desde el principio: lo de arriba sigue como estaba, y se pide que lo lea el otro hilo.
+            assert s.filas[199].id == abajo && s.filas.len() > 200 && s.novedades
+            s.novedades = false
+            s.pide_lectura = true
+            s.desplazado = 3_000.0
+            let r = Relectura {}
+            let _ = una_vuelta(mut r, mut s, nada_entretanto)
+            let otra = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All, vista_comun: .Lista, tope: s.tope }
+            recargar(mut otra)
+            std.test.assert_msg([b.id for b in s.filas] == [b.id for b in otra.filas] && s.total == otra.total && s.sigue_en == otra.sigue_en, "quita $quita: ${s.filas.len()} y ${otra.filas.len()}, ${s.total} y ${otra.total}, ${s.sigue_en} y ${otra.sigue_en}, tope ${s.tope}")
+        }
+    }
+}
+
+test "un recado de la barra, un dictado o lo que escribe otro programa se recogen aunque quien mire sea otro hilo" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        let canal = std.sync.Channel.unbounded<Resultado>()
+        defer std.sync.Channel.release(move canal)
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: .All, capturar: false }
+        recargar(mut s)
+        s.recontando = false
+        s.pide_recuento = false
+        s.huella = huella()?
+        s.rutina_mirada = ahora()
+        let r = Relectura {}
+        // Sin nada que recoger, no se dice nada ni se relee.
+        for _ in 0..3u64 { assert s.novedad(canal) is .None; let _ = una_vuelta(mut r, mut s, nada_entretanto) }
+        assert !s.mira_ya && !s.novedades
+        ajustar("ver_en_la_app", "7 ${ahora()}")?
+        assert s.novedad(canal) is .None
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        // Avisa enseguida de que hay algo, y a la vuelta siguiente se atiende una sola vez.
+        assert std.mem.take(mut s.mira_ya) && s.novedad(canal) is .Some(.Abrir(id)) && id == 7
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.novedad(canal) is .None
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        ajustar("dictado_llega", "${ahora()} hola")?
+        assert s.novedad(canal) is .None
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.novedad(canal) is .Some(.DeVoz(.Escribe(t))) && t == "hola"
+        // Otro programa guarda un enlace: se nota por el resumen de la biblioteca y se relee.
+        let _ = library.add(library.NewBookmark { url: "https://otro.es/1", title: "De otro programa" }, ahora())?
+        s.huella_mirada = 0
+        s.leida_ms = 0
+        let _ = s.novedad(canal)
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        let _ = s.novedad(canal)
+        assert s.pide_lectura
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.filas[0].title == "De otro programa"
+    }
+}
+
+test "las páginas que lee el otro hilo al bajar dan la misma lista que leyéndola entera, en cada sitio, y no mueven lo que se ve" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        for i in 0..400i64 { let _ = library.add(library.NewBookmark { url: "https://e.es/$i", title: "Enlace de más $i", body: "memoria compilador", tags: ["nube"] }, 2_000 + i)? }
+        for (alcance, consulta, orden) in [(library.Scope.All, "", library.Sort.Newest), (.All, "memoria", .Relevance), (.All, "", .TitleAsc), (.Inbox, "", .Oldest)] {
+            let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, lee_otro: true, alcance: alcance.clone(), vista_comun: .Lista, orden_comun: orden }
+            s.consulta = consulta.clone()
+            recargar(mut s)
+            let r = Relectura {}
+            let vueltas: u64 = 0
+            while s.hay_mas {
+                vueltas += 1
+                assert vueltas < 400
+                rodar_lista(mut s, 700.0)
+                let (arriba, y) = (s.filas[0].id, s.desplazado)
+                let _ = una_vuelta(mut r, mut s, nada_entretanto)
+                assert s.desplazado == y && s.filas[0].id == arriba
+            }
+            let otra = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, alcance: alcance.clone(), vista_comun: .Lista, orden_comun: orden, tope: 5_000 }
+            otra.consulta = consulta.clone()
+            recargar(mut otra)
+            traer_trozos(mut otra, 5_000)?
+            while traer_mas_trozos(mut s) {}
+            std.test.assert_msg(lo_que_ensena(s) == lo_que_ensena(otra), "${clave_alcance(alcance)} «$consulta»: ${s.filas.len()} y ${otra.filas.len()}, ${s.total} y ${otra.total}")
+            assert s.literales.len() == otra.literales.len() && !s.novedades
+        }
+        // Si se busca otra cosa mientras llega, la página vieja no se cuela.
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, lee_otro: true, alcance: .All, vista_comun: .Lista }
+        recargar(mut s)
+        s.pide_mas = true
+        let r = Relectura {}
+        let _ = una_vuelta(mut r, mut s, { mut s => al_tocar(mut s, .Ordenar(.TitleAsc)) })
+        assert s.filas.len() == PAGINA && s.orden == .TitleAsc
+    }
+}
+
+test "la línea de tiempo de la ficha abierta se pone al día aunque su enlace no esté en la lista, sin leerla en la ventana" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        biblioteca_variada()?
+        let s = Estado { ancho: 1200.0, alto: 780.0, app_abierta: true, lee_otro: true, alcance: .WithHighlights }
+        recargar(mut s)
+        let suelto: i64 = 3
+        assert s.fila(suelto) is .None || !s.filas.any({ b => b.id == suelto })
+        elegir(mut s, suelto)
+        sql"INSERT INTO sources(id, kind, name, stars, checked_ms) VALUES($suelto, 'repo', 'ana/motor', 41, 5)".exec()?
+        let c = ui.Cmds.new<Msg>()
+        recibir(mut s, .Fuentes([suelto]), mut c)
+        assert s.novedades && !s.fuentes.contains(suelto)
+        s.novedades = false
+        s.pide_lectura = true
+        let r = Relectura {}
+        let _ = una_vuelta(mut r, mut s, nada_entretanto)
+        assert s.fuentes.lookup(suelto) is .Some(f) && f.stars == 41 && s.elegido == suelto
+    }
+}

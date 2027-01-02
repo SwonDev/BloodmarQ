@@ -4,7 +4,14 @@ namespace bloodmarq
 
 /// Lo que se enseña de la publicación con la que se guardó un enlace.
 @derive(Eq)
-pub struct Publicacion { pub marcador: i64, pub post: x.Tuit, pub hilo: Vec<x.Tuit> = [], pub enlaces: Vec<(str, str)> = [], pub mirada: bool = false, pub otras: Vec<x.Tuit> = [], pub ida: bool = false, pub entera: bool = true, pub ida_a_leer: bool = false }
+pub struct Publicacion { pub marcador: i64, pub post: x.Tuit, pub hilo: Vec<x.Tuit> = [], pub enlaces: Vec<Enlace_x> = [], pub mirada: bool = false, pub otras: Vec<x.Tuit> = [], pub ida: bool = false, pub entera: bool = true, pub ida_a_leer: bool = false }
+
+/// Uno de los sitios a los que lleva. `titulo` y `linea` son de su ficha o, sin ella, de su página; `ficha`, el enlace con que se tiene guardado, o 0.
+@derive(Eq)
+pub struct Enlace_x { pub url: str, pub titulo: str = "", pub linea: str = "", pub ficha: i64 = 0, pub como: Se_ha_leido = .Falta }
+/// Si ya se ha leído lo que hay al otro lado, si falta, o si se ha ido y no se deja.
+@derive(Copy, Eq, Show)
+pub enum Se_ha_leido { Falta, Leido, NoSeDeja }
 
 /// Lo justo para una fila o una tarjeta. `dura_ms` es -1 en un vídeo sin duración conocida.
 @derive(sql.Row, Eq)
@@ -155,7 +162,7 @@ priv fn FilaPost.leer(f: FilaPost) -> Option<Publicacion> {
 /// Todas las que llevaron a guardar un enlace, la última primero. Las que se han tirado sueltas ya no cuentan, salvo `cual`, que es la que se está mirando.
 priv fn publicaciones_de(marcador: i64, cual: str = "") -> Vec<Publicacion> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Publicacion> = []
-    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $marcador AND (v.tuit = $cual OR v.tuit NOT IN (SELECT post FROM tossed)) ORDER BY length(p.tuit) DESC, p.tuit DESC LIMIT 12".query_as<FilaPost>()? { if f.leer() is .Some(p) { out.push(p.clone()) } }
+    for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE v.marcador = $marcador AND (v.tuit = $cual OR v.tuit NOT IN (SELECT post FROM tossed)) ORDER BY length(p.tuit) DESC, p.tuit DESC".query_as<FilaPost>()? { if f.leer() is .Some(p) { out.push(p.clone()) } }
     out
 }
 
@@ -165,7 +172,7 @@ pub fn leer_publicacion(marcador: i64, cual: str = "") -> Option<Publicacion> ne
     if todas.is_empty() { return .None }
     let p = todas[0].clone()
     for x in todas { if x.post.id == cual { p = x.clone() } }
-    for u in p.lleva_a() { p.enlaces.push((u.clone(), sql"SELECT titulo FROM x_enlaces WHERE url = $u".scalar_opt<str>()? ?? "")) }
+    p.enlaces = enlaces_de_publicacion(p)?
     p.otras = [o.post.clone() for o in todas if o.post.id != p.post.id]
     p.ida = library.posts_of([marcador])?.any({ f => f.post == p.post.id && f.gone == IDA })
     .Some(p)
@@ -202,7 +209,7 @@ pub fn Publicacion.faltan_del_hilo(p: Publicacion, solo_una: bool) -> Option<u64
     let son: u64 = 0
     for t in p.seguido() { son = std.num.max<u64>(son, de_cuantas(t.texto)) }
     let tengo = p.seguido().len()
-    if son > tengo { .Some(son - tengo) } else if p.hilo.is_empty() && son == 0 && (!p.mirada || solo_una) { .Some(0) } else { .None }
+    if son > tengo { .Some(son - tengo) } else if son == 0 && (if p.hilo.is_empty() { !p.mirada || solo_una } else { !p.mirada && p.ida_a_leer }) { .Some(0) } else { .None }
 }
 
 /// Una sola, por su número.
@@ -210,6 +217,11 @@ pub fn publicacion_de(tuit: str) -> Option<Publicacion> needs { sql.Db } fails {
     let f = sql"SELECT ${sql.frag(DE_POST)} FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit WHERE p.tuit = $tuit".query_opt<FilaPost>()? ?? return .None
     f.leer()
 }
+
+@derive(sql.Row)
+priv struct Su_tuit { pub marcador: i64, pub tuit: str }
+/// Si la nota del enlace, la que pone la app al guardarlo, empieza por quien firma esta.
+priv fn es_la_apuntada(id: i64, f: Firma) -> bool needs { sql.Db } fails { sql.Error } { (sql"SELECT note FROM bookmarks WHERE id = $id".scalar_opt<str>()? ?? "").starts_with("@${f.usuario}:") }
 
 pub fn firmas(ids: [i64]) -> Map<i64, Firma> needs { sql.Db } fails { sql.Error } {
     let out: Map<i64, Firma> = Map.new()
@@ -222,9 +234,14 @@ pub fn firmas(ids: [i64]) -> Map<i64, Firma> needs { sql.Db } fails { sql.Error 
             if suyos.contains(f.marcador) { out.insert(f.marcador, f.clone()) }
         }
     } else {
-        let lista = std.text.join(["$i" for i in ids], ",")
-        // De varias que llevan al mismo enlace, la que dice lo que se apuntó de él; si no, la más nueva.
-        for f in sql"SELECT v.marcador AS marcador, p.usuario AS usuario, p.nombre AS nombre, p.foto AS foto, p.medios AS medios, p.dura_ms AS dura_ms FROM x_vistos v JOIN x_posts p ON p.tuit = v.tuit JOIN bookmarks b ON b.id = v.marcador WHERE v.marcador IN (${sql.frag(lista)}) AND v.tuit NOT IN (SELECT post FROM tossed) ORDER BY instr(b.note, '@' || p.usuario || ':') = 1, length(p.tuit), p.tuit".query_as<Firma>()? { out.insert(f.marcador, f.clone()) }
+        // Primero cuáles son, que es mirar números, y luego cada una por el suyo: juntando las tablas, SQLite las recorría enteras, con lo que dice cada publicación.
+        let suyas = sql"SELECT marcador, tuit FROM x_vistos WHERE marcador IN (${sql.frag(std.text.join(["$i" for i in ids], ","))}) AND tuit NOT IN (SELECT post FROM tossed) ORDER BY length(tuit), tuit".query_as<Su_tuit>()?
+        for v in suyas {
+            let .Some(f) = sql"SELECT ${v.marcador} AS marcador, usuario, nombre, foto, medios, dura_ms FROM x_posts WHERE tuit = ${v.tuit}".query_opt<Firma>()? else { continue }
+            // De varias que llevan al mismo enlace, la que dice lo que se apuntó de él; si no, la más nueva.
+            if out.lookup(v.marcador) is .Some(ya) { if es_la_apuntada(v.marcador, ya)? && !es_la_apuntada(v.marcador, f)? { continue } }
+            out.insert(v.marcador, f)
+        }
     }
     // De las que aún no han llegado enteras se sabe al menos quién las firma.
     for p in library.posts_of([i for i in ids if !out.contains(i)])? { if !p.author.is_empty() && !out.contains(p.bookmark) { out.insert(p.bookmark, Firma { marcador: p.bookmark, usuario: p.author.clone(), nombre: p.name.clone(), foto: p.face.clone(), medios: 0, dura_ms: 0 }) } }
@@ -234,10 +251,13 @@ pub fn firmas(ids: [i64]) -> Map<i64, Firma> needs { sql.Db } fails { sql.Error 
 /// El hilo entero o, si no lo hay, la publicación sola.
 pub fn Publicacion.seguido(p: Publicacion) -> Vec<x.Tuit> { if p.hilo.is_empty() { [p.post.clone()] } else { p.hilo.clone() } }
 
-/// Los enlaces que salen de X, sin repetir.
+/// Los enlaces que salen de X, todos y sin repetir. En un artículo, también los que van escritos dentro.
 pub fn Publicacion.lleva_a(p: Publicacion) -> Vec<str> {
     let out: Vec<str> = []
-    for t in p.seguido() { for e in t.enlaces { if !out.contains(e) && out.len() < 12 { out.push(e.clone()) } } }
+    for t in p.seguido() {
+        for e in t.enlaces { if !out.contains(e) { out.push(e.clone()) } }
+        if t.cuerpo.contains("://") { for e in enlaces_en(t.cuerpo) { if x.es_de_fuera(e) && !out.any({ o => misma_direccion(o, e) }) { out.push(e.clone()) } } }
+    }
     out
 }
 
@@ -305,7 +325,7 @@ pub fn muestra_de(partes: [str], tope: u64) -> str {
 pub fn muestra_de_x(marcador: i64, tope: u64) -> str needs { sql.Db } { muestra_de(partes_de_x(marcador, "") ?? [], tope) }
 
 priv const EN_X: str = library.FROM_X
-priv const MAX_CUERPO: u64 = 60_000
+priv const MAX_CUERPO: u64 = 400_000
 
 /// De ese texto, lo de su página.
 pub fn cuerpo_de_pagina(cuerpo: str) -> str { if (try cuerpo.find(EN_X)) is .Ok(i) { cuerpo[0..i].clone() } else { cuerpo.clone() } }
@@ -315,7 +335,9 @@ pub fn cuerpo_con_x(marcador: i64, url: str, pagina: str) -> str needs { sql.Db 
     let suyo = cuerpo_de_pagina(pagina)
     let partes = partes_de_x(marcador, url)?
     if partes.is_empty() { return suyo }
-    let de_x = recortar(std.text.join(partes, "\n\n"), MAX_CUERPO)
+    // Si no cabe todo, un poco de cada parte: cortar por el final dejaría sin buscar los últimos enlaces de una lista larga.
+    let junto = std.text.join(partes, "\n\n")
+    let de_x = if junto.len() > MAX_CUERPO { muestra_de(partes, MAX_CUERPO) } else { junto }
     if es_tuit(url) { de_x } else { "$suyo$EN_X$de_x" }
 }
 
@@ -397,6 +419,9 @@ pub fn siguiente_hilo(ahora_ms: i64, ciertos: bool = false) -> Option<(str, str)
     .Some((f.tuit.clone(), donde_se_lee(f.tuit, f.usuario, f.grado, f.veces)))
 }
 
+/// Se ha leído un buen trozo y no se ha visto el final: se vuelve a por el resto al cabo de una semana, como con los que su autor numeró y no están enteros.
+pub fn hilo_sin_acabar(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE x_posts SET mirado = 1, veces = veces + 1, luego = ${ahora_ms + SEMANA_X} WHERE tuit = $tuit AND hilo <> ''".exec()? }
+
 /// Se ha ido a leer y no ha llegado: se prueba más tarde. A la tercera se dice, y se vuelve una vez por semana. De un artículo queda su otra página, y a esa se va sin esperar.
 pub fn hilo_sin_leer(tuit: str, ahora_ms: i64) needs { sql.Db } fails { sql.Error } {
     for f in sql"SELECT ${sql.frag(DE_POST)} FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit WHERE p.tuit = $tuit AND p.mirado <> 2 AND p.veces >= 2 AND p.hilo = '' AND p.grado <> 0".query_as<FilaPost>()? { if f.marcador != 0 && f.leer() is .Some(p) && p.post.parece_hilo() && !p.post.solo_avance() { library.set_shortfall(f.marcador, SOLO_EL_PRIMERO, true)? } }
@@ -440,7 +465,7 @@ pub fn repasar_fotos(imagenes: str) -> i64 needs { sql.Db, std.sys.Fs } fails { 
     let hay: Set<str> = Set.new()
     for x in std.sys.Fs.list(imagenes) ?? return 0 { hay.insert(x.name.clone()) }
     let n: i64 = 0
-    for f in sql"SELECT p.tuit AS tuit, b.id AS marcador, b.cover AS portada, p.datos AS datos, p.hilo AS hilo FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 0 AND p.intentos < $YA_NO_ESTA AND b.deleted_ms = 0 AND b.source <> $DE_TOR".query_as<Con_fotos>()? {
+    for f in sql"SELECT p.tuit AS tuit, b.id AS marcador, b.cover AS portada, p.datos AS datos, p.hilo AS hilo FROM x_posts p JOIN x_vistos v ON v.tuit = p.tuit JOIN bookmarks b ON b.id = v.marcador WHERE p.falta = 0 AND p.intentos < $YA_NO_ESTA AND b.deleted_ms = 0 AND b.source <> $DE_TOR AND p.tuit NOT IN (SELECT nombre FROM liberado WHERE clase = 'foto')".query_as<Con_fotos>()? {
         let post = std.json.decode<x.Tuit>(f.datos) ?? continue
         let hilo: Vec<x.Tuit> = if f.hilo.is_empty() { [] } else { std.json.decode<Vec<x.Tuit>>(f.hilo) ?? [] }
         let p = Publicacion { marcador: f.marcador, post, hilo }
@@ -484,7 +509,10 @@ pub fn completar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>, oido
     let repasadas: i64 = 0
     while true {
         if macos.apurado(imagenes) { std.sys.Clock.sleep(std.time.seconds(5)); continue }
+        // Antes de leer los enlaces se sabe cuáles tendrán ficha: así cada página se pide una sola vez.
+        let sigue = repartir_siempre(imagenes, canal)
         let .Some(f) = tomar_incompleta(ahora()) ?? .None else {
+            if sigue { std.sys.Clock.sleep(std.time.millis(ENTRE_REPARTOS)); continue }
             if ahora() - repasadas > CADA_REPASO_FOTOS { repasadas = ahora(); if (repasar_fotos(imagenes) ?? 0) > 0 { continue } }
             esperar_timbre(oido, 60)
             continue
@@ -505,8 +533,13 @@ pub fn completar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>, oido
                 }
             }
             // Una página que no contesta no deja la publicación a medias para siempre: tras unos cuantos intentos se sigue sin ella.
-            for u in p.lleva_a() { if !misma_direccion(u, b.url) && !visitar_enlace(u) && f.intentos < 4 { entera = false } }
-            if entera { let _ = sql"UPDATE x_posts SET falta = 0, intentos = ${if idas { YA_NO_ESTA } else { 0i64 }} WHERE tuit = ${f.tuit}".exec() ?? 0 }
+            let (quedan, mal) = leer_enlaces(p, b.url)
+            if mal && f.intentos < 4 { entera = false }
+            if quedan && entera {
+                // Una lista de cuarenta se lee a ratos: lo que falta no es un fallo, y las demás publicaciones no esperan por ella.
+                let _ = sql"UPDATE x_posts SET falta = 1, intentos = ${f.intentos}, despues = ${ahora() + ENTRE_TANDAS_X} WHERE tuit = ${f.tuit}".exec() ?? 0
+            }
+            else if entera { let _ = sql"UPDATE x_posts SET falta = 0, intentos = ${if idas { YA_NO_ESTA } else { 0i64 }} WHERE tuit = ${f.tuit}".exec() ?? 0 }
             else if !hay_conexion() {
                 // Sin conexión no ha sido un intento.
                 let _ = sql"UPDATE x_posts SET falta = 1, intentos = ${f.intentos}, despues = 0 WHERE tuit = ${f.tuit}".exec() ?? 0
@@ -519,16 +552,51 @@ pub fn completar_siempre(imagenes: str, canal: std.sync.Channel<Resultado>, oido
     }
 }
 
+/// Los enlaces de un mismo sitio que se leen de una vez, y lo que se espera hasta los siguientes de la misma publicación.
+priv const SEGUIDOS_X: i64 = 4
+priv const ENTRE_TANDAS_X: i64 = 60_000
+
+/// Lee los enlaces de una publicación que aún no se han leído, pocos de cada sitio. Dice si quedan más, y si alguno no ha contestado. Del que tiene ficha propia
+/// no se vuelve a pedir la página: se toma lo que diga ella.
+priv fn leer_enlaces(p: Publicacion, propia: str) -> (bool, bool) needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
+    let (quedan, mal) = (false, false)
+    let van: Map<str, i64> = Map.new()
+    for u in p.lleva_a() {
+        if misma_direccion(u, propia) || (sql"SELECT 1 FROM x_enlaces WHERE url = $u".scalar_opt<i64>() ?? .None) is .Some(_) { continue }
+        match de_su_ficha(u) ?? .None { .Some(true) => continue, .Some(false) => { quedan = true; continue }, .None => {} }
+        let sitio = library.site_of(u)
+        let n = van.lookup(sitio) ?? 0
+        if n >= SEGUIDOS_X { quedan = true; continue }
+        van.insert(sitio, n + 1)
+        if n > 0 { std.sys.Clock.sleep(std.time.millis(1500)) }
+        if !visitar_enlace(u) { mal = true }
+    }
+    (quedan, mal)
+}
+
+/// Lo que hay al otro lado, si ese enlace ya se tiene guardado y leído. Falso si su ficha aún está por leer; nada si no tiene.
+priv fn de_su_ficha(url: str) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    let id = library.id_of(raiz_de_enlace(url), false)? ?? return .None
+    let b = library.get(id)? ?? return .None
+    if b.deleted_ms != 0 || es_tuit(b.url) { return .None }
+    let cuerpo = cuerpo_de_pagina(library.body_of(id)?).trim().clone()
+    if cuerpo.is_empty() { return if sql"SELECT count(*) FROM visitas WHERE id = $id".scalar<i64>()? > 0 { .Some(false) } else { .None } }
+    apuntar_enlace(url, b.title, recortar(cuerpo, LO_DE_UN_ENLACE))
+    .Some(true)
+}
+/// De cada página se guarda esto para encontrar la publicación por ello.
+priv const LO_DE_UN_ENLACE: u64 = 20_000
+
 /// Guarda lo que hay al otro lado de un enlace. Falso si merece la pena volver a intentarlo.
 priv fn visitar_enlace(url: str) -> bool needs { sql.Db, std.sys.Clock, http.HostLookup, macos.Sys } {
     if (sql"SELECT 1 FROM x_enlaces WHERE url = $url".scalar_opt<i64>() ?? .None) is .Some(_) || guardada_en_privado(url) { return true }
     let p = visitar(url) catch { f => {
         // Lo que no existe o no se puede visitar no va a cambiar por insistir.
-        if f is .Privada | .Estado(_) { apuntar_enlace(url, "", ""); return true }
+        if f is .Privada | .Se_gasta | .Estado(_) { apuntar_enlace(url, "", ""); return true }
         return false
     } }
     let limpio = if p.fuente.is_empty() { "" } else { reader.plain_text(reader.extract(p.url, p.fuente)) }
-    apuntar_enlace(url, p.titulo, recortar(if limpio.len() < 200 { "${p.descripcion}\n${p.texto}" } else { limpio }, 6000))
+    apuntar_enlace(url, p.titulo, recortar(if limpio.len() < 200 { "${p.descripcion}\n${p.texto}" } else { limpio }, LO_DE_UN_ENLACE))
     true
 }
 

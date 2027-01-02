@@ -1,0 +1,85 @@
+/// Lo que la persona hace mientras la app trabaja sola no se mezcla con lo que hace la app.
+namespace bloodmarq
+
+/// Deja pasar lo que se pide y, la primera vez que se acaba de leer lo que dice `tras`, mete en medio lo que haría la persona desde la ventana.
+priv layer Con_alguien_en_medio(tras: str, hecho: std.sync.Atomic<u64>, que: str): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        // Dentro de una transacción nadie más puede escribir: se queda esperando a que acabe.
+        if tx is .Auto && hecho.load(.Acquire) == 1 { hecho.store(2, .Release); sql.Db.exec_script(que)? }
+        let r = sql.Db.run(tx, kind, s, params, stmt_id)?
+        if hecho.load(.Acquire) == 0 && s.contains(tras) { hecho.store(1, .Release) }
+        r
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { if hecho.load(.Acquire) == 1 { hecho.store(2, .Release); sql.Db.exec_script(que)? }; sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+test "un favorito que se marca mientras la app pone en orden no se va con «Deshacer»" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let (a, _) = library.add(library.NewBookmark { url: "https://a.es/1", title: "Uno", tags: ["deck"] }, 1)?
+        let (b, _) = library.add(library.NewBookmark { url: "https://a.es/2", title: "Dos", tags: ["deck"] }, 1)?
+        let hecho = std.sync.Atomic.new(0u64)
+        // Justo después de la foto de cómo estaba todo.
+        marcar_en_medio("FROM saved_searches", hecho, "UPDATE bookmarks SET favorite = 1 WHERE id = $b;")?
+        assert hecho.load(.Acquire) == 2 && library.tags_of(a)? == ["mazos"]
+        assert library.undo(20)? is .Some(_)
+        assert library.tags_of(a)? == ["deck"] && library.tags_of(b)? == ["deck"]
+        assert library.get(b)? is .Some(x) && x.favorite
+    }
+}
+priv fn marcar_en_medio(tras: str, hecho: std.sync.Atomic<u64>, que: str) needs { sql.Db } fails { sql.Error } {
+    provide { Con_alguien_en_medio(tras, hecho, que) } { let _ = aplicar_etiquetas([Cambio_etiqueta { era: "deck", va: "mazos" }], -5, 10)? }
+}
+
+test "lo que se saca de la papelera mientras se vacía se queda, y sacarlo se puede deshacer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        for k in 0..60i64 { let (id, _) = library.add(library.NewBookmark { url: "https://a.es/$k", title: "Uno $k" }, 1)?; let f = library.photo([id])?; library.trash_many([id], 5)?; assert library.record("Tirar $k", f, 0, "", 5)? }
+        let hecho = std.sync.Atomic.new(0u64)
+        // Entre la primera vuelta al historial y la segunda.
+        vaciar_con_alguien("SELECT id, changes FROM history", hecho, "UPDATE bookmarks SET deleted_ms = 0 WHERE id = 50; INSERT INTO history(batch, title, at_ms, changes) VALUES(0, 'Sacar de la papelera', 9, '[{\"c\":\"b|50|deleted_ms\",\"a\":\"5\",\"d\":\"0\"}]');")?
+        assert hecho.load(.Acquire) == 2 && library.ids()? == [50]
+        assert library.undo(20)? is .Some(u) && u.title == "Sacar de la papelera" && u.done == 1
+        assert library.trash_size()? == 1 && sql"SELECT count(*) FROM history WHERE undone = 0".scalar<i64>()? == 0
+    }
+}
+priv fn vaciar_con_alguien(tras: str, hecho: std.sync.Atomic<u64>, que: str) needs { sql.Db } fails { sql.Error } {
+    provide { Con_alguien_en_medio(tras, hecho, que) } { let _ = vaciar_papelera()? }
+}
+
+test "vaciar un cajón por partes respeta lo que se sacó de él entretanto, y una sola vuelta lo deja como estaba" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let (cajon, uno, otro) = (library.ensure_collection("Varios", 0)?, library.ensure_collection("Rust", 0)?, library.ensure_collection("Web", 0)?)
+        let ids: Vec<i64> = [library.add(library.NewBookmark { url: "https://a.es/$k", title: "Uno $k", collection: cajon }, 1)?.0 for k in 0..250i64]
+        // La persona coloca uno mientras el modelo piensa.
+        library.move_to(ids[3], otro, 2)?
+        let van: Map<i64, Vec<i64>> = Map.new()
+        van.insert(uno, [ids[k] for k in 0..240u64])
+        van.insert(otro, [ids[k] for k in 240..250u64])
+        assert sacar_del_cajon(van, 249, cajon, -5, 10) == 249
+        assert library.collections_of(ids[3])? == [otro] && library.ids_directly_in(uno)?.len() == 239 && library.ids_directly_in(otro)?.len() == 11
+        assert !library.collections()?.any({ c => c.id == cajon })
+        // Todo es una sola cosa que deshacer, y después no queda nada.
+        assert library.undo(20)? is .Some(u) && u.title == EN_ORDEN
+        assert library.ids_directly_in(cajon)?.len() == 249 && library.collections_of(ids[3])? == [otro] && library.collections()?.any({ c => c.id == cajon && c.name == "Varios" })
+        assert library.undo(21)? is .None
+    }
+}
+
+test "juntar dos colecciones por partes no pierde ninguno, y se deshace de una vez" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        estrenada()?
+        let (una, en) = (library.ensure_collection("Mazos", 0)?, library.ensure_collection("Decks", 0)?)
+        for k in 0..130i64 { let _ = library.add(library.NewBookmark { url: "https://a.es/$k", title: "Uno $k", collection: una }, 1)? }
+        juntar_en_orden(una, en, -5, 10)?
+        assert library.ids_directly_in(en)?.len() == 130 && library.collections()?.len() == 1
+        assert library.undo(20)? is .Some(_)
+        assert library.ids_directly_in(una)?.len() == 130 && library.ids_directly_in(en)?.is_empty() && library.undo(21)? is .None
+    }
+}

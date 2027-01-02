@@ -20,7 +20,7 @@ pub struct Usage { pub files: i64, pub file_bytes: i64, pub copies: i64, pub cop
 priv const MAX_COPIAS: i64 = 5
 
 priv fn prepare_files() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n)); CREATE TABLE IF NOT EXISTS file_doors(file TEXT PRIMARY KEY, bookmark INTEGER NOT NULL, sha TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL, since_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS fallidas(id INTEGER PRIMARY KEY, motivo TEXT NOT NULL);")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS stored_files(bookmark INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, chapter INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS page_copies(id INTEGER PRIMARY KEY, bookmark INTEGER NOT NULL, made_ms INTEGER NOT NULL, file TEXT NOT NULL, bytes INTEGER NOT NULL, partial INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS por_copia ON page_copies(bookmark); CREATE INDEX IF NOT EXISTS por_archivo_copia ON page_copies(file); CREATE TABLE IF NOT EXISTS chapters(bookmark INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(bookmark, n)); CREATE TABLE IF NOT EXISTS file_doors(file TEXT PRIMARY KEY, bookmark INTEGER NOT NULL, sha TEXT NOT NULL, bytes INTEGER NOT NULL, ms INTEGER NOT NULL, since_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS fallidas(id INTEGER PRIMARY KEY, motivo TEXT NOT NULL);")?
     if !columns_of("stored_files")?.contains("ms") { sql.exec_script("ALTER TABLE stored_files ADD COLUMN ms INTEGER NOT NULL DEFAULT 0;")? }
     if !columns_of("fallidas")?.contains("parcial") { sql.exec_script("ALTER TABLE fallidas ADD COLUMN parcial INTEGER NOT NULL DEFAULT 0;")? }
     // `dejado`: la persona ya sabe lo que le falta y lo quiere así.
@@ -226,6 +226,11 @@ pub fn copies_of(id: i64) -> Vec<PageCopy> needs { sql.Db } fails { sql.Error } 
     sql"SELECT id, bookmark, made_ms, file, bytes, partial FROM page_copies WHERE bookmark = $id ORDER BY made_ms DESC, id DESC".query_as<PageCopy>()?
 }
 
+/// Vuelve a apuntar una copia que se había borrado, con su número o, si otra lo ha tomado, con uno nuevo. Falso si su enlace ya no está.
+pub fn restore_copy(c: PageCopy, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO page_copies(id, bookmark, made_ms, file, bytes, partial, text) SELECT CASE WHEN EXISTS (SELECT 1 FROM page_copies WHERE id = ${c.id}) THEN NULL ELSE ${c.id} END, id, ${c.made_ms}, ${c.file}, ${c.bytes}, ${c.partial}, $text FROM bookmarks WHERE id = ${c.bookmark}".exec()? > 0
+}
+
 /// Lo que ponía en la última copia.
 pub fn copy_text(id: i64) -> Option<(i64, str)> needs { sql.Db } fails { sql.Error } {
     let c = sql"SELECT id, made_ms, text FROM page_copies WHERE bookmark = $id ORDER BY made_ms DESC, id DESC LIMIT 1".query_opt<TextoCopia>()? ?? return .None
@@ -236,11 +241,11 @@ pub fn copy_text(id: i64) -> Option<(i64, str)> needs { sql.Db } fails { sql.Err
 priv struct TextoCopia { pub id: i64, pub made_ms: i64, pub text: str }
 
 /// Quita las que pasan de `MAX_COPIAS`. Se quedan la primera, las más nuevas y, aunque sea vieja, la última entera: a la única que se puede leer de arriba
-/// abajo no la echan unas cuantas a medias.
+/// abajo no la echan unas cuantas a medias. Las liberadas no cuentan: solo queda de ellas su texto, y quitarlas aquí quitaría la suya en el Mac que sí la guarda.
 priv fn recortar_copias(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
-    let primera = sql"(SELECT id FROM page_copies WHERE bookmark = $id ORDER BY made_ms, file LIMIT 1)"
-    let entera = sql"coalesce((SELECT id FROM page_copies WHERE bookmark = $id AND partial = 0 ORDER BY made_ms DESC, file DESC LIMIT 1), 0)"
-    let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id AND id <> $primera AND id NOT IN (SELECT id FROM page_copies WHERE bookmark = $id AND id <> $primera ORDER BY id = $entera DESC, made_ms DESC, file DESC LIMIT ${MAX_COPIAS - 1})")?
+    let primera = sql"(SELECT id FROM page_copies WHERE bookmark = $id AND bytes > 0 ORDER BY made_ms, file LIMIT 1)"
+    let entera = sql"coalesce((SELECT id FROM page_copies WHERE bookmark = $id AND partial = 0 AND bytes > 0 ORDER BY made_ms DESC, file DESC LIMIT 1), 0)"
+    let _ = tx.exec(sql"DELETE FROM page_copies WHERE bookmark = $id AND bytes > 0 AND id <> $primera AND id NOT IN (SELECT id FROM page_copies WHERE bookmark = $id AND bytes > 0 AND id <> $primera ORDER BY id = $entera DESC, made_ms DESC, file DESC LIMIT ${MAX_COPIAS - 1})")?
 }
 
 pub fn add_copy_of(id: i64, made_ms: i64, file: str, bytes: i64, partial: bool, text: str) needs { sql.Db } fails { sql.Error } {
@@ -254,7 +259,7 @@ pub fn drop_copy(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DEL
 
 /// Cuánto ocupa lo guardado, también lo que está en la papelera: sigue en el disco hasta vaciarla.
 pub fn usage() -> Usage needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT count(*) FROM stored_files) AS files, (SELECT coalesce(sum(bytes), 0) FROM stored_files) AS file_bytes, (SELECT count(*) FROM page_copies) AS copies, (SELECT coalesce(sum(bytes), 0) FROM page_copies) AS copy_bytes".query_one<Usage>()?
+    sql"SELECT (SELECT count(*) FROM stored_files) AS files, (SELECT coalesce(sum(bytes), 0) FROM stored_files) AS file_bytes, (SELECT count(*) FROM page_copies WHERE bytes > 0) AS copies, (SELECT coalesce(sum(bytes), 0) FROM page_copies) AS copy_bytes".query_one<Usage>()?
 }
 
 /// Los nombres de lo que tiene dueño, para saber qué sobra en cada carpeta: archivos de la persona y copias de páginas.
@@ -262,9 +267,13 @@ pub fn kept_files() -> (Set<str>, Set<str>) needs { sql.Db } fails { sql.Error }
     let archivos: Set<str> = Set.new()
     for r in sql"SELECT file AS name FROM bookmarks WHERE file <> ''".query_as<Nombre>()? { archivos.insert(r.name.clone()) }
     let copias: Set<str> = Set.new()
-    for r in sql"SELECT file AS name FROM page_copies".query_as<Nombre>()? { copias.insert(r.name.clone()) }
+    // De las que se liberaron queda el texto, no el archivo: nadie tiene que buscarlo.
+    for r in sql"SELECT file AS name FROM page_copies WHERE bytes > 0".query_as<Nombre>()? { copias.insert(r.name.clone()) }
     (archivos, copias)
 }
+
+/// Los de las páginas que se liberaron: aquí no están, pero una copia hecha en otro disco puede tenerlos todavía.
+pub fn freed_files() -> Vec<str> needs { sql.Db } fails { sql.Error } { [r.name.clone() for r in sql"SELECT DISTINCT file AS name FROM page_copies WHERE bytes = 0 AND file NOT IN (SELECT file FROM page_copies WHERE bytes > 0)".query_as<Nombre>()?] }
 
 priv fn archivo_de(suya: str) -> str { suya[0..suya.find("|") ?? suya.len()].clone() }
 

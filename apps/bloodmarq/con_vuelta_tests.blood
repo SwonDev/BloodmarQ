@@ -1,0 +1,138 @@
+/// Lo que se quita de un toque se puede devolver, y lo que no se puede devolver se pregunta.
+namespace bloodmarq
+
+test "dos sesiones del mismo día con el nombre propuesto son dos, y la que se pisa a propósito vuelve" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado {}
+        for url in ["https://a.es/", "https://b.es/"] {
+            s.web.pestanas = [Pestana { id: 1, url: url.clone(), titulo: url.clone() }]
+            s.web.lista.guarda = .None
+            al_tocar(mut s, .ListaWeb(.Guardar))
+            al_tocar(mut s, .ListaWeb(.GuardarSesion))
+        }
+        assert sesiones_web().len() == 2
+        // Con un nombre que ya existe se pone al día, y la de antes se puede recuperar.
+        let nombre = sesiones_web()[0].nombre.clone()
+        let antes = sesiones_web()[0].dentro.paginas[0].url.clone()
+        s.web.pestanas = [Pestana { id: 1, url: "https://c.es/", titulo: "C" }]
+        s.web.lista.guarda = .None
+        al_tocar(mut s, .ListaWeb(.Guardar))
+        al_tocar(mut s, .ListaWeb(.Nombre(nombre)))
+        al_tocar(mut s, .ListaWeb(.GuardarSesion))
+        assert sesiones_web().len() == 2 && sesiones_web().any({ x => x.dentro.paginas[0].url == "https://c.es/" })
+        assert s.aviso is .Some(a) && a.hacer is .Some((x, _)) && x == "Deshacer"
+        al_tocar(mut s, .Deshacer)
+        assert sesiones_web().len() == 2 && sesiones_web().any({ x => x.dentro.paginas[0].url == antes }) && !sesiones_web().any({ x => x.dentro.paginas[0].url == "https://c.es/" })
+    }
+}
+
+test "borrar la última hora deja las pestañas cerradas de antes, y desde Ajustes se elige cuánto" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let t = ahora()
+        let s = Estado {}
+        s.web.cerradas = [Cerrada { url: "https://ayer.es/", titulo: "Ayer", ms: t - 86_400_000 }, Cerrada { url: "https://hoy.es/", titulo: "Hoy", ms: t - 60_000 }]
+        let c = ui.Cmds.new<Msg>()
+        olvidar_rato(mut s, .Hora, mut c)
+        assert [x.url.clone() for x in s.web.cerradas] == ["https://ayer.es/"] && [x.url.clone() for x in leer_cerradas(t)] == ["https://ayer.es/"]
+        let _ = sql"INSERT INTO web_historial(url, titulo, veces, ultima) VALUES('https://a.es/', 'A', 1, $t)".exec()?
+        al_tocar(mut s, .OlvidarHistorial)
+        assert sql"SELECT count(*) FROM web_historial".scalar<i64>()? == 1 && s.web.lista.borra
+    }
+}
+
+test "«Dejarlos como venían» se puede deshacer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado {}
+        s.web.buscadores = [Buscador { clave: "r", nombre: "Recetas", plantilla: "https://r.es/?q=%s" }]
+        al_tocar(mut s, .ListaWeb(.Buscador(.DeFabrica)))
+        assert !s.web.buscadores.any({ b => b.nombre == "Recetas" })
+        al_tocar(mut s, .Deshacer)
+        assert s.web.buscadores.len() == 1 && s.web.buscadores[0].nombre == "Recetas"
+    }
+}
+
+test "volver a una copia devuelve la sesión que se borró, aunque no haya cambiado nada más" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, macos.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("bq-sesion-copia")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        provide { sql.sqlite.Open("$dir/biblioteca.sqlite", .{}) } {
+            let _ = poner_biblioteca_al_dia(true, false)?
+            let _ = library.add(library.NewBookmark { url: "https://a.es/1" }, 1)?
+            let id = guardar_sesion_web("Viaje", Dentro_sesion { paginas: [Pagina_sesion { url: "https://v.es/" }] }, 5)?
+            assert copiar_antes(dir, true)
+            let copia = backup.list_before(dir)[0].clone()
+            borrar_sesion(id)?
+            assert !comparar_copia(copia).igual
+            assert volver_a_copia(dir, dir, copia, ahora() + 60_000) && sesiones_web().len() == 1
+        }
+    }
+}
+
+test "con un artículo o su copia delante, D y Retroceso no tiran el enlace de detrás" {
+    for (lee, copia) in [(0i64, 0i64), (4, 0), (0, 9)] {
+        for k in [ui.KeyIn.Char('d'), ui.KeyIn.Backspace] {
+            let s = en_postura("biblioteca")
+            s.leyendo = lee
+            s.copia = copia
+            let w = ui.Scene.open<Msg>(4096, 1200.0, 780.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, pintar_la_suya)
+            w.input_with(mut s, ui.Input.Key { key: k, mods: ui.Mods {} }, pintar_la_suya, apuntar_tiradas)
+            std.test.assert_msg(s.barra == if lee == 0 && copia == 0 { "[tira]" } else { "" }, "leyendo $lee, copia $copia: «${s.barra}»")
+        }
+    }
+}
+priv fn apuntar_tiradas(mut s: Estado, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { match move m { .Tirar(_) => s.barra = "${s.barra}[tira]", _ => {} }; c }
+
+test "un turno que no se puede guardar se dice, y entra en su orden en cuanto se puede" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado { charla: 7 }
+        sql.exec_script("CREATE TRIGGER no_cabe BEFORE INSERT ON turnos BEGIN SELECT RAISE(ABORT, 'no'); END;")?
+        decir(mut s, .Persona, "hola")
+        decir(mut s, .Asistente, "dime")
+        // Se avisa una sola vez, y lo dicho sigue en pantalla.
+        assert [t.texto.clone() for t in s.turnos if t.voz != .Accion] == ["hola", "dime"] && s.turnos.len() == 3
+        sql.exec_script("DROP TRIGGER no_cabe;")?
+        decir(mut s, .Persona, "sigo")
+        assert [x.texto.clone() for x in sql"SELECT texto FROM turnos WHERE conversacion = 7 ORDER BY id".query_as<Texto_suelto>()?] == ["hola", "dime", "sigo"] && s.sin_escribir.is_empty()
+    }
+}
+
+test "cerrar «Lo que sé de ti» guarda lo que se estaba corrigiendo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let _ = apuntar_recuerdo(Nuevo { tipo: "dicho", texto: "Trabajo con Rust", tema: "x", origen: "dicho" }, 5)?
+        let s = Estado {}
+        al_tocar(mut s, .VerMemoria)
+        let quien = (s.sabe ?? return).filas[0].id
+        al_tocar(mut s, .DeMemoria(.Corregir(quien)))
+        al_tocar(mut s, .DeMemoria(.Escribe("Trabajo con Blood")))
+        al_tocar(mut s, .VerMemoria)
+        assert s.sabe is .None && leer_memoria().filas.any({ r => r.texto == "Trabajo con Blood" })
+    }
+}
+
+test "quitar la frase de las copias de fuera pregunta antes, y dejarla no cambia nada" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, macos.Sys, macos.Cofre, ui.WindowHost, sql.sqlite.Memory } {
+        library.migrate()?
+        memoria_migrar()?
+        let s = Estado {}
+        al_tocar(mut s, .DeFuera(.QuitarFrase))
+        assert s.pide_fuera.is_empty() && s.lejos.duda
+        al_tocar(mut s, .DeFuera(.DejarFrase))
+        al_tocar(mut s, .DeFuera(.QuitarFrase))
+        al_tocar(mut s, .DeFuera(.QuitarFrase))
+        assert s.pide_fuera.len() == 1 && !s.lejos.duda
+    }
+}

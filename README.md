@@ -38,6 +38,17 @@ BloodmarQ es una biblioteca de enlaces nativa para Mac, escrita en Blood. Está 
 
 Tu biblioteca vive en tu Mac, sin cuenta ni suscripción. Puedes buscar por significado, leer contenido guardado, conservar copias de páginas compatibles y sincronizar directamente entre tus Mac. [Comparativa de gestores de marcadores](https://swondev.github.io/BloodmarQ/compare-es.html).
 
+## Quick start · Primeros pasos
+
+Hace falta un Mac con Apple silicon y macOS 15 o posterior.
+
+1. [Descarga BloodmarQ.dmg](https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg) y arrastra la app a Aplicaciones.
+2. La primera vez, macOS avisa porque Apple aún no la ha certificado: cierra el aviso y pulsa **Abrir igualmente** en Ajustes del Sistema › Privacidad y seguridad.
+3. Pega `https://github.com/anomalyco/blood` en la barra de abajo y pulsa Intro. La ficha se completa sola con su portada y de qué trata.
+4. Escribe `lenguaje de programación` en el buscador. El enlace sale aunque su título no lo diga.
+
+Buscar por significado funciona cuando acaba de bajarse el modelo de búsqueda, de 0,3 GB. El asistente necesita el suyo, que eliges al abrir la app por primera vez.
+
 <details>
 <summary><b>Qué modelo de IA se instala en tu Mac</b></summary>
 <br>
@@ -71,7 +82,7 @@ Los modelos son sin censura, y el asistente actúa sin preguntar: puede ejecutar
 - Una caja de macOS le cierra el Llavero, 1Password, Bitwarden, <code>pass</code>, las claves SSH, de GitHub, npm, AWS, Google Cloud y Azure, el historial de la terminal, las sesiones de los navegadores más usados y de las apps de mensajes y las copias de seguridad de tu biblioteca. Tampoco puede usar Docker ni tmux, ni cambiar tus apps. Es «Proteger mis claves», y viene activado.
 - El resto del disco sí está a su alcance.
 - Puede usar, sin leerlas, las claves SSH que tengas cargadas en el agente del Mac, para que <code>git push</code> funcione. Si no quieres, descárgalas con <code>ssh-add -D</code>.
-- Lo que lee no le manda: después de leer algo de otros no compone direcciones ni rellena formularios que no has pedido, ni envía nada a un sitio que no hayas nombrado. Eso frena lo directo, no un programa hecho para esconderlo.
+- Lo que lee no le manda: después de leer algo de otros no compone direcciones ni rellena formularios que no has pedido, ni envía nada a un sitio que no hayas nombrado. Desde ese momento, lo que ejecuta en la terminal va encerrado: solo llega a sitios conocidos o a los que hayas nombrado, y uno nuevo necesita un toque tuyo.
 - Vaciar la papelera, que no tiene vuelta atrás, solo lo hace si se lo pides y con una copia guardada antes.
 - Splash y llama.cpp corren en otra caja, sin internet y sin leer de tu carpeta más que los modelos.
 
@@ -117,17 +128,20 @@ Tu biblioteca y el modelo se quedan en tu Mac. No medimos lo que haces ni tenemo
 
 </details>
 
-<details>
-<summary><b>Compilar</b></summary>
-<br>
+## Build from source · Compilar
 
-Hace falta un Mac con Apple silicon, Xcode 26 o posterior, Rust y conexión: el primer guion trae el compilador de Blood y el segundo, el motor de IA.
+BloodmarQ está escrita en [Blood](https://github.com/anomalyco/blood). Hace falta un Mac con Apple silicon, Xcode 26 o posterior, Rust y conexión.
 
 ```sh
+git clone https://github.com/SwonDev/BloodmarQ.git
+cd BloodmarQ
 herramientas/preparar.sh
 empaquetado/empaquetar.sh
+open empaquetado/salida/BloodmarQ.app
 ```
 
-</details>
+El primer guion trae la versión del compilador que fija [`workspace.blood`](workspace.blood) (0.0.30), sin tocar la tuya. El segundo trae el motor de IA y compila la app.
+
+Cada programa es un módulo aparte: [la app](apps/bloodmarq/main.blood), [el servidor MCP](apps/bloodmarq-mcp/main.blood) y, en [`pkg`](pkg), los paquetes que comparten.
 
 <p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>Escrita en <a href="https://github.com/anomalyco/blood">Blood</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Créditos</a></sub></p>

@@ -38,6 +38,17 @@ BloodmarQ is a native bookmark library for Mac, built in Blood. It is designed t
 
 Your library stays on your Mac, with no account or subscription. Search by meaning, read saved content, archive supported pages and sync directly between your Macs. [Compare bookmark managers](https://swondev.github.io/BloodmarQ/compare.html).
 
+## Quick start
+
+You need an Apple silicon Mac with macOS 15 or later.
+
+1. [Download BloodmarQ.dmg](https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg) and drag the app to Applications.
+2. The first time, macOS shows a warning because Apple hasn’t notarized it yet: close it and click **Open Anyway** in System Settings › Privacy & Security.
+3. Paste `https://github.com/anomalyco/blood` into the bar at the bottom and press Return. The card fills itself with its cover and what it’s about.
+4. Type `programming language` in the search box. The link shows up even if its title doesn’t say so.
+
+Searching by meaning works once the 0.3 GB search model has downloaded. The assistant needs its own model, which you pick on first launch.
+
 <details>
 <summary><b>Which AI model goes on your Mac</b></summary>
 <br>
@@ -71,7 +82,7 @@ The models are uncensored, and the assistant acts without asking: it can run com
 - A macOS sandbox shuts it out of your Keychain, 1Password, Bitwarden, <code>pass</code>, your SSH, GitHub, npm, AWS, Google Cloud and Azure keys, your terminal history, the sessions in the most common browsers and messaging apps, and your library’s backups. It can’t use Docker or tmux, or change your apps. This is “Protect my secrets”, and it’s on by default.
 - The rest of the disk is within its reach.
 - It can use, without reading them, the SSH keys loaded in your Mac’s agent, so that <code>git push</code> works. If you’d rather it didn’t, unload them with <code>ssh-add -D</code>.
-- What it reads doesn’t give it orders: after reading something others wrote, it won’t make up addresses, fill in forms you didn’t ask for or send anything to a site you haven’t named. That stops the direct route, not a program built to hide it.
+- What it reads doesn’t give it orders: after reading something others wrote, it won’t make up addresses, fill in forms you didn’t ask for or send anything to a site you haven’t named. From then on, what it runs in the terminal is boxed in: it only reaches known sites or the ones you’ve named, and a new one takes a click from you.
 - Emptying the trash can’t be undone, so it only does that if you ask, and it saves a backup first.
 - Splash and llama.cpp run in a separate sandbox, with no internet and no access to your home folder beyond the models.
 
@@ -117,17 +128,20 @@ Your library and the model stay on your Mac. We don’t track what you do and we
 
 </details>
 
-<details>
-<summary><b>Build</b></summary>
-<br>
+## Build from source
 
-You need an Apple silicon Mac, Xcode 26 or later, Rust and a connection: the first script fetches the Blood compiler and the second one, the AI engine.
+BloodmarQ is written in [Blood](https://github.com/anomalyco/blood). You need an Apple silicon Mac, Xcode 26 or later, Rust and a connection.
 
 ```sh
+git clone https://github.com/SwonDev/BloodmarQ.git
+cd BloodmarQ
 herramientas/preparar.sh
 empaquetado/empaquetar.sh
+open empaquetado/salida/BloodmarQ.app
 ```
 
-</details>
+The first script fetches the compiler version pinned in [`workspace.blood`](workspace.blood) (0.0.30), without touching yours. The second one fetches the AI engine and builds the app.
+
+Each program is its own module: [the app](apps/bloodmarq/main.blood), [the MCP server](apps/bloodmarq-mcp/main.blood) and, in [`pkg`](pkg), the packages they share.
 
 <p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>Written in <a href="https://github.com/anomalyco/blood">Blood</a> · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">Credits</a></sub></p>

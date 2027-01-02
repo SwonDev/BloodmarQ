@@ -38,6 +38,17 @@ BloodmarQ 是用 Blood 编写的 Mac 原生书签库，以日常轻量使用及�
 
 资料库保留在自己的 Mac，无需账号或订阅。可以按语义搜索、阅读保存的内容、存档支持的网页并在 Mac 之间直接同步。[书签管理器比较](https://swondev.github.io/BloodmarQ/compare-zh.html)。
 
+## 快速开始 · Quick start
+
+需要搭载 Apple 芯片、运行 macOS 15 或更高版本的 Mac。
+
+1. [下载 BloodmarQ.dmg](https://github.com/SwonDev/BloodmarQ/releases/latest/download/BloodmarQ.dmg)，把应用拖到“应用程序”。
+2. 首次打开时 macOS 会发出警告，因为 Apple 尚未公证：关闭警告，在“系统设置 › 隐私与安全性”中点按**仍要打开**。
+3. 把 `https://github.com/anomalyco/blood` 粘贴到底部输入栏并按回车。卡片会自动补上封面和简介。
+4. 在搜索框输入 `编程语言`。即使标题里没有这几个字，也能找到它。
+
+0.3 GB 的搜索模型下载完成后即可按含义搜索。助手需要自己的模型，首次打开时由你选择。
+
 <details>
 <summary><b>你的 Mac 会安装哪个 AI 模型</b></summary>
 <br>
@@ -71,7 +82,7 @@ BloodmarQ 是用 Blood 编写的 Mac 原生书签库，以日常轻量使用及�
 - macOS 沙盒让它碰不到钥匙串、1Password、Bitwarden、<code>pass</code>、SSH、GitHub、npm、AWS、Google Cloud 和 Azure 密钥、终端历史记录、常用浏览器和聊天应用的登录状态，以及收藏库的备份。它也不能使用 Docker 和 tmux，不能改动你的应用。这就是“保护我的密钥”，默认开启。
 - 磁盘上的其他内容它都能访问。
 - 它可以使用（但读不到）已加载到 Mac 代理中的 SSH 密钥，这样 <code>git push</code> 才能正常工作。如果不想这样，可以用 <code>ssh-add -D</code> 卸载。
-- 它读到的内容不能对它发号施令：读过别人写的东西之后，它不会自行拼接网址、填写你没要求的表单，也不会向你没有提到的网站发送任何内容。这能挡住直接的手段，但挡不住刻意隐藏的程序。
+- 它读到的内容不能对它发号施令：读过别人写的东西之后，它不会自行拼接网址、填写你没要求的表单，也不会向你没有提到的网站发送任何内容。从那时起，它在终端里运行的内容会被隔离：只能访问已知网站或你提到过的网站，新网站需要你点一下同意。
 - 清空废纸篓无法撤销，所以只有你明确要求时它才会做，而且会先保存一份备份。
 - Splash 和 llama.cpp 在另一个沙盒中运行，不能联网，在你的个人文件夹里也只能读取模型。
 
@@ -117,17 +128,20 @@ BloodmarQ 是用 Blood 编写的 Mac 原生书签库，以日常轻量使用及�
 
 </details>
 
-<details>
-<summary><b>编译</b></summary>
-<br>
+## 从源代码构建 · Build from source
 
-需要 Apple 芯片的 Mac、Xcode 26 或更高版本、Rust，以及网络：第一个脚本下载 Blood 编译器，第二个下载 AI 引擎。
+BloodmarQ 使用 [Blood](https://github.com/anomalyco/blood) 编写。需要 Apple 芯片的 Mac、Xcode 26 或更高版本、Rust 和网络连接。
 
 ```sh
+git clone https://github.com/SwonDev/BloodmarQ.git
+cd BloodmarQ
 herramientas/preparar.sh
 empaquetado/empaquetar.sh
+open empaquetado/salida/BloodmarQ.app
 ```
 
-</details>
+第一个脚本下载 [`workspace.blood`](workspace.blood) 中固定的编译器版本（0.0.30），不会改动你已安装的版本。第二个脚本下载 AI 引擎并构建应用。
+
+每个程序都是独立模块：[应用](apps/bloodmarq/main.blood)、[MCP 服务器](apps/bloodmarq-mcp/main.blood)，以及 [`pkg`](pkg) 中它们共用的包。
 
 <p align="center"><img src="arte/icono.png" width="64" alt=""><br><sub>使用 <a href="https://github.com/anomalyco/blood">Blood</a> 编写 · <a href="LICENSE">Apache 2.0</a> · <a href="NOTICE.md">致谢</a></sub></p>
